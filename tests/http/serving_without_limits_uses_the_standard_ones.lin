@@ -26,7 +26,7 @@ fn main() -> UInt8 {
     let port: UInt16 = written.parse() else |_| {
         return 2
     }
-    let listener = match net.listen(net.loopback(port)) {
+    let listener = match net.listen(net.Address.loopback(port)) {
         Ok(listener) => listener,
         Err(_) => return 4,
     }

@@ -1,0 +1,5 @@
+error[T-Derive]: CLI range is empty or inverted
+ --> tests/construction_derive/inline_cli_exclusive_range.lin:5:51
+  |
+5 |     @cli.option("--count", min_exclusive: 2, max: 2)
+  |                                                   ^ choose compatible lower and upper bounds

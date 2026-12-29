@@ -1,0 +1,5 @@
+error[M-Opaque]: `TextToJson` is opaque outside `http`
+ --> tests/http/a_body_adapter_does_not_expose_its_capture.lin:9:12
+  |
+9 |     UInt8((endpoint.transform)("text"))
+  |            ^^^^^^^^^^^^^^^^^^ only its own module can read its parts

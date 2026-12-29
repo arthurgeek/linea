@@ -1,0 +1,14 @@
+import std.json
+
+@derive(json.Encode)
+@json.camel_case
+struct Record {
+    user_name: UInt64,
+    @json.field(rename: "userName")
+    another: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _record = Record { user_name = 1, another = 2 }
+    0
+}

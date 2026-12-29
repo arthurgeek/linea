@@ -62,15 +62,38 @@ const SourceNameUses = struct {
         try self.note(gpa, token, variants[index].name);
     }
 
+    fn noteAnnotationArguments(self: *SourceNameUses, gpa: std.mem.Allocator, ast: *const Ast, res: *const Resolution, range: node.AnnotationRange) !void {
+        const reflection = @import("../sema/reflection.zig");
+        for (ast.siteAnnotations(range)) |site| {
+            const binding = res.writtenAt(if (site.name == .none) site.namespace else site.name);
+            if (binding == .none or res.kindOf(binding) != .function) continue;
+            const declaration = res.declaredBy(binding);
+            if (ast.annotationTarget(declaration) == null) continue;
+            const params = ast.declParams(declaration);
+            for (ast.annotationArguments(site), 0..) |arg, ordinal| {
+                if (arg.name == .none) continue;
+                const index = reflection.parameterIndex(ast, declaration, arg, ordinal) orelse continue;
+                try self.note(gpa, arg.name, params[index].name);
+            }
+        }
+    }
+
     fn build(gpa: std.mem.Allocator, ast: *const Ast, res: *const Resolution, typing: *const Typing) !SourceNameUses {
         var result: SourceNameUses = .{};
         errdefer result.deinit(gpa);
         for (0..ast.declCount()) |index| {
-            for (ast.declFields(node.DeclId.at(@intCast(index)))) |field| {
+            const declaration = node.DeclId.at(@intCast(index));
+            try result.noteAnnotationArguments(gpa, ast, res, ast.declAnnotationRange(declaration));
+            for (ast.declFields(declaration)) |field| {
                 try result.note(gpa, field.name, field.name);
+                try result.noteAnnotationArguments(gpa, ast, res, field.annotations);
+                if (field.signature != .none) for (ast.declParams(field.signature)) |parameter| {
+                    try result.noteAnnotationArguments(gpa, ast, res, parameter.annotations);
+                };
             }
-            for (ast.declVariants(node.DeclId.at(@intCast(index)))) |variant| {
+            for (ast.declVariants(declaration)) |variant| {
                 try result.note(gpa, variant.name, variant.name);
+                try result.noteAnnotationArguments(gpa, ast, res, variant.annotations);
             }
         }
         // Constructor expressions have callable types. Their selected enum is

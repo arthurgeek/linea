@@ -189,6 +189,9 @@ pub fn materializeDerives(
     const omitted_traits = try gpa.alloc(bool, program.ast.derive_traits.len);
     defer gpa.free(omitted_traits);
     @memset(omitted_traits, false);
+    const omitted_site_metadata = try gpa.alloc(bool, program.ast.declCount());
+    defer gpa.free(omitted_site_metadata);
+    @memset(omitted_site_metadata, false);
 
     var has_attached = false;
     for (selected) |chosen| {
@@ -201,6 +204,37 @@ pub fn materializeDerives(
         omitted_traits[index] = true;
         const range = program.ast.derive_traits[index].tokens;
         @memset(omitted_tokens[range.start.index()..range.end.index()], true);
+    }
+    // Once every derive of a product has been materialized, its metadata
+    // has already been copied into the generated source. Omit those tokens
+    // from the alias liveness walk as well as from the rewritten declaration.
+    for (selected, 0..) |chosen, raw| {
+        if (!chosen) continue;
+        const target = DeclId.at(@intCast(raw));
+        if (program.ast.declTag(target) != .struct_ and program.ast.declTag(target) != .enum_) continue;
+        const traits = program.ast.attachedDeriveTraitRange(target);
+        for (omitted_traits[traits.start..traits.end]) |omitted| {
+            if (!omitted) break;
+        } else {
+            omitted_site_metadata[raw] = true;
+            for (program.ast.siteAnnotations(program.ast.declAnnotationRange(target))) |site| {
+                @memset(omitted_tokens[site.tokens.start.index()..site.tokens.end.index()], true);
+            }
+            for (program.ast.declVariants(target)) |variant| {
+                for (program.ast.siteAnnotations(variant.annotations)) |site| {
+                    @memset(omitted_tokens[site.tokens.start.index()..site.tokens.end.index()], true);
+                }
+            }
+            for (program.ast.declFields(target)) |field| {
+                for (program.ast.siteAnnotations(field.annotations)) |site| {
+                    @memset(omitted_tokens[site.tokens.start.index()..site.tokens.end.index()], true);
+                }
+                if (field.default_value != .none) {
+                    const value = program.ast.exprTokens(field.default_value);
+                    @memset(omitted_tokens[value.start.index()..value.end.index()], true);
+                }
+            }
+        }
     }
     // An item every trait of which is materialized is dropped whole, its
     // clause with it.
@@ -266,7 +300,7 @@ pub fn materializeDerives(
             if (!removed[raw]) {
                 var formatted: std.Io.Writer.Allocating = .init(gpa);
                 defer formatted.deinit();
-                try fmt.formatDecl(gpa, &program.ast, &indexes.?, .{ .omit_derive_traits = omitted_traits }, declaration, &formatted.writer);
+                try fmt.formatDecl(gpa, &program.ast, &indexes.?, .{ .omit_derive_traits = omitted_traits, .omit_site_metadata = omitted_site_metadata[raw] }, declaration, &formatted.writer);
                 try rewritten.appendSlice(gpa, std.mem.trimEnd(u8, formatted.written(), "\r\n"));
             }
             cursor = end;

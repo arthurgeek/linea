@@ -68,7 +68,7 @@ fn exchange(inout client: net.Connection, inout server: net.Connection) -> Resul
 
 fn main() -> UInt8 {
     // Port 0 asks the operating system for any free port.
-    var listener = net.listen(net.loopback(0)) else |error| {
+    var listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -113,9 +113,9 @@ client received: pong
 
 ### What the program does
 
-- `net.listen(net.loopback(0))` listens on 127.0.0.1. Port 0 asks the
+- `net.listen(net.Address.loopback(0))` listens on 127.0.0.1. Port 0 asks the
   operating system for any free port, and `local_address()` says which one it
-  chose. `net.any(port)` listens on every interface instead, and
+  chose. `net.Address.any(port)` listens on every interface instead, and
   `net.Address.parse("10.0.0.5:80")` reads an address from text.
 - `net.connect(address)` connects. The operating system holds the new
   connection in a queue until the listener accepts it, which is why one
@@ -183,7 +183,7 @@ import std.io
 import std.net
 
 fn main() -> UInt8 {
-    let address = net.loopback(0)
+    let address = net.Address.loopback(0)
     let listener = net.listen(address) else |error| {
         io.eprintln("cannot listen on {address}: {error}")
         return 1
@@ -283,7 +283,7 @@ fn welcome(sink connection: net.Connection, peer: net.Address) {
 }
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0)) else |error| {
+    var listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -377,7 +377,7 @@ fn hang_up(sink connection: net.Connection, _: net.Address) {
 }
 
 test "serve stops after the connections it was given" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     // Both clients connect first; the kernel holds them until `serve` accepts.
     let first = net.connect(address).unwrap()
@@ -430,7 +430,10 @@ what a client sends, and the client that talks to it. `serve` listens, accepts
 one client at a time, echoes it and closes its connection. Each step that can
 fail has one `let ... else` that reports the failure and leaves, and each
 resource is closed in exactly one place: the listener in `serve`, and the
-connection in `accept_clients`, after `echo` has borrowed it.
+connection in `accept_clients`, after `echo` has borrowed it. This chapter
+writes the command schema using the imperative builder to demonstrate
+its variadic positional API. The shipped example's derived command record
+uses the same parser through `cli.VariadicTextPositional`.
 
 <!-- guide: check the program is a server and a client started from the command line -->
 ```linea
@@ -486,13 +489,8 @@ fn main() -> UInt8 {
             return cmd.report(env.args(), error)
         }
         // `clients` is optional: without it the server serves for ever.
-        let clients: UInt64 = if sub.matches.positional("clients").is_some() {
-            let count: UInt64 = sub.matches.get_positional("clients") else |error| {
-                return cmd.report(env.args(), error)
-            }
-            count
-        } else {
-            UInt64.max
+        let clients = sub.matches.get_optional_positional[UInt64]("clients") else |error| {
+            return cmd.report(env.args(), error)
         }
         return serve(port, clients)
     }
@@ -509,10 +507,10 @@ fn main() -> UInt8 {
     cmd.report(env.args(), .UnknownCommand(copy(sub.name)))
 }
 
-fn serve(port: UInt16, clients: UInt64) -> UInt8 {
+fn serve(port: UInt16, clients: Option[UInt64]) -> UInt8 {
     // Each fallible step has one `let ... else`: report the failure and leave.
     // The listener is linear, so every way out of `serve` closes it.
-    var listener = net.listen(net.loopback(port)) else |error| {
+    var listener = net.listen(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot listen on port {port}: {error}")
         return 1
     }
@@ -536,11 +534,11 @@ fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     }
 }
 
-// Echo clients one at a time until `clients` have been served, and answer
-// whether accepting never failed.
-fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
-    var served: UInt64 = 0
-    while served < clients {
+// Echo clients one at a time, optionally stopping after a fixed count.
+// This loop demonstrates accepting and closing connections explicitly.
+fn accept_clients[L: Acceptor](inout listener: L, clients: Option[UInt64]) -> Bool {
+    var remaining = copy(clients)
+    while remaining != .Some(0) {
         // `Accepted` holds the connection and the address of the client, and
         // the pattern takes both out of it as soon as `accept` succeeds.
         let Accepted { connection, address } = &listener.accept() else |error| {
@@ -551,7 +549,10 @@ fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
         echo(&open, address)
         // The connection is closed here, once, whether or not the echo worked.
         match open.close() { _ => () }
-        served += 1
+        remaining = match read remaining {
+            Some(count) => .Some(count - 1),
+            None => .None,
+        }
     }
     true
 }
@@ -574,7 +575,7 @@ fn echo(inout connection: net.Connection, client: net.Address) {
 }
 
 fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    var connection = net.connect(net.loopback(port)) else |error| {
+    var connection = net.connect(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot connect to port {port}: {error}")
         return 1
     }
@@ -667,6 +668,10 @@ error: missing required argument 'message'
 usage: tcp_echo send <port> <message>...
 
 send messages to an echo server
+
+arguments:
+  <port>             server port to connect to
+  <message>...       messages to send
 ```
 
 An option `tcp_echo` does not declare, written before `send`, is refused before
@@ -708,7 +713,7 @@ of its connection handler:
 <!-- guide: excerpt examples/bounded_echo.lin -->
 ```linea
     var bounded = connection
-    &bounded.set_deadline(time.Deadline.after(time.Duration.from_milliseconds(bounds.session_ms)))
+    &bounded.set_deadline(time.Deadline.after(bounds.session))
 ```
 
 Run it the same way. It takes its port with a `--port` flag, and its log goes
@@ -763,7 +768,7 @@ use io.Reader
 use net.Accepted
 
 fn main() -> Result[UInt8, io.IoError] {
-    defer var listener = net.listen(net.loopback(0)).unwrap()
+    defer var listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
 
     // Nobody has connected yet, so this accept gives up once its deadline,
@@ -806,6 +811,14 @@ answers how long is left, zero once it has passed, and `.None` for
 deadlines comes first, for a step that has a limit of its own but must still
 finish when the whole exchange must.
 
+A `time.Duration` stores nanoseconds in a `UInt64`. Use
+`Duration.checked_from_seconds(value)` or `checked_from_milliseconds(value)`
+when reading a user-supplied duration. Each answers an `Option[Duration]`
+and refuses a length that cannot fit; the direct constructors trap on
+overflow. A checked duration can still extend past the monotonic clock's
+range, where `Deadline.after` answers `time.never`. Network and HTTP timeout
+settings treat zero or an unrepresentable duration as no limit.
+
 ### Retrying until the deadline
 
 A service that is still starting refuses connections for a moment, and a
@@ -823,7 +836,7 @@ import std.time
 
 fn main() -> Result[UInt8, io.IoError] {
     // Listen on a free port and close it, so nothing listens there.
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     listener.close()?
 
@@ -903,8 +916,8 @@ test "a silent client is given up on after thirty seconds" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let (arrived, waited) = &sim.run(
         |inout _| {
-            var listener = net.listen(net.loopback(80)).unwrap()
-            let client = net.connect(net.loopback(80)).unwrap()
+            var listener = net.listen(net.Address.loopback(80)).unwrap()
+            let client = net.connect(net.Address.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
             var server = connection
             let started = time.Instant.now()
@@ -1074,7 +1087,7 @@ fn serve(port: UInt16) -> UInt8 {
     // whose router is refused ends serving before a connection is accepted.
     // One `else` handles a failure to listen, a refused route and a failure
     // while serving.
-    let _ = http.listen_and_serve(net.loopback(port), serving_router) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(port), serving_router) else |error| {
         io.eprintln("{error}")
         return 1
     }
@@ -1188,7 +1201,7 @@ fn main() -> UInt8 {
     // at once until it fails, then joins every serving task and closes the
     // listener, whichever way it stopped. One `else` handles a failure to
     // listen, a refused route and a failure to serve.
-    let _ = http.listen_and_serve(net.loopback(8080), serving_router) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(8080), serving_router) else |error| {
         io.eprintln("{error}")
         return 1
     }
@@ -1697,7 +1710,7 @@ fn main() -> UInt8 {
     }
     // `listen_and_serve_with` keeps `App` in an owning task while serving and
     // hands it back when serving ends.
-    let finished = http.listen_and_serve_with(net.loopback(8080), serving, App { readings = 0 }) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(8080), serving, App { readings = 0 }) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }
@@ -1779,13 +1792,77 @@ are its extractors, named in the handler's signature as axum names them.
 
 For a handler that only transforms a body into a JSON reply, the route can
 register `http.text_to_json(transform)` or `http.json_to_json(transform)`.
-The transform takes either text or a typed decoded document and returns a
-`json.Encode` value. The adapters preserve the request's body limits,
-settle the values they extract and encode, and report the existing body and
-JSON refusals before the transform runs. See
-[Word Count Server](../../examples/word_count_server.lin) and
-[Hello HTTP](../../examples/hello_http.lin). In tests, `&sent.send(&router)`
+For text, the transform reads a `Str`; for JSON, its input implements
+`json.Decode[mem.Handle[P]]` and `Release` for the router's arena parent `P`.
+Its output implements both `json.Encode` and `Release`. The output can own
+its storage or borrow the decoded input through a checked function contract.
+The adapter serializes the output before releasing it, then releases the
+input. Admission, body reads, UTF-8 and JSON refusals use the same checks as
+`http.Json`, and a JSON transform does not prepare form fields.
+
+`http.JsonTransform` gives an independent named callable and a callable
+borrowing its decoded input a common endpoint interface with explicit `Input`
+and `Output` types. A read-only transform object can implement the trait to
+retain configuration. A captured anonymous closure's concrete type does not
+implement this trait. The original `text_to_json` takes a function pointer,
+so it accepts independent and input-borrowing functions and refuses capturing
+closures. Both adapter wrapper types are opaque but can be returned by a
+factory and passed to a router.
+
+For a transform returning `Result[T, E]`, register `http.text_to_json_result`
+or `http.json_to_json_result` with an explicit `on_error` function mapping
+`E` to an HTTP `Status`. The mapper reads the error; the adapter releases it
+on return. A success is serialized as JSON, and a domain failure produces
+an HTTP error with the selected status. The fallible text adapter also accepts
+a generic read callable with safely retained captures. Use an exhaustive
+match in the mapper to select the status for each domain error. Transport and
+decoding failures take their existing statuses before the transform runs.
+
+The [Word Count Server](../../examples/word_count_server.lin) registers its
+ordinary counting function directly through the adapter:
+
+<!-- guide: excerpt examples/word_count_server.lin -->
+```linea
+fn serving_router() -> Result[http.Router[()], http.RouteError] {
+    defer var router: http.Router[()] = http.Router.new()
+    &router.route("POST /count", http.text_to_json(counted))?
+    .Ok(router)
+}
+```
+
+[Hello HTTP](../../examples/hello_http.lin) uses `@derive(http.Routes)` to
+build a stateless router from its two annotated fields. The echo field holds
+a `json_to_json` adapter whose reply borrows the decoded input.
+
+<!-- guide: excerpt examples/hello_http.lin -->
+```linea
+alias CheckHandler = fn(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+alias ReplyHandler = http.JsonToJson[fn(message: Message) -> Reply where carries(message), borrows(message)]
+
+@derive(http.Routes)
+struct HelloService {
+    @http.route("GET /health")
+    check: CheckHandler,
+    @http.route("POST /echo")
+    reply: ReplyHandler,
+}
+
+fn serving_router() -> Result[http.Router[()], http.RouteError] {
+    let service = HelloService {
+        check = health,
+        reply = http.json_to_json(echo),
+    }
+    http.Routes.router(service)
+}
+```
+
+In tests, `&sent.send(&router)`
 sends to a stateless router; use `send_to` when the test lends application state.
+`http.expect_response` checks the returned response's status and can check
+its text body and content type. `http.expect_handler_error` checks a handler's
+refusal and optionally its message. `http.expect_request_error` consumes the
+request-construction result to check a pre-dispatch refusal. A returned
+response with an error status and a handler refusal stay distinct.
 
 `http.Path`, `http.Query`, `http.Json` and `http.Form` wrap the value they
 read, so a handler writes `query.value.days`. A type that implements
@@ -1801,6 +1878,9 @@ names: a field that implements `text.Parse`, such as a number, is parsed, a
 `Str` is taken as sent, and an `Option` of either is `.None` when the request
 leaves it out. `Outlook { days: Option[UInt64] }` is that. The [JSON echo
 server](../../examples/http-json-echo/main.lin) reads a form with `http.Form`.
+Use `@http.param(name: "page-size")` on a field named `size` to read
+`page-size` from the request. The same spelling appears in error messages,
+and the derive rejects two fields that claim it.
 
 `Station` is an extractor of the program's own. Any type becomes one by
 implementing `http.Extract` for every allocator `P`. `impl[P: Allocator]` is a
@@ -1821,6 +1901,440 @@ response has been written. `request.extract[http.Path[UInt64]]()` returns the nu
 where a parameter holds the `Path`, and `?` answers the request with the
 refusal. The [calendar
 export](../../examples/calendar-export/main.lin) does this.
+
+### A typed HTTP service and its OpenAPI document
+
+[Storage planning](../../examples/storage_plan.lin) uses one trait to describe
+a service that stores data in 4096-byte chunks. The operation names become
+the names a client calls and the operation IDs in the OpenAPI document.
+The methods of `Disk` implement the calculations. A client can use
+`StorageContract` and a documentation tool can use `StorageDescribe`
+with just the trait and its types. Only the server needs the implementation
+when it builds `StorageApi[Disk]`.
+
+<!-- guide: excerpt examples/storage_plan.lin -->
+```linea
+@derive(http.Contract, http.Api, openapi.Describe)
+pub trait Storage {
+    /// Capacity in bytes for a fixed number of chunks.
+    @http.get(path: r"/chunks/{count}/capacity")
+    fn capacity(count: ChunkCount) -> UInt64
+
+    /// Number of chunks required to store a file.
+    @http.query(path: "/chunks")
+    fn required(bytes: UInt64) -> UInt64
+
+    /// Plan a transfer and report its unused space.
+    @http.post(path: "/chunks")
+    fn plan(transfer: Transfer) -> Plan where carries(transfer)
+}
+```
+
+The router reads `count` from the path, `bytes` from the query string and
+`transfer` from a JSON body. The path parameter must have the same name as
+the method argument. The router checks the `ChunkCount` refinement before
+calling `capacity`. A count of zero gives a 400 response.
+
+Use literal ASCII segments in route patterns. For example, a client can
+pass a title containing a space as a captured value. The reverse URL
+builder escapes the value and the router decodes it before calling the
+method. A tab in the pattern itself is invalid.
+
+A GET can capture both arguments from the path. Each capture names its
+argument in signature order. For example, a library can use this contract
+to identify a book by shelf and title.
+
+```linea
+import std.http
+import std.openapi
+
+@derive(http.Api, openapi.Describe)
+pub trait Library {
+    @http.get(path: r"/shelves/{shelf}/entries/{title}")
+    fn entry(shelf: UInt64, title: Str) -> UInt64
+}
+```
+
+The client's `entry.target((UInt64(7), "a/b+c"))` produces
+`/shelves/7/entries/a%2Fb%2Bc`. The router decodes each segment separately.
+The OpenAPI document lists two required path values.
+
+With just the first argument in the path, the second defaults to a query
+parameter named after the argument. For example,
+`fn size(id: UInt64, unit: Option[Str]) -> UInt64` on `/items/{id}/size`
+accepts both `/items/7/size` and `/items/7/size?unit=bytes`. The client's
+`size.target((UInt64(7), Option.None))` omits the query. The OpenAPI
+operation lists the required integer path value and optional string query
+separately.
+
+For a service that updates application state, derive
+`http.StatefulApi[Counter]` and put `inout state: Counter` first on each
+method. The router supplies the state. The client and the document see
+only the arguments that travel over HTTP.
+
+<!-- guide: excerpt tests/construction_derive/http_stateful_api.lin -->
+```linea
+@derive(http.StatefulApi[Counter], openapi.Describe)
+trait Meter {
+    @http.patch(path: r"/meters/{key}")
+    fn accumulate(inout state: Counter, @http.body amount: UInt64, key: UInt64, @http.query_param(name: "factor") factor: UInt64) -> UInt64
+
+    @http.get(path: "/total")
+    fn total(inout state: Counter) -> UInt64
+
+    @http.query(path: "/scaled")
+    fn scaled(inout state: Counter, factor: UInt64) -> UInt64
+
+    @http.get(path: r"/adjusted/{factor}/{offset}")
+    fn combined(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64
+
+    @http.get(path: "/adjusted", header: "X-Offset")
+    fn adjusted(inout state: Counter, offset: Option[UInt64]) -> UInt64
+
+    @http.post(path: "/add")
+    fn add(inout state: Counter, amount: UInt64) -> UInt64
+
+    @http.patch(path: r"/scale/{factor}")
+    fn scale(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64
+
+    @http.get(path: r"/next/{amount}")
+    fn next(inout state: Counter, amount: UInt64, bonus: Option[UInt64]) -> UInt64
+}
+```
+
+The [meter example](../../tests/construction_derive/http_stateful_api.lin)
+builds the router with `http.stateful_router[Counter, MeterStatefulApi[Counting]]()`
+and sends requests to the same counter. Starting from 1, posting the JSON
+number 4 to `/add` changes the total to 5. A subsequent request for
+`/scaled?factor=3` returns 15. To serve the router, have the handler
+factory passed to `http.serve` return `http.with_state(counter, router)`.
+Each handler owns its own state. Use shared storage when all connections
+need to see the same updates.
+
+For a GET, use `header` or `cookie` to name a value outside the URL.
+This contract binds the required edition number from an HTTP header and
+the optional theme from a cookie.
+
+```linea
+import std.http
+import std.openapi
+
+@derive(http.Api, openapi.Describe)
+pub trait Catalog {
+    @http.get(path: "/edition", header: "X-Edition")
+    fn edition(number: UInt64) -> UInt64
+
+    @http.get(path: r"/items/{id}", cookie: "theme")
+    fn item(id: UInt64, theme: Option[Str]) -> UInt64
+}
+```
+
+The generated client sends `X-Edition: 42` for `edition(42)`. A call with
+`(7, .Some("a+b c"))` for `item` sends `Cookie: theme=a%2Bb%20c`.
+The reverse URL is `/items/7` in either case. The client omits the cookie
+for `.None`. The server reports 400 for a missing or invalid edition.
+OpenAPI lists the sources as `header` and `cookie` and marks only the
+edition and path values as required.
+
+For a mixed operation, bind each argument where it is declared.
+The following method comes from the inventory contract. Its two path
+captures use the names of the unannotated arguments.
+
+<!-- guide: excerpt tests/construction_derive/http_bindings.lin -->
+```linea
+    @http.patch(path: r"/warehouses/{warehouse}/products/{sku}")
+    fn update(
+        warehouse: UInt64,
+        sku: Str,
+        @http.query_param(name: "notify") notify: Bool,
+        @http.header(name: "X-Request-ID") request_id: Str,
+        @http.cookie(name: "theme") theme: Option[Str],
+        @http.body changes: Change,
+    ) -> UInt64
+```
+
+The client takes the arguments as a tuple in declaration order. With
+warehouse 3, SKU `a/b` and notifications enabled, its reverse target is
+`/warehouses/3/products/a%2Fb?notify=true`. The request also carries the
+request ID, the optional cookie and the JSON body. The router decodes
+each input before calling the method. The same bindings determine the
+parameter names, required flags and schemas in OpenAPI.
+
+For more than eight arguments, the client groups consecutive values into
+nested tuples. For example, a method taking nine path values and one query
+value takes `((a, b), (c, d), (e, f), (g, h), (i, page))` on the client.
+The service method still receives its ten arguments separately. The
+[ten-argument example](../../tests/construction_derive/http_binding_arity.lin)
+checks the target, dispatch and all ten documented parameters.
+
+A repeated query value uses `@http.repeated(name: "tag")` on a vector.
+The client writes one query pair per item. The router preserves the order
+of the values, gives an empty vector when the name is absent, and rejects
+the request if any item fails to decode. A single-value parameter rejects
+duplicate pairs.
+
+Use `http.PlainText` for a UTF-8 body that travels as `text/plain`.
+The typed client sends the text without JSON quoting. The server checks
+the media type before decoding the body. The client checks it again on
+the response, and OpenAPI describes both bodies as strings.
+For a JSON body the generated server expects one `Content-Type` header.
+The default is `application/json`. Implement `http.EntityMedia` on the
+body type to use a vendor media type ending in `+json`. The server accepts
+an absent charset or a single UTF-8 charset. Conflicting headers, duplicate
+charsets and malformed parameters produce 415. For a JSON success the typed
+client makes the same check before decoding. A different media type produces
+`OperationError.Transport(.MalformedResponse)` even if the bytes parse as JSON.
+
+<!-- guide: excerpt tests/construction_derive/http_trait.lin -->
+```linea
+    @http.post(path: "/echo")
+    fn echo(@http.body message: http.PlainText) -> http.PlainText
+
+    @http.post(path: "/artifacts", status: 201)
+    fn create(size: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]
+```
+
+The creation operation returns a JSON number with a required `Location`
+header. The client returns the number in `value` and an owned string in
+`header`. Both appear under the 201 response in the document.
+
+To name another response header, declare a marker and use it as the
+last type argument of `http.WithHeader`. This marker declares the same
+wire name as `http.Location`.
+
+<!-- guide: excerpt tests/construction_derive/http_bindings.lin -->
+```linea
+@derive(http.HeaderName)
+@http.response_header(name: "Location")
+struct CreatedLocation {}
+```
+
+Nest `http.WithHeader` to return several fields. The compiler compares
+declared names without regard to case within each operation. Using both
+`CreatedLocation` and `http.Location` in one response is a duplicate.
+Different operations can use the same header. For a handwritten
+`http.HeaderName` implementation, the operation checks the returned
+name when it constructs the descriptor.
+
+To use a different wire representation, put the format beside the value
+type. This service sends an integer as the bytes of `count=7`.
+
+<!-- guide: excerpt tests/construction_derive/http_registration_guards.lin -->
+```linea
+struct RawCount {}
+
+alias VendorRecord = http.WireEntity[UInt64, RawCount]
+```
+
+The format implements `http.EntityFormat[UInt64]`. It supplies the media
+type, the encoder, the decoder and the decoder's 422 refusal. Both sides
+use those same functions for requests and responses. Its `json.Schema`
+implementation describes the string on the wire. See the
+[round-trip example](../../tests/construction_derive/http_registration_guards.lin).
+
+List the decoder's additional refusal statuses in `refusals()`. If the
+decoder returns a status outside the operation's contract, the adapter
+answers 500. A format that declares 401 requires `@http.bearer` on the
+method. The adapter includes the bearer challenge even when the token
+passed verification and the decoder refused the body.
+
+For a POST, PUT or PATCH with two unannotated arguments, the first matches the
+captured path segment and the second is the JSON body. In the meter
+example, `PATCH /scale/2` with the JSON number `1` multiplies the total
+by 2 and adds 1. The client builds this request from `(UInt64(2), UInt64(1))`.
+The document lists `factor` as a required path parameter and the offset
+as a required JSON request body.
+
+A DELETE can take no arguments for a literal path or bind several path
+values. For example, a method with
+parameters `shelf` and `title` can bind
+`@http.delete(path: r"/shelves/{shelf}/entries/{title}")`. Put captures
+in signature order. The client takes a pair, and the document lists
+both path parameters.
+
+OpenAPI describes the operations in a form that tools can read. The document
+gives the path parameter its inclusive bounds of 1 and 1000000. The JSON
+schemas use the names the codecs read and write. The request uses
+`byteCount` and the response uses `paddingBytes`, even though the Linea
+fields are `byte_count` and `padding_bytes`. The GET and POST operations
+on `/chunks` share one path entry.
+
+To require a bearer token on a generated route, put `@http.bearer` on
+the method. Supply `authorize: .Some(verify)` to `router()` or
+`http.serve_api`, where `verify` accepts the token as a `Str` and returns
+a `Bool`. A missing verifier prevents installation. A missing or rejected
+credential gives 401 with a `WWW-Authenticate: Bearer` challenge before
+the server decodes any arguments. A domain error mapped to 401 also
+requires this protection. For a variant annotated with
+`@http.failure_code(401)`, the compiler points to the code if the
+method lacks `@http.bearer`. A mapping supplied by a function is
+checked when the operation is constructed.
+
+<!-- guide: excerpt tests/construction_derive/http_bindings.lin -->
+```linea
+    @http.bearer
+    @http.get(path: "/private")
+    fn private_count() -> UInt64
+```
+
+Pass `credential: .Some(http.ScopedBearer.new(origin, token))` to the
+generated client's `request` or `send` method. The credential must match
+the target origin. Plaintext requires an explicit opt-in. OpenAPI picks
+up the requirement directly from this operation.
+
+When middleware checks bearer tokens, put `@openapi.bearer` on each
+protected method. The document lists `bearerAuth` under
+`components.securitySchemes` and references it in those operations.
+Authentication still belongs to the service or its middleware.
+
+The document writes named record schemas in `components.schemas` and
+links to them with `$ref`. The component name uses the type's qualified
+name, its type arguments and the direction. For example, `Plan.Output`
+identifies the response even if a field's documentation changes.
+For a record whose decoder accepts legacy field names, the input and
+output schemas differ. The exporter keeps those contracts separate.
+
+A method can return `Result[Plan, E]` when the service has a domain error.
+Use one `Result` layer for the domain failure. The descriptor rejects
+nested results because both layers would send the same kind of error.
+Give `E` a JSON codec and implement `http.DomainFailure` to choose its
+failure status. The server writes the domain error as
+`application/vnd.linea.domain-error+json`, and OpenAPI lists that media type
+for the failure response. The client checks both the status and the media
+type before decoding the error. If the router rejects an invalid path with
+the same status, the outer call returns `OperationError.Status`. The domain
+result is inside the result of the HTTP call. A connection failure or an
+unreadable body fails the outer call. A JSON success defaults to 200. For a creation
+operation, specify `status: 201` on `@http.post`.
+
+For a tagged JSON enum with several possible statuses, derive
+`http.FailureMapping` and annotate each variant with `@http.failure_code`.
+
+<!-- guide: excerpt tests/construction_derive/http_trait.lin -->
+```linea
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema, http.FailureMapping)
+@json.tagged
+enum InvalidArtifact {
+    @http.failure_code(409)
+    Stale(UInt64),
+    @http.failure_code(400)
+    Invalid(UInt64),
+    @http.failure_code(409)
+    Conflict(UInt64),
+}
+```
+
+Two variants here share 409. OpenAPI uses `oneOf` for their two wire shapes.
+The client checks that the decoded variant matches the response status.
+If a malformed path and a domain error can both return
+400, the same OpenAPI response lists the plain-text refusal and the tagged
+JSON error under separate media types. The document also lists failures the
+HTTP adapter can produce on its own. A JSON body adds 413 for a size limit,
+415 for an unsupported media type and 422 for a value of the wrong shape.
+These responses have plain-text bodies. A malformed JSON document returns
+400.
+
+For a deletion that has no response body, return `http.NoContent` from the
+method. The server answers 204, the client skips JSON decoding, and the
+OpenAPI response has a description without a `content` entry.
+
+<!-- guide: excerpt examples/storage_plan.lin -->
+```linea
+fn document(yaml: Bool = false) -> Result[String[mem.SystemAllocator], openapi.Error] {
+    defer let spec = openapi.generate[StorageDescribe](title: "Storage planning", version: "1.0.0")?
+    if yaml {
+        return spec.yaml()
+    }
+    spec.json()
+}
+```
+
+`openapi.generate` builds a typed `Document`. You can inspect its operations
+with `spec.operations()` or add another service with `Document.add` before
+serializing it with `spec.json()`. The view borrows the document. If an
+operation conflicts, the entire addition fails and the earlier services
+keep their routes. The server builds the document once when you pass `--docs`.
+The `openapi.docs` helper owns the rendered bytes. Its `view()` lends them
+to `http.serve_api` for the lifetime of the server.
+Without `--docs`, the server exposes only the application routes.
+
+Start the service on loopback with the specification enabled.
+
+```sh
+linea run examples/storage_plan.lin -- --port 8080 --docs
+```
+
+In a second terminal, run these commands.
+
+```sh
+curl -fsS http://127.0.0.1:8080/openapi.json
+curl -fsS 'http://127.0.0.1:8080/chunks?bytes=4097'
+curl -fsS -H 'Content-Type: application/json' -d '{"byteCount":4097}' http://127.0.0.1:8080/chunks
+```
+
+The query returns `2`. The POST returns `{"chunks":2,"paddingBytes":4095}`.
+A client can also build the query target without spelling the URL itself.
+The [example's test](../../examples/storage_plan.lin) sends that target
+through the router and checks the result.
+
+<!-- guide: excerpt examples/storage_plan.lin -->
+```linea
+test "the typed client targets the same query as the router" {
+    let api: StorageContract = http.Contract.contract()
+    defer http.Contract.release_contract(api)
+    defer let target = api.required.target(UInt64(4097)).unwrap()
+    testing.assert_eq(target.view(), "/chunks?bytes=4097", "query encoding changed")?
+    defer let spec = document().unwrap()
+    defer var routes = router(spec.view()).unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var sent = exchange.request("GET", target.view()).unwrap()
+    http.expect_response(&sent.send(&routes), .Ok, body: .Some("2"))
+}
+```
+
+For a build that checks the public contract or generates a client, export
+the same document without opening a socket.
+
+```sh
+linea run examples/storage_plan.lin -- --export-openapi > openapi.json
+linea run examples/storage_plan.lin -- --export-yaml > openapi.yaml
+```
+
+A standalone exporter needs only the service trait and its description.
+The `std.openapi.exporter` command handles the arguments and writes a new
+file when you pass `--output`. Omit the path to write to standard output.
+The optional `--yaml` switch selects YAML. The summary and tags below
+appear on the operation in both formats.
+
+<!-- guide: check the export command needs a title and version -->
+```linea
+import std.openapi
+import std.openapi.exporter
+import std.http
+
+@derive(openapi.Describe)
+trait Catalog {
+    @openapi.details(summary: "Inventory", tags: ["products"])
+    @http.get(path: "/items")
+    fn list() -> UInt64
+}
+
+fn main() -> Result[UInt8, exporter.Error] {
+    exporter.run[CatalogDescribe]()
+}
+```
+
+The example serves the specification alone. For an interactive reference,
+bundle Scalar's browser script alongside your application and pass
+`ui: .Some(openapi.scalar(embed("scalar.js")))` to `openapi.docs`. With
+the default paths, `/docs` loads `/docs/scalar.js` and reads
+`/openapi.json` from the same server. The application supplies the script,
+so the page can load offline. Set `path` and `spec_path` on `openapi.docs`
+and `script_path` on `openapi.scalar` to customize the URLs. The page uses
+the same URLs the router publishes. A custom `http.UiAssets` can supply a
+fixed `http.UiPage.Html` or a `http.UiPage.Render` function that accepts
+both paths. If any route conflicts, the router publishes none of the new
+documentation routes.
 
 ### Percent-encoding text for a URL
 
@@ -2227,7 +2741,9 @@ may capture nothing that must be released.
 What `write` produces is buffered and sent 4 KiB at a time. A body that paces
 itself — a line now, the next a second later — calls `body.flush()` to send
 each line before it waits. The [countdown server](../../examples/countdown-server/main.lin)
-counts down to a launch this way. Its handler checks the count and streams:
+counts down to a launch this way. Its handler converts the path number to a
+refined countdown, preserving the HTTP error message if the value is out of
+range. Only a checked countdown reaches the streaming body:
 
 <!-- guide: excerpt examples/countdown-server/main.lin -->
 ```linea
@@ -2235,11 +2751,10 @@ counts down to a launch this way. Its handler checks the count and streams:
 // number before `countdown` runs, and the router answers 400 when it is not
 // one. `.value` is the number.
 fn countdown(inout app: App, path: http.Path[UInt64], request: http.Request) -> Result[http.Response, http.Error] {
-    let seconds = path.value
-    if seconds < 1 || seconds > longest_countdown {
-        return .Err(http.error(request, .BadRequest, "{seconds} is not a count from 1 to {longest_countdown}"))
+    let seconds = CountdownSeconds?(path.value) else {
+        return .Err(http.error(request, .BadRequest, "{path.value} is not a count from 1 to 10"))
     }
-    app.logger.info("starting a countdown", log.field("seconds", seconds))
+    app.logger.info("starting a countdown", log.field("seconds", path.value))
     http.stream(request, [sink seconds] |inout body| count_down(seconds, &body))
 }
 ```
@@ -2248,9 +2763,10 @@ and the body writes one line a second:
 
 <!-- guide: excerpt examples/countdown-server/main.lin -->
 ```linea
-fn count_down(seconds: UInt64, inout body: http.BodyWriter) -> Result[(), http.Error] {
+fn count_down(count: CountdownSeconds, inout body: http.BodyWriter) -> Result[(), http.Error] {
+    let read CountdownSeconds(seconds) = count
     let tick = time.Duration.from_seconds(1)
-    // `seconds..0` counts down to 1, and walks nothing when `seconds` is 0.
+    // `seconds..0` counts down to 1.
     for left in seconds..0 {
         "T-{left}\n".fmt(&body)?
         let _ = &body.flush()?
@@ -2389,7 +2905,7 @@ standard ones, so struct update changes only what you write. In
 <!-- guide: edit stations.lin 162 let finished =… -->
 ```linea
     let limits = http.Limits { connections = .Some(1), ..http.Limits.default() }
-    let finished = http.listen_and_serve_with(net.loopback(8080), serving, App { readings = 0 }, limits: limits) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(8080), serving, App { readings = 0 }, limits: limits) else |error| {
 ```
 
 Each request is served from an arena carved from the system allocator. To
@@ -2433,7 +2949,7 @@ fn stock(request: http.Request, inout incoming: http.RequestBody) -> Result[http
     let _ = borrow incoming
     let half_second = time.Deadline.after(time.Duration.from_milliseconds(500))
     let deadline = request.deadline().earlier(half_second)
-    match net.connect(net.loopback(7000), deadline: deadline) {
+    match net.connect(net.Address.loopback(7000), deadline: deadline) {
         Ok(connection) => {
             match connection.close() { _ => () }
             http.text(request, "the inventory service is up\n")
@@ -2584,7 +3100,7 @@ fn fetch(address: net.Address) -> String {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let config = tls.ServerConfig.open(certificate, private_key).unwrap()
     let client = task.start(
@@ -2676,7 +3192,7 @@ use tls.OpenFailure
 fn main() -> UInt8 {
     // The listener's queue completes the TCP connection, but nothing reads
     // the client's hello, so the server never answers it.
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let connection = net.connect(listener.local_address().unwrap()).unwrap()
     let client = tls.ClientConfig.open().unwrap()
     let opened = tls.Stream.connect(client, connection, server_name: "localhost", deadline: time.Deadline.after(time.Duration.from_milliseconds(100)))
@@ -2755,7 +3271,7 @@ fn main() -> UInt8 {
         return 1
     }
     // Serving borrows the configuration, so it is closed once serving ends.
-    let served = http.listen_and_serve(net.loopback(8443), routed, tls: .Some(borrow config))
+    let served = http.listen_and_serve(net.Address.loopback(8443), routed, tls: .Some(borrow config))
     config.close()
     let _ = served else |error| {
         io.eprintln("{error}")
@@ -2954,7 +3470,9 @@ Both run the same handler; what differs is who owns the process.
 
 The [party RSVP](../../examples/party_rsvp.lin) example is a complete CGI
 program: an HTML form, a reply checked and confirmed as JSON, and a date read
-with `env.variable`. [A guest book](12-a-guest-book.md) builds a complete web
+with `env.variable`. It checks and escapes its form action using
+[`html.LocalPath`](08-text.md#escaping-text-for-html) before writing the server's
+`SCRIPT_NAME` into the page. [A guest book](12-a-guest-book.md) builds a complete web
 application that runs both ways and stores its entries in SQLite.
 
 ## Calling a service with `http.Client`
@@ -3016,7 +3534,7 @@ fn ask(port: UInt16) -> Result[(), http.ClientError] {
 
 fn main() -> UInt8 {
     // Port 0 asks the operating system for any free port.
-    let listener = net.listen(net.loopback(0)) else |error| {
+    let listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -3054,6 +3572,20 @@ idle connections: 1
 ```
 
 Reading it from the top:
+
+For a URL built from application data, use the request's `with_path_segment`
+and `with_query` operations; both accept unencoded input and percent-encode
+it before it becomes part of the request. `with_scoped_bearer(origin, token)`
+adds a bearer credential only to its configured origin, and requires an
+explicit `allow_plaintext: true` for HTTP. A JSON response can be read with
+`&client.read_json[Reply](response, max_bytes: ...)`, after checking the
+status; this settles the response and distinguishes read and decode failures.
+The `http.LinkPages` cursor follows relative or absolute next links up to a
+page limit, using a request factory supplied at each `next`. It keeps one
+next URL, resolves it against the actual response URL, and returns a response
+for the caller to settle through its client. See the
+[GitHub Issues example](../../examples/github-issues/main.lin) for a complete
+report that uses these operations.
 
 - `http.ClientRequest.new("GET", url)` builds a request; the URL is any value
   that displays as one, so an interpolation names it. Each `with_header`
@@ -3236,7 +3768,7 @@ fn ask(port: UInt16) -> Result[String, http.ClientError] {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let config = tls.ServerConfig.open(certificate, private_key).unwrap()
     let asking = task.start(
@@ -3289,7 +3821,10 @@ The [GitHub issues](../../examples/github-issues/main.lin) example is a
 client for a real API: a token from the environment, pages followed through
 the `Link` header, the rate limit read from the response's headers, and tests
 that run against a local server answering recorded responses, over HTTP and
-over HTTPS. The [link
+over HTTPS. The environment token is scoped to GitHub’s HTTPS origin by
+default. A custom HTTPS origin needs `--trust-api`; HTTP cannot receive
+the environment token. A failed Link paginator reports the same terminal
+error until released. The [link
 checker](../../examples/link-checker/main.lin) checks many links at once, one
 client per task, through `task.lazy_map`, and reports each link as its check
 finishes with `order: .Completion`.
@@ -3357,7 +3892,9 @@ Handlers are ordinary functions, so they are tested by calling them:
 [Testing](10-testing.md#testing-a-server) shows how. The [JSON echo
 server](../../examples/http-json-echo/main.lin) puts everything here together,
 and the [calendar export](../../examples/calendar-export/main.lin) streams a
-year of dates as CSV.
+year of dates as CSV. Its checked `time.dates_in_year(year)` iterator visits
+each Gregorian date in order, including leap days, without allocating a
+collection of dates.
 
 Next: [Testing](10-testing.md) — tests, helpers, allocation failures and
 servers.

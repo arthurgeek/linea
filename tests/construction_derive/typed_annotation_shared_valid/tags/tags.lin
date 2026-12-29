@@ -1,0 +1,20 @@
+@annotation(field)
+pub fn pair[T: Integer](first: T, second: T) {
+    let _ = borrow first
+    let _ = borrow second
+}
+
+pub trait Flag {
+    fn has_pair() -> Bool
+}
+
+template impl Flag where reflect.target: struct {
+    fn has_pair() -> Bool {
+        for item in reflect.product.components {
+            if item.has_annotation(pair, "first") && item.has_annotation(pair, "second") {
+                return true
+            }
+        }
+        false
+    }
+}

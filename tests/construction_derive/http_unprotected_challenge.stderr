@@ -1,0 +1,5 @@
+error[T-Derive]: a 401 domain failure requires a bearer challenge
+  --> tests/construction_derive/http_unprotected_challenge.lin:11:24
+   |
+11 |     @http.failure_code(challenge)
+   |                        ^^^^^^^^^ add @http.bearer to the method or choose another failure status

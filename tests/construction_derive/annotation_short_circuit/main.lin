@@ -1,0 +1,27 @@
+import tags
+
+trait Tagged {
+    fn tagged() -> Bool
+}
+
+template impl Tagged where reflect.target: struct {
+    fn tagged() -> Bool {
+        for field in reflect.product.components {
+            if field.has_annotation(tags.mark, ["first", "second"]) {
+                return true
+            }
+        }
+        false
+    }
+}
+
+@derive(Tagged)
+struct Record {
+    @tags.mark(first: true, second: true)
+    item: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _ = Record.tagged()
+    0
+}

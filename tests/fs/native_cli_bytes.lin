@@ -1,0 +1,46 @@
+import std.cli
+
+fn main() -> UInt8 {
+    defer var command = cli.Command.new("raw")
+    let path = &command.bytes_option("file", "--file", short: .Some("-f"), required: true).unwrap()
+    let positional = &command.bytes_positional("directory", required: true).unwrap()
+    let raw: [UInt8; 2] = [255, 97]
+    let attached: [UInt8; 9] = [45, 45, 102, 105, 108, 101, 61, 255, 97]
+    let short_attached: [UInt8; 4] = [45, 102, 255, 97]
+    let leading_dash: [UInt8; 3] = [45, 255, 98]
+    let separate = ["--file".as_bytes(), raw.as_slice(), "--".as_bytes(), leading_dash.as_slice()]
+    let long = [attached.as_slice(), "--".as_bytes(), leading_dash.as_slice()]
+    let short = [short_attached.as_slice(), "--".as_bytes(), leading_dash.as_slice()]
+    for arguments in [separate.as_slice(), long.as_slice(), short.as_slice()] {
+        var cursor = cli.ArgCursor.from_byte_slices(arguments)
+        defer let matches = command.parse(&cursor).unwrap()
+        if matches.bytes_value(path).unwrap() != raw.as_slice() {
+            return 1
+        }
+        if matches.bytes_value(positional).unwrap() != leading_dash.as_slice() {
+            return 2
+        }
+        if !matches.is_supplied("file") {
+            return 3
+        }
+    }
+    defer var textual = cli.Command.new("textual")
+    let _ = &textual.typed_positional[UInt64]("word").unwrap()
+    let invalid_input = [raw.as_slice()]
+    var rejected = cli.ArgCursor.from_byte_slices(invalid_input.as_slice())
+    return match textual.parse(&rejected) {
+        Err(NotText(index)) => if index == 0 {
+            0
+        } else {
+            4
+        },
+        Err(error) => {
+            error.release()
+            5
+        },
+        Ok(matches) => {
+            matches.release()
+            6
+        },
+    }
+}

@@ -1,0 +1,7 @@
+import model as foreign
+import schema
+
+@derive(schema.Schema)
+pub struct Record[T] {
+    field: foreign.Wrapped[T],
+}

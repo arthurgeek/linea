@@ -1,0 +1,11 @@
+import labels
+
+@derive(labels.Names)
+pub struct Record {
+    @labels.name("pre-name")
+    id: UInt64,
+}
+
+fn main() -> UInt8 {
+    0
+}

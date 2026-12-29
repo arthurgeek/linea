@@ -1,0 +1,14 @@
+import std.http
+
+alias HealthCheck = fn(request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body)
+
+@derive(http.Routes)
+struct Service {
+    @http.route(pattern: r"GET /products/{id")
+    handler: HealthCheck,
+}
+
+fn main() -> UInt8 {
+    let _record: Option[Service] = .None
+    0
+}

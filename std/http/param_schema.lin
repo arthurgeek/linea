@@ -1,0 +1,77 @@
+import std.json as json_format
+import std.text as strings
+
+/// Describe the wire value used in a path or query, independently of
+/// the domain type's JSON codec. An explicit implementation can describe
+/// a custom spelling, such as a hexadecimal identifier.
+pub trait ParamSchema {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] where carries(.Err: writer)
+}
+
+default impl[T: ParamValue] ParamSchema for T {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        let bounds = strings.refinement[T]() else {
+            return json_format.schema_describe[Str, W](&encoder, &writer, .Input)
+        }
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "integer")?
+        &encoder.key(&writer, "minimum")?
+        json_format.schema_bound(&encoder, &writer, bounds.lower)?
+        &encoder.key(&writer, "maximum")?
+        json_format.schema_bound(&encoder, &writer, bounds.upper)?
+        &encoder.end_object(&writer)
+    }
+}
+
+impl[T: Integer + ParamValue + json_format.MemberPresence] ParamSchema for T {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[T, W](&encoder, &writer, .Input)
+    }
+}
+
+impl ParamSchema for Bool {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[Bool, W](&encoder, &writer, .Input)
+    }
+}
+
+impl ParamSchema for Float32 {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[Float32, W](&encoder, &writer, .Input)
+    }
+}
+
+impl ParamSchema for Float64 {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[Float64, W](&encoder, &writer, .Input)
+    }
+}
+
+impl[T: ParamValue + ParamSchema] ParamSchema for Option[T] {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        T.describe_parameter(&encoder, &writer)
+    }
+}
+
+// Keep the path and query descriptions in signature order, with the
+// optional query's required flag supplied by the operation descriptor.
+impl[A: ParamSchema, B: ParamSchema] ParamSchema for (A, B) {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        &encoder.begin_array(&writer)?
+        A.describe_parameter(&encoder, &writer)?
+        B.describe_parameter(&encoder, &writer)?
+        &encoder.end_array(&writer)
+    }
+}
+
+impl[T: ParamSchema, A: Allocator] ParamSchema for Vec[T, A] {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "array")?
+        &encoder.key(&writer, "items")?
+        T.describe_parameter(&encoder, &writer)?
+        &encoder.end_object(&writer)
+    }
+}

@@ -1,0 +1,5 @@
+error[T-Derive]: subcommands cannot combine option or positional metadata
+  --> tests/construction_derive/inline_cli_subcommand_conflicting_metadata.lin:10:5
+   |
+10 |     command: Action,
+   |     ^^^^^^^ put options and positionals on the command case's argument record

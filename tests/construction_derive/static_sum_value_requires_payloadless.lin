@@ -1,0 +1,23 @@
+trait First {
+    fn first() -> Option[Self]
+}
+
+template impl First where reflect.target: enum {
+    fn first() -> Option[Self] {
+        for variant in reflect.sum.cases {
+            return .Some(variant.value)
+        }
+        .None
+    }
+}
+
+@derive(First)
+enum Example {
+    Empty,
+    One(UInt64),
+}
+
+fn main() -> UInt8 {
+    let _example: Example = .Empty
+    0
+}

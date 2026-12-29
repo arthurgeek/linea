@@ -1,0 +1,200 @@
+import std.http
+import std.openapi
+import std.json
+import std.fmt
+import std.net
+import std.session
+import std.task
+import std.time
+
+@derive(Release)
+struct Counter {
+    total: UInt64,
+}
+
+@derive(http.StatefulApi[Counter], openapi.Describe)
+trait Meter {
+    @http.patch(path: r"/meters/{key}")
+    fn accumulate(inout state: Counter, @http.body amount: UInt64, key: UInt64, @http.query_param(name: "factor") factor: UInt64) -> UInt64
+
+    @http.get(path: "/total")
+    fn total(inout state: Counter) -> UInt64
+
+    @http.query(path: "/scaled")
+    fn scaled(inout state: Counter, factor: UInt64) -> UInt64
+
+    @http.get(path: r"/adjusted/{factor}/{offset}")
+    fn combined(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64
+
+    @http.get(path: "/adjusted", header: "X-Offset")
+    fn adjusted(inout state: Counter, offset: Option[UInt64]) -> UInt64
+
+    @http.post(path: "/add")
+    fn add(inout state: Counter, amount: UInt64) -> UInt64
+
+    @http.patch(path: r"/scale/{factor}")
+    fn scale(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64
+
+    @http.get(path: r"/next/{amount}")
+    fn next(inout state: Counter, amount: UInt64, bonus: Option[UInt64]) -> UInt64
+}
+
+struct Counting {}
+
+impl Meter for Counting {
+    fn accumulate(inout state: Counter, amount: UInt64, key: UInt64, factor: UInt64) -> UInt64 {
+        state.total += amount * factor + key
+        state.total
+    }
+
+    fn total(inout state: Counter) -> UInt64 {
+        state.total
+    }
+
+    fn scaled(inout state: Counter, factor: UInt64) -> UInt64 {
+        state.total * factor
+    }
+
+    fn combined(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64 {
+        state.total * factor + offset
+    }
+
+    fn adjusted(inout state: Counter, offset: Option[UInt64]) -> UInt64 {
+        state.total + copy(offset).unwrap_or(0)
+    }
+
+    fn add(inout state: Counter, amount: UInt64) -> UInt64 {
+        state.total += amount
+        state.total
+    }
+
+    fn scale(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64 {
+        state.total = state.total * factor + offset
+        state.total
+    }
+
+    fn next(inout state: Counter, amount: UInt64, bonus: Option[UInt64]) -> UInt64 {
+        state.total + amount + copy(bonus).unwrap_or(0)
+    }
+}
+
+// Worker-local handlers lend a client of the same owning task. Wait for
+// both requests inside the service to exercise concurrent dispatch.
+@derive(http.StatefulApi[task.Client[Counter]])
+trait SharedMeter {
+    @http.post(path: "/visit")
+    fn visit(inout state: task.Client[Counter], amount: UInt64) -> UInt64
+}
+
+impl SharedMeter for Counting {
+    fn visit(inout state: task.Client[Counter], amount: UInt64) -> UInt64 {
+        let delta = amount
+        state.call([sink delta] |inout counter: Counter| counter.total += delta)
+        for _step in UInt64(0)..2000 {
+            let total = state.call(|inout counter: Counter| counter.total)
+            if total == 10 {
+                return total
+            }
+            time.sleep(time.Duration.from_milliseconds(1))
+        }
+        0
+    }
+}
+
+fn exercise(port: UInt16, amount: UInt64) -> Bool {
+    defer let address = fmt.render_owned("http://127.0.0.1:{port}").unwrap()
+    let origin = http.Origin.parse(address.view()).unwrap()
+    defer var client = http.Client.new()
+    let meter: SharedMeterContract = http.Contract.contract()
+    defer http.Contract.release_contract(meter)
+    meter.visit.send(&client, origin, amount, max_bytes: 64).unwrap() == 10
+}
+
+fn network() -> Bool {
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
+    let port = listener.local_address().unwrap().port
+    let left = task.prepare(
+        sink [port] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+            me.send(exercise(port, 3)).close()
+        },
+    ).unwrap().start()
+    let right = task.prepare(
+        sink [port] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+            me.send(exercise(port, 7)).close()
+        },
+    ).unwrap().start()
+    let limits = http.Limits { connections = .Some(2), idle_timeout_ms = 2000, ..http.Limits.default() }
+    let owner = task.own(Counter { total = 0 }).unwrap()
+    let shared = owner.client()
+    http.serve(
+        listener,
+        [sink shared] || -> where carries(shared) {
+            let router = http.stateful_router[task.Client[Counter], SharedMeterStatefulApi[Counting]]().unwrap()
+            http.with_state(copy(shared), router)
+        },
+        limits: limits,
+        policy: .Threads(2),
+    ).unwrap()
+    let (a, end_a) = left.recv()
+    let (b, end_b) = right.recv()
+    end_a.close()
+    end_b.close()
+    let counter = owner.close()
+    a && b && counter.total == 10
+}
+
+fn main() -> UInt8 {
+    let client: MeterContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
+    defer let target = client.next.target((UInt64(2), Option.Some(UInt64(3)))).unwrap()
+    defer var router = http.stateful_router[Counter, MeterStatefulApi[Counting]]().unwrap()
+    var counter = Counter { total = 1 }
+    defer let exchange = http.TestExchange.open()
+    defer var add = exchange.request("POST", "/add", body: "4", content_type: "application/json").unwrap()
+    defer var next = exchange.request("GET", target.view()).unwrap()
+    defer var total = exchange.request("GET", "/total").unwrap()
+    defer var scaled = exchange.request("GET", "/scaled?factor=3").unwrap()
+    if &add.send_to(&router, &counter).unwrap().text().unwrap() != "5" || &next.send_to(&router, &counter).unwrap().text().unwrap() != "10" || &total.send_to(&router, &counter).unwrap().text().unwrap() != "5" {
+        return 1
+    }
+    if &scaled.send_to(&router, &counter).unwrap().text().unwrap() != "15" {
+        return 3
+    }
+    defer var patched = exchange.request("PATCH", "/scale/2", body: "1", content_type: "application/json").unwrap()
+    if &patched.send_to(&router, &counter).unwrap().text().unwrap() != "11" || counter.total != 11 {
+        return 4
+    }
+    defer var adjusted = exchange.request("GET", "/adjusted").unwrap()
+    &adjusted.add_header("X-Offset", "4").unwrap()
+    if &adjusted.send_to(&router, &counter).unwrap().text().unwrap() != "15" {
+        return 5
+    }
+    defer var combined = exchange.request("GET", "/adjusted/2/3").unwrap()
+    if &combined.send_to(&router, &counter).unwrap().text().unwrap() != "25" {
+        return 6
+    }
+    defer let target = client.accumulate.target((UInt64(2), UInt64(7), UInt64(3))).unwrap()
+    if target.view() != "/meters/7?factor=3" {
+        return 7
+    }
+    defer var invalid = exchange.request("PATCH", "/meters/7?factor=bad", body: "2", content_type: "application/json").unwrap()
+    if !http.expect_handler_error(&invalid.send_to(&router, &counter), .BadRequest).is_ok() || counter.total != 11 {
+        return 8
+    }
+    defer var good = exchange.request("PATCH", target.view(), body: "2", content_type: "application/json").unwrap()
+    if &good.send_to(&router, &counter).unwrap().text().unwrap() != "24" || counter.total != 24 {
+        return 9
+    }
+    defer let spec = openapi.generate[MeterDescribe](title: "Meter", version: "1").unwrap()
+    defer let body = spec.json().unwrap()
+    defer let parsed = json.parse(body.view()).unwrap()
+    let paths = parsed.get("paths").unwrap()
+    let parameters = paths.get(r"/next/{amount}").unwrap().get("get").unwrap().get("parameters").unwrap()
+    if parameters.elements().unwrap().length() != 2 || paths.get("/total").unwrap().get("get").unwrap().get("parameters").is_some() {
+        return 2
+    }
+    if !network() {
+        return 10
+    }
+    0
+}

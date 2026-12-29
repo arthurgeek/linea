@@ -1,0 +1,10 @@
+error[T-Reflection]: derive a structural trait that consumes this annotation
+ --> tests/construction_derive/third_party_annotation_missing/main.lin:4:6
+  |
+4 |     @tags.label(enabled: false)
+  |      ^^^^ this annotation has no consumer
+error[T-Reflection]: missing annotation argument `text`
+ --> tests/construction_derive/third_party_annotation_missing/main.lin:4:5
+  |
+4 |     @tags.label(enabled: false)
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ supply the required argument

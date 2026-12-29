@@ -1,0 +1,10 @@
+let source: Float64 = 0.25
+
+fn rate(value: Float32 = Float32(source)) -> Float32 {
+    value
+}
+
+fn main() -> UInt8 {
+    let _ = rate()
+    0
+}

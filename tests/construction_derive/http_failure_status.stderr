@@ -1,0 +1,8 @@
+error[T-Refine]: 399 is not in 400..=599 for http.FailureCode
+ --> tests/construction_derive/http_failure_status.lin:4:14
+  |
+4 | @derive(http.FailureMapping)
+  |              ^^^^^^^^^^^^^^ this value is outside the type's range
+ ::: std/http/api.lin
+L |                     FailureCode(variant.annotation(failure_code, "code"))
+  |                                 ---------------------------------------- generated from this template code for `Refused.Bad`

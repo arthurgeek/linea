@@ -1,0 +1,41 @@
+error[T-Bound]: `O.Body` requires `PermitsStatus[[UInt8; 200]]`, and `http.EmptyBody` does not implement it
+  --> tests/construction_derive/http_response_shape.lin:11:14
+   |
+11 | @derive(http.Contract)
+   |              ^^^^^^^^ the library declares both `http.EmptyBody` and `PermitsStatus[[UInt8; 200]]`; wrap it in a type this program declares that implements `PermitsStatus[[UInt8; 200]]`
+14 |     fn empty() -> http.NoContent
+   |        ----- the code was generated for this field
+  ::: std/http/api.lin
+L  |                 let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
+   |                                                   ----------------------------------------- generated from this template code for `WrongStatus.empty`
+  ::: std/http/response_contract.lin
+L  | pub fn declared_response_status[O: ResponseShape, Code](value: SuccessCode) -> SuccessCode where O.Body: PermitsStatus[C ...
+   |                                                                                                  ------ required by this `where` clause
+error[T-Bound]: `O.Body` requires `PermitsStatus[[UInt8; 204]]`, and `http.EntityBody` does not implement it
+  --> tests/construction_derive/http_response_shape.lin:11:14
+   |
+11 | @derive(http.Contract)
+   |              ^^^^^^^^ the library declares both `http.EntityBody` and `PermitsStatus[[UInt8; 204]]`; wrap it in a type this program declares that implements `PermitsStatus[[UInt8; 204]]`
+17 |     fn value() -> UInt64
+   |        ----- the code was generated for this field
+  ::: std/http/api.lin
+L  |                 let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
+   |                                                   ----------------------------------------- generated from this template code for `WrongStatus.value`
+  ::: std/http/response_contract.lin
+L  | pub fn declared_response_status[O: ResponseShape, Code](value: SuccessCode) -> SuccessCode where O.Body: PermitsStatus[C ...
+   |                                                                                                  ------ required by this `where` clause
+error[T-Bound]: `O.Layers` requires `ValidResponseLayers`, and `http.FailureResponse[http.FailureResponse[http.EndResponse]]` does not implement it
+  --> tests/construction_derive/http_response_shape.lin:11:14
+   |
+11 | @derive(http.Contract)
+   |              ^^^^^^^^ the library declares both `http.FailureResponse[http.EndResponse]` and `SuccessLayers`; wrap it in a type this program declares that implements `SuccessLayers`
+20 |     fn nested() -> Result[Result[UInt64, Refused], Refused]
+   |        ------ the code was generated for this field
+  ::: std/http/api.lin
+L  |             |method| {
+   |                      - generated from this template code for `WrongStatus.nested`
+  ::: std/http/response_contract.lin
+L  | pub fn require_response_shape[O: ResponseShape]() where O.Layers: ValidResponseLayers {
+   |                                                         -------- required by this `where` clause
+   |
+   = help: `http.FailureResponse[Inner]` implements `ValidResponseLayers` when `Inner` implements `SuccessLayers`, and `http.FailureResponse[http.EndResponse]` does not

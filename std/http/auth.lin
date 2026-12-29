@@ -1,0 +1,67 @@
+import std.mem
+
+/// Protect an operation with an application-supplied bearer verifier.
+/// The router refuses to install it without a verifier.
+@annotation(method)
+pub fn bearer() {}
+
+pub alias BearerCheck = fn(token: Str) -> Bool where carries()
+
+/// Only send this credential to its named origin. Plaintext remains
+/// disabled unless the caller explicitly opts in.
+@(copyable, derive(Release))
+pub struct ScopedBearer {
+    origin: Origin,
+    token: Str,
+    allow_plaintext: Bool,
+}
+
+impl ScopedBearer {
+    pub fn new(origin: Origin, token: Str, allow_plaintext: Bool = false) -> Self where carries(origin, token) {
+        .{ origin = copy(origin), token = copy(token), allow_plaintext }
+    }
+}
+
+// A bearer token has a nonempty base64-like core and optional trailing
+// padding. Reject control characters and embedded separators on both ends.
+fn valid_bearer(token: Str) -> Bool {
+    let core = token.split_once("=").unwrap_or((copy(token), "")).0
+    if core.length() == 0 {
+        return false
+    }
+    for scalar in core.scalars() {
+        if scalar.value > 127 || "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/".find(core.slice(scalar.offset, scalar.offset + 1).unwrap()).is_none() {
+            return false
+        }
+    }
+    for index in core.length()..token.length() {
+        if token.byte(index).unwrap() != UInt8(61) {
+            return false
+        }
+    }
+    true
+}
+
+fn require_bearer(request: Request[mem.SystemAllocator], check: BearerCheck) -> Result[(), Error[mem.SystemAllocator]] where carries(.Err: request) {
+    let field = required_field(request.headers(), "Authorization") else |_| {
+        return .Err(bearer_challenge(request)?)
+    }
+    let (scheme, value) = field.split_once(" ") else {
+        return .Err(bearer_challenge(request)?)
+    }
+    var offset = UInt64(0)
+    while offset < value.length() && value.byte(offset).unwrap() == ascii_space {
+        offset += 1
+    }
+    let token = value.slice(offset, value.length()).unwrap()
+    if !scheme.equals_ascii_folded("Bearer") || !valid_bearer(token) || !check(token) {
+        return .Err(bearer_challenge(request)?)
+    }
+    .Ok(())
+}
+
+fn bearer_challenge(request: Request[mem.SystemAllocator]) -> Result[Error[mem.SystemAllocator], Error[mem.SystemAllocator]] where carries(request) {
+    var challenge = error(request, .Unauthorized, "a valid bearer credential is required")
+    &challenge.set_header(request, "WWW-Authenticate", "Bearer")?
+    .Ok(challenge)
+}

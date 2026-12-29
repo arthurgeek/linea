@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate parameter name
+ --> tests/construction_derive/http_constant_param_collision.lin:8:23
+  |
+8 |     @http.param(name: wire_name)
+  |                       ^^^^^^^^^ choose a different wire name

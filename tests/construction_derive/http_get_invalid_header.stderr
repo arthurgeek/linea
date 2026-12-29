@@ -1,0 +1,5 @@
+error[T-Derive]: invalid HTTP header name
+ --> tests/construction_derive/http_get_invalid_header.lin:5:41
+  |
+5 |     @http.get(path: "/edition", header: "X Edition")
+  |                                         ^^^^^^^^^^^ use ASCII HTTP token characters

@@ -33,6 +33,13 @@ pub const TokenRange = struct {
         return self.end.index() - self.start.index();
     }
 
+    /// Exclude comments consumed with the preceding construct.
+    pub fn trimTrailingTrivia(self: TokenRange, tags: []const Tag) TokenRange {
+        var end = self.end.index();
+        while (end > self.start.index() and tags[end - 1].isTrivia()) end -= 1;
+        return .{ .start = self.start, .end = TokenId.at(end) };
+    }
+
     /// The byte extent of these tokens, from the first to the last that is
     /// not trivia. An empty range collapses to the position where its tokens
     /// would have started, which is what a diagnostic about something missing
@@ -45,8 +52,7 @@ pub const TokenRange = struct {
     /// and splices it elsewhere must not carry a comment that would comment
     /// out whatever follows it there.
     pub fn span(self: TokenRange, tags: []const Tag, spans: []const Span) Span {
-        var end = self.end.index();
-        while (end > self.start.index() and tags[end - 1].isTrivia()) end -= 1;
+        const end = self.trimTrailingTrivia(tags).end.index();
         if (end == self.start.index()) {
             const at = spans[self.start.index()].start;
             return .{ .start = at, .end = at };

@@ -5,10 +5,10 @@ import std.bench
 import std.io
 import std.mem
 
-@derive(Display, Release, From[io.IoError], From[mem.Oom])
+@derive(Display, Release)
 enum Error {
-    Output(io.IoError),
-    Allocation(mem.Oom),
+    Output(@from io.IoError),
+    Allocation(@from mem.Oom),
 }
 
 fn main() -> Result[UInt8, Error] {
@@ -27,8 +27,8 @@ fn main() -> Result[UInt8, Error] {
         &samples.push(elapsed).settled()?
     }
     io.println("{samples.length()} samples, {schedule.repetitions()} iterations per batch, checksum {checksum}")?
-    for index in 0..samples.length() {
-        io.println("sample {index}: {samples[index]} ns per batch")?
+    for (index, elapsed) in samples.as_slice().enumerate() {
+        io.println("sample {index}: {*elapsed} ns per batch")?
     }
     let stats = bench.summarize(&samples).unwrap()
     io.println("min {stats.minimum} ns, median {stats.median} ns, p90 {stats.p90} ns per batch")?

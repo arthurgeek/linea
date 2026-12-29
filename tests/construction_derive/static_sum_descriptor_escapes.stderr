@@ -1,0 +1,5 @@
+error[T-Reflection]: use case metadata or construct the selected variant
+ --> tests/construction_derive/static_sum_descriptor_escapes.lin:8:21
+  |
+8 |             let _ = variant
+  |                     ^^^^^^^ a static case descriptor is not a runtime value

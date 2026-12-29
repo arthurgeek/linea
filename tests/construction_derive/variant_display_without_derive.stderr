@@ -1,0 +1,5 @@
+error[T-Reflection]: derive a structural trait that consumes this annotation
+ --> tests/construction_derive/variant_display_without_derive.lin:2:6
+  |
+2 |     @display("missing")
+  |      ^^^^^^^ this annotation has no consumer

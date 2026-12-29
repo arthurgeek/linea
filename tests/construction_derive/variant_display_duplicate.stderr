@@ -1,0 +1,5 @@
+error[S-Enum]: duplicate display annotation
+ --> tests/construction_derive/variant_display_duplicate.lin:4:6
+  |
+4 |     @display("second")
+  |      ^^^^^^^ a variant has one display format

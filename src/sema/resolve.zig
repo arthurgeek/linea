@@ -275,6 +275,7 @@ const Seed = struct {
     /// from them without walking the library's template bodies again. Null
     /// where the library derives nothing, which planned none.
     template_plans: ?[]const Resolver.TemplatePlan,
+    annotation_ids: reflection.AnnotationIds,
 
     fn capture(gpa: std.mem.Allocator, r: *const Resolver, prelude: []const BindingId) !Seed {
         return .{
@@ -291,6 +292,7 @@ const Seed = struct {
             .inherent_heads = try gpa.dupe(InherentHead, r.inherent_heads.items),
             .inherent_selections = try gpa.dupe(StringId, r.inherent_selections.items),
             .template_plans = r.prefix_template_plans,
+            .annotation_ids = try r.annotation_ids.clone(gpa),
         };
     }
 };
@@ -605,6 +607,18 @@ pub const UnwrappedSource = struct {
 };
 
 /// Which binding each name reference names.
+const StructuralTemplateKey = struct {
+    trait: DeclId,
+    shape: ?node.TemplateRequirement.TargetShape = null,
+
+    fn forTemplate(ast: *const Ast, trait: DeclId, template: DeclId) StructuralTemplateKey {
+        for (ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .target) return .{ .trait = trait, .shape = requirement.target_shape };
+        }
+        return .{ .trait = trait };
+    }
+};
+
 pub const Resolution = struct {
     /// Qualified variant selections, in declaration order. Generic
     /// substitution preserves these ordinals. Storage follows selections,
@@ -958,8 +972,8 @@ pub const Resolution = struct {
     /// expansion met them. Each generated no implementation, and the type
     /// checker types the arguments it wrote.
     unwrapped_sources: []const UnwrappedSource = &.{},
-    /// The one structural template each resolved trait declares.
-    templates: std.AutoHashMapUnmanaged(DeclId, DeclId) = .empty,
+    /// The structural templates each resolved trait declares, keyed by target shape.
+    templates: std.AutoHashMapUnmanaged(StructuralTemplateKey, DeclId) = .empty,
 
     /// Erased source closures whose labels may escape the recorded lexical uses.
     unpaired_template_closures: std.AutoHashMapUnmanaged(ClosureId, void) = .empty,
@@ -2885,6 +2899,7 @@ fn conversionInto(kind: Kind, held: TypeId) ?constfold.Range {
 /// building and the checker asks it of the finished tables.
 fn callOn(ast: *const Ast, callee: ExprId, kind: Kind, held: TypeId, decl: DeclId) ?constfold.ConstantCall {
     if (conversionInto(kind, held)) |range| return .{ .into = range };
+    if (builtinNames(kind, held)) |ty| if (ty.isFloat()) return .float_literal;
     if (headsConstruction(ast, callee, kind, decl)) return .construction;
     return null;
 }
@@ -3351,7 +3366,7 @@ fn aliasUsed(ast: *const Ast, ctx: anytype, read: *const Reading, x: node.TypeRe
 
 /// What an alias's use reads as: the type it names, with its parameters
 /// standing for the arguments written at the use.
-fn throughAlias(ast: *const Ast, alias: DeclId, use: node.TypeRef, outer: *const Reading) Reading {
+fn aliasReading(ast: *const Ast, alias: DeclId, use: node.TypeRef, outer: *const Reading) Reading {
     return .{ .family = alias, .applied = ast.typeArgs(use.args), .outer = outer, .depth = outer.depth + 1 };
 }
 
@@ -3465,10 +3480,10 @@ fn sameType(
     // use a parameter -- so that answer is not final.
     if (use_x != null and use_x == use_y and try sameArgs(ast, ctx, x.args, ra, y.args, rb, left)) return true;
     if (use_x) |alias| {
-        return sameType(ast, ctx, ast.declReturnRef(alias), throughAlias(ast, alias, x, &ra), y, rb, left);
+        return sameType(ast, ctx, ast.declReturnRef(alias), aliasReading(ast, alias, x, &ra), y, rb, left);
     }
     if (use_y) |alias| {
-        return sameType(ast, ctx, x, ra, ast.declReturnRef(alias), throughAlias(ast, alias, y, &rb), left);
+        return sameType(ast, ctx, x, ra, ast.declReturnRef(alias), aliasReading(ast, alias, y, &rb), left);
     }
     if (left.* == 0) return false;
     left.* -= 1;
@@ -3680,7 +3695,7 @@ fn hashType(
     const written = ast.withoutTypeGroups(grouped);
     if (parameterReading(ast, read, written)) |held| return hashType(ast, ctx, h, held.written, held.reading, left);
     if (aliasUsed(ast, ctx, &read, written)) |alias| {
-        return hashType(ast, ctx, h, ast.declReturnRef(alias), throughAlias(ast, alias, written, &read), left);
+        return hashType(ast, ctx, h, ast.declReturnRef(alias), aliasReading(ast, alias, written, &read), left);
     }
     if (left.* == 0) return;
     left.* -= 1;
@@ -4187,6 +4202,7 @@ fn resolveInternal(
         .constraints = &constraints,
         .record_prefix = captured_seed != null,
     };
+    defer r.annotation_ids.deinit(gpa);
     defer r.free_references.deinit(gpa);
     defer r.capture_ranges.deinit(gpa);
     defer r.captures.deinit(gpa);
@@ -4456,8 +4472,24 @@ fn resolveInternal(
     // nothing, each by its keyword, with the help their report says instead.
     var undeclared_derive_targets: std.AutoHashMapUnmanaged(TokenId, []const u8) = .empty;
     defer undeclared_derive_targets.deinit(gpa);
-    // Template identity and derive targets use the source module scopes. No
-    // body or exact-domain table is read until expansion has frozen the tree.
+    // Read module constant annotations before initialisers, preserving the
+    // diagnostic order. Implementation members need their enclosing binders
+    // and are read after noteImplementations has indexed the expanded tree.
+    for (program.modules, 0..) |*m, i| {
+        if (resumed != null and m.library) continue;
+        try r.enter(.from(i));
+        for (m.decls.start..m.decls.end) |j| {
+            const d = DeclId.at(@intCast(j));
+            if (ast.declTag(d) == .constant and ast.memberOwner(d) == .none) {
+                r.generic = d;
+                defer r.generic = .none;
+                try r.useRef(ast.declReturnRef(d));
+            }
+        }
+    }
+    // Resolve module constants once before any derive folds a metadata
+    // value. Their scope is already complete, including qualified imports.
+    // Function bodies still wait for the expanded program.
     for (program.modules, 0..) |*m, i| {
         // A resumed run read the library's headers with the library.
         if (resumed != null and m.library) continue;
@@ -4465,9 +4497,10 @@ fn resolveInternal(
         for (m.decls.start..m.decls.end) |j| {
             const d = DeclId.at(@intCast(j));
             switch (ast.declTag(d)) {
-                .struct_, .enum_, .newtype => {
+                .constant => if (ast.memberOwner(d) == .none) try r.constantInitialiser(d),
+                .struct_, .enum_, .newtype, .trait_ => {
                     const attached = ast.attachedDeriveTraitRange(d).len() != 0;
-                    if (ast.declTag(d) == .newtype and !attached) continue;
+                    if (!attached and (ast.declTag(d) == .newtype or (ast.declTag(d) == .trait_ and ast.declFields(d).len == 0))) continue;
                     r.generic = d;
                     const errors_before = sink.error_count;
                     try r.refuseTypeParametersOfOneName(d);
@@ -4488,11 +4521,41 @@ fn resolveInternal(
                         early_bounds_checked.set(d, true);
                     }
                     if (ast.declTag(d) != .newtype) {
-                        for (ast.declFields(d)) |field| try r.useRef(field.written);
-                        for (ast.declVariants(d)) |variant| {
-                            for (ast.variantFields(variant)) |field| try r.useRef(field.written);
+                        // Generated members copy defaults and metadata expressions into
+                        // another file. Keep the module bindings of their qualified heads.
+                        const previous = r.record_written_expr;
+                        r.record_written_expr = true;
+                        defer r.record_written_expr = previous;
+                        for (ast.declFields(d)) |field| {
+                            if (field.signature != .none) {
+                                // Projection copies parameter types as well as results.
+                                // Resolve their qualifiers before the import planner runs.
+                                r.trait_scope = d;
+                                r.generic = field.signature;
+                                defer {
+                                    r.trait_scope = .none;
+                                    r.generic = d;
+                                }
+                                for (ast.declParams(field.signature)) |parameter| {
+                                    if (attached) try r.useRef(parameter.written);
+                                    try r.resolveAnnotationValues(parameter.annotations, .parameter);
+                                }
+                            }
+                            try r.useRef(field.written);
+                            if (field.default_value != .none) try r.expr(field.default_value);
+                            try r.resolveAnnotationValues(field.annotations, if (field.signature != .none) .method else .field);
                         }
-                        try r.reportUnusedTypeParams(d);
+                        try r.resolveAnnotationValues(ast.declAnnotationRange(d), if (ast.declTag(d) == .enum_) .sum else .product);
+                        for (ast.declVariants(d)) |variant| {
+                            try r.resolveAnnotationValues(variant.annotations, .variant);
+                            try r.checkCaseInterpolation(variant);
+                            const fields = ast.variantFields(variant);
+                            for (fields) |field| {
+                                try r.useRef(field.written);
+                                if (field.payload_marker != .none) try r.resolvePayloadMarker(field, fields.len);
+                            }
+                        }
+                        if (ast.declTag(d) != .trait_) try r.reportUnusedTypeParams(d);
                     }
                     if (attached) {
                         // A type the parser could not name has already been
@@ -4530,8 +4593,12 @@ fn resolveInternal(
                                 }
                                 if (sink.error_count != clause_errors) try r.refused_clauses.put(gpa, clause_item, {});
                             }
-                            _ = try r.implTraitRef(trait.ref);
-                            for (ast.typeArgs(trait.ref.args)) |arg| try r.useRef(arg);
+                            // A marker's source type and canonical trait were resolved
+                            // with the payload above, in the same generic environment.
+                            if (!trait.payload_marker) {
+                                _ = try r.implTraitRef(trait.ref);
+                                for (ast.typeArgs(trait.ref.args)) |arg| try r.useRef(arg);
+                            }
                         }
                         r.clause_binders = &.{};
                         r.clause_predicates = &.{};
@@ -4726,10 +4793,11 @@ fn resolveInternal(
             for (ast.declVariants(d)) |v| for (ast.variantFields(v)) |f| {
                 try r.useRef(f.written);
             };
-            for (ast.declFields(d)) |f| try r.useRef(f.written);
+            if (ast.declTag(d) != .trait_) for (ast.declFields(d)) |f| try r.useRef(f.written);
             // A derived newtype's base was read before the derive expanded,
             // and a name it misses was reported then.
-            if (ast.declTag(d) != .newtype or ast.attachedDeriveTraitRange(d).len() == 0) try r.useRef(ast.declReturnRef(d));
+            const early_constant = d.index() < source_ast.declCount() and ast.declTag(d) == .constant and ast.memberOwner(d) == .none;
+            if (!early_constant and (ast.declTag(d) != .newtype or ast.attachedDeriveTraitRange(d).len() == 0)) try r.useRef(ast.declReturnRef(d));
             // What an implementation applied its head to. The arguments and
             // not the head itself: an implementation's parameters are written
             // there and nowhere else, so a head left unread leaves every one
@@ -4768,28 +4836,13 @@ fn resolveInternal(
         for (input.prefix.seed.inherent_selections) |name| try r.markInherentlyNamed(name);
     }
 
-    // A constant's initialiser, before anything compares the types written
-    // around it. An array's length may name a constant and an implementation's
-    // identity holds the length's value, so what a constant is worth has to be
-    // readable where implementations are compared -- and what a constant is
-    // worth is read through the names its initialiser reaches.
-    //
-    // It resolves against the module's scope, which is complete already: a
-    // constant declares no parameters and has nowhere for a local to come
-    // from, so there is nothing here that a body would have had to supply.
-    {
-        const z = tracy.beginZone(@src(), "rs.constants");
-        defer z.end();
-        for (program.modules, 0..) |module, i| {
-            if (resumed != null and module.library) continue;
-            try r.enter(.from(i));
-            for (expanded.declsOf(.from(i))) |d| {
-                // Traversal initializers share expression resolution with
-                // constants, with their receiver in a declaration-local scope.
-                switch (ast.declTag(d)) {
-                    .constant, .traversal_ => try r.constantInitialiser(d),
-                    else => {},
-                }
+    // Traversal initializers require their receivers' settled declarations.
+    for (program.modules, 0..) |module, i| {
+        if (resumed != null and module.library) continue;
+        try r.enter(.from(i));
+        for (expanded.declsOf(.from(i))) |d| {
+            if (ast.declTag(d) == .traversal_ or (ast.declTag(d) == .constant and ast.memberOwner(d) != .none)) {
+                try r.constantInitialiser(d);
             }
         }
     }
@@ -6318,6 +6371,7 @@ pub const AmbientImpl = struct {
 };
 
 const TemplateValidation = struct {
+    selecting_annotation: bool = false,
     binding_floor: usize,
     token_start: u32,
     references: []BindingId,
@@ -6329,6 +6383,7 @@ const ReflectionContext = struct {
 
     template: DeclId,
     member: DeclId,
+    target_shape: ?node.TemplateRequirement.TargetShape,
     cases: std.ArrayList(ReflectedCasePlan) = .empty,
     same_cases: std.ArrayList(SameCasePlan) = .empty,
     loops: std.ArrayList(ComponentLoopPlan) = .empty,
@@ -6355,7 +6410,9 @@ const ReflectionContext = struct {
     recipe_floor: ?usize = null,
     active_subjects: std.ArrayList(BindingId) = .empty,
     active_case_depth: u32 = 0,
+    static_case: ?BindingId = null,
     active_loop: ?ComponentLoopPlan = null,
+    enclosing_method: BindingId = .none,
     runtime_loop_depth: u32 = 0,
     component_receiver: bool = false,
     valid: bool = true,
@@ -6483,6 +6540,7 @@ const Resolver = struct {
     sink: *Sink,
     constraints: *const Constraints,
     closures: ClosureMap.Builder = undefined,
+    annotation_ids: reflection.AnnotationIds = .empty,
     free_references: std.ArrayList(ExprId) = .empty,
     capture_ranges: std.ArrayList(CaptureRange) = .empty,
     captures: std.ArrayList(ResolvedCapture) = .empty,
@@ -6590,7 +6648,7 @@ const Resolver = struct {
     /// holds against a parameter; `.none` elsewhere.
     lending_mark: ExprId = .none,
     /// Resolved once before derive requests are admitted.
-    templates: std.AutoHashMapUnmanaged(DeclId, DeclId) = .empty,
+    templates: std.AutoHashMapUnmanaged(StructuralTemplateKey, DeclId) = .empty,
     unpaired_template_closures: std.AutoHashMapUnmanaged(ClosureId, void) = .empty,
     /// Set only while a source template member is planned. Every reached
     /// binding is classified at the lookup that already settled its identity,
@@ -6807,6 +6865,8 @@ const Resolver = struct {
     fn importPrefix(self: *Resolver, prefix: *const LibraryPrefix, relocation: Relocation, interner: *const Interner) !void {
         const gpa = self.gpa;
         const seed = &prefix.seed;
+        var sites = seed.annotation_ids.iterator();
+        while (sites.next()) |site| try self.annotation_ids.put(gpa, relocation.id(TokenId, site.key_ptr.*), relocation.id(DeclId, site.value_ptr.*));
         const res = &prefix.result.resolution;
         try appendRelocated(Binding, gpa, &self.bindings, seed.bindings, relocation);
         try self.top.appendSlice(gpa, seed.top);
@@ -6855,7 +6915,10 @@ const Resolver = struct {
         var brackets = res.bracket_readings.iterator();
         while (brackets.next()) |row| try self.bracket_readings.put(gpa, relocation.id(ExprId, row.key_ptr.*), row.value_ptr.*);
         var templates = res.templates.iterator();
-        while (templates.next()) |row| try self.templates.put(gpa, relocation.id(DeclId, row.key_ptr.*), relocation.id(DeclId, row.value_ptr.*));
+        while (templates.next()) |row| {
+            const key: StructuralTemplateKey = .{ .trait = relocation.id(DeclId, row.key_ptr.trait), .shape = row.key_ptr.shape };
+            try self.templates.put(gpa, key, relocation.id(DeclId, row.value_ptr.*));
+        }
         var unpaired = res.unpaired_template_closures.keyIterator();
         while (unpaired.next()) |closure| try self.unpaired_template_closures.put(gpa, closure.*, {});
         var repeated = res.repeated_impls.keyIterator();
@@ -6912,6 +6975,9 @@ const Resolver = struct {
 
     fn noteTemplateBinding(self: *Resolver, at: TokenId, b: BindingId) void {
         if (self.template_validation) |*validation| {
+            // The selector is resolved here and consumed by expansion.
+            // Its declaration never needs a generated import.
+            if (validation.selecting_annotation) return;
             const held = self.bindings.items[b.index()];
             if ((held.kind == .parameter and held.decl == validation.reflection.member) or
                 (held.kind == .type_parameter and held.decl == validation.reflection.template))
@@ -9800,6 +9866,42 @@ const Resolver = struct {
         return self.traitRefReaching(ref, false);
     }
 
+    /// A payload marker requests a trait with the payload type as its
+    /// argument. The schema's module resolves the trait, even when the
+    /// application shadows its spelling.
+    fn resolvePayloadMarker(self: *Resolver, field: node.Field, fields: usize) !void {
+        const marker = field.payload_marker;
+        const declaration = if (field.marker_namespace != .none)
+            try self.resolveAnnotationDeclaration(field.marker_namespace, marker)
+        else declared: {
+            const binding = self.namedHere(marker);
+            if (binding != .none and self.isAnnotation(binding)) {
+                self.bindings.items[binding.index()].used = true;
+                break :declared self.bindings.items[binding.index()].decl;
+            }
+            break :declared preludeDeclIn(self.ast, self.prelude_decls, self.ast.tokenText(marker)) orelse .none;
+        };
+        if (declaration == .none or self.ast.annotationTarget(declaration) != .payload) {
+            try self.sink.addError(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "this name does not declare a payload annotation", "use an annotation with a payload derive request");
+            return;
+        }
+        if (fields != 1) {
+            try self.sink.addErrorFmt(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "write a conversion implementation explicitly when other payload fields require context", "`@{s}` requires a variant with exactly one payload field", .{self.ast.tokenText(marker)});
+            return;
+        }
+        const schema = self.ast.annotationSchema(declaration).?;
+        const target = schema.annotation_derive;
+        if (target == .none) return;
+        const module = self.program.moduleOf(declaration);
+        const binding = self.reachable_at.get(hereKey(module, self.ast.tokenName(target))) orelse .none;
+        if (binding == .none or self.kindOf(binding) != .trait) {
+            try self.sink.addError(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "this payload annotation does not name a trait", "declare a trait with one type parameter in the schema's module");
+            return;
+        }
+        self.bindings.items[binding.index()].used = true;
+        self.reached(marker, binding);
+    }
+
     /// A qualified name at the end of a trait reference: a trait, or in a
     /// bound, where `aliases` is set, an alias -- which bounds by the function
     /// type it names and is no trait, so it answers `.none` once marked.
@@ -9912,12 +10014,17 @@ const Resolver = struct {
         return DeclId.none;
     }
 
+    fn hasTemplate(self: *const Resolver, trait: DeclId) bool {
+        if (self.templates.contains(.{ .trait = trait })) return true;
+        for (std.meta.tags(node.TemplateRequirement.TargetShape)) |shape| {
+            if (self.templates.contains(.{ .trait = trait, .shape = shape })) return true;
+        }
+        return false;
+    }
+
     /// Checks the templates and derive requests declared from `first` on.
-    ///
-    /// The library's templates are the traits' first, whichever order the
-    /// program's declarations sit in: a program's second template for a
-    /// trait the library templates is the one refused, and the library's
-    /// own derives keep theirs.
+    /// Library templates are registered first; an overlapping application
+    /// template cannot replace them, regardless of declaration order.
     fn checkDeriveTemplates(self: *Resolver, first: usize) !void {
         for ([_]bool{ true, false }) |library| for (first..self.ast.declCount()) |i| {
             const d = DeclId.at(@intCast(i));
@@ -9926,18 +10033,22 @@ const Resolver = struct {
             const trait = self.declReachedBy(self.ast.declTrait(d));
             if (trait == DeclId.none) continue;
 
-            const gop = try self.templates.getOrPut(self.gpa, trait);
-            if (gop.found_existing) {
+            const key = StructuralTemplateKey.forTemplate(self.ast, trait, d);
+            const overlaps = if (key.shape == null)
+                self.hasTemplate(trait)
+            else
+                self.templates.contains(.{ .trait = trait }) or self.templates.contains(key);
+            if (overlaps) {
                 try self.sink.addError(
                     .t_template,
                     self.ast.fileOfDecl(d),
                     self.ast.tokenSpan(self.ast.declTrait(d)),
-                    "a trait declares one structural template",
-                    "another template already targets this trait",
+                    "structural templates for a trait must have disjoint target shapes",
+                    "another template overlaps this target shape",
                 );
                 continue;
             }
-            gop.value_ptr.* = d;
+            try self.templates.put(self.gpa, key, d);
         };
 
         for (first..self.ast.declCount()) |i| {
@@ -9946,7 +10057,7 @@ const Resolver = struct {
             if (request.len() == 0) continue;
             for (self.ast.derive_traits[request.start..request.end]) |entry| {
                 const trait = self.declReachedBy(entry.ref.name);
-                if (trait == DeclId.none or self.templates.contains(trait)) continue;
+                if (trait == DeclId.none or self.hasTemplate(trait)) continue;
                 try self.sink.addError(
                     .t_derive,
                     self.ast.fileOf(entry.ref.name),
@@ -9954,6 +10065,28 @@ const Resolver = struct {
                     "declare `template impl` in the trait's module, or write the implementation by hand",
                     "this trait has no structural template",
                 );
+            }
+        }
+    }
+
+    /// An interpolated variant annotation refers to payload ordinals.
+    /// Its placeholders are structural references, independent of scope.
+    fn checkCaseInterpolation(self: *Resolver, variant: node.Variant) !void {
+        for (self.ast.siteAnnotations(variant.annotations)) |site| {
+            const declaration = self.annotation_ids.get(site.namespace) orelse continue;
+            if (self.ast.annotationTarget(declaration) != .variant) continue;
+            const name = self.ast.tokenText(self.ast.declName(declaration));
+            for (self.ast.annotationArguments(site)) |arg| {
+                const expression = arg.value;
+                if (expression == .none or self.ast.exprTag(expression) != .interp) continue;
+                for (self.ast.interpolation(expression).pieces, 0..) |piece, index| {
+                    if (index % 2 == 0 or self.ast.exprTag(piece) == .err) continue;
+                    const ordinal = reflection.decimalOrdinal(self.ast, piece) orelse {
+                        try self.sink.addErrorFmt(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "use a zero-based decimal payload ordinal, such as `{0}`", "this {s} placeholder is not a payload ordinal", .{name});
+                        continue;
+                    };
+                    if (ordinal >= self.ast.variantFields(variant).len) try self.sink.addErrorFmt(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "name a position carried by this variant", "this {s} placeholder is outside the variant payload", .{name});
+                }
             }
         }
     }
@@ -9978,6 +10111,7 @@ const Resolver = struct {
         target: ModuleId,
         syntax: []const u8,
         alias: []const u8,
+        line: struct { start: usize, end: usize } = .{ .start = 0, .end = 0 },
     };
 
     const SourceReplacements = std.AutoHashMapUnmanaged(BindingId, []const u8);
@@ -10023,6 +10157,7 @@ const Resolver = struct {
         bound: expanded_mod.RequirementBoundOrdinal,
         case: expanded_mod.CaseOrdinal,
         component: expanded_mod.ComponentOrdinal,
+        excluded: bool,
     };
 
     const PendingRequirements = struct {
@@ -10141,7 +10276,7 @@ const Resolver = struct {
 
     const TemplatePlans = struct {
         items: std.ArrayList(TemplatePlan) = .empty,
-        by_trait: std.AutoHashMapUnmanaged(DeclId, u32) = .empty,
+        by_trait: std.AutoHashMapUnmanaged(StructuralTemplateKey, u32) = .empty,
 
         fn deinit(self: *TemplatePlans, gpa: std.mem.Allocator) void {
             for (self.items.items) |plan| {
@@ -10155,9 +10290,28 @@ const Resolver = struct {
             self.by_trait.deinit(gpa);
         }
 
-        fn get(self: *const TemplatePlans, trait: DeclId) ?*const TemplatePlan {
-            const at = self.by_trait.get(trait) orelse return null;
-            return &self.items.items[at];
+        const Selection = union(enum) {
+            plan: *const TemplatePlan,
+            unsupported_shape,
+            absent,
+        };
+
+        fn select(self: *const TemplatePlans, trait: DeclId, target: node.Decl.Tag) Selection {
+            if (self.by_trait.get(.{ .trait = trait })) |at| return .{ .plan = &self.items.items[at] };
+            var other: ?*const TemplatePlan = null;
+            var multiple = false;
+            var valid = false;
+            for (std.meta.tags(node.TemplateRequirement.TargetShape)) |shape| {
+                const at = self.by_trait.get(.{ .trait = trait, .shape = shape }) orelse continue;
+                const plan = &self.items.items[at];
+                if (shape.declaration() == target) return .{ .plan = plan };
+                multiple = multiple or other != null;
+                valid = valid or plan.valid;
+                other = plan;
+            }
+            // Retain the existing shape diagnostic for a single recipe.
+            if (!multiple) return if (other) |plan| .{ .plan = plan } else .absent;
+            return if (valid) .unsupported_shape else .absent;
         }
     };
 
@@ -10194,7 +10348,7 @@ const Resolver = struct {
 
     fn caseCount(ast: *const Ast, target: DeclId) ?u32 {
         return switch (ast.declTag(target)) {
-            .struct_, .newtype => 1,
+            .struct_, .newtype, .trait_ => 1,
             .enum_ => std.math.cast(u32, ast.declVariants(target).len),
             else => null,
         };
@@ -10202,7 +10356,7 @@ const Resolver = struct {
 
     fn componentsInCase(ast: *const Ast, target: DeclId, case_index: u32) ?u32 {
         return switch (ast.declTag(target)) {
-            .struct_ => std.math.cast(u32, ast.declFields(target).len),
+            .struct_, .trait_ => std.math.cast(u32, ast.declFields(target).len),
             .newtype => 1,
             .enum_ => std.math.cast(u32, ast.variantFields(ast.declVariants(target)[case_index]).len),
             else => null,
@@ -10222,7 +10376,7 @@ const Resolver = struct {
         return total;
     }
 
-    fn buildPendingRequirements(self: *Resolver, target: DeclId, template: DeclId) !PendingRequirements {
+    fn buildPendingRequirements(self: *Resolver, target: DeclId, template: DeclId, excluded: []const bool) !PendingRequirements {
         const requirement_range = self.program.ast.templateRequirementRange(template);
         if (requirement_range.end < requirement_range.start or
             requirement_range.end > self.program.ast.template_requirements.len)
@@ -10263,6 +10417,7 @@ const Resolver = struct {
                             .bound = @enumFromInt(std.math.cast(u32, bound_index) orelse return error.Overflow),
                             .case = case,
                             .component = component,
+                            .excluded = excluded.len != 0 and excluded[component_index],
                         });
                     }
                 }
@@ -10276,16 +10431,83 @@ const Resolver = struct {
         };
     }
 
-    fn planTemplateRequirements(self: *Resolver, template: DeclId) !void {
+    fn hasTemplateRequirement(ast: *const Ast, template: DeclId, kind: node.TemplateRequirement.Kind) bool {
+        for (ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == kind) return true;
+        }
+        return false;
+    }
+
+    fn excludedLeading(ast: *const Ast, template: DeclId) ?node.Convention {
+        for (ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .packed_inputs) return requirement.excluded_leading orelse .inout;
+        }
+        return null;
+    }
+
+    fn validateTemplateRequirements(self: *Resolver, template: DeclId) !void {
         const previous_generic = self.generic;
         defer self.generic = previous_generic;
         self.generic = template;
 
-        var has_target_shape = false;
+        var seen_target = false;
+        var seen_fallback = false;
+        var seen_projection = false;
+        var seen_signature_only = false;
+        var seen_packed = false;
         for (self.program.ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .packed_inputs) {
+                if (seen_packed or StructuralTemplateKey.forTemplate(self.ast, .none, template).shape != .trait_) {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "state `reflect.parameters: inputs` once on a trait template", "input selection applies to a trait signature");
+                }
+                seen_packed = true;
+                continue;
+            }
+            if (requirement.kind == .packed_parameters) {
+                if (seen_packed or !hasTemplateRequirement(self.ast, template, .project)) {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "state `reflect.parameters: packed` once with `reflect.project`", "packing applies to a signature projection");
+                }
+                seen_packed = true;
+                continue;
+            }
+            if (requirement.kind == .signature_only) {
+                const shape = StructuralTemplateKey.forTemplate(self.ast, .none, template).shape;
+                if (seen_signature_only or shape != .trait_) {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "state `reflect.implementation: none` once on a trait template", "only a trait companion can omit its implementation");
+                }
+                seen_signature_only = true;
+                continue;
+            }
+            if (requirement.kind == .project) {
+                const binding = self.namedHere(requirement.projection);
+                const shape = StructuralTemplateKey.forTemplate(self.ast, .none, template).shape;
+                if (seen_projection or shape != .trait_ or binding == .none or self.kindOf(binding) != .declared_type or
+                    self.ast.declTag(self.bindings.items[binding.index()].decl) != .struct_)
+                {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "name one struct in this module on a trait template", "a projection constructs the companion's fields");
+                } else {
+                    self.reached(requirement.projection, binding);
+                    self.bindings.items[binding.index()].used = true;
+                }
+                seen_projection = true;
+                continue;
+            }
+            if (requirement.kind == .discardable) {
+                const binding = self.namedHere(requirement.fallback);
+                if (seen_fallback or binding == .none or self.kindOf(binding) != .function) {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.fallback), self.ast.tokenSpan(requirement.fallback), "name one function in this module", "a discardable fallback must be unique and callable");
+                } else {
+                    self.reached(requirement.fallback, binding);
+                    self.bindings.items[binding.index()].used = true;
+                }
+                seen_fallback = true;
+                continue;
+            }
             if (requirement.kind == .target) {
-                if (has_target_shape) try self.sink.addError(.t_template, self.program.ast.fileOf(requirement.selector), self.program.ast.tokenSpan(requirement.selector), "state one target shape", "a template declares its target shape once");
-                has_target_shape = true;
+                if (seen_target) {
+                    try self.sink.addError(.t_template, self.program.ast.fileOf(requirement.selector), self.program.ast.tokenSpan(requirement.selector), "state one target shape", "a template declares its target shape once");
+                }
+                seen_target = true;
             }
             var invalid_shape = false;
             for (self.program.ast.boundsIn(requirement.bounds)) |bound| {
@@ -10443,7 +10665,9 @@ const Resolver = struct {
             const template = DeclId.at(@intCast(i));
             if (self.program.ast.declTag(template) != .template_impl) continue;
             const trait = self.declReachedBy(self.program.ast.declTrait(template));
-            if (trait == .none or self.templates.get(trait) != template) continue;
+            if (trait == .none) continue;
+            const key = StructuralTemplateKey.forTemplate(self.ast, trait, template);
+            if (self.templates.get(key) != template) continue;
 
             const module = self.program.moduleOf(template);
             if (entered_module == null or entered_module.? != module) {
@@ -10451,14 +10675,16 @@ const Resolver = struct {
                 entered_module = module;
             }
             const requirement_errors = self.sink.error_count;
-            try self.planTemplateRequirements(template);
+            try self.validateTemplateRequirements(template);
+            const target_shape = key.shape;
             const requirements_valid = self.sink.error_count == requirement_errors;
             const module_scope = self.visible.items.len;
             const members = index.ownedBy(self.program.ast.declName(template));
             const signatures = index.ownedBy(self.program.ast.declName(trait));
             const template_parameters = self.program.ast.declTypeParams(template);
             const template_arguments = self.program.ast.typeArgs(self.program.ast.declTraitArgs(template));
-            var valid = self.program.moduleOf(trait) == module and
+            const same_module = self.program.moduleOf(trait) == module;
+            var valid = same_module and
                 self.program.ast.declTypeParams(trait).len == template_parameters.len and
                 self.program.ast.declWherePredicates(template).len == 0 and
                 template_arguments.len == template_parameters.len;
@@ -10469,7 +10695,7 @@ const Resolver = struct {
                 }
             }
             if (!valid) {
-                try self.refuseUnsupportedTemplate(template, "a template applies every parameter once in declaration order to its trait, with no trailing constraints");
+                try self.refuseUnsupportedTemplate(template, if (same_module) "a template applies every parameter once in declaration order to its trait, with no trailing constraints" else "the structural template belongs to the module declaring its trait");
             }
 
             var signatures_by_name: std.AutoHashMapUnmanaged(StringId, DeclId) = .empty;
@@ -10538,6 +10764,7 @@ const Resolver = struct {
                 var reflection_context: ReflectionContext = .{
                     .template = template,
                     .member = member_plan.member,
+                    .target_shape = target_shape,
                 };
                 defer reflection_context.deinit(self.gpa);
                 self.template_validation = .{
@@ -10713,7 +10940,7 @@ const Resolver = struct {
             members_handed_off = true;
             references_handed_off = true;
             reflection_handed_off = true;
-            try out.by_trait.put(self.gpa, trait, at);
+            try out.by_trait.put(self.gpa, key, at);
         }
         return out;
     }
@@ -10775,6 +11002,100 @@ const Resolver = struct {
         );
     }
 
+    /// Project one type argument at each matching application on the leading
+    /// result chain. Resolve aliases before examining either argument. Following
+    /// a single child keeps alias substitution from expanding a tree of copies.
+    fn resultChain(self: *const Resolver, written: node.TypeRef, reading: Reading, projection: reflection.ResultSelection, out: *std.ArrayList(reflection.ResultSite), remaining: u32) !bool {
+        const ast = self.ast;
+        const ty = ast.withoutTypeGroups(written);
+        if (remaining == 0) return false;
+        if (parameterReading(ast, reading, ty)) |parameter|
+            return self.resultChain(parameter.written, parameter.reading, projection, out, remaining - 1);
+        if (aliasUsed(ast, Coherence{ .res = self }, &reading, ty)) |alias|
+            return self.resultChain(ast.declReturnRef(alias), aliasReading(ast, alias, ty, &reading), projection, out, remaining - 1);
+        const args = ast.typeArgs(ty.args);
+        if (args.len == 0) return true;
+        const binding = self.writtenBinding(ty.name);
+        if (binding == .none) return true;
+        const head = self.bindings.items[binding.index()];
+        if (head.kind != .declared_type or head.decl == .none) return true;
+        if (head.decl == projection.family and projection.argument < args.len) {
+            const argument = self.reflectedTypeInfo(args[projection.argument], reading, true, max_answer_links);
+            if (argument.decl != .none) {
+                if (!projection.cases) {
+                    try out.append(self.gpa, .{ .name = ast.declName(argument.decl), .annotations = ast.declAnnotationRange(argument.decl) });
+                } else if (ast.declTag(argument.decl) == .enum_) {
+                    for (ast.declVariants(argument.decl)) |variant|
+                        try out.append(self.gpa, .{ .name = variant.name, .annotations = variant.annotations });
+                }
+            }
+        }
+        return self.resultChain(args[0], reading, projection, out, remaining - 1);
+    }
+
+    fn resultChains(self: *Resolver, target: DeclId, members: []const reflection.ReflectionMemberPlan, chains: *reflection.ResultChains) !bool {
+        for (members) |plan| for (plan.loops) |loop| {
+            const projection = loop.result orelse continue;
+            const fields = self.ast.declFields(target);
+            const offsets = try self.gpa.alloc(u32, fields.len + 1);
+            errdefer self.gpa.free(offsets);
+            var sites: std.ArrayList(reflection.ResultSite) = .empty;
+            defer sites.deinit(self.gpa);
+            for (fields, 0..) |field, i| {
+                offsets[i] = @intCast(sites.items.len);
+                if (!try self.resultChain(field.written, .{}, projection, &sites, max_answer_links)) {
+                    try self.sink.addError(.t_derive, self.ast.fileOf(field.name), self.ast.tokenSpan(field.name), "shorten the result type chain", "the reflected result chain exceeds the answer depth");
+                    self.gpa.free(offsets);
+                    return false;
+                }
+            }
+            offsets[fields.len] = @intCast(sites.items.len);
+            const owned = try sites.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(owned);
+            try chains.put(self.gpa, loop.loop, .{ .offsets = offsets, .sites = owned });
+        };
+        return true;
+    }
+
+    /// Follow the same alias applications as coherence, including substitutions
+    /// into a unary type argument. Inspect only one level of type arguments.
+    fn reflectedTypeInfo(self: *const Resolver, written: node.TypeRef, reading: Reading, nested: bool, links: u32) reflection.FieldInfo {
+        const ast = self.ast;
+        const held_type = ast.withoutTypeGroups(written);
+        if (parameterReading(ast, reading, held_type)) |parameter|
+            return self.reflectedTypeInfo(parameter.written, parameter.reading, nested, links);
+        if (aliasUsed(ast, Coherence{ .res = self }, &reading, held_type)) |alias| {
+            // A longer chain is refused by the ordinary answer-depth rule.
+            if (links == 0) return .{};
+            return self.reflectedTypeInfo(ast.declReturnRef(alias), aliasReading(ast, alias, held_type, &reading), nested, links - 1);
+        }
+        const binding = self.writtenBinding(held_type.name);
+        if (binding == .none) return .{};
+        const held = self.bindings.items[binding.index()];
+        if (held.kind == .builtin_type) return .{ .shape = if (held.builtin == .bool_) .boolean else .ordinary };
+        if (held.kind != .declared_type or held.decl == .none) return .{};
+        const arguments = ast.typeArgs(held_type.args);
+        const argument: reflection.FieldInfo = if (!nested and arguments.len == 1)
+            self.reflectedTypeInfo(arguments[0], reading, true, links)
+        else
+            .{};
+        var info: reflection.FieldInfo = .{
+            .decl = held.decl,
+            .argument_decl = argument.decl,
+            .shape = .ordinary,
+        };
+        if (preludeDeclIn(ast, self.prelude_decls, "Option") == @as(?DeclId, held.decl)) {
+            info.shape = if (argument.shape == .payloadless_enum) .optional_choice else .optional;
+            return info;
+        }
+        if (ast.declTag(held.decl) != .enum_) return info;
+        for (ast.declVariants(held.decl)) |variant| {
+            if (ast.variantFields(variant).len != 0) return info;
+        }
+        info.shape = .payloadless_enum;
+        return info;
+    }
+
     fn appendSourceRangeReplacingBindings(
         self: *const Resolver,
         out: *std.ArrayList(u8),
@@ -10786,7 +11107,10 @@ const Resolver = struct {
         const first = ast.partOf(range.start);
         const last = ast.partOf(TokenId.at(range.end.index() - 1));
         if (first.file != last.file) return error.InvalidGeneratedSourceBounds;
-        const span = ast.rangeSpan(range);
+        // A type may be followed by a comment before its delimiter. Use
+        // the very same token bounds as the byte extent when copying it.
+        const trimmed = range.trimTrailingTrivia(ast.tokens.items(.tag));
+        const span = ast.rangeSpan(trimmed);
         if (span.end > first.source.len) return error.InvalidGeneratedSourceBounds;
         return self.appendSourceReplacingBindings(
             out,
@@ -10794,17 +11118,31 @@ const Resolver = struct {
             span.start,
             span.end,
             range.start.index(),
-            range.end.index(),
+            trimmed.end.index(),
             replacements,
         );
     }
 
     /// A parsed trait argument ends before the following separator. Preserve
     /// its source spelling while omitting list punctuation and trailing trivia.
+    fn appendCopiedType(self: *const Resolver, types: *std.ArrayList([]const u8), range: token.TokenRange, replacements: *const SourceReplacements) !void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.gpa);
+        if (range.start == .none) {
+            try text.appendSlice(self.gpa, "()");
+        } else {
+            try self.appendSourceRangeReplacingBindings(&text, range, replacements);
+        }
+        const owned = try text.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(owned);
+        try types.append(self.gpa, owned);
+    }
+
     fn traitArgumentRange(self: *const Resolver, entry: node.DeriveTrait, index: usize) token.TokenRange {
         const ast = &self.program.ast;
         const arguments = ast.typeArgs(entry.ref.args);
         const start = arguments[index].at;
+        if (entry.payload_marker) return .{ .start = start, .end = entry.tokens.end };
         var end = if (index + 1 < arguments.len) arguments[index + 1].at.index() else entry.tokens.end.index();
         while (end > start.index() and ast.tokenTag(TokenId.at(end - 1)).isTrivia()) end -= 1;
         if (end > start.index()) end -= 1;
@@ -10880,6 +11218,36 @@ const Resolver = struct {
             try occupied.put(self.gpa, candidate, {});
             return candidate;
         }
+    }
+
+    /// A template can select just one branch of a parameter traversal.
+    /// Qualifiers planned for the erased branches must not turn into unused
+    /// imports. Inspect only the rendered body, never literals or comments,
+    /// and preserve origin offsets by blanking the unused import lines.
+    fn pruneSignatureImports(self: *Resolver, text: []u8, imports: *std.ArrayList(GeneratedImportPlan)) !void {
+        const body = text[imports.items[imports.items.len - 1].line.end..];
+        const source: Source = .{ .path = "signature", .text = body };
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var sink = Sink.init(scratch);
+        var names: Interner = .empty;
+        const tokens = try tokenize(scratch, &source, .from(0), &sink, &names);
+        var referenced: std.StringHashMapUnmanaged(void) = .empty;
+        for (tokens.items(.tag), tokens.items(.span)) |tag, span| {
+            if (tag != .identifier) continue;
+            try referenced.put(scratch, span.slice(body), {});
+        }
+        var kept: usize = 0;
+        for (imports.items) |item| {
+            if (!referenced.contains(item.alias)) {
+                @memset(text[item.line.start..item.line.end], ' ');
+                continue;
+            }
+            imports.items[kept] = item;
+            kept += 1;
+        }
+        imports.items.len = kept;
     }
 
     fn ensureGeneratedImport(
@@ -11445,6 +11813,175 @@ const Resolver = struct {
         return .{ .start = TokenId.at(start), .end = TokenId.at(end) };
     }
 
+    /// A template consumes the metadata it selects. Track each written site
+    /// and argument separately, so unrelated derives can share a product
+    /// without silently accepting a misspelled key on another field.
+    fn hasUnsettledSiteMetadata(self: *const Resolver, target: DeclId) bool {
+        if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_ and self.ast.declTag(target) != .trait_) return false;
+        if (self.ast.declAnnotationRange(target).len() != 0) return true;
+        for (self.ast.declVariants(target)) |variant| if (variant.annotations.len() != 0) return true;
+        for (self.ast.declFields(target)) |field| {
+            if (field.default_value != .none or field.annotations.len() != 0) return true;
+            if (field.signature != .none) for (self.ast.declParams(field.signature)) |parameter| {
+                if (parameter.annotations.len() != 0) return true;
+            };
+        }
+        return false;
+    }
+
+    fn reportUnconsumedAnnotations(self: *Resolver, range: node.AnnotationRange, consumer: reflection.SiteConsumer) !void {
+        var seen: std.AutoHashMapUnmanaged(DeclId, void) = .empty;
+        defer seen.deinit(self.gpa);
+        for (self.ast.siteAnnotations(range)) |site| {
+            const declaration = self.annotation_ids.get(site.namespace) orelse continue;
+            // Resolution already diagnosed duplicates. A second occurrence
+            // cannot be selected independently of the first occurrence.
+            if (range.len() > 1 and (try seen.getOrPut(self.gpa, declaration)).found_existing) continue;
+            if (!consumer.sites.contains(site.namespace)) {
+                try self.sink.addError(.t_reflection, self.ast.fileOf(site.namespace), self.ast.tokenSpan(site.namespace), "derive a structural trait that consumes this annotation", "this annotation has no consumer");
+                continue;
+            }
+            for (self.ast.annotationArguments(site)) |argument| {
+                if (argument.value == .none) continue;
+                if (consumer.arguments.contains(argument.value)) {
+                    // A bare name without a binding may be a structural
+                    // reference. Presence alone does not establish that use.
+                    if (self.ast.annotationTarget(declaration) != null and
+                        self.ast.exprTag(argument.value) == .name_ref and
+                        self.targets.items[argument.value.index()] == .none and
+                        !consumer.names.contains(argument.value))
+                    {
+                        try self.reportReflection(argument.value, "supply a declared value or select a structural name", "unresolved annotation argument");
+                    }
+                    continue;
+                }
+                const at = if (argument.name != .none) argument.name else self.ast.exprTokens(argument.value).start;
+                try self.sink.addError(.t_reflection, self.ast.fileOf(at), self.ast.tokenSpan(at), "use an argument understood by the consuming template", "this annotation argument has no consumer");
+            }
+        }
+    }
+
+    fn reportUnconsumedSiteMetadata(self: *Resolver, target: DeclId, consumer: reflection.SiteConsumer) !void {
+        if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_ and self.ast.declTag(target) != .trait_) return;
+        try self.reportUnconsumedAnnotations(self.ast.declAnnotationRange(target), consumer);
+        for (self.ast.declVariants(target)) |variant| try self.reportUnconsumedAnnotations(variant.annotations, consumer);
+        for (self.ast.declFields(target)) |field| {
+            try self.reportUnconsumedAnnotations(field.annotations, consumer);
+            if (field.signature != .none) for (self.ast.declParams(field.signature)) |parameter| {
+                try self.reportUnconsumedAnnotations(parameter.annotations, consumer);
+            };
+            if (field.default_value != .none and !consumer.defaults.contains(field.default_value)) {
+                try self.sink.addError(.t_reflection, self.ast.fileOfExpr(field.default_value), self.ast.exprSpan(field.default_value), "derive a structural trait that consumes the field default", "field defaults currently supply derive metadata, not implicit initialization");
+            }
+        }
+    }
+
+    const CompanionRequest = struct {
+        origin: node.DeriveTraitId,
+        trait: DeclId,
+        implicit: bool = false,
+
+        // The origin owns the diagnostic location. The projected trait has
+        // its own argument list, empty for an implicit signature companion.
+        fn entry(self: CompanionRequest, ast: *const Ast) node.DeriveTrait {
+            const written = ast.deriveTrait(self.origin);
+            if (!self.implicit) return written;
+            const name = written.ref.name;
+            return .{
+                .ref = .{ .name = name },
+                .tokens = .{ .start = name, .end = TokenId.at(name.index() + 1) },
+            };
+        }
+    };
+
+    fn companionDependency(self: *const Resolver, projection: reflection.MetadataPlan) bool {
+        return projection.kind == .projected and projection.product and projection.signature_only and
+            self.ast.declTypeParams(projection.type_head).len == 0;
+    }
+
+    // Expand each signature-only dependency before its consumers. The
+    // original derive supplies the diagnostic location for implicit entries.
+    // Explicit duplicates still go through ordinary duplicate checking.
+    fn companionRequests(self: *Resolver, plans: *const TemplatePlans, range: node.DeriveTraitRange, ordered: *std.ArrayList(CompanionRequest)) !void {
+        const Node = struct {
+            request: CompanionRequest,
+            pending: usize = 0,
+            consumers: std.ArrayList(usize) = .empty,
+        };
+        var nodes: std.ArrayList(Node) = .empty;
+        defer {
+            for (nodes.items) |*item| item.consumers.deinit(self.gpa);
+            nodes.deinit(self.gpa);
+        }
+        var index: std.AutoHashMapUnmanaged(DeclId, usize) = .empty;
+        defer index.deinit(self.gpa);
+        for (range.start..range.end) |i| {
+            const origin = node.DeriveTraitId.at(@intCast(i));
+            const entry = self.ast.deriveTrait(origin);
+            const trait = self.declReachedBy(entry.ref.name);
+            if (trait != .none and entry.clause.kind == .inferred and entry.ref.args.len() == 0) {
+                const slot = try index.getOrPut(self.gpa, trait);
+                if (!slot.found_existing) slot.value_ptr.* = nodes.items.len;
+            }
+            try nodes.append(self.gpa, .{ .request = .{ .origin = origin, .trait = trait } });
+        }
+        var at: usize = 0;
+        while (at < nodes.items.len) : (at += 1) {
+            const request = nodes.items[at].request;
+            const entry = request.entry(self.ast);
+            if (request.trait == .none or entry.clause.kind != .inferred) continue;
+            const plan = switch (plans.select(request.trait, .trait_)) {
+                .plan => |item| item,
+                else => continue,
+            };
+            if (!plan.valid) continue;
+            for (plan.reflection_members) |reflected| {
+                for (reflected.metadata) |projection| {
+                    if (!self.companionDependency(projection)) continue;
+                    const trait = projection.type_head;
+                    const slot = try index.getOrPut(self.gpa, trait);
+                    if (!slot.found_existing) {
+                        slot.value_ptr.* = nodes.items.len;
+                        try nodes.append(self.gpa, .{ .request = .{ .origin = request.origin, .trait = trait, .implicit = true } });
+                    }
+                    try nodes.items[slot.value_ptr.*].consumers.append(self.gpa, at);
+                    nodes.items[at].pending += 1;
+                }
+            }
+        }
+        var ready: std.ArrayList(usize) = .empty;
+        defer ready.deinit(self.gpa);
+        for (nodes.items, 0..) |item, i| {
+            if (item.pending == 0) try ready.append(self.gpa, i);
+        }
+        at = 0;
+        while (at < ready.items.len) : (at += 1) {
+            const item = nodes.items[ready.items[at]];
+            try ordered.append(self.gpa, item.request);
+            for (item.consumers.items) |dependent| {
+                nodes.items[dependent].pending -= 1;
+                if (nodes.items[dependent].pending == 0) try ready.append(self.gpa, dependent);
+            }
+        }
+        if (ready.items.len != nodes.items.len) {
+            for (nodes.items) |item| {
+                if (item.pending == 0) continue;
+                const token_at = self.ast.deriveTrait(item.request.origin).ref.name;
+                try self.sink.addError(.t_derive, self.ast.fileOf(token_at), self.ast.tokenSpan(token_at), "remove a companion projection", "these companion templates depend on each other");
+                break;
+            }
+        }
+    }
+
+    fn missingCompanion(self: *const Resolver, plan: *const TemplatePlan, generated: *const std.AutoHashMapUnmanaged(DeclId, void)) bool {
+        for (plan.reflection_members) |reflected| {
+            for (reflected.metadata) |projection| {
+                if (self.companionDependency(projection) and !generated.contains(projection.type_head)) return true;
+            }
+        }
+        return false;
+    }
+
     /// Expands every derive request the program writes into generated
     /// declarations. A resumed run expands only the application's requests,
     /// after the library's generated declarations `resumed` already holds,
@@ -11468,7 +12005,7 @@ const Resolver = struct {
         for (first_decl..self.program.ast.declCount()) |i| {
             switch (self.program.ast.declTag(DeclId.at(@intCast(i)))) {
                 .template_impl => break,
-                .struct_, .enum_, .newtype => if (self.program.ast.attachedDeriveTraitRange(DeclId.at(@intCast(i))).len() != 0) break,
+                .struct_, .enum_, .newtype, .trait_ => if (self.program.ast.attachedDeriveTraitRange(DeclId.at(@intCast(i))).len() != 0 or self.hasUnsettledSiteMetadata(DeclId.at(@intCast(i)))) break,
                 .err => if (self.program.ast.refusedDeriveTraitRange(DeclId.at(@intCast(i))).len() != 0) break,
                 else => {},
             }
@@ -11493,7 +12030,7 @@ const Resolver = struct {
                 if (trait == .none) continue;
                 const at: u32 = @intCast(template_plans.items.items.len);
                 try template_plans.items.append(self.gpa, plan);
-                try template_plans.by_trait.put(self.gpa, trait, at);
+                try template_plans.by_trait.put(self.gpa, StructuralTemplateKey.forTemplate(self.ast, trait, plan.template), at);
             }
         }
         defer template_plans.items.items.len = own_plans;
@@ -11578,6 +12115,15 @@ const Resolver = struct {
 
         // Reports from a recovered entry are dropped before the next entry
         // is read and once every request has expanded.
+        var schema_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer schema_arena.deinit();
+        var schemas: reflection.schema.Index = .{ .arena = schema_arena.allocator() };
+        var site_consumers: std.AutoHashMapUnmanaged(DeclId, reflection.SiteConsumer) = .empty;
+        defer {
+            var consumers = site_consumers.valueIterator();
+            while (consumers.next()) |consumer| consumer.deinit(self.gpa);
+            site_consumers.deinit(self.gpa);
+        }
         var before_recovered_entry: ?Sink.Checkpoint = null;
         for (first_decl..self.program.ast.declCount()) |i| {
             const request = DeclId.at(@intCast(i));
@@ -11604,9 +12150,19 @@ const Resolver = struct {
             var clause_item = TokenId.none;
             var clause_valid = true;
 
-            for (trait_range.start..trait_range.end) |trait_index| {
-                const derive_trait = node.DeriveTraitId.at(@intCast(trait_index));
-                const entry = self.program.ast.deriveTrait(derive_trait);
+            var companions: std.ArrayList(CompanionRequest) = .empty;
+            defer companions.deinit(self.gpa);
+            var generated_companions: std.AutoHashMapUnmanaged(DeclId, void) = .empty;
+            defer generated_companions.deinit(self.gpa);
+            const plan_companions = target_tag == .trait_ and !recovered;
+            const companion_diagnostics = self.sink.list.items.len;
+            if (plan_companions) try self.companionRequests(&template_plans, trait_range, &companions);
+            const count = if (plan_companions) companions.items.len else trait_range.len();
+            for (0..count) |request_index| {
+                const companion = if (plan_companions) companions.items[request_index] else null;
+                const implicit = companion != null and companion.?.implicit;
+                const derive_trait = if (companion) |item| item.origin else node.DeriveTraitId.at(@intCast(trait_range.start + request_index));
+                const entry = if (companion) |item| item.entry(self.ast) else self.program.ast.deriveTrait(derive_trait);
                 const clause = entry.clause;
                 if (before_recovered_entry) |kept| self.sink.restore(kept);
                 before_recovered_entry = if (recovered) self.sink.checkpoint() else null;
@@ -11620,7 +12176,7 @@ const Resolver = struct {
                         (!application or try self.applicationNamesTarget(target, clause));
                 }
                 if (!clause_valid) continue;
-                const trait = self.declReachedBy(entry.ref.name);
+                const trait = if (companion) |item| item.trait else self.declReachedBy(entry.ref.name);
                 if (trait == .none) continue;
                 if (application) {
                     var names_parameter = false;
@@ -11634,8 +12190,28 @@ const Resolver = struct {
                 }
                 // A trait with no valid template is refused where templates
                 // are planned, so its written arguments add no second error.
-                const template_plan = template_plans.get(trait) orelse continue;
+                const template_plan = switch (template_plans.select(trait, target_tag)) {
+                    .plan => |plan| plan,
+                    .unsupported_shape => {
+                        const shape: []const u8 = switch (target_tag) {
+                            .struct_ => "struct",
+                            .enum_ => "enum",
+                            .newtype => "type",
+                            .trait_ => "trait",
+                            else => "declaration",
+                        };
+                        try self.sink.addErrorFmt(.t_derive, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "derive this trait for a declaration kind supported by its templates", "this trait has no structural template for {s} `{s}` target", .{ article.before(shape), shape });
+                        continue;
+                    },
+                    .absent => continue,
+                };
                 if (!template_plan.valid) continue;
+                if (plan_companions and self.missingCompanion(template_plan, &generated_companions)) {
+                    if (self.sink.list.items.len == companion_diagnostics) {
+                        try self.sink.addError(.t_derive, self.ast.fileOf(entry.ref.name), self.ast.tokenSpan(entry.ref.name), "provide a derivable signature companion", "a required companion could not be generated");
+                    }
+                    continue;
+                }
                 if (entry.ref.args.len() != self.program.ast.declTypeParams(trait).len) {
                     try self.refuseUnsupportedDeriveEntry(entry.ref.name, "supply exactly the type arguments the trait declares");
                     continue;
@@ -11648,9 +12224,18 @@ const Resolver = struct {
                 }
                 // An argument list the parser found unclosed ends the entry
                 // before its bracket, so there is no complete entry to copy.
-                if (self.program.ast.tokenTag(TokenId.at(entry.ref.name.index() + 1)) == .l_bracket and
+                if (!implicit and !entry.payload_marker and self.program.ast.tokenTag(TokenId.at(entry.ref.name.index() + 1)) == .l_bracket and
                     self.program.ast.tokenTag(TokenId.at(entry.tokens.end.index() - 1)) != .r_bracket) readable = false;
                 if (!readable) continue;
+                const consumer = if (self.hasUnsettledSiteMetadata(target)) tracked: {
+                    const entry_consumer = try site_consumers.getOrPut(self.gpa, target);
+                    if (!entry_consumer.found_existing) entry_consumer.value_ptr.* = .{};
+                    break :tracked entry_consumer.value_ptr;
+                } else null;
+                const diagnostic_start = self.sink.list.items.len;
+                defer if (consumer) |tracked| {
+                    if (self.sink.list.items.len > diagnostic_start) tracked.failed = true;
+                };
                 const trait_module = self.program.moduleOf(trait);
                 const supported = self.program.moduleOf(template_plan.template) == trait_module;
                 if (!supported) {
@@ -11658,6 +12243,12 @@ const Resolver = struct {
                     continue;
                 }
 
+                if (target_tag == .trait_ and (clause.kind != .inferred or self.ast.declTypeParams(target).len != 0 or
+                    StructuralTemplateKey.forTemplate(self.ast, trait, template_plan.template).shape != .trait_))
+                {
+                    try self.refuseUnsupportedDeriveEntry(entry.ref.name, "use a trait template on a non-generic trait with an inferred derive");
+                    continue;
+                }
                 var shape_matches = true;
                 for (self.program.ast.templateRequirements(template_plan.template)) |requirement| {
                     if (requirement.kind != .target or requirement.target_shape.declaration() == target_tag) continue;
@@ -11668,9 +12259,13 @@ const Resolver = struct {
                 // reported there; its constructions would be the same mistake
                 // said a second time.
                 if (shape_matches) {
+                    var projects = false;
+                    for (self.ast.templateRequirements(template_plan.template)) |requirement| {
+                        if (requirement.kind == .project) projects = true;
+                    }
                     for (template_plan.reflection_members) |reflected_member| {
                         for (reflected_member.constructions) |construction| {
-                            if (target_tag == .newtype or (construction.product and target_tag != .struct_)) {
+                            if (!construction.selector.admits(target_tag) or (target_tag == .trait_ and !projects)) {
                                 try self.sink.addError(.t_reflection, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "construct structs or an active enum case", "this target does not provide the selected product");
                                 shape_matches = false;
                                 break;
@@ -11679,7 +12274,6 @@ const Resolver = struct {
                     }
                 }
                 if (!shape_matches) continue;
-
                 // A request is for the target's whole family, or for the one
                 // application `for` names. Two applications are two requests,
                 // and two heads are one application where they are written as
@@ -11770,12 +12364,52 @@ const Resolver = struct {
                 defer component_fields.deinit(self.gpa);
                 var component_offsets: std.ArrayList(u32) = .empty;
                 defer component_offsets.deinit(self.gpa);
-                var needs_component_types = false;
+                const has_projection = target_tag == .trait_ and hasTemplateRequirement(self.ast, template_plan.template, .project);
+                const excluded_leading = if (target_tag == .trait_) excludedLeading(self.ast, template_plan.template) else null;
+                var needs_component_types = has_projection;
+                var all_parameters = has_projection;
+                var parameter_metadata = false;
+                var parameter_indices: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                defer parameter_indices.deinit(self.gpa);
+                var needs_component_shapes = false;
+                var excluded: []bool = &.{};
+                defer self.gpa.free(excluded);
+                var checked_newtype = false;
                 for (template_plan.reflection_members) |reflected_member| {
-                    if (reflected_member.component_types.len != 0) needs_component_types = true;
+                    for (reflected_member.component_types) |plan| {
+                        if (plan.is_parameter) {
+                            if (plan.parameter) |ordinal| {
+                                try parameter_indices.put(self.gpa, ordinal, {});
+                            } else {
+                                all_parameters = true;
+                            }
+                        } else {
+                            needs_component_types = true;
+                        }
+                    }
+                    for (reflected_member.metadata) |metadata| {
+                        if (metadata.parameter_site) parameter_metadata = true;
+                        if (metadata.kind == .invoke) all_parameters = true;
+                        if (metadata.kind == .product_exclude_bounds and target_tag == .struct_) {
+                            const fields = self.ast.declFields(target);
+                            if (excluded.len == 0) {
+                                excluded = try self.gpa.alloc(bool, fields.len);
+                                @memset(excluded, false);
+                            }
+                            for (fields, 0..) |field, field_index| {
+                                if (reflection.annotationPresent(self.ast, &self.annotation_ids, field.annotations, metadata.annotation))
+                                    excluded[field_index] = true;
+                            }
+                        }
+                        if (metadata.kind == .component_include or metadata.kind == .component_payloadless_enum or metadata.kind == .component_optional or metadata.kind == .component_boolean or metadata.kind == .component_type_head or metadata.kind == .component_argument_head) needs_component_shapes = true;
+                    }
+                    for (reflected_member.constructions) |construction| {
+                        if (construction.selector == .checked_newtype) checked_newtype = true;
+                    }
                 }
-                if (needs_component_types) switch (target_tag) {
-                    .struct_ => {
+                const needs_parameters = all_parameters or parameter_indices.count() != 0;
+                if (needs_component_types or needs_parameters or needs_component_shapes) switch (target_tag) {
+                    .struct_, .trait_ => {
                         try component_offsets.append(self.gpa, 0);
                         try component_fields.appendSlice(self.gpa, self.program.ast.declFields(target));
                     },
@@ -11783,12 +12417,24 @@ const Resolver = struct {
                         try component_offsets.append(self.gpa, @intCast(component_fields.items.len));
                         try component_fields.appendSlice(self.gpa, self.program.ast.variantFields(variant));
                     },
+                    .newtype => {
+                        try component_offsets.append(self.gpa, 0);
+                        try component_fields.append(self.gpa, .{ .written = self.program.ast.declReturnRef(target), .type_end = newtypeBaseEnd(&self.program.ast, target) });
+                    },
                     else => {},
                 };
                 var copied_ranges: std.ArrayList(token.TokenRange) = .empty;
                 defer copied_ranges.deinit(self.gpa);
                 if (!application) try self.attachedHeaderCopies(target, &copied_ranges);
-                try copied_ranges.append(self.gpa, entry.tokens);
+                // The implementation head names the trait through its
+                // declaring module, not the qualifier on the derive request.
+                // Only the written suffix (including qualified arguments)
+                // is copied. Importing the request's re-exporting module
+                // would otherwise leave an unused generated import.
+                try copied_ranges.append(self.gpa, .{
+                    .start = TokenId.at(entry.ref.name.index() + 1),
+                    .end = entry.tokens.end,
+                });
                 if (clause_body.len() != 0) try copied_ranges.append(self.gpa, clause_body);
                 const binders_body = self.deriveBindersBody(clause);
                 if (binders_body.len() != 0) try copied_ranges.append(self.gpa, binders_body);
@@ -11806,7 +12452,8 @@ const Resolver = struct {
                             self.program.ast.variantFields(variants[case_index])
                         else
                             self.program.ast.declFields(target);
-                        for (fields) |field| {
+                        for (fields, 0..) |field, field_index| {
+                            if (excluded.len != 0 and excluded[field_index]) continue;
                             if (self.namesTargetParameter(target, field.written)) try predicate_fields.append(self.gpa, field);
                         }
                     }
@@ -11817,15 +12464,80 @@ const Resolver = struct {
                             try predicate_fields.append(self.gpa, .{ .written = base, .type_end = newtypeBaseEnd(&self.program.ast, target) });
                     }
                 }
-                for (component_fields.items) |field| try copied_ranges.append(self.gpa, .{
-                    .start = field.written.at,
-                    .end = TokenId.at(field.type_end.index() + 1),
-                });
+                // Plan imports for the exact spellings used by the companion
+                // fields and by reflected parameter/result types. Both readers
+                // use the same rewritten text, including nested qualifiers.
+                const component_start = copied_ranges.items.len;
+                if (needs_component_types) for (component_fields.items) |field| {
+                    const range: token.TokenRange = if (field.written.at == .none)
+                        .{ .start = .none, .end = .none }
+                    else
+                        .{ .start = field.written.at, .end = TokenId.at(field.type_end.index() + 1) };
+                    try copied_ranges.append(self.gpa, range);
+                };
+                var parameter_offsets: std.ArrayList(u32) = .empty;
+                defer parameter_offsets.deinit(self.gpa);
+                const parameter_start = copied_ranges.items.len;
+                if (needs_parameters) for (component_fields.items) |field| {
+                    try parameter_offsets.append(self.gpa, @intCast(copied_ranges.items.len - parameter_start));
+                    for (reflection.signatureParameters(self.ast, field.signature, excluded_leading), 0..) |parameter, ordinal| {
+                        if (!all_parameters and !parameter_indices.contains(@intCast(ordinal))) {
+                            // Preserve ordinal indexing without importing a type
+                            // the template never copies.
+                            try copied_ranges.append(self.gpa, .{ .start = .none, .end = .none });
+                            continue;
+                        }
+                        if (!parameter.written.wasWritten()) {
+                            imports_valid = false;
+                            break;
+                        }
+                        try copied_ranges.append(self.gpa, .{
+                            .start = parameter.written.at,
+                            .end = TokenId.at(parameter.type_end.index() + 1),
+                        });
+                    }
+                };
+                if (!imports_valid) continue;
+                const parameter_end = copied_ranges.items.len;
                 for (predicate_fields.items) |field| try copied_ranges.append(self.gpa, .{
                     .start = field.written.at,
                     .end = TokenId.at(field.type_end.index() + 1),
                 });
+                var result_chains: reflection.ResultChains = .empty;
+                defer {
+                    var it = result_chains.valueIterator();
+                    while (it.next()) |chain| {
+                        self.gpa.free(chain.offsets);
+                        self.gpa.free(chain.sites);
+                    }
+                    result_chains.deinit(self.gpa);
+                }
+                if (!try self.resultChains(target, template_plan.reflection_members, &result_chains)) continue;
+                var metadata_ids: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+                defer metadata_ids.deinit(self.gpa);
+                try reflection.collectMetadataExpressions(self.gpa, &self.program.ast, &self.annotation_ids, target, template_plan.reflection_members, &result_chains, excluded_leading, &metadata_ids);
+                const metadata_order = try self.gpa.alloc(ExprId, metadata_ids.count());
+                defer self.gpa.free(metadata_order);
+                var metadata_iterator = metadata_ids.keyIterator();
+                var metadata_index: usize = 0;
+                while (metadata_iterator.next()) |expression| : (metadata_index += 1) metadata_order[metadata_index] = expression.*;
+                std.mem.sort(ExprId, metadata_order, {}, struct {
+                    fn less(_: void, a: ExprId, b: ExprId) bool {
+                        return a.index() < b.index();
+                    }
+                }.less);
+                for (metadata_order) |expression| {
+                    // Only value selectors copy their expression. Resolve a
+                    // deferred name here so ordinary undefined-name errors
+                    // retain the author's location, including across imports.
+                    if (self.ast.exprTag(expression) == .name_ref and self.targets.items[expression.index()] == .none) {
+                        if (self.current != module) try self.enter(module);
+                        try self.expr(expression);
+                    }
+                    try copied_ranges.append(self.gpa, self.program.ast.exprTokens(expression));
+                }
                 copied: for (copied_ranges.items) |copied_range| {
+                    if (copied_range.start == .none) continue;
                     for (copied_range.start.index()..copied_range.end.index()) |token_index| {
                         if (token_index >= self.written.items.len) continue;
                         const binding = self.written.items[token_index];
@@ -11868,21 +12580,41 @@ const Resolver = struct {
                     for (component_type_text.items) |field_text| self.gpa.free(field_text);
                     component_type_text.deinit(self.gpa);
                 }
-                for (component_fields.items) |field| {
-                    var field_text: std.ArrayList(u8) = .empty;
-                    defer field_text.deinit(self.gpa);
-                    try self.appendSourceRangeReplacingBindings(&field_text, .{
-                        .start = field.written.at,
-                        .end = TokenId.at(field.type_end.index() + 1),
-                    }, &replacements);
-                    const owned = try field_text.toOwnedSlice(self.gpa);
-                    component_type_text.append(self.gpa, owned) catch |err| {
+                for (copied_ranges.items[component_start..parameter_start]) |range| {
+                    try self.appendCopiedType(&component_type_text, range, &replacements);
+                }
+                const parameter_base = component_type_text.items.len;
+                for (copied_ranges.items[parameter_start..parameter_end]) |range| {
+                    try self.appendCopiedType(&component_type_text, range, &replacements);
+                }
+                const copied_types: reflection.ComponentTypes = .{
+                    .result_chains = &result_chains,
+                    .offsets = component_offsets.items,
+                    .text = component_type_text.items[0..parameter_base],
+                    .parameter_offsets = parameter_offsets.items,
+                    .parameters = component_type_text.items[parameter_base..],
+                };
+                const component_shapes = try self.gpa.alloc(reflection.FieldInfo, if (needs_component_shapes) component_fields.items.len else 0);
+                defer self.gpa.free(component_shapes);
+                for (component_shapes, component_fields.items[0..component_shapes.len]) |*shape, field| shape.* = self.reflectedTypeInfo(field.written, .{}, false, max_answer_links);
+
+                var metadata_expressions: std.ArrayList(reflection.CopiedMetadataExpression) = .empty;
+                defer {
+                    for (metadata_expressions.items) |expression| self.gpa.free(expression.text);
+                    metadata_expressions.deinit(self.gpa);
+                }
+                for (metadata_order) |expression| {
+                    var rendered_expression: std.ArrayList(u8) = .empty;
+                    defer rendered_expression.deinit(self.gpa);
+                    try self.appendSourceRangeReplacingBindings(&rendered_expression, self.program.ast.exprTokens(expression), &replacements);
+                    const owned = try rendered_expression.toOwnedSlice(self.gpa);
+                    metadata_expressions.append(self.gpa, .{ .expression = expression, .text = owned }) catch |err| {
                         self.gpa.free(owned);
                         return err;
                     };
                 }
 
-                const pending_requirements = self.buildPendingRequirements(target, template_plan.template) catch |err| switch (err) {
+                const pending_requirements = self.buildPendingRequirements(target, template_plan.template, excluded) catch |err| switch (err) {
                     error.Overflow => {
                         try self.refuseUnsupportedDeriveEntry(entry.ref.name, "the generated implementation exceeds compiler representation limits");
                         continue;
@@ -12059,6 +12791,31 @@ const Resolver = struct {
                     continue;
                 }
 
+                var checked_option_qualifier: ?[]const u8 = null;
+                if (checked_newtype and self.program.ast.newtypeRefinement(target) == null) {
+                    const option = preludeDeclIn(self.ast, self.prelude_decls, "Option") orelse {
+                        try self.refuseUnsupportedDeriveEntry(entry.ref.name, "checked newtype construction requires the prelude's Option type");
+                        continue;
+                    };
+                    const declaring = self.program.moduleOf(option);
+                    if (declaring != module) {
+                        checked_option_qualifier = try self.ensureGeneratedImport(
+                            module,
+                            declaring,
+                            &source_alias_ordinals,
+                            &source_alias_successors,
+                            &source_alias_skip_path,
+                            &occupied_names[module.index()],
+                            &generated_aliases,
+                            &next_generated_alias_ordinals[module.index()],
+                            &imports,
+                            &imports_by_target,
+                        ) orelse {
+                            try self.refuseUnsupportedDeriveEntry(entry.ref.name, "the prelude's Option has no canonical import route from the target module");
+                            continue;
+                        };
+                    }
+                }
                 if (!try self.wrappedSourcesSettled(template_plan.reflection_members, template_plan.template, target, derive_trait)) continue;
 
                 var text: std.ArrayList(u8) = .empty;
@@ -12068,15 +12825,58 @@ const Resolver = struct {
                 var entry_wraps: std.ArrayList(PendingWrap) = .empty;
                 defer entry_wraps.deinit(self.gpa);
                 var representable = true;
-                for (imports.items) |import_plan| {
+                var missing_metadata = false;
+                for (imports.items) |*import_plan| {
+                    import_plan.line.start = text.items.len;
                     try text.appendSlice(self.gpa, "import ");
                     try text.appendSlice(self.gpa, import_plan.syntax);
                     try text.appendSlice(self.gpa, " as ");
                     try text.appendSlice(self.gpa, import_plan.alias);
+                    import_plan.line.end = text.items.len;
                     try text.append(self.gpa, '\n');
                 }
                 if (imports.items.len > 0) try text.append(self.gpa, '\n');
-                try text.appendSlice(self.gpa, "impl");
+                const independent = target_tag == .trait_ and hasTemplateRequirement(self.ast, template_plan.template, .signature_only);
+                if (target_tag == .trait_) {
+                    // Reading a signature is a use even when the companion
+                    // has no implementation constraint naming the trait.
+                    const key = hereKey(module, self.ast.tokenName(self.ast.declName(target)));
+                    if (self.here_named.get(key)) |binding| self.bindings.items[binding.index()].used = true;
+                    const target_name = self.ast.tokenText(self.ast.declName(target));
+                    const derived_name = self.ast.tokenText(self.ast.declName(trait));
+                    const visibility: []const u8 = switch (self.ast.declVisibility(target)) {
+                        .pub_ => "pub ",
+                        .internal_ => "internal ",
+                        else => "",
+                    };
+                    try text.print(self.gpa, "{s}struct {s}{s}", .{ visibility, target_name, derived_name });
+                    if (!independent) try text.print(self.gpa, "[phantom LineaImplementation: {s}]", .{target_name});
+                    try text.appendSlice(self.gpa, " {\n");
+                    for (self.ast.templateRequirements(template_plan.template)) |requirement| {
+                        if (requirement.kind != .project) continue;
+                        const projection = self.ast.tokenText(requirement.projection);
+                        const pack = excluded_leading != null or hasTemplateRequirement(self.ast, template_plan.template, .packed_parameters);
+                        for (self.ast.declFields(target), 0..) |field, method_index| {
+                            try text.print(self.gpa, "{s}: ", .{self.ast.tokenText(field.name)});
+                            if (alias) |qualifier| try text.print(self.gpa, "{s}.", .{qualifier});
+                            try text.print(self.gpa, "{s}[", .{projection});
+                            const parameters = reflection.signatureParameters(self.ast, field.signature, excluded_leading);
+                            if (pack and parameters.len == 0) try text.appendSlice(self.gpa, "()");
+                            for (0..parameters.len) |position| {
+                                const part = if (pack) reflection.PackedPosition.of(parameters.len, position) else null;
+                                if (position != 0) try text.appendSlice(self.gpa, ", ");
+                                if (part) |group| try text.appendNTimes(self.gpa, '(', group.opens);
+                                try text.appendSlice(self.gpa, copied_types.parameter(method_index, position));
+                                if (part) |group| try text.appendNTimes(self.gpa, ')', group.closes);
+                            }
+                            if (pack or parameters.len != 0) try text.appendSlice(self.gpa, ", ");
+                            try text.print(self.gpa, "{s}],\n", .{copied_types.text[method_index]});
+                        }
+                    }
+                    try text.appendSlice(self.gpa, "}\n");
+                    try text.appendSlice(self.gpa, "impl");
+                    if (!independent) try text.print(self.gpa, "[LineaImplementation: {s}]", .{target_name});
+                } else try text.appendSlice(self.gpa, "impl");
                 if (!application) try self.appendAttachedParameters(&text, target, &replacements);
                 // The binders follow the type's own parameters in the
                 // implementation's list.
@@ -12089,13 +12889,22 @@ const Resolver = struct {
                     try text.append(self.gpa, '.');
                 }
                 try text.appendSlice(self.gpa, self.program.ast.tokenText(self.program.ast.declName(trait)));
-                try self.appendSourceBetweenReplacingBindings(&text, entry.ref.name, entry.tokens.end, &replacements);
+                if (entry.payload_marker) {
+                    try text.append(self.gpa, '[');
+                    try text.appendSlice(self.gpa, template_arguments[0]);
+                    try text.append(self.gpa, ']');
+                } else if (!implicit) {
+                    try self.appendSourceBetweenReplacingBindings(&text, entry.ref.name, entry.tokens.end, &replacements);
+                }
                 // The last trait of an item with a clause ends where the
                 // clause's keyword begins, after the space between them.
                 while (text.items.len > 0 and std.ascii.isWhitespace(text.items[text.items.len - 1])) text.items.len -= 1;
                 try text.appendSlice(self.gpa, " for ");
                 switch (clause.kind) {
-                    .inferred, .refused => try self.appendAttachedTarget(&text, target, &replacements, derived_predicates.items),
+                    .inferred, .refused => if (target_tag == .trait_) {
+                        try text.print(self.gpa, "{s}{s}", .{ self.ast.tokenText(self.ast.declName(target)), self.ast.tokenText(self.ast.declName(trait)) });
+                        if (!independent) try text.appendSlice(self.gpa, "[LineaImplementation]");
+                    } else try self.appendAttachedTarget(&text, target, &replacements, derived_predicates.items),
                     .environment => {
                         var written_predicates: std.ArrayList(u8) = .empty;
                         defer written_predicates.deinit(self.gpa);
@@ -12105,6 +12914,7 @@ const Resolver = struct {
                     .application => try self.appendSourceRangeReplacingBindings(&text, clause_body, &replacements),
                 }
                 try text.appendSlice(self.gpa, " {\n");
+                var rejection: ?reflection.Rejection = null;
                 for (template_plan.members, template_plan.free_references, template_plan.reflection_members) |member_plan, free_references, *reflection_plan| {
                     const template_member = member_plan.member;
                     const rendered_references = try self.gpa.alloc(reflection.FreeReference, free_references.len);
@@ -12139,9 +12949,73 @@ const Resolver = struct {
                         rendered_references,
                         alias,
                         template_arguments,
-                        .{ .offsets = component_offsets.items, .text = component_type_text.items },
+                        copied_types,
+                        &self.annotation_ids,
+                        consumer,
+                        &schemas,
+                        .{ .target = target, .trait = trait },
+                        self.nameSites(),
+                        &self.folded,
+                        metadata_expressions.items,
+                        component_shapes,
+                        &rejection,
+                        checked_option_qualifier,
+                        excluded_leading,
                     ) catch |err| switch (err) {
                         error.Overflow, error.GeneratedSourceTooLarge => {
+                            representable = false;
+                            break;
+                        },
+                        error.MissingParameter => {
+                            const name = rejection.?.field;
+                            try self.sink.addError(.t_reflection, self.ast.fileOf(name), self.ast.tokenSpan(name), "select a parameter present in this signature", "the reflected parameter index is out of range");
+                            representable = false;
+                            break;
+                        },
+                        error.PayloadCaseValue => {
+                            try self.sink.addErrorFmt(.t_reflection, self.ast.fileOf(entry.ref.name), self.ast.tokenSpan(entry.ref.name), "use `reflect.construct(variant, ...)` for payload-bearing cases", "a static case value requires a payload-free enum; `{s}` has a payload", .{self.ast.tokenText(rejection.?.field)});
+                            representable = false;
+                            break;
+                        },
+                        error.ComponentRequirementFailed => {
+                            const failure = rejection.?;
+                            defer if (failure.duplicate) |name| self.gpa.free(name);
+                            // Independent derives can check the same wire name.
+                            // Report a repeated collision once at the source site.
+                            if (consumer != null and failure.duplicate != null and failure.value != .none) {
+                                const entry_rejection = try consumer.?.rejected.getOrPut(self.gpa, failure.value);
+                                if (entry_rejection.found_existing) {
+                                    representable = false;
+                                    break;
+                                }
+                            }
+                            if (failure.unresolved_name) {
+                                try self.sink.addError(.t_derive, self.ast.fileOfExpr(failure.value), self.ast.exprSpan(failure.value), "a reflected name must be known during expansion", "supply a constant string or an array of constant strings");
+                                representable = false;
+                                break;
+                            }
+                            var message: std.ArrayList(u8) = .empty;
+                            var label: std.ArrayList(u8) = .empty;
+                            _ = try self.ast.literalText(self.sink.arena, &message, failure.message);
+                            _ = try self.ast.literalText(self.sink.arena, &label, failure.label);
+                            const title = if (failure.duplicate) |name|
+                                try std.mem.replaceOwned(u8, self.sink.arena, message.items, "{name}", name)
+                            else
+                                message.items;
+                            const detail = if (failure.duplicate) |name|
+                                try std.mem.replaceOwned(u8, self.sink.arena, label.items, "{name}", name)
+                            else
+                                label.items;
+                            if (failure.value != .none) {
+                                try self.sink.addError(.t_derive, self.ast.fileOfExpr(failure.value), self.ast.exprSpan(failure.value), title, detail);
+                            } else {
+                                try self.sink.addError(.t_derive, self.ast.fileOf(failure.field), self.ast.tokenSpan(failure.field), title, detail);
+                            }
+                            representable = false;
+                            break;
+                        },
+                        error.MissingAnnotationValue => {
+                            missing_metadata = true;
                             representable = false;
                             break;
                         },
@@ -12189,11 +13063,15 @@ const Resolver = struct {
                     if (!representable) break;
                     try text.append(self.gpa, '\n');
                 }
+                if (rejection != null) continue;
                 if (!representable) {
-                    try self.refuseUnsupportedDeriveEntry(entry.ref.name, "the generated implementation exceeds compiler representation limits");
+                    try self.refuseUnsupportedDeriveEntry(entry.ref.name, if (missing_metadata) "a selected metadata expression has no declared value" else "the generated implementation exceeds compiler representation limits");
                     continue;
                 }
                 try text.appendSlice(self.gpa, "}\n");
+                if ((parameter_metadata or (needs_parameters and !has_projection)) and imports.items.len != 0) {
+                    try self.pruneSignatureImports(text.items, &imports);
+                }
                 const owned_text = try text.toOwnedSlice(self.gpa);
                 var text_handed_off = false;
                 defer if (!text_handed_off) self.gpa.free(owned_text);
@@ -12217,6 +13095,7 @@ const Resolver = struct {
                     continue;
                 };
 
+                if (plan_companions) try generated_companions.put(self.gpa, trait, {});
                 plans.appendAssumeCapacity(.{
                     .derive_trait = derive_trait,
                     .trait_token = entry.ref.name,
@@ -12249,6 +13128,13 @@ const Resolver = struct {
             }
         }
         if (before_recovered_entry) |kept| self.sink.restore(kept);
+        try schemas.validate(self.ast, self.sink, self.gpa);
+        for (first_decl..self.program.ast.declCount()) |i| {
+            const target = DeclId.at(@intCast(i));
+            if (!self.hasUnsettledSiteMetadata(target)) continue;
+            const consumer = site_consumers.get(target) orelse reflection.SiteConsumer{};
+            if (!consumer.failed) try self.reportUnconsumedSiteMetadata(target, consumer);
+        }
 
         var paths: std.ArrayList([]const u8) = .empty;
         defer {
@@ -12336,6 +13222,7 @@ const Resolver = struct {
                         member_at += 1;
                         break :blk template_member;
                     },
+                    .struct_ => if (self.ast.declTag(plan.target) == .trait_) DeclId.none else return error.InvalidGeneratedDeclarationCount,
                     .impl_ => blk: {
                         if (generated_impl != .none) return error.InvalidGeneratedDeclarationCount;
                         generated_impl = decl;
@@ -12414,6 +13301,7 @@ const Resolver = struct {
                     .bound = requirement.bound,
                     .case = requirement.case,
                     .component = requirement.component,
+                    .excluded = requirement.excluded,
                 });
             }
         }
@@ -12577,6 +13465,8 @@ const Resolver = struct {
     /// library declared its own.
     fn registerGeneratedDeclarations(self: *Resolver, first: usize) !void {
         const expanded = self.expanded.?;
+        var companions: std.AutoArrayHashMapUnmanaged(ModuleId, void) = .empty;
+        defer companions.deinit(self.gpa);
         for (first..expanded.ast.declCount()) |i| {
             const d = DeclId.at(@intCast(i));
             if (expanded.ast.declTag(d) == .import_) {
@@ -12597,9 +13487,38 @@ const Resolver = struct {
                 try self.noteModule(binding);
                 continue;
             }
+            if (expanded.ast.declTag(d) == .struct_) {
+                try companions.put(self.gpa, expanded.moduleOf(d), {});
+                continue;
+            }
             if (expanded.ast.memberOwner(d) == TokenId.none) continue;
             try self.declareMember(d);
         }
+        // A module may derive several companions. Extend its run once and
+        // index each generated declaration just as its written names are.
+        for (companions.keys()) |module| {
+            self.current = module;
+            const run = &self.module_runs.items[module.index()];
+            self.top_named.restart();
+            const from: u32 = @intCast(self.top.items.len);
+            try self.top.ensureUnusedCapacity(self.gpa, run.to - run.from);
+            self.top.appendSliceAssumeCapacity(self.top.items[run.from..run.to]);
+            for (from..self.top.items.len) |at| try self.noteTop(@intCast(at));
+            self.scope = self.module_scopes.items[module.index()];
+            for (expanded.declsOf(module)) |d| {
+                if (d.index() < first or self.ast.declTag(d) != .struct_) continue;
+                const before = self.top.items.len;
+                try self.declareTop(d);
+                if (self.top.items.len == before) continue;
+                const binding = self.top.items[before];
+                const key = hereKey(module, self.ast.tokenName(self.ast.declName(d)));
+                try self.here_named.put(self.gpa, key, binding);
+                try self.reachable_at.put(self.gpa, key, binding);
+                try self.declaredHere(binding);
+            }
+            run.* = .{ .from = from, .to = @intCast(self.top.items.len) };
+        }
+        self.scope = .none;
     }
 
     fn importedBy(self: *const Resolver, decl: DeclId) ModuleId {
@@ -14483,6 +15402,13 @@ const Resolver = struct {
     fn constantInitialiser(self: *Resolver, d: DeclId) !void {
         const init_expr = self.ast.declInit(d);
         if (init_expr == ExprId.none) return;
+        const written = self.ast.withoutTypeGroups(self.ast.declReturnRef(d));
+        if (written.kind == .named) {
+            const head = self.throughAlias(self.writtenBindingAt(written.name));
+            if (self.builtinOf(head)) |ty| if (ty.floatBits()) |bits| {
+                try constfold.noteDeclaredFloat(&self.folded, self.gpa, self.ast, d, bits);
+            };
+        }
         const mark = self.visible.items.len;
         defer self.popLocalsTo(mark);
         self.generic = d;
@@ -14797,9 +15723,7 @@ const Resolver = struct {
     }
 
     fn fieldOver(self: *const Resolver, id: ExprId, name: []const u8) ?ExprId {
-        if (id == .none or self.ast.exprTag(id) != .field) return null;
-        if (!std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(id)), name)) return null;
-        return self.ast.unaryOperand(id);
+        return reflection.selectedField(self.ast, id, name);
     }
 
     fn isReflectedCase(self: *const Resolver, id: ExprId) bool {
@@ -14812,6 +15736,698 @@ const Resolver = struct {
         return self.ast.exprTag(root) == .reflection_root;
     }
 
+    fn staticCaseReceiver(self: *Resolver, id: ExprId) !bool {
+        const validation = self.template_validation orelse return false;
+        const context = validation.reflection;
+        const binder = context.static_case orelse return false;
+        if (self.ast.exprTag(id) != .name_ref or !self.isStaticCaseName(self.ast.exprMain(id))) return false;
+        const previous = context.component_receiver;
+        context.component_receiver = true;
+        defer context.component_receiver = previous;
+        try self.expr(id);
+        return self.targets.items[id.index()] == binder;
+    }
+
+    fn isAnnotation(self: *const Resolver, binding: BindingId) bool {
+        if (binding == .none) return false;
+        const declared = self.bindings.items[binding.index()];
+        return declared.kind == .constant or (declared.kind == .function and self.ast.annotationTarget(declared.decl) != null);
+    }
+
+    fn resolveAnnotationDeclaration(self: *Resolver, namespace: TokenId, name: TokenId) !DeclId {
+        if (name == .none) return .none;
+        const module_name = self.ast.tokenName(namespace);
+        const binding = if (self.moduleNamed(module_name, self.ast.fileOf(namespace))) |module| imported: {
+            self.bindings.items[module.index()].used = true;
+            self.reached(namespace, module);
+            break :imported (try self.throughModule(module, name)) orelse return .none;
+        } else if (std.mem.eql(u8, self.ast.tokenText(namespace), self.program.get(self.current).name)) self.namedHere(name) else {
+            try self.sink.addErrorFmt(.n_undefined, self.ast.fileOf(namespace), self.ast.tokenSpan(namespace), "import the module that declares the annotation", "undefined module `{s}`", .{self.ast.tokenText(namespace)});
+            return .none;
+        };
+        if (!self.isAnnotation(binding)) {
+            try self.sink.addError(.t_reflection, self.ast.fileOf(name), self.ast.tokenSpan(name), "name a declared constant for this annotation", "site metadata needs a constant declaration");
+            return .none;
+        }
+        self.bindings.items[binding.index()].used = true;
+        self.reached(name, binding);
+        return self.bindings.items[binding.index()].decl;
+    }
+
+    fn annotationDeclaration(self: *Resolver, id: ExprId) !DeclId {
+        self.template_validation.?.selecting_annotation = true;
+        defer self.template_validation.?.selecting_annotation = false;
+        if (self.ast.exprTag(id) == .field) {
+            const base = self.ast.unaryOperand(id);
+            if (self.ast.exprTag(base) == .name_ref)
+                return self.resolveAnnotationDeclaration(self.ast.exprMain(base), self.ast.exprMain(id));
+        }
+        if (self.ast.exprTag(id) == .name_ref) {
+            try self.expr(id);
+            const binding = self.targets.items[id.index()];
+            if (self.isAnnotation(binding))
+                return self.bindings.items[binding.index()].decl;
+        }
+        try self.reportReflection(id, "name a declared annotation constant", "an annotation selector needs a constant declaration");
+        return .none;
+    }
+
+    fn resolveAnnotationValues(self: *Resolver, range: node.AnnotationRange, target: node.AnnotationTarget) !void {
+        var annotations: std.AutoHashMapUnmanaged(DeclId, void) = .empty;
+        defer annotations.deinit(self.gpa);
+        for (self.ast.annotations[range.start..range.end]) |annotation| {
+            if (annotation.namespace == .none) continue;
+            const declaration = if (annotation.name == .none and target == .variant) declared: {
+                const binding = self.namedHere(annotation.namespace);
+                if (binding == .none) {
+                    const schema = preludeDeclIn(self.ast, self.prelude_decls, self.ast.tokenText(annotation.namespace)) orelse .none;
+                    if (schema != .none and self.ast.annotationTarget(schema) == .variant) {
+                        const key = hereKey(self.program.moduleOf(schema), self.ast.tokenName(self.ast.declName(schema)));
+                        if (self.reachable_at.get(key)) |entry| self.reached(annotation.namespace, entry);
+                        break :declared schema;
+                    }
+                }
+                if (!self.isAnnotation(binding)) {
+                    try self.sink.addError(.t_reflection, self.ast.fileOf(annotation.namespace), self.ast.tokenSpan(annotation.namespace), "name an annotation schema", "this variant annotation is not declared");
+                    continue;
+                }
+                self.bindings.items[binding.index()].used = true;
+                self.reached(annotation.namespace, binding);
+                break :declared self.bindings.items[binding.index()].decl;
+            } else try self.resolveAnnotationDeclaration(annotation.namespace, annotation.name);
+            if (declaration == .none) continue;
+            try self.annotation_ids.put(self.gpa, annotation.namespace, declaration);
+            const entered = try annotations.getOrPut(self.gpa, declaration);
+            if (entered.found_existing) {
+                if (target == .variant) {
+                    const name = self.ast.declName(declaration);
+                    const label = try std.fmt.allocPrint(self.sink.arena, "a variant has one {s} format", .{self.ast.tokenText(name)});
+                    try self.sink.addErrorFmt(.s_enum, self.ast.fileOf(annotation.namespace), self.ast.tokenSpan(annotation.namespace), label, "duplicate {s} annotation", .{self.ast.tokenText(name)});
+                } else {
+                    try self.sink.addError(.n_duplicate, self.ast.fileOf(annotation.namespace), self.ast.rangeSpan(annotation.tokens), "this annotation is already declared", "an annotation identity is unique on its declaration");
+                }
+            }
+            if (self.ast.annotationTarget(declaration)) |permitted| {
+                if (!permitted.permits(target)) {
+                    try self.sink.addError(.t_reflection, self.ast.fileOf(annotation.namespace), self.ast.rangeSpan(annotation.tokens), "this annotation is not allowed here", "use the target declared by its schema");
+                }
+                const params = self.ast.declParams(declaration);
+                const supplied = try self.gpa.alloc(bool, params.len);
+                defer self.gpa.free(supplied);
+                @memset(supplied, false);
+                for (self.ast.annotationArguments(annotation), 0..) |arg, ordinal| {
+                    if (arg.value == .none) continue;
+                    const index = reflection.parameterIndex(self.ast, declaration, arg, ordinal) orelse {
+                        try self.reportReflection(arg.value, "supply a parameter declared by the annotation", "unknown annotation argument");
+                        continue;
+                    };
+                    if (supplied[index]) try self.reportReflection(arg.value, "supply each annotation parameter once", "this annotation argument is repeated");
+                    supplied[index] = true;
+                    if (target == .variant and self.ast.exprTag(arg.value) == .interp) continue;
+                    if (self.ast.exprTag(arg.value) == .name_ref and
+                        reflection.inferredArgument(self.ast, declaration, params[index].written) and
+                        self.lookupName(self.ast.tokenName(self.ast.exprMain(arg.value))) == null) continue;
+                    try self.expr(arg.value);
+                }
+                continue;
+            }
+            var arguments: std.AutoHashMapUnmanaged(StringId, void) = .empty;
+            defer arguments.deinit(self.gpa);
+            for (self.ast.annotation_arguments[annotation.arguments.start..annotation.arguments.end]) |argument| {
+                if (argument.value == .none) continue;
+                if (argument.name != .none) {
+                    const seen = try arguments.getOrPut(self.gpa, self.ast.tokenName(argument.name));
+                    if (seen.found_existing) {
+                        try self.reportReflection(argument.value, "write one value per annotation key", "this annotation argument is repeated");
+                    }
+                }
+                // A bare identifier can be a structural name or a value.
+                // Defer unbound names until the consuming template selects
+                // the interpretation. Name selectors need no lexical binding.
+                if (self.ast.exprTag(argument.value) == .name_ref and
+                    self.lookupName(self.ast.tokenName(self.ast.exprMain(argument.value))) == null) continue;
+                try self.expr(argument.value);
+            }
+        }
+    }
+
+    fn annotationSelectorToken(self: *const Resolver, id: ExprId) ?TokenId {
+        if (self.ast.exprTag(id) != .str_literal) return null;
+        const literal = self.ast.exprMain(id);
+        const raw = self.ast.tokenText(literal);
+        if (raw.len < 2) return null;
+        const name = raw[1 .. raw.len - 1];
+        if (name.len == 0) return null;
+        if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return null;
+        for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return null;
+        return literal;
+    }
+
+    fn resolveSelectors(self: *Resolver, args: []const ExprId) !bool {
+        const markers = reflection.selectorList(self.ast, args, 0);
+        if (markers.len == 0) {
+            try self.reportReflection(args[0], "supply at least one annotation", "empty annotation selector");
+            return false;
+        }
+        for (markers) |marker| {
+            const declaration = try self.annotationDeclaration(marker);
+            if (declaration == .none) return false;
+            try self.annotation_ids.put(self.gpa, self.ast.exprMain(marker), declaration);
+        }
+        if (args.len == 1) return true;
+        const keys = reflection.selectorList(self.ast, args, 1);
+        if (keys.len == 0) {
+            try self.reportReflection(args[1], "supply at least one key", "empty annotation key selector");
+            return false;
+        }
+        for (keys) |key| {
+            if (self.annotationSelectorToken(key) == null) {
+                try self.reportReflection(key, "write a literal identifier", "an annotation key is a compile-time name");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn delimiterPair(self: *const Resolver, value: ExprId) bool {
+        if (self.ast.exprTag(value) != .array_literal) return false;
+        const parts = self.ast.call(value).args;
+        if (parts.len != 2) return false;
+        for (parts) |part| {
+            if (self.ast.exprTag(part) != .str_literal or self.ast.tokenText(self.ast.exprMain(part)).len <= 2) return false;
+        }
+        return true;
+    }
+
+    fn reflectionAnnotation(self: *Resolver, id: ExprId) !bool {
+        const validation = self.template_validation orelse return false;
+        const context = validation.reflection;
+        const call = self.ast.call(id);
+        if (self.ast.exprTag(call.callee) != .field) return false;
+        const receiver = self.ast.unaryOperand(call.callee);
+        const name = self.ast.tokenText(self.ast.exprMain(call.callee));
+        const sum = context.target_shape == .enum_ and self.isReflectionField(receiver, "sum");
+        const product = self.isReflectionField(receiver, "product") or sum;
+        const parameter = context.active_loop != null and context.active_loop.?.kind == .method_parameters and
+            self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver));
+        const component = if (context.active_loop) |loop|
+            self.ast.exprTag(receiver) == .name_ref and
+                (if (loop.kind == .method_parameters)
+                    self.isEnclosingMethodName(self.ast.exprMain(receiver))
+                else
+                    self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_))
+        else
+            false;
+        const result_site = if (parameter and context.active_loop.?.result != null) context.active_loop.?.loop else ExprId.none;
+        if (parameter and !(result_site != .none and std.mem.eql(u8, name, "matches_literal")) and !std.mem.eql(u8, name, "annotation") and !std.mem.eql(u8, name, "has_annotation") and !std.mem.eql(u8, name, "annotation_count")) return false;
+        if (!product and !component and !parameter) return false;
+        if ((component or product) and std.mem.eql(u8, name, "projected")) {
+            if (context.target_shape != .trait_ or call.args.len != 2 or self.ast.callMarked(id) or
+                self.ast.exprTag(call.args[0]) != .name_ref or self.ast.callNames(id)[0] != .none or self.ast.callNames(id)[1] != .none)
+            {
+                try self.reportReflection(id, "supply the deriving trait and a companion value", "a projection selects a field of another trait companion");
+                return true;
+            }
+            if (component) {
+                context.component_receiver = true;
+                try self.expr(receiver);
+                context.component_receiver = false;
+            }
+            const trait = try self.implTraitToken(self.ast.exprMain(call.args[0]));
+            if (trait == .none) return true;
+            const projected = self.templates.get(.{ .trait = trait, .shape = .trait_ });
+            const independent = if (projected) |template| hasTemplateRequirement(self.ast, template, .signature_only) else false;
+            if (!independent and hasTemplateRequirement(self.ast, context.template, .signature_only)) {
+                try self.reportReflection(id, "project a signature-only companion", "this template has no implementation to supply");
+                return true;
+            }
+            try self.expr(call.args[1]);
+            try context.metadata.append(self.gpa, .{ .expression = id, .kind = .projected, .type_head = trait, .signature_only = independent, .product = product });
+            return true;
+        }
+        if (component and (std.mem.eql(u8, name, "type_head_is") or std.mem.eql(u8, name, "argument_head_is"))) {
+            if (context.target_shape != .struct_ or call.args.len != 1 or self.ast.callMarked(id) or self.ast.callNames(id)[0] != .none) {
+                try self.reportReflection(id, "supply one nominal type name", "a type head comparison takes one positional argument");
+                return true;
+            }
+            context.component_receiver = true;
+            try self.expr(receiver);
+            context.component_receiver = false;
+            const arg = call.args[0];
+            try self.expr(arg);
+            const binding = self.throughAlias(self.targets.items[arg.index()]);
+            if (binding == .none or self.bindings.items[binding.index()].kind != .declared_type) {
+                try self.reportReflection(arg, "name a declared type or an alias of one", "a type head comparison requires a nominal declaration");
+                return true;
+            }
+            try context.metadata.append(self.gpa, .{
+                .expression = id,
+                .kind = if (std.mem.eql(u8, name, "type_head_is")) .component_type_head else .component_argument_head,
+                .type_head = self.bindings.items[binding.index()].decl,
+            });
+            return true;
+        }
+        const common_source = product and std.mem.eql(u8, name, "common_source");
+        if (common_source or (product and std.mem.eql(u8, name, "has_field"))) {
+            const names = self.ast.callNames(id);
+            if (context.target_shape != .struct_ or call.args.len == 0 or call.args.len > 4 or self.ast.callMarked(id) or names[0] != .none) {
+                try self.reportReflection(id, "supply one reflected field name", "a product field lookup needs a name descriptor");
+                return true;
+            }
+            const start = self.reflectionMetadataCount();
+            try self.expr(call.args[0]);
+            const descriptors = context.metadata.items[start..];
+            if (descriptors.len != 1 or descriptors[0].expression != call.args[0] or
+                (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_name))
+            {
+                try self.reportReflection(call.args[0], "write a component name or annotation name", "a product field lookup must be decidable during expansion");
+                return true;
+            }
+            const check: MetadataPlan = .{
+                .expression = id,
+                .kind = if (common_source) .product_common_source else .product_has_field,
+                .annotation = descriptors[0].annotation,
+            };
+            const via = call.args.len >= 3 and names[1] != .none and names[2] != .none and
+                std.mem.eql(u8, self.ast.tokenText(names[1]), "via") and std.mem.eql(u8, self.ast.tokenText(names[2]), "key");
+            if (common_source) {
+                if (!via or (call.args.len == 4 and (names[3] == .none or !std.mem.eql(u8, self.ast.tokenText(names[3]), "symmetric") or self.annotationSelectorToken(call.args[3]) == null))) {
+                    try self.reportReflection(id, "supply via: annotation and key: name, with an optional symmetric: name", "a common source needs a field relation");
+                    return true;
+                }
+                if (!try self.resolveSelectors(call.args[1..3])) return true;
+            } else if (call.args.len > 1) {
+                const without = call.args.len == 2 and names[1] != .none and std.mem.eql(u8, self.ast.tokenText(names[1]), "without");
+                if (!without and !(via and call.args.len == 3)) {
+                    try self.reportReflection(id, "use without: annotation or via: annotation, key: name", "invalid field lookup filter");
+                    return true;
+                }
+                if (!try self.resolveSelectors(call.args[1..])) return true;
+            }
+            try context.metadata.append(self.gpa, check);
+            return true;
+        }
+        if ((component or result_site != .none) and (std.mem.eql(u8, name, "matches_literal") or std.mem.eql(u8, name, "finite") or std.mem.eql(u8, name, "is_constant") or std.mem.eql(u8, name, "ordered"))) {
+            const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "finite"))
+                .component_finite
+            else if (std.mem.eql(u8, name, "is_constant"))
+                .component_is_constant
+            else if (std.mem.eql(u8, name, "ordered"))
+                .component_ordered
+            else
+                .component_matches_literal;
+            const count: usize = if (kind == .component_finite or kind == .component_is_constant) 1 else 2;
+            const names = self.ast.callNames(id);
+            if ((context.target_shape != .struct_ and result_site == .none) or self.ast.callMarked(id) or call.args.len < count or
+                call.args.len > count + @as(usize, @intFromBool(kind == .component_ordered)) or
+                names[0] != .none or (count == 2 and names[1] != .none))
+            {
+                try self.reportReflection(id, "supply reflected values and the required literal arguments", "invalid literal predicate");
+                return true;
+            }
+            context.component_receiver = true;
+            try self.expr(receiver);
+            context.component_receiver = false;
+            var check: MetadataPlan = .{ .expression = id, .kind = kind };
+            const values: usize = if (kind == .component_ordered) 2 else 1;
+            for (call.args[0..values], 0..) |arg, index| {
+                const start = self.reflectionMetadataCount();
+                try self.expr(arg);
+                const descriptors = context.metadata.items[start..];
+                if (descriptors.len != 1 or descriptors[0].expression != arg or
+                    (descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_default))
+                {
+                    try self.reportReflection(arg, "select an annotation value or field default", "a literal comparison requires a value from this field");
+                    return true;
+                }
+                if (descriptors[0].result_site != result_site or descriptors[0].parameter_site) {
+                    try self.reportReflection(arg, "choose a value on the same descriptor", "a literal comparison needs the selected declaration's metadata");
+                    return true;
+                }
+                if (index == 0) check.annotation = descriptors[0].annotation else check.other = descriptors[0].annotation;
+            }
+            check.result_site = result_site;
+            if (kind == .component_matches_literal and self.ast.exprTag(call.args[1]) != .bool_literal and self.ast.exprTag(call.args[1]) != .variant_ref and
+                (self.ast.exprTag(call.args[1]) != .int_literal or reflection.integerLiteral(self.ast, call.args[1]) == null))
+            {
+                try self.reportReflection(call.args[1], "supply a Boolean, unsigned integer or variant literal", "a literal comparison requires a literal");
+                return true;
+            }
+            if (call.args.len == 3) {
+                if (names[2] == .none or !std.mem.eql(u8, self.ast.tokenText(names[2]), "strict") or self.ast.exprTag(call.args[2]) != .bool_literal) {
+                    try self.reportReflection(call.args[2], "write `strict: true` or `strict: false`", "the order predicate needs a literal Bool");
+                    return true;
+                }
+                check.strict = std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(call.args[2])), "true");
+            }
+            try context.metadata.append(self.gpa, check);
+            return true;
+        }
+        if (component and std.mem.eql(u8, name, "include_schema")) {
+            if (context.target_shape != .struct_ or call.args.len != 0 or self.ast.callMarked(id)) {
+                try self.reportReflection(id, "write component.include_schema() in a product", "a nested schema takes no arguments");
+                return true;
+            }
+            context.component_receiver = true;
+            try self.expr(receiver);
+            context.component_receiver = false;
+            try context.metadata.append(self.gpa, .{ .expression = id, .kind = .component_include });
+            return true;
+        }
+        if (component and std.mem.eql(u8, name, "require_unique")) {
+            if (context.target_shape != .struct_ and context.target_shape != .trait_ or call.args.len < 3 or call.args.len > 10 or self.ast.callMarked(id) or
+                self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
+            {
+                try self.reportReflection(id, "write `component.require_unique(name, message, label)` with two literal strings", "a uniqueness check needs a name and diagnostic text");
+                return true;
+            }
+            var check: MetadataPlan = .{ .expression = id, .kind = .component_unique };
+            check.uniqueness.method_scope = context.active_loop.?.kind == .method_parameters;
+            for (self.ast.callNames(id), 0..) |arg, index| {
+                if (index < 3 and arg == .none) continue;
+                if (index >= 3 and arg != .none) {
+                    const key = self.ast.tokenText(arg);
+                    const value = call.args[index];
+                    if (std.mem.eql(u8, key, "folded") and !check.uniqueness.folded and self.ast.exprTag(value) == .bool_literal and std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(value)), "true")) {
+                        check.uniqueness.folded = true;
+                        continue;
+                    }
+                    if (std.mem.eql(u8, key, "group") and check.uniqueness.group == .none) {
+                        if (self.annotationSelectorToken(value)) |group| {
+                            check.uniqueness.group = group;
+                            continue;
+                        }
+                    } else if (std.mem.eql(u8, key, "prefix") and check.uniqueness.prefix == .none and self.ast.exprTag(value) == .str_literal) {
+                        check.uniqueness.prefix = value;
+                        continue;
+                    } else if (std.mem.eql(u8, key, "delimiters") and check.uniqueness.delimiters == .none and self.ast.exprTag(value) == .array_literal) {
+                        if (self.delimiterPair(value)) {
+                            check.uniqueness.delimiters = value;
+                            continue;
+                        }
+                    } else if (std.mem.eql(u8, key, "preserve_suffix") and check.uniqueness.preserve_suffix == .none and self.ast.exprTag(value) == .str_literal) {
+                        check.uniqueness.preserve_suffix = value;
+                        continue;
+                    } else if (std.mem.eql(u8, key, "nested") and check.uniqueness.nested == .none and self.ast.exprTag(value) == .str_literal) {
+                        check.uniqueness.nested = value;
+                        continue;
+                    } else if (std.mem.eql(u8, key, "rank") and check.uniqueness.rank == null and self.ast.exprTag(value) == .int_literal) {
+                        if (reflection.decimalOrdinal(self.ast, value)) |ordinal| {
+                            check.uniqueness.rank = ordinal;
+                            continue;
+                        }
+                    } else if (std.mem.eql(u8, key, "element") and check.uniqueness.element == null and self.ast.exprTag(value) == .int_literal) {
+                        if (reflection.decimalOrdinal(self.ast, value)) |ordinal| {
+                            check.uniqueness.element = ordinal;
+                            continue;
+                        }
+                    }
+                }
+                try self.reportReflection(call.args[index], "use name, message and label, then optional group, prefix, element, nested or rank", "invalid or repeated uniqueness option");
+                return true;
+            }
+            if (check.uniqueness.preserve_suffix != .none and check.uniqueness.delimiters == .none) {
+                try self.reportReflection(id, "supply two delimiters", "a suffix is preserved inside a delimited span");
+                return true;
+            }
+            if (self.ast.exprTag(call.args[0]) == .str_literal) {
+                check.uniqueness.fixed = call.args[0];
+                try context.metadata.append(self.gpa, check);
+                return true;
+            }
+            const start = self.reflectionMetadataCount();
+            try self.expr(call.args[0]);
+            const descriptors = context.metadata.items[start..];
+            if (descriptors.len != 1 or descriptors[0].expression != call.args[0] or
+                (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_name and descriptors[0].kind != .parameter_name and descriptors[0].kind != .component_kebab_name and descriptors[0].kind != .component_camel_name))
+            {
+                try self.reportReflection(call.args[0], "select a field name or an annotation argument", "a uniqueness check needs a name descriptor");
+                return true;
+            }
+            check.annotation = descriptors[0].annotation;
+            check.parameter_site = descriptors[0].parameter_site;
+            check.result_site = descriptors[0].result_site;
+            check.uniqueness.transform = descriptors[0].kind;
+            if (check.uniqueness.element != null and descriptors[0].kind != .component_annotation) {
+                try self.reportReflection(call.args[0], "select an annotation argument with tuple elements", "a tuple projection needs a value selector");
+                return true;
+            }
+            try context.metadata.append(self.gpa, check);
+            return true;
+        }
+        if (std.mem.eql(u8, name, "require_text")) {
+            if (context.target_shape != .struct_ and context.target_shape != .trait_ or call.args.len < 3 or self.ast.callMarked(id) or
+                self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
+            {
+                try self.reportReflection(id, "supply a text selector and two diagnostic strings", "invalid text requirement");
+                return true;
+            }
+            var check: MetadataPlan = .{ .expression = id, .kind = .require_text, .product = product };
+            for (self.ast.callNames(id), 0..) |arg, index| {
+                if (index < 3 and arg == .none) continue;
+                if (index >= 3 and arg != .none) {
+                    const key = self.ast.tokenText(arg);
+                    const value = call.args[index];
+                    if (std.mem.eql(u8, key, "span_names") and check.text.span_names == .none) {
+                        var traversal = value;
+                        if (self.ast.exprTag(value) == .call) {
+                            const filtered = self.ast.call(value);
+                            const subject = reflection.selectedField(self.ast, filtered.callee, "excluding");
+                            if (subject == null or filtered.args.len != 1 or self.ast.callMarked(value) or self.ast.callNames(value)[0] != .none) {
+                                try self.reportReflection(value, "use method.parameters.excluding([markers])", "a filtered signature needs annotation selectors");
+                                return true;
+                            }
+                            if (!try self.resolveSelectors(filtered.args)) return true;
+                            traversal = subject.?;
+                        }
+                        const method = reflection.selectedField(self.ast, traversal, "parameters");
+                        if (context.target_shape != .trait_ or !component or method == null or
+                            self.ast.exprTag(method.?) != .name_ref or !std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(method.?)), self.ast.tokenText(self.ast.exprMain(receiver))))
+                        {
+                            try self.reportReflection(value, "select this method's parameters", "span names need a method signature");
+                            return true;
+                        }
+                        check.text.span_names = value;
+                        continue;
+                    }
+                    if (std.mem.eql(u8, key, "span_name") and check.text.span_name == .none) {
+                        const before = self.reflectionMetadataCount();
+                        try self.expr(value);
+                        const selected = context.metadata.items[before..];
+                        if (self.ast.exprTag(value) != .str_literal and (selected.len != 1 or
+                            (selected[0].kind != .component_name and selected[0].kind != .parameter_name)))
+                        {
+                            try self.reportReflection(value, "supply a literal or a reflected name", "a span name needs a statically known spelling");
+                            return true;
+                        }
+                        check.text.span_name = value;
+                        continue;
+                    }
+                    if (std.mem.eql(u8, key, "alphabet") or std.mem.eql(u8, key, "reject_folded")) {
+                        const alphabet = std.mem.eql(u8, key, "alphabet");
+                        const slot = if (alphabet) &check.text.alphabet else &check.text.reject_folded;
+                        try self.expr(value);
+                        const folded = try constfold.foldConstant(self.gpa, self.ast, self.nameSites(), &self.folded, value);
+                        if (slot.* != .none or !reflection.validPrefixes(&self.folded, folded) or (if (alphabet) folded != .string else folded != .aggregate)) {
+                            try self.reportReflection(value, "supply a constant alphabet or an array of rejected strings", "invalid text restriction");
+                            return true;
+                        }
+                        slot.* = value;
+                        continue;
+                    }
+                    if (std.mem.eql(u8, key, "prefix") and check.text.prefix == .none) {
+                        // A library can supply one prefix or a constant list of
+                        // alternatives shared with its ordinary implementation.
+                        try self.expr(value);
+                        const folded = try constfold.foldConstant(self.gpa, self.ast, self.nameSites(), &self.folded, value);
+                        if (!reflection.validPrefixes(&self.folded, folded)) {
+                            try self.reportReflection(value, "supply nonempty constant text or a nonempty array of such strings", "invalid prefix restriction");
+                            return true;
+                        }
+                        check.text.prefix = value;
+                        continue;
+                    }
+                    if (self.ast.exprTag(value) == .str_literal) {
+                        const slot = if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else if (std.mem.eql(u8, key, "forbid_after_prefix")) &check.text.forbid_after_prefix else if (std.mem.eql(u8, key, "separated_by")) &check.text.separator else if (std.mem.eql(u8, key, "final_suffix")) &check.text.final_suffix else null;
+                        if (slot != null and slot.?.* == .none) {
+                            slot.?.* = value;
+                            continue;
+                        }
+                    } else if (self.ast.exprTag(value) == .int_literal) {
+                        const slot = if (std.mem.eql(u8, key, "minimum")) &check.text.minimum else if (std.mem.eql(u8, key, "maximum")) &check.text.maximum else if (std.mem.eql(u8, key, "element")) &check.text.element else null;
+                        if (slot != null and slot.?.* == null) {
+                            if (reflection.decimalOrdinal(self.ast, value)) |ordinal| {
+                                slot.?.* = ordinal;
+                                continue;
+                            }
+                        }
+                    } else if (self.ast.exprTag(value) == .array_literal) {
+                        const unique = std.mem.eql(u8, key, "unique_spans");
+                        if ((unique or std.mem.eql(u8, key, "one_span")) and check.text.span == .none and self.delimiterPair(value)) {
+                            check.text.unique_spans = unique;
+                            check.text.span = value;
+                            continue;
+                        }
+                        const slot = if (std.mem.eql(u8, key, "reject")) &check.text.reject else if (std.mem.eql(u8, key, "reject_parts")) &check.text.reject_parts else if (std.mem.eql(u8, key, "reject_suffixes")) &check.text.reject_suffixes else null;
+                        if (slot == null or slot.?.* != .none) {
+                            try self.reportReflection(value, "supply a delimiter pair or a list of rejected strings", "invalid text restriction");
+                            return true;
+                        }
+                        for (self.ast.call(value).args) |literal| {
+                            if (self.ast.exprTag(literal) != .str_literal) {
+                                try self.reportReflection(literal, "list literal strings", "a rejected spelling is a string");
+                                return true;
+                            }
+                        }
+                        slot.?.* = value;
+                        continue;
+                    }
+                }
+                try self.reportReflection(call.args[index], "supply text or length restrictions once", "invalid text restriction");
+                return true;
+            }
+            if (check.text.forbid_after_prefix != .none and check.text.prefix == .none) {
+                try self.reportReflection(check.text.forbid_after_prefix, "supply prefix", "a suffix restriction needs a prefix");
+                return true;
+            }
+            if (check.text.unique_spans and check.text.separator == .none) {
+                try self.reportReflection(id, "supply separated_by", "unique spans need a separator");
+                return true;
+            }
+            if (check.text.final_suffix != .none and !check.text.unique_spans) {
+                try self.reportReflection(check.text.final_suffix, "supply unique_spans", "a final suffix needs unique spans");
+                return true;
+            }
+            if (check.text.span_names != .none and !check.text.unique_spans) {
+                try self.reportReflection(check.text.span_names, "supply unique_spans", "a signature selects a sequence of names");
+                return true;
+            }
+            if (check.text.span_name != .none and check.text.unique_spans) {
+                try self.reportReflection(check.text.span_name, "supply one_span", "a span name selects one span");
+                return true;
+            }
+            if (check.text.span_name != .none and check.text.span == .none) {
+                try self.reportReflection(check.text.span_name, "supply a pair of delimiters", "a span name needs a delimited span");
+                return true;
+            }
+            if (check.text.separator != .none and check.text.span == .none) {
+                try self.reportReflection(check.text.separator, "supply a pair of delimiters", "a separator needs a delimited span");
+                return true;
+            }
+            if (component) {
+                context.component_receiver = true;
+                try self.expr(receiver);
+                context.component_receiver = false;
+            }
+            const start = self.reflectionMetadataCount();
+            try self.expr(call.args[0]);
+            const descriptors = context.metadata.items[start..];
+            if (descriptors.len != 1 or descriptors[0].expression != call.args[0] or descriptors[0].kind != (if (product) MetadataPlan.Kind.product_annotation else MetadataPlan.Kind.component_annotation)) {
+                try self.reportReflection(call.args[0], "select an annotation value", "a text requirement needs an annotation argument");
+                return true;
+            }
+            check.annotation = descriptors[0].annotation;
+            check.parameter_site = descriptors[0].parameter_site;
+            check.result_site = descriptors[0].result_site;
+            try context.metadata.append(self.gpa, check);
+            return true;
+        }
+        if (std.mem.eql(u8, name, "require")) {
+            if ((!sum and context.target_shape != .struct_ and context.target_shape != .trait_) or call.args.len < 3 or call.args.len > 4 or self.ast.callMarked(id) or
+                self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
+            {
+                try self.reportReflection(id, "write `component.require(condition, message, label)` with two literal strings", "a field requirement needs a static condition and diagnostic text");
+                return true;
+            }
+            for (self.ast.callNames(id), 0..) |argument_name, index| {
+                if (index < 3 and argument_name == .none) continue;
+                if (index == 3 and argument_name != .none and std.mem.eql(u8, self.ast.tokenText(argument_name), "at")) continue;
+                try self.reportReflection(id, "pass the condition, message and label positionally, followed by an optional `at:` selector", "invalid field requirement arguments");
+                return true;
+            }
+            if (component) {
+                context.component_receiver = true;
+                try self.expr(receiver);
+                context.component_receiver = false;
+            }
+            const start = self.reflectionMetadataCount();
+            try self.expr(call.args[0]);
+            const end = self.reflectionMetadataCount();
+            const requirement = (try self.reflectionCondition(call.args[0], context.metadata.items, start, end)) orelse {
+                try self.reportReflection(call.args[0], "use a condition decided by structural metadata", "a field requirement must be decidable during expansion");
+                return true;
+            };
+            var anchor: reflection.AnnotationSelector = .{};
+            var anchor_default = false;
+            var parameter_site = false;
+            var result_anchor = ExprId.none;
+            if (call.args.len == 4) {
+                try self.expr(call.args[3]);
+                const descriptors = context.metadata.items[end..];
+                if (descriptors.len != 1 or descriptors[0].expression != call.args[3] or (if (product) descriptors[0].kind != .product_annotation else descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_default)) {
+                    try self.reportReflection(call.args[3], "select an annotation argument or the field default", "the diagnostic location must belong to this field");
+                    return true;
+                }
+                anchor = descriptors[0].annotation;
+                parameter_site = descriptors[0].parameter_site;
+                result_anchor = descriptors[0].result_site;
+                anchor_default = descriptors[0].kind == .component_default;
+            }
+            try context.metadata.append(self.gpa, .{
+                .expression = id,
+                .kind = .component_requirement,
+                .product = product,
+                .annotation = anchor,
+                .parameter_site = parameter_site,
+                .result_site = result_anchor,
+                .anchor_default = anchor_default,
+                .requirement = requirement,
+            });
+            return true;
+        }
+        const across = component and context.target_shape == .trait_ and std.mem.eql(u8, name, "has_parameter_annotation");
+        const kind: MetadataPlan.Kind = if (across or std.mem.eql(u8, name, "has_annotation"))
+            if (product) .product_has_annotation else .component_has_annotation
+        else if (std.mem.eql(u8, name, "annotation"))
+            if (product) .product_annotation else .component_annotation
+        else if (std.mem.eql(u8, name, "annotation_count"))
+            if (product) .product_annotation_count else .component_annotation_count
+        else if (product and std.mem.eql(u8, name, "exclude_bounds"))
+            .product_exclude_bounds
+        else if (component and std.mem.eql(u8, name, "annotation_name"))
+            .component_annotation_name
+        else
+            return false;
+        if ((!sum and context.target_shape != .struct_ and context.target_shape != .trait_) or (sum and kind == .product_exclude_bounds) or call.args.len < 1 or call.args.len > 2 or self.ast.callMarked(id)) {
+            try self.reportReflection(id, "select product metadata with an annotation constant and an optional key", "annotation access requires a structural product");
+            return true;
+        }
+        for (self.ast.callNames(id)) |argument_name| if (argument_name != .none) {
+            try self.reportReflection(id, "pass the annotation selector positionally", "annotation selectors have no named arguments");
+            return true;
+        };
+        const multiple = (kind == .component_has_annotation or kind == .product_has_annotation) and
+            (self.ast.exprTag(call.args[0]) == .array_literal or (call.args.len == 2 and self.ast.exprTag(call.args[1]) == .array_literal));
+        var selector: reflection.AnnotationSelector = .{};
+        if (multiple) {
+            if (!try self.resolveSelectors(call.args)) return true;
+        } else {
+            selector.declaration = try self.annotationDeclaration(call.args[0]);
+            if (selector.declaration == .none) return true;
+            selector.key = if (call.args.len == 2) self.annotationSelectorToken(call.args[1]) orelse {
+                try self.reportReflection(call.args[1], "write a literal identifier without escapes", "the argument key is a compile-time name");
+                return true;
+            } else .none;
+        }
+        if (component or parameter) {
+            context.component_receiver = true;
+            defer context.component_receiver = false;
+            try self.expr(receiver);
+        }
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = selector, .parameter_site = parameter and result_site == .none, .result_site = result_site, .across_parameters = across });
+        return true;
+    }
+
     fn reflectionMetadata(self: *Resolver, id: ExprId) !bool {
         const validation = self.template_validation orelse return false;
         const context = validation.reflection;
@@ -14819,9 +16435,32 @@ const Resolver = struct {
 
         if (self.ast.exprTag(id) == .field) {
             const receiver = self.ast.unaryOperand(id);
-            if (self.isReflectedCase(receiver)) {
+            if (self.isReflectionField(receiver, "product") and std.mem.eql(u8, name, "documentation")) {
+                if (context.target_shape != .struct_) {
+                    try self.reportReflection(id, "read product documentation in a structural product", "this target is not a struct");
+                    return true;
+                }
+                try context.metadata.append(self.gpa, .{ .expression = id, .kind = .product_documentation });
+                return true;
+            }
+            const static_case = try self.staticCaseReceiver(receiver);
+            if (static_case and std.mem.eql(u8, name, "value")) {
+                try context.constructions.append(self.gpa, .{
+                    .call = id,
+                    .recipe = .none,
+                    .finalization = .none,
+                    .result = .none,
+                    .selector = .empty_case,
+                });
+                return true;
+            }
+            if (static_case or self.isReflectedCase(receiver)) {
                 const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "name"))
                     .case_name
+                else if (static_case and std.mem.eql(u8, name, "lower_name"))
+                    .case_lower_name
+                else if (static_case and std.mem.eql(u8, name, "documentation"))
+                    .case_documentation
                 else if (std.mem.eql(u8, name, "ordinal"))
                     .case_ordinal
                 else if (std.mem.eql(u8, name, "components_named"))
@@ -14830,7 +16469,7 @@ const Resolver = struct {
                     .component_count
                 else
                     return false;
-                if (context.active_case_depth == 0) {
+                if (!static_case and context.active_case_depth == 0) {
                     try self.reportReflection(id, "use case metadata inside an active `reflect.case`", "this case metadata has no active case");
                     return true;
                 }
@@ -14840,13 +16479,52 @@ const Resolver = struct {
 
             const active_loop = context.active_loop orelse return false;
             if (self.ast.exprTag(receiver) != .name_ref) return false;
+            if (active_loop.kind == .method_parameters and self.isEnclosingMethodName(self.ast.exprMain(receiver)) and std.mem.eql(u8, name, "parameter_count")) {
+                context.component_receiver = true;
+                try self.expr(receiver);
+                context.component_receiver = false;
+                try context.metadata.append(self.gpa, .{ .expression = id, .kind = .parameter_count });
+                return true;
+            }
             if (self.ast.tokenName(self.ast.exprMain(receiver)) != self.bindings.items[active_loop.binder.index()].name) return false;
-            const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "name"))
+            if (active_loop.result != null and !std.mem.eql(u8, name, "ordinal")) return false;
+            const kind: MetadataPlan.Kind = if (active_loop.kind == .method_parameters) blk: {
+                if (std.mem.eql(u8, name, "name")) break :blk .parameter_name;
+                if (std.mem.eql(u8, name, "ordinal")) break :blk .component_ordinal;
+                if (std.mem.eql(u8, name, "convention")) break :blk .parameter_convention;
+                return false;
+            } else if (std.mem.eql(u8, name, "name"))
                 .component_name
+            else if (std.mem.eql(u8, name, "kebab_name"))
+                .component_kebab_name
+            else if (std.mem.eql(u8, name, "camel_name"))
+                .component_camel_name
+            else if (std.mem.eql(u8, name, "documentation"))
+                .component_documentation
+            else if (std.mem.eql(u8, name, "parameter_count") and context.target_shape == .trait_)
+                .parameter_count
+            else if (std.mem.eql(u8, name, "parameter_name") and context.target_shape == .trait_)
+                .parameter_name
+            else if (std.mem.eql(u8, name, "implementation") and context.target_shape == .trait_ and !hasTemplateRequirement(self.ast, context.template, .signature_only))
+                .component_implementation
             else if (std.mem.eql(u8, name, "ordinal"))
                 .component_ordinal
+            else if (std.mem.eql(u8, name, "has_default"))
+                .component_has_default
+            else if (std.mem.eql(u8, name, "default"))
+                .component_default
+            else if (std.mem.eql(u8, name, "payloadless_enum"))
+                .component_payloadless_enum
+            else if (std.mem.eql(u8, name, "boolean"))
+                .component_boolean
+            else if (std.mem.eql(u8, name, "optional"))
+                .component_optional
             else
                 return false;
+            if ((kind == .component_has_default or kind == .component_default or kind == .component_payloadless_enum or kind == .component_optional or kind == .component_boolean) and context.target_shape != .struct_) {
+                try self.reportReflection(id, "read field defaults in a structural product", "this descriptor has no product field default");
+                return true;
+            }
             context.component_receiver = true;
             try self.expr(receiver);
             context.component_receiver = false;
@@ -14873,10 +16551,59 @@ const Resolver = struct {
         const values = interpolation.pieces.len / 2;
         if (context.metadata.items.len - metadata_start != values) return;
         for (0..values) |value| {
-            if (context.metadata.items[metadata_start + value].expression != interpolation.pieces[2 * value + 1]) return;
+            const descriptor = context.metadata.items[metadata_start + value];
+            if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
+            switch (descriptor.kind) {
+                .parameter_value, .invoke, .projected, .parameter_count, .parameter_name, .parameter_convention, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_is_constant, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                else => {},
+            }
             if (!interpolation.formats[value].eql(.display)) return;
         }
         try context.texts.append(self.gpa, .{ .literal = id, .metadata_start = metadata_start });
+    }
+
+    fn predicateType(self: *const Resolver, module: ModuleId, ty: node.TypeRef) ?TypeId {
+        if (ty.kind != .named or ty.name == .none or ty.args.len() != 0) return null;
+        // Template expansion precedes the ordinary signature walk. Resolve
+        // these non-generic types in the declaring module's completed scope.
+        const binding = self.here_named.get(hereKey(module, self.ast.tokenName(ty.name))) orelse return null;
+        const primitive = self.builtinOf(binding) orelse return null;
+        return switch (primitive) {
+            .bool_, .u64 => primitive,
+            else => null,
+        };
+    }
+
+    /// Only direct, ordinary functions of scalar inputs can be evaluated
+    /// before the generated branches are checked. Other calls keep their
+    /// ordinary runtime meaning.
+    fn reflectionPredicate(self: *const Resolver, condition: ExprId, metadata: []const MetadataPlan) std.mem.Allocator.Error!?reflection.Predicate {
+        if (metadata.len == 0) return null;
+        const ast = self.ast;
+        const test_expr = ast.withoutGroups(condition);
+        const inverted = ast.exprTag(test_expr) == .not;
+        const call = if (inverted) ast.withoutGroups(ast.unaryOperand(test_expr)) else test_expr;
+        if (ast.exprTag(call) != .call or ast.callMarked(call) or ast.callFallible(call)) return null;
+        const callee = ast.call(call).callee;
+        if (ast.exprTag(callee) != .name_ref) return null;
+        const target = self.throughAlias(self.targets.items[callee.index()]);
+        if (target == .none) return null;
+        const held = self.bindings.items[target.index()];
+        if (held.kind != .function or held.decl == .none) return null;
+        const d = held.decl;
+        if (ast.declTag(d) != .function or ast.declOwner(d) != .none or ast.declTypeParams(d).len != 0 or ast.declWhereToken(d) != .none) return null;
+        if (ast.declBody(d) == .none or ast.exprTag(ast.declBody(d)) != .block) return null;
+        const module = self.program.moduleOf(d);
+        if (self.predicateType(module, ast.declReturnRef(d)) != .bool_) return null;
+        for (ast.declParams(d)) |param| if (self.predicateType(module, param.written) == null) return null;
+        const predicate: reflection.Predicate = .{ .function = d, .call = call, .inverted = inverted };
+        return if (try predicate.admits(self.gpa, ast, metadata)) predicate else null;
+    }
+
+    fn reflectionCondition(self: *const Resolver, expression: ExprId, descriptors: []const reflection.MetadataPlan, start: u32, end: u32) std.mem.Allocator.Error!?reflection.Condition {
+        const metadata = descriptors[start..end];
+        const predicate = if (reflection.decidesCondition(self.ast, expression, metadata)) null else (try self.reflectionPredicate(expression, metadata)) orelse return null;
+        return .{ .metadata_start = start, .metadata_end = end, .predicate = predicate };
     }
 
     /// Records an `if` whose condition expansion evaluates from descriptors.
@@ -14884,27 +16611,83 @@ const Resolver = struct {
         const validation = self.template_validation orelse return;
         const context = validation.reflection;
         const metadata_end: u32 = @intCast(context.metadata.items.len);
-        if (!reflection.decidesCondition(self.ast, condition, context.metadata.items[metadata_start..metadata_end])) return;
-        try context.decisions.append(self.gpa, .{ .conditional = id, .metadata_start = metadata_start, .metadata_end = metadata_end });
+        const selected = (try self.reflectionCondition(condition, context.metadata.items, metadata_start, metadata_end)) orelse return;
+        try context.decisions.append(self.gpa, .{ .conditional = id, .condition = selected });
+    }
+
+    // Identifies a selected component descriptor by its lexical binding. The
+    // spelling of a shadowing ordinary value does not grant reflection.
+    fn isEnclosingMethodName(self: *const Resolver, name: TokenId) bool {
+        const validation = self.template_validation orelse return false;
+        const method = validation.reflection.enclosing_method;
+        if (method == .none or name == .none) return false;
+        const local = self.local_of.get(self.ast.tokenName(name)) orelse return false;
+        return self.visible.items[local] == method;
+    }
+
+    fn isReflectedComponentName(self: *const Resolver, name: TokenId) bool {
+        const validation = self.template_validation orelse return false;
+        const descriptor = validation.reflection.active_loop orelse return false;
+        if (name == .none) return false;
+        const local = self.local_of.get(self.ast.tokenName(name)) orelse return false;
+        return self.visible.items[local] == descriptor.binder;
+    }
+
+    fn isStaticCaseName(self: *const Resolver, name: TokenId) bool {
+        const validation = self.template_validation orelse return false;
+        const binder = validation.reflection.static_case orelse return false;
+        if (name == .none) return false;
+        const local = self.local_of.get(self.ast.tokenName(name)) orelse return false;
+        return self.visible.items[local] == binder;
+    }
+
+    fn isReflectedComponent(self: *const Resolver, ref: node.TypeRef) bool {
+        return ref.kind == .named and self.isReflectedComponentName(ref.name);
+    }
+
+    fn reflectedComponentBase(self: *const Resolver, ref: node.TypeRef) ?node.TypeRef {
+        if (ref.kind != .selection) return null;
+        const base = self.ast.withoutTypeGroups(self.ast.selectionBase(ref));
+        return if (self.isReflectedComponent(base)) base else null;
     }
 
     fn reflectionComponentType(self: *Resolver, ref: node.TypeRef) std.mem.Allocator.Error!bool {
-        const validation = self.template_validation orelse return false;
-        const context = validation.reflection;
-        if (context.recipe_floor == null or ref.kind != .selection) return false;
-        const descriptor = context.active_loop orelse return false;
-        const base = self.ast.withoutTypeGroups(self.ast.selectionBase(ref));
-        if (base.kind != .named or base.name == .none) return false;
-        const local = self.local_of.get(self.ast.tokenName(base.name)) orelse return false;
-        if (self.visible.items[local] != descriptor.binder) return false;
-        if (base.args.len() != 0 or ref.name == .none or !std.mem.eql(u8, self.ast.tokenText(ref.name), "Type") or ref.args.len() != 0) {
+        const base = self.reflectedComponentBase(ref) orelse return false;
+        const context = self.template_validation.?.reflection;
+        const descriptor = context.active_loop.?;
+        if (context.recipe_floor == null and !descriptor.typeOnly() and context.target_shape != .trait_) return false;
+        if (descriptor.result != null) return false;
+        const method = descriptor.kind != .method_parameters and context.target_shape == .trait_ and ref.name != .none;
+        const parameter = method and std.mem.eql(u8, self.ast.tokenText(ref.name), "Parameter");
+        const pack_input = method and std.mem.eql(u8, self.ast.tokenText(ref.name), "Input");
+        const args = self.ast.typeArgs(ref.args);
+        const index = if (parameter and args.len == 1 and args[0].kind == .length_argument and self.ast.exprTag(args[0].length) == .int_literal)
+            reflection.decimalOrdinal(self.ast, args[0].length)
+        else
+            null;
+        if (base.args.len() != 0 or ref.name == .none or (index == null and ((!pack_input and !std.mem.eql(u8, self.ast.tokenText(ref.name), "Type")) or args.len != 0))) {
             context.valid = false;
-            try self.sink.addError(.t_reflection, self.ast.fileOf(base.name), self.ast.tokenSpan(base.name), "write `component.Type` without arguments", "this is not a construction component type");
+            try self.sink.addError(.t_reflection, self.ast.fileOf(base.name), self.ast.tokenSpan(base.name), "write `component.Type` without arguments", switch (descriptor.kind) {
+                .product_components => "this is not a product component type",
+                .static_components => "this is not a static case component type",
+                else => "this is not a construction component type",
+            });
             return true;
         }
         self.bindings.items[descriptor.binder.index()].used = true;
         self.reached(base.name, descriptor.binder);
-        try context.component_types.append(self.gpa, .{ .tokens = .{ .start = ref.at, .end = TokenId.at(ref.name.index() + 1) }, .selection_base = context.selection_bases.contains(ref.at) });
+        var end = ref.name.index() + 1;
+        if (index != null) {
+            const span = self.ast.writtenWholeSpan(ref);
+            while (end < self.ast.tokenCount() and self.ast.tokenSpan(TokenId.at(end)).start < span.end) end += 1;
+        }
+        try context.component_types.append(self.gpa, .{
+            .tokens = .{ .start = ref.at, .end = TokenId.at(end) },
+            .selection_base = context.selection_bases.contains(ref.at),
+            .parameter = index,
+            .is_parameter = parameter or pack_input or descriptor.kind == .method_parameters,
+            .pack_input = pack_input,
+        });
         return true;
     }
 
@@ -14926,23 +16709,100 @@ const Resolver = struct {
             !(held.kind == .parameter and held.parameter_owner == .closure);
     }
 
+    fn reflectionCaseAnnotation(self: *Resolver, id: ExprId) !bool {
+        const call = self.ast.call(id);
+        const interpolate = self.fieldOver(call.callee, "interpolate");
+        const argument = self.fieldOver(call.callee, "annotation");
+        const receiver = interpolate orelse argument orelse self.fieldOver(call.callee, "has_annotation") orelse return false;
+        const active_case = self.isReflectedCase(receiver);
+        if (!active_case and !try self.staticCaseReceiver(receiver)) return false;
+        const validation = self.template_validation orelse {
+            try self.reportReflection(id, "use variant metadata within a structural template", "no reflected case is active");
+            return true;
+        };
+        const context = validation.reflection;
+        const expected: usize = if (interpolate != null or argument != null) 2 else 1;
+        if (call.args.len != expected or (active_case and context.active_case_depth == 0) or context.active_loop != null or context.recipe_floor != null or (interpolate != null and !active_case)) {
+            try self.reportReflection(id, "select a variant annotation in a reflected case", "interpolation needs a matched subject");
+            return true;
+        }
+        const selector_index: usize = if (interpolate != null) 1 else 0;
+        const declaration = try self.annotationDeclaration(call.args[selector_index]);
+        if (declaration == .none) return true;
+        if (self.ast.annotationTarget(declaration) != .variant) {
+            try self.reportReflection(id, "select an annotation for variants", "the annotation has a different target");
+            return true;
+        }
+        var plan: MetadataPlan = .{ .expression = id, .kind = .case_has_annotation, .annotation = .{ .declaration = declaration }, .variant_site = true };
+        if (argument != null) {
+            plan.annotation.key = self.annotationSelectorToken(call.args[1]) orelse {
+                try self.reportReflection(call.args[1], "name the declared variant annotation argument", "an annotation argument selector must be literal");
+                return true;
+            };
+            plan.kind = .component_annotation;
+        }
+        if (interpolate != null) {
+            if (self.ast.declParams(declaration).len != 1) {
+                try self.reportReflection(id, "declare a single format parameter", "case interpolation selects one format");
+                return true;
+            }
+            const subject = call.args[0];
+            try self.expr(subject);
+            const binding = self.targets.items[subject.index()];
+            if (std.mem.indexOfScalar(BindingId, context.active_subjects.items, binding) == null) {
+                try self.reportReflection(subject, "name the subject matched by the active `reflect.case`", "this is not an active reflected subject");
+                return true;
+            }
+            plan.kind = .case_interpolate;
+            plan.subject = binding;
+            plan.annotation.key = self.ast.declParams(declaration)[0].name;
+        }
+        try context.metadata.append(self.gpa, plan);
+        return true;
+    }
+
     fn reflectionConstruction(self: *Resolver, id: ExprId) !bool {
         const call = self.ast.call(id);
         if (!self.isReflectionField(call.callee, "construct")) return false;
         const validation = self.template_validation;
-        if (validation == null or call.args.len != 3) {
-            try self.reportReflection(id, "construct a product with a descriptor recipe and finalization block", "`reflect.construct` takes three arguments inside a template member");
+        if (validation == null or (call.args.len != 3 and call.args.len != 4)) {
+            try self.reportReflection(id, "construct a product with a descriptor recipe and finalization block", "`reflect.construct` takes three arguments inside a template member and an optional named `first_annotation` selector");
             return true;
         }
         const context = validation.?.reflection;
-        const product = self.isReflectionField(call.args[0], "product");
-        const active_case = self.isReflectedCase(call.args[0]) and context.active_case_depth != 0;
+        const selector: ?reflection.ConstructionSelector = if (self.isReflectionField(call.args[0], "product"))
+            .product
+        else if ((self.isReflectedCase(call.args[0]) and context.active_case_depth != 0) or try self.staticCaseReceiver(call.args[0]))
+            .case
+        else if (self.isReflectionField(call.args[0], "checked_newtype"))
+            .checked_newtype
+        else
+            null;
         if (context.active_loop != null) {
             try self.reportReflection(id, "finish the enclosing component recipe or reflected loop before constructing", "construction cannot nest inside a component recipe or reflected loop");
             return true;
         }
-        if (!product and !active_case) {
-            try self.reportReflection(call.args[0], "select `reflect.product` or the active `reflect.case`", "this expression does not select a construction target");
+        if (selector == null) {
+            try self.reportReflection(call.args[0], "select `reflect.product`, the active `reflect.case` or `reflect.checked_newtype`", "this expression does not select a construction target");
+            return true;
+        }
+        var first_annotation: ?reflection.AnnotationSelector = null;
+        if (call.args.len == 4) {
+            const order = call.args[3];
+            const names = self.ast.callNames(id);
+            if (selector.? != .product or context.target_shape != .struct_ or
+                names.len != 4 or names[0] != .none or names[1] != .none or names[2] != .none or names[3] == .none or
+                self.ast.callMarked(id) or !std.mem.eql(u8, self.ast.tokenText(names[3]), "first_annotation"))
+            {
+                try self.reportReflection(order, "write `first_annotation: Type` for a structural product", "a construction order selector names one field annotation");
+                return true;
+            }
+            const declaration = try self.annotationDeclaration(order);
+            if (declaration == .none) return true;
+            first_annotation = .{ .declaration = declaration };
+        }
+        if (selector.? == .checked_newtype and (context.target_shape != .newtype or context.active_case_depth != 0)) {
+            try self.reportReflection(call.args[0], "state `reflect.target: type` and construct outside a reflected case", "checked construction selects a newtype's single base");
             return true;
         }
         if (self.ast.exprTag(call.args[1]) != .lambda or self.ast.exprTag(call.args[2]) != .block) {
@@ -15047,7 +16907,7 @@ const Resolver = struct {
             } else if (!self.recipeRenamesBinding(rename.binding)) continue;
             try self.recordRecipeLocal(context, rename);
         }
-        try context.constructions.append(self.gpa, .{ .call = id, .recipe = lambda.body, .finalization = call.args[2], .result = result_binding, .product = product });
+        try context.constructions.append(self.gpa, .{ .call = id, .recipe = lambda.body, .finalization = call.args[2], .result = result_binding, .selector = selector.?, .first_annotation = first_annotation });
         try self.expr(call.args[2]);
         return true;
     }
@@ -15059,6 +16919,7 @@ const Resolver = struct {
         const validation = self.template_validation;
         if (validation == null or
             validation.?.reflection.active_case_depth != 0 or
+            validation.?.reflection.static_case != null or
             validation.?.reflection.active_loop != null or
             call.args.len != 1)
         {
@@ -15081,6 +16942,7 @@ const Resolver = struct {
         const validation = self.template_validation;
         if (validation == null or
             validation.?.reflection.active_case_depth != 0 or
+            validation.?.reflection.static_case != null or
             validation.?.reflection.active_loop != null or
             call.args.len != 1)
         {
@@ -15090,11 +16952,7 @@ const Resolver = struct {
         }
         const context = validation.?.reflection;
         try self.expr(call.args[0]);
-        var enum_target = false;
-        for (self.ast.templateRequirements(context.template)) |requirement| {
-            if (requirement.kind == .target and requirement.target_shape == .enum_) enum_target = true;
-        }
-        if (!enum_target) {
+        if (context.target_shape != .enum_) {
             try self.reportReflection(id, "state `reflect.target: enum` in the template", "`reflect.wrap` constructs an enum variant");
             return true;
         }
@@ -15118,18 +16976,128 @@ const Resolver = struct {
         };
     }
 
-    fn reflectedComponents(self: *const Resolver, id: ExprId) ?bool {
-        if (self.fieldOver(id, "components")) |root| {
-            if (self.ast.exprTag(root) == .reflection_root) return false;
+    /// A result traversal selects a nominal family and one declared argument.
+    fn resultSelection(self: *Resolver, id: ExprId) !?reflection.ResultSelection {
+        const call = self.ast.call(id);
+        if (call.args.len != 2 or self.ast.callMarked(id) or self.ast.callNames(id)[0] != .none or self.ast.callNames(id)[1] != .none or self.ast.exprTag(call.args[1]) != .int_literal) {
+            try self.reportReflection(id, "write method.result_chain(Type, index)", "select a declared type and a literal argument index");
+            return null;
         }
-        const components = self.fieldOver(id, "reversed") orelse return null;
-        const root = self.fieldOver(components, "components") orelse return null;
-        if (self.ast.exprTag(root) != .reflection_root) return null;
+        try self.expr(call.args[0]);
+        const binding = self.throughAlias(self.targets.items[call.args[0].index()]);
+        if (binding == .none or self.bindings.items[binding.index()].kind != .declared_type) {
+            try self.reportReflection(call.args[0], "name a nominal type family", "the result chain needs a type declaration");
+            return null;
+        }
+        const family = self.bindings.items[binding.index()].decl;
+        const index = reflection.decimalOrdinal(self.ast, call.args[1]) orelse std.math.maxInt(u32);
+        if (family == .none or index >= self.ast.declTypeParams(family).len) {
+            try self.reportReflection(call.args[1], "choose a declared type argument", "the result argument index is out of range");
+            return null;
+        }
+        return .{ .family = family, .argument = index };
+    }
+
+    /// Pack a signature with an expression per parameter, select a packed
+    /// place, or invoke the implementation using those places. No argument
+    /// expression can be evaluated once per tuple member by accident.
+    fn reflectionArguments(self: *Resolver, id: ExprId) !bool {
+        const validation = self.template_validation orelse return false;
+        const context = validation.reflection;
+        const method = context.active_loop orelse return false;
+        if (context.target_shape != .trait_) return false;
+        const call = self.ast.call(id);
+        if (self.ast.exprTag(call.callee) != .field) return false;
+        const receiver = self.ast.unaryOperand(call.callee);
+        if (self.ast.exprTag(receiver) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(receiver))) return false;
+        const name = self.ast.tokenText(self.ast.exprMain(call.callee));
+        if (method.result != null) return false;
+        const parameter = method.kind == .method_parameters;
+        const pack = !parameter and std.mem.eql(u8, name, "pack");
+        const invoke = !parameter and std.mem.eql(u8, name, "invoke");
+        if (!pack and !invoke and !(parameter and std.mem.eql(u8, name, "of"))) return false;
+        const named = for (self.ast.callNames(id)) |arg| {
+            if (arg != .none) break true;
+        } else false;
+        if (self.ast.callMarked(id) or (named and !pack)) {
+            try self.reportReflection(id, "pass positional arguments without marking the descriptor", "this reflection operation has no named arguments or mutable receiver");
+            return true;
+        }
+        context.component_receiver = true;
+        try self.expr(receiver);
+        context.component_receiver = false;
+        if (pack) {
+            try self.packArguments(id, method);
+            return true;
+        }
+        if (invoke and hasTemplateRequirement(self.ast, context.template, .signature_only)) {
+            try self.reportReflection(id, "invoke from a template with an implementation", "a signature-only companion has no implementation to call");
+            return true;
+        }
+        if (call.args.len == 0 or call.args.len > 2 or (!invoke and call.args.len != 1) or self.ast.exprTag(call.args[0]) != .name_ref) {
+            try self.reportReflection(id, "name the packed input, followed by the leading argument if needed", "packed argument selection requires a binding");
+            return true;
+        }
+        for (call.args) |arg| try self.expr(arg);
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = if (invoke) .invoke else .parameter_value });
         return true;
     }
 
-    /// Resolves a component descriptor call when the receiver is the active
-    /// reflected loop binder.
+    fn packArguments(self: *Resolver, id: ExprId, method: ComponentLoopPlan) !void {
+        const context = self.template_validation.?.reflection;
+        const args = self.ast.call(id).args;
+        const message = "write one expression per parameter as `|parameter| expression`";
+        const names = self.ast.callNames(id);
+        const releasing = args.len == 2 and names[1] != .none and
+            std.mem.eql(u8, self.ast.tokenText(names[1]), "release") and
+            self.ast.exprTag(args[1]) == .bool_literal and self.ast.boolIsTrue(args[1]);
+        if ((args.len != 1 and !releasing) or names[0] != .none or self.ast.exprTag(args[0]) != .lambda) {
+            try self.reportReflection(id, message, "packing requires a parameter descriptor");
+            return;
+        }
+        const lambda = self.ast.lambda(args[0]);
+        if (lambda.params.len != 1 or lambda.capture_open != .none or lambda.invocation_token != .none or
+            lambda.result_arrow != .none or lambda.contracts.start != lambda.contracts.end)
+        {
+            try self.reportReflection(args[0], message, "a packing expression has one descriptor and no captures or return annotation");
+            return;
+        }
+        const parameter = lambda.params[0];
+        if (parameter.written.wasWritten() or parameter.default != .none or parameter.convention != .read or parameter.pattern != .none) {
+            try self.reportReflection(args[0], message, "a parameter descriptor has no type, pattern or default");
+            return;
+        }
+        const mark = self.visible.items.len;
+        const scope = try self.openScope();
+        defer {
+            self.popLocalsTo(mark);
+            self.closeScope(scope);
+        }
+        const binder = BindingId.at(@intCast(self.bindings.items.len));
+        try self.pushLocal(binder, self.ast.tokenName(parameter.name));
+        try self.bindings.append(self.gpa, .{
+            .name = self.ast.tokenName(parameter.name),
+            .kind = .binder,
+            .stmt = .none,
+            .decl = .none,
+            .param_index = 0,
+            .at = parameter.name,
+            .used = true,
+            .mutable = false,
+            .exempt = true,
+        });
+        const plan: ComponentLoopPlan = .{ .loop = id, .binder = binder, .body = lambda.body, .reversed = false, .packing = if (releasing) .releasing else .direct, .kind = .method_parameters };
+        try context.loops.append(self.gpa, plan);
+        const outer = context.enclosing_method;
+        context.enclosing_method = method.binder;
+        context.active_loop = plan;
+        defer {
+            context.enclosing_method = outer;
+            context.active_loop = method;
+        }
+        try self.expr(lambda.body);
+    }
+
     fn componentPlace(self: *Resolver, id: ExprId) !bool {
         const validation = self.template_validation orelse return false;
         const active_loop = validation.reflection.active_loop orelse return false;
@@ -15147,6 +17115,11 @@ const Resolver = struct {
         }
         if (validation.reflection.recipe_floor != null) {
             try self.reportReflection(id, "use recipe metadata `name`, `ordinal` or written `Type`", "a construction descriptor has no observed subject");
+            return true;
+        }
+        if (active_loop.typeOnly()) {
+            const product = active_loop.kind == .product_components;
+            try self.reportReflection(id, if (product) "use product metadata `name`, `ordinal` or written `Type`" else "use static case component metadata `name`, `ordinal` or written `Type`", if (product) "a product descriptor has no observed subject" else "a static case component has no observed subject");
             return true;
         }
 
@@ -15175,7 +17148,7 @@ const Resolver = struct {
 
     fn ordinaryLoopBody(self: *Resolver, body: ExprId) !void {
         if (self.template_validation) |validation| {
-            if (validation.reflection.active_loop != null) {
+            if (validation.reflection.active_loop != null or validation.reflection.static_case != null) {
                 validation.reflection.runtime_loop_depth += 1;
                 defer validation.reflection.runtime_loop_depth -= 1;
                 return self.expr(body);
@@ -15186,7 +17159,7 @@ const Resolver = struct {
 
     fn transferTargetsReflectedLoop(self: *const Resolver) bool {
         const validation = self.template_validation orelse return false;
-        return validation.reflection.active_loop != null and validation.reflection.runtime_loop_depth == 0;
+        return (validation.reflection.active_loop != null or validation.reflection.static_case != null) and validation.reflection.runtime_loop_depth == 0;
     }
 
     /// Records what a reference reached, and what reaching it means for the
@@ -15233,8 +17206,17 @@ const Resolver = struct {
         try self.noteTemplateClosureValue(id);
         if (self.template_validation) |validation| {
             if (validation.reflection.active_loop) |active_loop| {
-                if (b == active_loop.binder and !validation.reflection.component_receiver) {
-                    try self.reportReflection(id, "use the descriptor as `component.of(subject)`", "a component descriptor is not a runtime value");
+                if ((b == active_loop.binder or b == validation.reflection.enclosing_method) and !validation.reflection.component_receiver) {
+                    try self.reportReflection(id, switch (active_loop.kind) {
+                        .product_components => "use product metadata `name`, `ordinal` or written `Type`",
+                        .static_components => "use static case component metadata `name`, `ordinal` or written `Type`",
+                        else => "use the descriptor as `component.of(subject)`",
+                    }, "a component descriptor is not a runtime value");
+                }
+            }
+            if (validation.reflection.static_case) |binder| {
+                if (b == binder and !validation.reflection.component_receiver) {
+                    try self.reportReflection(id, "use case metadata or construct the selected variant", "a static case descriptor is not a runtime value");
                 }
             }
         }
@@ -16480,9 +18462,12 @@ const Resolver = struct {
             // something callable is a question about the symbol it found, and
             // the checker asks it.
             .call => {
+                if (try self.reflectionCaseAnnotation(id)) return;
+                if (try self.reflectionAnnotation(id)) return;
                 if (try self.reflectionConstruction(id)) return;
                 if (try self.reflectionOrdinal(id)) return;
                 if (try self.reflectionWrap(id)) return;
+                if (try self.reflectionArguments(id)) return;
                 if (try self.componentPlace(id)) return;
                 const c = self.ast.call(id);
                 const lends = self.ast.callMarked(id) and self.rootHoldsAValue(c.callee);
@@ -16543,7 +18528,25 @@ const Resolver = struct {
             // place.
             .for_, .for_read, .for_inout => {
                 const f = self.ast.call(id);
-                const reflected = self.reflectedComponents(f.callee);
+                const reflected = reflection.componentTraversal(self.ast, f.callee) orelse blk: {
+                    const validation = self.template_validation orelse break :blk null;
+                    const context = validation.reflection;
+                    const loop = context.active_loop orelse break :blk null;
+                    if (context.target_shape != .trait_ or loop.kind == .method_parameters) break :blk null;
+                    const cases = reflection.selectedField(self.ast, f.callee, "cases");
+                    const traversal_expr = cases orelse f.callee;
+                    const result_call = self.ast.exprTag(traversal_expr) == .call;
+                    if (cases != null and !result_call) break :blk null;
+                    const receiver = if (result_call) self.ast.call(traversal_expr).callee else traversal_expr;
+                    const method = reflection.selectedField(self.ast, receiver, if (result_call) "result_chain" else "parameters") orelse break :blk null;
+                    if (self.ast.exprTag(method) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(method))) break :blk null;
+                    context.component_receiver = true;
+                    defer context.component_receiver = false;
+                    try self.expr(method);
+                    var result = if (result_call) try self.resultSelection(traversal_expr) orelse return else null;
+                    if (result) |*projection| projection.cases = cases != null;
+                    break :blk reflection.ComponentTraversal{ .reversed = false, .kind = .parameters, .result = result };
+                };
 
                 // A walk lending its places writably writes through what it
                 // walks, so the value after `in` is marked the way `&p` marks
@@ -16570,44 +18573,88 @@ const Resolver = struct {
                     self.pattern_names.restart();
                     try self.bindOne(f.args[0], false, writes);
                 }
-                if (reflected) |reversed| {
+                if (reflected) |traversal| {
                     // A component is not a tuple, so a pattern has nothing to
                     // take apart and no binding to plan the loop around.
                     if (self.ast.walkBinderIsTuple(f.args[0])) {
                         try self.reportReflection(
                             f.args[0],
-                            "a reflected component loop binds one name",
-                            "a component is not a tuple to take apart",
+                            if (traversal.kind == .sum_cases) "a reflected case loop binds one name" else "a reflected component loop binds one name",
+                            if (traversal.kind == .sum_cases) "a case descriptor is not a tuple to take apart" else "a component is not a tuple to take apart",
                         );
                         try self.expr(f.args[1]);
                         return;
                     }
                     const validation = self.template_validation;
-                    const valid_context = validation != null and
-                        validation.?.reflection.active_case_depth != 0 and
-                        validation.?.reflection.active_loop == null and
-                        self.ast.exprTag(id) == .for_;
+                    const valid_context = if (validation) |checked| valid: {
+                        const context = checked.reflection;
+                        if (self.ast.exprTag(id) != .for_) break :valid false;
+                        if (traversal.kind == .parameters) break :valid context.active_loop != null;
+                        if (context.active_loop != null) break :valid false;
+                        break :valid switch (traversal.kind) {
+                            .parameters => unreachable,
+                            .product, .sum_cases => context.active_case_depth == 0 and context.static_case == null,
+                            .components => context.active_case_depth != 0 or context.static_case != null,
+                        };
+                    } else false;
                     if (!valid_context) {
                         try self.reportReflection(
                             f.callee,
-                            "walk components once inside an active `reflect.case`",
-                            "this reflected component loop has no valid lexical case",
+                            switch (traversal.kind) {
+                                .parameters => "walk method parameters in a trait product",
+                                .product => "walk product components outside reflected cases and component loops",
+                                .sum_cases => "walk sum cases outside reflected cases and component loops",
+                                .components => "walk components once inside an active `reflect.case`",
+                            },
+                            switch (traversal.kind) {
+                                .parameters => "this parameter traversal needs a method descriptor",
+                                .product => "this product traversal has no valid lexical template context",
+                                .sum_cases => "this sum traversal has no valid lexical template context",
+                                .components => "this reflected component loop has no valid lexical case",
+                            },
                         );
                         try self.expr(f.args[1]);
                         return;
                     }
 
                     const context = validation.?.reflection;
+                    if (traversal.kind == .product and context.target_shape != .struct_ and context.target_shape != .newtype and context.target_shape != .trait_) {
+                        try self.reportReflection(f.callee, "state `reflect.target: struct` in the template", "product traversal requires a struct target");
+                    }
+                    if (traversal.kind == .sum_cases and context.target_shape != .enum_) {
+                        try self.reportReflection(f.callee, "state `reflect.target: enum` in the template", "sum traversal requires an enum target");
+                    }
                     const plan: ComponentLoopPlan = .{
                         .loop = id,
                         .binder = self.targets.items[f.args[0].index()],
                         .body = f.args[1],
-                        .reversed = reversed,
+                        .reversed = traversal.reversed,
+                        .result = traversal.result,
+                        .kind = switch (traversal.kind) {
+                            .parameters => .method_parameters,
+                            .product => .product_components,
+                            .sum_cases => .static_cases,
+                            .components => if (context.static_case != null) .static_components else .active_components,
+                        },
                     };
                     try context.loops.append(self.gpa, plan);
-                    const previous = context.active_loop;
-                    context.active_loop = plan;
-                    defer context.active_loop = previous;
+                    const previous_loop = context.active_loop;
+                    const previous_case = context.static_case;
+                    const previous_method = context.enclosing_method;
+                    if (plan.kind == .method_parameters) context.enclosing_method = previous_loop.?.binder;
+                    const previous_runtime_depth = context.runtime_loop_depth;
+                    context.runtime_loop_depth = 0;
+                    if (plan.kind == .static_cases) {
+                        context.static_case = plan.binder;
+                    } else {
+                        context.active_loop = plan;
+                    }
+                    defer {
+                        context.active_loop = previous_loop;
+                        context.static_case = previous_case;
+                        context.enclosing_method = previous_method;
+                        context.runtime_loop_depth = previous_runtime_depth;
+                    }
                     try self.expr(f.args[1]);
                 } else {
                     try self.ordinaryLoopBody(f.args[1]);
@@ -16691,6 +18738,7 @@ const Resolver = struct {
                         const subject_binding = self.targets.items[m.callee.index()];
                         if (validation == null or
                             validation.?.reflection.active_case_depth != 0 or
+                            validation.?.reflection.static_case != null or
                             validation.?.reflection.active_loop != null or
                             subject_binding == .none)
                         {
@@ -16803,6 +18851,83 @@ const Resolver = struct {
         if (self.ast.exprTag(id) != .name_ref) try self.noteTemplateClosureValue(id);
     }
 
+    const ReflectedBracketEvidence = enum { value, type_ };
+
+    // Length arguments retain their expression syntax. The descriptor may
+    // occur directly or under an ordinary index or another value operation.
+    // Scope-introducing expressions are not constant length expressions.
+    fn reflectedLengthExpression(self: *const Resolver, id: ExprId) bool {
+        if (id == .none) return false;
+        return switch (self.ast.exprTag(id)) {
+            .name_ref => self.isReflectedComponentName(self.ast.exprMain(id)) or self.isStaticCaseName(self.ast.exprMain(id)),
+            .field, .grouped, .bit_not, .negate, .not, .borrow, .dereference, .copy_, .panic, .try_, .from_end => self.reflectedLengthExpression(self.ast.unaryOperand(id)),
+            .index, .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => blk: {
+                const binary = self.ast.binary(id);
+                break :blk self.reflectedLengthExpression(binary.lhs) or self.reflectedLengthExpression(binary.rhs);
+            },
+            .call => blk: {
+                const call = self.ast.call(id);
+                if (self.reflectedLengthExpression(call.callee)) break :blk true;
+                for (call.args) |argument| {
+                    if (self.reflectedLengthExpression(argument)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    fn reflectedTypeEvidence(self: *const Resolver, ref: node.TypeRef) ?ReflectedBracketEvidence {
+        var value = self.isReflectedComponent(ref) or (ref.kind == .named and self.isStaticCaseName(ref.name)) or self.reflectedLengthExpression(ref.length);
+        if (ref.kind == .selection) {
+            if (self.reflectedComponentBase(ref) != null) {
+                return if (ref.name != .none and std.mem.eql(u8, self.ast.tokenText(ref.name), "Type")) .type_ else .value;
+            }
+            if (self.reflectedTypeEvidence(self.ast.selectionBase(ref))) |evidence| {
+                if (evidence == .type_) return evidence;
+                value = true;
+            }
+        }
+        if (ref.kind == .callable) {
+            const callable = self.ast.callableType(ref);
+            for (self.ast.params[callable.params.start..callable.params.end]) |param| {
+                if (self.reflectedTypeEvidence(param.written)) |evidence| {
+                    if (evidence == .type_) return evidence;
+                    value = true;
+                }
+            }
+            if (self.reflectedTypeEvidence(callable.result)) |evidence| {
+                if (evidence == .type_) return evidence;
+                value = true;
+            }
+        }
+        for (self.ast.typeArgs(ref.args)) |argument| {
+            if (self.reflectedTypeEvidence(argument)) |evidence| {
+                if (evidence == .type_) return evidence;
+                value = true;
+            }
+        }
+        return if (value) .value else null;
+    }
+
+    /// A descriptor's `Type` is known to be a type even before the generated
+    /// member call's receiver is checked. Its other selections are value
+    /// metadata. Resolve the reflected spelling once: speculative reflection
+    /// would mutate the template plan while reporting into a quiet sink.
+    /// Ordinary generated source still checks the selected member and decides
+    /// whether the resulting bracket is valid for that receiver.
+    fn reflectedBracketReading(self: *const Resolver, types: []const node.TypeRef) ?Resolution.BracketReading {
+        if (self.template_validation == null) return null;
+        var value = false;
+        for (types) |ref| {
+            if (self.reflectedTypeEvidence(ref)) |evidence| {
+                if (evidence == .type_) return .type_arguments;
+                value = true;
+            }
+        }
+        return if (value) .index else null;
+    }
+
     /// Resolves what a bracket holds, once its head is resolved.
     ///
     /// A head naming a function takes the brackets as its type arguments, and
@@ -16822,6 +18947,11 @@ const Resolver = struct {
         const held: Resolution.BracketReading = if (selects_from_a_value and !called)
             .index
         else if (selects_from_a_value) blk: {
+            if (self.reflectedBracketReading(types)) |reading| {
+                // A comma-separated type list has no index expression to read.
+                if (reading == .index and self.ast.exprTag(b.rhs) == .err) break :blk .type_arguments;
+                break :blk reading;
+            }
             const index_reports = try self.quietly(.index, b.rhs, types);
             // One expression read as the index and as the one length argument
             // resolves once, and reports the same either way.
@@ -17901,6 +20031,55 @@ test "construction hygiene reserves deriving type parameter names" {
     try testing.expectEqual(@as(u32, 1), result.errors);
     const generated = result.tree.expanded.generated_sources.get(0);
     try testing.expect(std.mem.indexOf(u8, generated, "let _linea_derive_4_0_0_0:") == null);
+}
+
+test "structural reflection evaluates scalar predicates and keeps ordinary calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try resolveSource(arena.allocator(),
+        \\fn first(position: UInt64) -> Bool { position == 0 }
+        \\fn ordinary(position: UInt64) -> Bool {
+        \\    let present = position == 0
+        \\    present
+        \\}
+        \\trait Measure { fn count() -> UInt64 }
+        \\template impl Measure where reflect.target: struct {
+        \\    fn count() -> UInt64 {
+        \\        var count = UInt64(0)
+        \\        for field in reflect.product.components {
+        \\            if first(field.ordinal) { count += 1 }
+        \\            if !first(field.ordinal) { count += 2 }
+        \\            if ordinary(field.ordinal) { count += 3 }
+        \\        }
+        \\        count
+        \\    }
+        \\}
+        \\@derive(Measure)
+        \\struct Pair { x: UInt64, y: UInt64 }
+        \\fn main() -> UInt8 { if Pair.count() == 6 { 0 } else { 1 } }
+    );
+    try testing.expectEqual(@as(u32, 0), result.errors);
+    const generated = result.tree.expanded.generated_sources.get(0);
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "first("));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, generated, "ordinary("));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, " += 1"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, " += 2"));
+}
+
+test "structural reflection rejects an impossible result argument" {
+    try expectReflectionError(
+        \\struct Layer[T] { value: T }
+        \\trait Inspect { fn inspect() -> Self }
+        \\template impl Inspect where reflect.target: trait, reflect.implementation: none {
+        \\    fn inspect() -> Self {
+        \\        for method in reflect.product.components {
+        \\            for marker in method.result_chain(Layer, 1) { let _ = marker.ordinal }
+        \\        }
+        \\        .{}
+        \\    }
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    );
 }
 
 test "structural reflection renders ordinary members" {
@@ -19331,8 +21510,7 @@ fn resolveOnly(gpa: std.mem.Allocator, ctx: struct { ast: *const Ast, generated_
 
 test "slow: generated sources survive resolution and release partial expansion on allocation failure" {
     try slow_tests.skipUnlessRun();
-    const gpa = testing.allocator;
-    const source: Source = .{ .path = "linea-derive-0.lin", .text =
+    try checkDeriveAllocations(
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
         \\    fn value(_self: Self) -> UInt8 { 7 }
@@ -19343,7 +21521,33 @@ test "slow: generated sources survive resolution and release partial expansion o
         \\    let mark: Mark = .{ value = 1 }
         \\    Structural.value(mark)
         \\}
-    };
+    );
+}
+
+test "slow: unique schema names have one owner at every allocation failure" {
+    try slow_tests.skipUnlessRun();
+    try checkDeriveAllocations(
+        \\trait Structural { fn value(self: Self) -> UInt8 }
+        \\template impl Structural where reflect.target: struct {
+        \\    fn value(_self: Self) -> UInt8 {
+        \\        for field in reflect.product.components {
+        \\            field.require_unique(field.name, "duplicate field", "use a distinct name")
+        \\        }
+        \\        7
+        \\    }
+        \\}
+        \\@derive(Structural)
+        \\struct Mark { value: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let mark: Mark = .{ value = 1 }
+        \\    Structural.value(mark)
+        \\}
+    );
+}
+
+fn checkDeriveAllocations(text: []const u8) !void {
+    const gpa = testing.allocator;
+    const source: Source = .{ .path = "linea-derive-0.lin", .text = text };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var sink = Sink.init(arena.allocator());

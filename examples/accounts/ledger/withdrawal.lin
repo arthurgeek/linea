@@ -56,7 +56,7 @@ impl Account {
 
     test "a large fee is declined without overflow" {
         // 2^64 - 1 is the largest balance; adding the fee directly would overflow.
-        let maximum: UInt64 = 18446744073709551615
+        let maximum = UInt64.max
         var account = Account.open(maximum)
         let result = &account.withdraw(amount: maximum, fee: 1)
         let balance = account.close()

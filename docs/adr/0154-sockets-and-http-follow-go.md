@@ -8,7 +8,8 @@ Status: Accepted — 2026-09-24. Builds on
 [0158](0158-a-function-value-implements-release.md),
 [0160](0160-a-postfix-call-reaches-the-types-own-operation-first.md) and
 [0162](0162-question-mark-converts-an-error-through-from.md).
-Extended by [0180](0180-state-is-lent-down-through-every-handler.md).
+Extended by [0180](0180-state-is-lent-down-through-every-handler.md) and
+[0379](0379-address-constructors-belong-to-address.md).
 Its subtree clause, that a path ending in `/` matches every path beneath it,
 is superseded by [0222](0222-a-route-pattern-matches-its-own-path.md).
 Its arena-memory clause, that `serve` acquires the arena's whole slab of

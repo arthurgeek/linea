@@ -1,0 +1,5 @@
+error[T-Derive]: invalid HTTP path
+ --> tests/construction_derive/http_binding_delete_order.lin:5:24
+  |
+5 |     @http.delete(path: r"/shelves/{title}/entries/{shelf}")
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use complete path captures named in signature order

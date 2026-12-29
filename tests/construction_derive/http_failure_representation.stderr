@@ -1,0 +1,5 @@
+error[T-Derive]: HTTP failure variants need tagged JSON
+ --> tests/construction_derive/http_failure_representation.lin:4:10
+  |
+4 | pub enum Refused {
+  |          ^^^^^^^ add @json.tagged to the error enum

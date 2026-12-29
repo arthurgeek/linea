@@ -1,0 +1,19 @@
+import std.cli
+import std.io
+
+@derive(Release, cli.Arguments)
+@cli.version("application 1.0")
+struct Options {
+    @cli.positional
+    target: UInt64,
+}
+
+fn application(sink options: Options) -> Result[UInt8, io.IoError] {
+    defer let args = options
+    io.println("run {args.target}")?
+    .Ok(0)
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    cli.run[Options, io.IoError](application)
+}

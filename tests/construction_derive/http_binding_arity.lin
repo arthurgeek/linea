@@ -1,0 +1,49 @@
+import std.http
+import std.openapi
+import std.json
+
+use http.Api
+
+@derive(http.Api, openapi.Describe)
+trait Catalog {
+    @http.get(path: r"/items/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}/{i}")
+    fn lookup(a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, h: UInt64, i: UInt64, @http.query_param(name: "page") page: UInt64) -> UInt64
+}
+
+struct Store {}
+
+impl Catalog for Store {
+    fn lookup(a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, h: UInt64, i: UInt64, page: UInt64) -> UInt64 {
+        a + b + c + d + e + f + g + h + i + page
+    }
+}
+
+fn main() -> UInt8 {
+    let client: CatalogContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
+    let input = ((UInt64(1), UInt64(2)), (UInt64(3), UInt64(4)), (UInt64(5), UInt64(6)), (UInt64(7), UInt64(8)), (UInt64(9), UInt64(10)))
+    defer let target = client.lookup.target(input).unwrap()
+    if target.view() != "/items/1/2/3/4/5/6/7/8/9?page=10" {
+        return 1
+    }
+    let operation = client.lookup.descriptor().unwrap()
+    if operation.count() != 10 || operation.binding(9).unwrap().name != "page" || operation.binding(10).is_some() {
+        return 2
+    }
+    let server: CatalogApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(server)
+    defer var router = server.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var incoming = exchange.request("GET", target.view()).unwrap()
+    if !http.expect_response(&incoming.send(&router), .Ok, body: .Some("55")).is_ok() {
+        return 3
+    }
+    defer let document = openapi.generate[CatalogDescribe](title: "Catalog", version: "1").unwrap()
+    defer let bytes = document.json().unwrap()
+    defer let tree = json.parse(bytes.view()).unwrap()
+    let parameters = tree.get("paths").unwrap().get(operation.path()).unwrap().get("get").unwrap().get("parameters").unwrap()
+    if parameters.elements().unwrap().length() != 10 || parameters.at(9).unwrap().get("in").unwrap().as_str().unwrap() != "query" {
+        return 4
+    }
+    0
+}

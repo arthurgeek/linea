@@ -1,0 +1,5 @@
+error[O-Capture]: a capturing closure cannot become a function pointer
+ --> tests/http/a_capturing_text_adapter_requires_a_generic_callable.lin:6:47
+  |
+6 |     &router.route("POST /", http.text_to_json([amount] |input: Str| input.length() % amount)).unwrap()
+  |                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep its environment with `mem.Closure.open(closure)`, or take a generic callable parameter

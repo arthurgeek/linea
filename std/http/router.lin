@@ -3,11 +3,32 @@ import std.fmt
 import std.mem
 import std.testing
 
+/// Method and path of a route in a derived group.
+@annotation(component)
+pub fn route(pattern: Str) {
+    let _ = borrow pattern
+}
+
 use mem.Closure
 
 // A `Route` answers one request: it may change the application's state, and
 // the response it returns may carry what the request holds.
 alias Route[S = (), P: Allocator = mem.SystemAllocator] = fn(inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body)
+
+@derive(Release)
+enum RegisteredRoute[S, P: Allocator] {
+    Dynamic(Closure[Route[S, P], P]),
+    Static(StaticContent),
+}
+
+impl[S, P: Allocator] RegisteredRoute[S, P] {
+    fn answer(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where borrows(self), carries(request), borrows(body), retains(body: body) {
+        match read self {
+            Dynamic(handler) => handler(&state, request, &body),
+            Static(asset) => asset.response(request),
+        }
+    }
+}
 
 // A `MethodTable` holds the handlers registered at one pattern shape: one per
 // named method, and one for the pattern that names no method. Each is an index
@@ -139,8 +160,9 @@ struct Walk {
 struct Router[S = (), P: Allocator = mem.SystemAllocator] {
     allocator: P,
     nodes: Vec[Node[P], P],
-    handlers: Vec[Closure[Route[S, P], P], P],
-    // `patterns` holds each handler's pattern path as a range of `paths`.
+    handlers: Vec[RegisteredRoute[S, P], P],
+    // Only captures need the pattern text after registration. An empty
+    // span denotes a literal path, including the root.
     patterns: Vec[Span, P],
     paths: String[P],
     matched: Vec[UInt8, P],
@@ -153,6 +175,146 @@ struct Slot {
     path: Str,
     node: UInt64,
     method: Option[Method],
+}
+
+// A group stages handlers and literal paths before publishing any method
+// table entries. Only the first newly attached edge on each path needs
+// removing. Its descendants are all in the node suffix being released.
+@copyable
+struct RouteCheckpoint {
+    nodes: UInt64,
+    handlers: UInt64,
+    patterns: UInt64,
+    paths: UInt64,
+}
+
+// The public template names this specialization through its own module.
+pub alias ServiceRouter = Router[(), mem.SystemAllocator]
+
+// A route group builds one router from reusable endpoints. Registration
+// uses the same endpoint contracts, pattern parser and failure cleanup as
+// an explicit series of route calls.
+/// Endpoints retained by a reusable group must be independently copyable
+/// and support the same settlement contract as Router.route.
+pub trait ReusableEndpoint: Copyable + Release {}
+
+impl[H: Copyable + Release] ReusableEndpoint for H {}
+
+pub trait Routes {
+    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self)
+}
+
+template impl Routes where
+    reflect.target: struct,
+    reflect.components: Endpoint[(), mem.SystemAllocator] + ReusableEndpoint,
+{
+    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
+        defer var routes: ServiceRouter = Router.new()
+        match read self {
+            reflect.case => {
+                for endpoint in reflect.components {
+                    endpoint.require_text(
+                        endpoint.annotation(route, "pattern"),
+                        "invalid route pattern",
+                        "use an optional supported method and an absolute path with a final remainder only",
+                        prefix: route_prefixes,
+                        alphabet: route_alphabet,
+                        forbid_after_prefix: " ",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../"],
+                        unique_spans: [r"{", r"}"],
+                        separated_by: "/",
+                        final_suffix: "...",
+                    )
+                    endpoint.require_unique(
+                        endpoint.annotation(route, "pattern"),
+                        "duplicate route pattern",
+                        "choose a different method or path",
+                        delimiters: [r"{", r"}"],
+                        preserve_suffix: "...",
+                    )
+                    Router.route(&routes, endpoint.annotation(route, "pattern"), copy(endpoint.of(self)))?
+                }
+            },
+        }
+        .Ok(routes)
+    }
+}
+
+/// Build a reusable route group for a particular state and allocator.
+/// The endpoints are copied into the router, which owns those copies.
+pub trait RoutesIn[S, P: Allocator] {
+    fn router_in(self: Self, allocator: P) -> Result[Router[S, P], RouteError] where carries(.Ok: self, allocator)
+}
+
+template impl[S, P: Allocator] RoutesIn[S, P] where
+    reflect.target: struct,
+    reflect.components: Endpoint[S, P] + ReusableEndpoint,
+{
+    fn router_in(self: Self, allocator: P) -> Result[Router[S, P], RouteError] where carries(.Ok: self, allocator) {
+        defer var routes: Router[S, P] = Router.new_in(allocator)
+        match read self {
+            reflect.case => {
+                for endpoint in reflect.components {
+                    endpoint.require_text(
+                        endpoint.annotation(route, "pattern"),
+                        "invalid route pattern",
+                        "use an optional supported method and an absolute path with a final remainder only",
+                        prefix: route_prefixes,
+                        alphabet: route_alphabet,
+                        forbid_after_prefix: " ",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../"],
+                        unique_spans: [r"{", r"}"],
+                        separated_by: "/",
+                        final_suffix: "...",
+                    )
+                    endpoint.require_unique(
+                        endpoint.annotation(route, "pattern"),
+                        "duplicate route pattern",
+                        "choose a different method or path",
+                        delimiters: [r"{", r"}"],
+                        preserve_suffix: "...",
+                    )
+                    Router.route(&routes, endpoint.annotation(route, "pattern"), copy(endpoint.of(self)))?
+                }
+            },
+        }
+        .Ok(routes)
+    }
+}
+
+template impl[S, P: Allocator] RoutesIn[S, P] where
+    reflect.target: trait,
+{
+    fn router_in(self: Self, allocator: P) -> Result[Router[S, P], RouteError] where carries(.Ok: self, allocator) {
+        defer var routes: Router[S, P] = Router.new_in(allocator)
+        let _ = borrow self
+        for endpoint in reflect.product.components {
+            endpoint.require_text(
+                endpoint.annotation(route, "pattern"),
+                "invalid route pattern",
+                "use an optional supported method and an absolute path with a final remainder only",
+                prefix: route_prefixes,
+                alphabet: route_alphabet,
+                forbid_after_prefix: " ",
+                reject_suffixes: ["/.", "/.."],
+                reject_parts: ["//", "/./", "/../"],
+                unique_spans: [r"{", r"}"],
+                separated_by: "/",
+                final_suffix: "...",
+            )
+            endpoint.require_unique(
+                endpoint.annotation(route, "pattern"),
+                "duplicate route pattern",
+                "choose a different method or path",
+                delimiters: [r"{", r"}"],
+                preserve_suffix: "...",
+            )
+            Router.route(&routes, endpoint.annotation(route, "pattern"), endpoint.implementation)?
+        }
+        .Ok(routes)
+    }
 }
 
 impl[S] Router[S, mem.SystemAllocator] {
@@ -236,7 +398,11 @@ impl[S, P: Allocator] Router[S, P] {
             return .Err(refused)
         }
         let kept = Closure.open_in(self.allocator, handler)?
-        let index = &self.add_handler(slot.path, kept)?
+        &self.publish_slot(slot, kept)
+    }
+
+    fn publish_slot(inout self: Self, slot: Slot, sink kept: Closure[Route[S, P], P]) -> Result[(), RouteError] where carries(), retains(self: self, kept) {
+        let index = &self.add_handler(slot.path, .Dynamic(kept))?
         &self.nodes[slot.node].exact.register(slot.method, index)
         .Ok(())
     }
@@ -315,6 +481,37 @@ impl[S, P: Allocator] Router[S, P] {
         .Ok(())
     }
 
+    fn checkpoint(self: Self) -> RouteCheckpoint {
+        .{ nodes = self.nodes.length(), handlers = self.handlers.length(), patterns = self.patterns.length(), paths = self.paths.length() }
+    }
+
+    fn rollback_literals(inout self: Self, before: RouteCheckpoint, paths: mem.Slice[Str]) {
+        if before.nodes != 0 {
+            for path in copy(paths) {
+                if !path.starts_with("/") {
+                    continue
+                }
+                let segments = path.slice(1, path.length()).unwrap()
+                var node = UInt64(0)
+                for segment in segments.split("/").unwrap() {
+                    let child = self.nodes[node].literals.get(segment) else {
+                        break
+                    }
+                    let next = *child
+                    if next >= before.nodes {
+                        &self.nodes[node].literals.remove(segment).release()
+                        break
+                    }
+                    node = next
+                }
+            }
+        }
+        &self.nodes.truncate(before.nodes)
+        &self.handlers.truncate(before.handlers)
+        &self.patterns.truncate(before.patterns)
+        let _ = &self.paths.truncate(before.paths)
+    }
+
     // `claim` finds the node `pattern` ends at, adding the nodes it lacks, and
     // refuses a pattern that is malformed or already registered.
     fn claim(inout self: Self, pattern: Str) -> Result[Slot, RouteError] where carries(.Ok: pattern), retains(self: self) {
@@ -391,10 +588,15 @@ impl[S, P: Allocator] Router[S, P] {
 
     // Store `handler` and its pattern path, and return its index. A refused
     // allocation releases `handler`.
-    fn add_handler(inout self: Self, path: Str, sink handler: Closure[Route[S, P], P]) -> Result[UInt64, RouteError] where carries(), retains(self: handler) {
-        let span = store_part(&self.paths, path) else |reason| {
-            handler.release()
-            return .Err(.Allocation(reason))
+    fn add_handler(inout self: Self, path: Str, sink handler: RegisteredRoute[S, P]) -> Result[UInt64, RouteError] where carries(), retains(self: handler) {
+        let span = if path.find(r"{").is_none() {
+            Span { start = 0, end = 0 }
+        } else {
+            let stored = store_part(&self.paths, path) else |reason| {
+                handler.release()
+                return .Err(.Allocation(reason))
+            }
+            stored
         }
         match &self.patterns.push(span).settled() {
             Ok(_) => {},
@@ -596,10 +798,10 @@ impl[S, P: Allocator] Handler[S, P] for Router[S, P] {
         match copy(walked.found) {
             Route(index) => {
                 let span = copy(self.patterns[index])
-                let pattern = stored_part(self.paths.view(), span)
-                if pattern.find(r"{").is_none() {
-                    return (self.handlers[index])(&state, request, &body)
+                if span.start == span.end {
+                    return self.handlers[index].answer(&state, request, &body)
                 }
+                let pattern = stored_part(self.paths.view(), span)
                 // The values of the request answered last are dropped, and
                 // their storage is kept for these.
                 &self.matched.clear()
@@ -613,7 +815,7 @@ impl[S, P: Allocator] Handler[S, P] for Router[S, P] {
                 }
                 // Every recorded name and value is UTF-8, so the whole is.
                 let matched = Str.from_bytes(self.matched.as_slice()).unwrap()
-                return (self.handlers[index])(&state, request.routed(matched, self.fields.as_slice()), &body)
+                return self.handlers[index].answer(&state, request.routed(matched, self.fields.as_slice()), &body)
             },
             Unmatched => .Err(error(request, .NotFound, "not found")),
             WrongMethod(table) => {
@@ -802,21 +1004,15 @@ test "path values belong to the request answered" {
 // Count the `{name}` and `{name...}` segments of `pattern`, the path of a
 // registered pattern stored without its leading `/`. Each records one field
 // when the pattern matches, so this is how many fields a match needs.
+// Only validated patterns reach this counter. Literal segments cannot
+// contain braces, so each opening brace marks exactly one capture.
 fn capture_count(pattern: Str) -> UInt64 {
+    let bytes = pattern.as_bytes()
     var count: UInt64 = 0
-    var start: UInt64 = 0
-    while start < pattern.length() {
-        let end = segment_end(pattern, start)
-        match segment_of(pattern.slice(start, end).unwrap()).unwrap() {
-            Literal(_) => {},
-            Parameter(_) => {
-                count += 1
-            },
-            Remainder(_) => {
-                count += 1
-            },
+    for index in UInt64(0)..bytes.length() {
+        if bytes[index] == 123 {
+            count += 1
         }
-        start = end + 1
     }
     count
 }
@@ -966,4 +1162,15 @@ fn visit[P: Allocator](inout visits: Visits, request: Request[P], inout body: Re
     let _ = borrow body
     visits.count += 1
     text(request, "visit {visits.count}")
+}
+
+impl[S] Router[S, mem.SystemAllocator] {
+    fn route_owned[H: Route[S, mem.SystemAllocator] + Release](inout self: Self, pattern: Str, sink handler: H) -> Result[(), RouteError] where carries(), retains(self: self, handler) {
+        let slot = &self.claim(pattern) else |refused| {
+            handler.release()
+            return .Err(refused)
+        }
+        let kept = Closure.open(handler)?
+        &self.publish_slot(slot, kept)
+    }
 }

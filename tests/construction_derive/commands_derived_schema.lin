@@ -1,0 +1,179 @@
+import std.cli
+import std.testing
+import std.text
+
+@derive(Release, text.Parse)
+type Bit = UInt8 where it in 0..=1
+
+struct Pair {}
+
+impl cli.PairInfo for Pair {
+    fn details() -> cli.PairDetails where carries() {
+        .{ first = "A", second = "B", first_about = "first bit", second_about = "second bit" }
+    }
+}
+
+struct CpuInfo {}
+
+impl cli.ArgumentInfo for CpuInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(exclusive_with: .Some("gpu"), global: true)
+    }
+}
+
+struct GpuInfo {}
+
+impl cli.ArgumentInfo for GpuInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(global: true)
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Query {
+    bits: cli.OptionalPositionalPair[Bit, Bit, Pair],
+}
+
+@derive(Release, cli.Arguments)
+struct Write {
+    text: cli.RequiredTextPositional,
+}
+
+@derive(Release, cli.Commands)
+enum Nested {
+    Write(Write),
+    Clear,
+}
+
+@derive(Release, cli.Arguments)
+struct Manage {
+    action: cli.Subcommands[Nested],
+}
+
+@derive(Release, cli.Commands)
+enum Action {
+    Query(Query),
+    Manage(Manage),
+    Version,
+}
+
+struct Description {}
+
+impl cli.CommandInfo for Description {
+    fn description(name: Str) -> Str where carries() {
+        if name == "query" {
+            "query two optional bits"
+        } else {
+            ""
+        }
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    cpu: cli.Switch[CpuInfo],
+    gpu: cli.Switch[GpuInfo],
+    action: cli.Subcommands[Action, Description],
+}
+
+struct BadGroupInfo {}
+
+impl cli.ArgumentInfo for BadGroupInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(exclusive_with: .Some("absent"))
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct BadGroup {
+    flag: cli.Switch[BadGroupInfo],
+}
+
+@derive(Release, cli.Commands)
+enum DuplicateCase {
+    Run,
+    RUN,
+}
+
+@derive(Release, cli.Arguments)
+struct BadCommands {
+    action: cli.Subcommands[DuplicateCase],
+}
+
+@derive(Release, cli.Arguments)
+struct OptionalCommand {
+    action: cli.OptionalSubcommands[Action, Description],
+}
+
+fn verify_invalid_schema() -> Result[(), testing.Failure] {
+    defer let bad_group: Result[cli.ArgumentSchema[BadGroup], cli.CliError] = cli.ArgumentSchema.new("bad")
+    testing.assert(bad_group.is_err(), "unknown group member accepted")?
+    defer let duplicate: Result[cli.ArgumentSchema[BadCommands], cli.CliError] = cli.ArgumentSchema.new("bad")
+    testing.assert(duplicate.is_err(), "duplicate canonical command name accepted")?
+    defer let optional: cli.ArgumentSchema[OptionalCommand] = cli.ArgumentSchema.new("optional").unwrap()
+    let empty: [Str; 0] = []
+    var cursor = cli.ArgCursor.from_slice(empty.as_slice())
+    defer let result = optional.parse(&cursor).unwrap()
+    testing.assert(match read result { Parsed(options) => options.action.value.is_none(), _ => false }, "optional subcommand required a selection")?
+    .Ok(())
+}
+
+fn verify() -> Result[(), testing.Failure] {
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("demo").unwrap()
+    let args = ["query", "--cpu", "1", "0"]
+    var cursor = cli.ArgCursor.from_slice(args.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    testing.assert(match read parsed {
+        Parsed(options) => options.cpu.value && !options.gpu.value && match read options.action.value {
+            Query(query) => match read query.bits.value { Some((Bit(a), Bit(b))) => a == 1 && b == 0, None => false },
+            _ => false,
+        },
+        _ => false,
+    }, "the selected case and checked pair differed")?
+    let nested = ["--gpu", "manage", "write", "owned text"]
+    var nested_cursor = cli.ArgCursor.from_slice(nested.as_slice())
+    defer let nested_result = schema.parse(&nested_cursor).unwrap()
+    testing.assert(match read nested_result {
+        Parsed(options) => options.gpu.value && match read options.action.value {
+            Manage(manage) => match read manage.action.value {
+                Write(write) => write.text.value.view() == "owned text",
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }, "nested owned arguments or inherited global flag differed")?
+    let empty = ["version"]
+    var empty_cursor = cli.ArgCursor.from_slice(empty.as_slice())
+    defer let empty_result = schema.parse(&empty_cursor).unwrap()
+    testing.assert(match read empty_result {
+        Parsed(options) => match read options.action.value { Version => true, _ => false },
+        _ => false,
+    }, "payload-free command differed")?
+    let half = ["query", "1"]
+    var half_cursor = cli.ArgCursor.from_slice(half.as_slice())
+    defer let half_result = schema.parse(&half_cursor)
+    testing.assert(half_result.is_err(), "half a pair was accepted")?
+    let conflict = ["--cpu", "query", "--gpu"]
+    var conflict_cursor = cli.ArgCursor.from_slice(conflict.as_slice())
+    defer let conflict_result = schema.parse(&conflict_cursor)
+    testing.assert(conflict_result.is_err(), "exclusive global flags were accepted")?
+    let missing: [Str; 0] = []
+    var missing_cursor = cli.ArgCursor.from_slice(missing.as_slice())
+    defer let missing_result = schema.parse(&missing_cursor)
+    testing.assert(missing_result.is_err(), "a required subcommand was omitted")?
+    let help = ["help", "query"]
+    var help_cursor = cli.ArgCursor.from_slice(help.as_slice())
+    defer let help_result = schema.parse(&help_cursor).unwrap()
+    testing.assert(match read help_result {
+        Help(text) => text.view().find("query two optional bits").is_some() && text.view().find("first bit").is_some() && text.view().find("second bit").is_some(),
+        _ => false,
+    }, "automatic nested help omitted case and pair descriptions")?
+    .Ok(())
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    verify()?
+    verify_invalid_schema()?
+    .Ok(0)
+}

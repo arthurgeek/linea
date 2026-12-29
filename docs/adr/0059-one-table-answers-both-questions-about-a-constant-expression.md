@@ -1,6 +1,6 @@
 # 59. One table answers both questions about a constant expression
 
-Status: Accepted — 2026-08-01; extended by [0140](0140-aggregate-constants-retain-checked-construction-plans.md)
+Status: Accepted — 2026-08-01; extended by [0140](0140-aggregate-constants-retain-checked-construction-plans.md) and [0420](0420-floating-literal-constants-retain-checked-bits.md)
 
 Supersedes [0058](0058-a-constant-declaration-is-a-binding-the-definition-covers.md),
 which decided that a constant declared by a module or by an `impl` is a binding

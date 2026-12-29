@@ -226,6 +226,14 @@
           shellHook = commonShellHook;
         });
 
+        # Independent readers for the generated wire contracts. Ordinary
+        # compiler builds and the standard library need no Python packages.
+        devShells.schema-reference = pkgs.mkShell {
+          packages = [
+            (pkgs.python3.withPackages (p: [ p.jsonschema p.openapi-spec-validator p.pyyaml ]))
+          ];
+        };
+
         # Optional offline reference generator; ordinary builds use committed vectors.
         devShells.math-reference = pkgs.mkShell.override { stdenv = pkgs.clangStdenv; } {
           buildInputs = [ pkgs.mpfr pkgs.gmp ];

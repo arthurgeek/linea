@@ -165,7 +165,14 @@ fn dumpDecl(
         try w.writeAll("\n");
     }
 
+    for (ast.siteAnnotations(ast.declAnnotationRange(id))) |annotation| {
+        try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
+    }
+
     for (ast.declVariants(id)) |v| {
+        for (ast.siteAnnotations(v.annotations)) |annotation| {
+            try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
+        }
         try indent(w, depth + 1);
         // The payload appears only where one was written, so an enum that
         // carries nothing prints what it always printed.
@@ -176,6 +183,11 @@ fn dumpDecl(
             try w.print("variant \"{s}\" :", .{ast.tokenText(v.name)});
             for (carried) |f| {
                 try w.writeByte(' ');
+                if (f.payload_marker != .none) {
+                    try w.writeAll("@");
+                    if (f.marker_namespace != .none) try w.print("{s}.", .{ast.tokenText(f.marker_namespace)});
+                    try w.print("{s} ", .{ast.tokenText(f.payload_marker)});
+                }
                 try dumpWrittenType(w, ast, f.written);
             }
             try w.writeAll("\n");
@@ -244,20 +256,36 @@ fn dumpDecl(
                     try dumpBound(w, ast, b);
                 }
             },
+            .discardable => try w.print("where reflect.discardable : {s}", .{ast.tokenText(requirement.fallback)}),
             .derived_supertraits => try w.writeAll("where reflect.supertraits : derived"),
+            .signature_only => try w.writeAll("where reflect.implementation : none"),
+            .packed_parameters => try w.writeAll("where reflect.parameters : packed"),
+            .packed_inputs => if (requirement.excluded_leading) |convention|
+                try w.print("where reflect.parameters : excluding_leading({s})", .{@tagName(convention)})
+            else
+                try w.writeAll("where reflect.parameters : inputs"),
+            .project => try w.print("where reflect.project : {s}", .{ast.tokenText(requirement.projection)}),
             .target => try w.print("where reflect.target : {s}", .{requirement.target_shape.spelling()}),
         }
         try w.writeAll("\n");
     }
 
     for (ast.declFields(id)) |f| {
+        if (f.signature != .none) continue;
+        for (ast.siteAnnotations(f.annotations)) |annotation| try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
         try indent(w, depth + 1);
         try w.print("field \"{s}\" : ", .{ast.tokenText(f.name)});
         try dumpWrittenType(w, ast, f.written);
         try w.writeAll("\n");
+        if (f.default_value != .none) {
+            try indent(w, depth + 2);
+            try w.writeAll("default\n");
+            try dumpExpr(w, ast, offsets, f.default_value, depth + 3);
+        }
     }
 
     for (ast.declParams(id)) |p| {
+        for (ast.siteAnnotations(p.annotations)) |annotation| try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
         try indent(w, depth + 1);
         try w.print("param {s} \"{s}\" : ", .{
             @tagName(p.convention),
@@ -605,6 +633,18 @@ fn dumpStmt(
             try dumpExpr(w, ast, offsets, ast.stmtData(id).init, depth + 1);
         },
         .err => try w.writeByte('\n'),
+    }
+}
+
+fn dumpAnnotation(w: *std.Io.Writer, ast: *const Ast, offsets: Offsets, annotation: node.Annotation, depth: usize) std.Io.Writer.Error!void {
+    try indent(w, depth);
+    try w.print("annotation {s}", .{ast.tokenText(annotation.namespace)});
+    if (annotation.name != .none) try w.print(".{s}", .{ast.tokenText(annotation.name)});
+    try w.writeAll("\n");
+    for (ast.annotationArguments(annotation)) |argument| {
+        try indent(w, depth + 1);
+        if (argument.name != .none) try w.print("argument {s}\n", .{ast.tokenText(argument.name)}) else try w.writeAll("argument\n");
+        try dumpExpr(w, ast, offsets, argument.value, depth + 2);
     }
 }
 

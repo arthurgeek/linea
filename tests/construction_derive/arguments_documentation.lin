@@ -1,0 +1,73 @@
+import std.cli
+import std.cli.path
+import std.testing
+import std.mem
+
+struct ExplicitInfo {}
+
+impl cli.ArgumentInfo for ExplicitInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(about: "explicit limit description")
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct StartArguments {
+    /// Number of workers.
+    workers: cli.RequiredOption[UInt64],
+    /// Native configuration path.
+    config: path.RequiredPositional,
+    /// This description is overridden.
+    limit: cli.RequiredOption[UInt64, ExplicitInfo],
+}
+
+@derive(Release, cli.Commands)
+enum Service {
+    /// Start the service.
+    Start(StartArguments),
+    /// This case description is overridden.
+    Stop,
+}
+
+struct Descriptions {}
+
+impl cli.CommandInfo for Descriptions {
+    fn description(name: Str) -> Str where carries() {
+        if name == "stop" {
+            "explicit stop description"
+        } else {
+            ""
+        }
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    action: cli.Subcommands[Service, Descriptions],
+}
+
+fn help_contains(schema: cli.ArgumentSchema[Options], args: mem.Slice[Str], docs: mem.Slice[Str], omitted: Str) -> Result[(), testing.Failure] where carries() {
+    var cursor = cli.ArgCursor.from_slice(args)
+    defer let result = schema.parse(&cursor).unwrap()
+    match read result {
+        Help(text) => {
+            for expected in copy(docs) {
+                testing.assert(text.view().find(*expected).is_some(), "documentation missing from generated help")?
+            }
+            testing.assert(text.view().find(omitted).is_none(), "explicit metadata did not override the documentation")?
+        },
+        _ => return testing.assert(false, "requested help was not returned"),
+    }
+    .Ok(())
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("service").unwrap()
+    let root_docs = ["Start the service.", "explicit stop description"]
+    let root_args = ["--help"]
+    help_contains(schema, root_args.as_slice(), root_docs.as_slice(), "This case description is overridden.")?
+    let child_docs = ["Number of workers.", "Native configuration path.", "explicit limit description"]
+    let child_args = ["help", "start"]
+    help_contains(schema, child_args.as_slice(), child_docs.as_slice(), "This description is overridden.")?
+    .Ok(0)
+}

@@ -1,0 +1,29 @@
+@annotation(field)
+pub fn link[Name](next: Name) {
+    let _ = borrow next
+}
+
+@annotation(field)
+pub fn compare[Name](other: Name) {
+    let _ = borrow other
+}
+
+pub trait Related {
+    fn connected() -> Bool
+}
+
+template impl Related where reflect.target: struct {
+    fn connected() -> Bool {
+        for field in reflect.product.components {
+            if field.has_annotation(link) {
+                let _ = field.annotation_name(link, "next")
+            }
+            if field.has_annotation(compare) {
+                if reflect.product.common_source(field.annotation_name(compare, "other"), via: link, key: "next") {
+                    return true
+                }
+            }
+        }
+        false
+    }
+}

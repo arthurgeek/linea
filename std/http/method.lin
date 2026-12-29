@@ -14,6 +14,21 @@ pub enum Method {
     Other,
 }
 
+impl Method {
+    pub fn token(self: Self) -> Str {
+        match read self {
+            Get => "GET",
+            Head => "HEAD",
+            Post => "POST",
+            Put => "PUT",
+            Patch => "PATCH",
+            Delete => "DELETE",
+            Options => "OPTIONS",
+            Other => "",
+        }
+    }
+}
+
 // Method tokens are case-sensitive, so `get` is `Other`.
 fn method_of(token: Str) -> Method {
     if token == "GET" {

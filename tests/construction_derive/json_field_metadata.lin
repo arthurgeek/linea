@@ -1,0 +1,57 @@
+import std.json
+import std.mem
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+struct Entry {
+    @json.skip
+    local_only: UInt64 = 42,
+    @json.field(rename: "wire_id", aliases: ["id", "legacy_id"])
+    id: UInt64,
+    @json.field(omit_empty: true)
+    active: Option[Bool] = .None,
+    @json.field(omit_empty: false)
+    count: Option[UInt64] = .None,
+}
+
+fn main() -> UInt8 {
+    defer let entry = json.decode[Entry](r#"{"wire_id":7,"count":null}"#).unwrap()
+    if entry.local_only != 42 || entry.id != 7 || entry.active.is_some() || entry.count.is_some() {
+        return 1
+    }
+    defer var output = String.new()
+    json.encode(&output, entry).unwrap()
+    if output.view() != r#"{"wire_id":7,"count":null}"# {
+        return 2
+    }
+    defer let other = json.decode[Entry](r#"{"wire_id":8,"active":false,"count":0}"#).unwrap()
+    defer var encoded = String.new()
+    json.encode(&encoded, other).unwrap()
+    if encoded.view() != r#"{"wire_id":8,"active":false,"count":0}"# {
+        return 3
+    }
+    defer let renamed = json.decode[Entry](r#"{"legacy_id":9}"#).unwrap()
+    if renamed.id != 9 || renamed.active.is_some() || renamed.count.is_some() {
+        return 4
+    }
+    for invalid in [
+        r#"{"wire_id":7,"id":null}"#,
+        r#"{"id":7,"legacy_id":7}"#,
+    ] {
+        defer let result = json.decode[Entry](invalid)
+        let duplicate = match read result { Err(Value(failure)) => failure.reason() == .DuplicateKey, _ => false }
+        if !duplicate {
+            return 5
+        }
+    }
+    defer let malformed = json.decode[Entry](r#"{"id":null}"#)
+    let wrong_kind = match read malformed { Err(Value(failure)) => failure.reason() == .WrongKind, _ => false }
+    if !wrong_kind {
+        return 6
+    }
+    defer let extra = json.decode[Entry](r#"{"id":1,"extra":true}"#)
+    let unknown = match read extra { Err(Value(failure)) => failure.reason() == .UnknownField, _ => false }
+    if !unknown {
+        return 7
+    }
+    0
+}

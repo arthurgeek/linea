@@ -1,0 +1,255 @@
+import provider
+import types as domain
+
+use provider.Count
+use provider.Inspect
+use provider.Labels
+use provider.Roles
+
+@derive(provider.Count[UInt64])
+trait Search {
+    fn ready() -> Bool {
+        true
+    }
+
+    fn find(
+        id: domain.Identifier,
+        color: Str,
+    ) -> domain.ResultText // the callable result ends before this comment
+}
+
+// An explicit request for the leaf of the same dependency chain must
+// share its companion with the parameterized consumer.
+@derive(provider.Count[UInt64], provider.Inspect)
+trait Catalog {
+    fn find(id: domain.Identifier, color: Str) -> domain.ResultText
+}
+
+@derive(provider.Roles)
+trait NestedRoles {
+    fn first() -> domain.Wrapped[provider.Layer[UInt64, domain.Inner]]
+
+    fn second() -> provider.Layer[UInt64, domain.Outer]
+}
+
+trait FirstParameter {
+    fn count_first(self: Self) -> UInt64
+}
+
+template impl FirstParameter where reflect.target: trait, reflect.implementation: none {
+    fn count_first(self: Self) -> UInt64 {
+        let _ = borrow self
+        var count = UInt64(0)
+        for method in reflect.product.components {
+            for parameter in method.parameters {
+                if parameter.ordinal == 0 {
+                    let _first: Option[parameter.Type] = .None
+                }
+            }
+            count += 1
+        }
+        count
+    }
+}
+
+// Reading only the first parameter must not import the second one's type.
+@derive(FirstParameter)
+trait Selective {
+    fn find(id: UInt64, text: domain.ResultText) -> UInt64
+}
+
+@derive(provider.Labels)
+trait Marked {
+    fn locate(id: UInt64, @provider.label(text: "note") value: Str) -> UInt64
+}
+
+@derive(provider.Labels)
+trait Provided {
+    fn locate(@provider.label(text: "defaulted") value: UInt64) -> UInt64 {
+        value
+    }
+}
+
+trait Execute {
+    fn run(self: Self) -> UInt64
+}
+
+template impl Execute where reflect.target: trait, reflect.parameters: inputs {
+    fn run(self: Self) -> UInt64 {
+        let _ = borrow self
+        var total = UInt64(0)
+        for method in reflect.product.components {
+            let input: method.Input = if method.parameter_count == 1 {
+                2 * method.pack(|parameter| parameter.ordinal + 1)
+            } else {
+                method.pack(|parameter| parameter.ordinal + 1)
+            }
+            for parameter in method.parameters {
+                total += parameter.of(input)
+            }
+            total += method.invoke(input)
+        }
+        total
+    }
+}
+
+@derive(Execute)
+trait Arithmetic {
+    fn zero() -> UInt64
+
+    fn one(first: UInt64) -> UInt64
+
+    fn many(first: UInt64, second: UInt64, third: UInt64, fourth: UInt64) -> UInt64
+}
+
+struct Calculator {}
+
+impl Arithmetic for Calculator {
+    fn zero() -> UInt64 {
+        1
+    }
+
+    fn one(first: UInt64) -> UInt64 {
+        first
+    }
+
+    fn many(first: UInt64, second: UInt64, third: UInt64, fourth: UInt64) -> UInt64 {
+        first + 2 * second + 3 * third + 4 * fourth
+    }
+}
+
+trait Change {
+    fn run(self: Self) -> UInt64
+}
+
+template impl Change where reflect.target: trait, reflect.parameters: excluding_leading(inout) {
+    fn run(self: Self) -> UInt64 {
+        let _ = borrow self
+        var state = UInt64(10)
+        for method in reflect.product.components {
+            var input: method.Input = method.pack(|parameter| parameter.ordinal + 1)
+            let _ = method.invoke(input, &state)
+            state += input.1
+        }
+        state
+    }
+}
+
+@derive(Change)
+trait Counter {
+    fn add(inout state: UInt64, amount: UInt64, inout increment: UInt64) -> UInt64
+}
+
+impl Counter for Calculator {
+    fn add(inout state: UInt64, amount: UInt64, inout increment: UInt64) -> UInt64 {
+        state += amount
+        increment += 1
+        state
+    }
+}
+
+trait SelectArguments {
+    fn count(self: Self) -> UInt64
+}
+
+template impl SelectArguments where reflect.target: trait, reflect.implementation: none, reflect.parameters: excluding_leading(read) {
+    fn count(self: Self) -> UInt64 {
+        let _ = borrow self
+        var total = UInt64(0)
+        for method in reflect.product.components {
+            for parameter in method.parameters {
+                total += parameter.ordinal + 1
+            }
+        }
+        total
+    }
+}
+
+@derive(SelectArguments)
+trait Messages {
+    fn receive(context: Str, message: Str) -> UInt64
+
+    fn transfer(sink item: Str, value: Str) -> UInt64
+
+    fn ready() -> Bool
+}
+
+@copyable
+struct Packed[I, phantom O] {
+    input: I,
+}
+
+trait MakePacked {
+    fn build() -> Self
+}
+
+template impl MakePacked where reflect.target: trait, reflect.implementation: none, reflect.project: Packed, reflect.parameters: packed {
+    fn build() -> Self {
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let input: method.Input = method.pack(|parameter| parameter.ordinal + 1)
+                let packed = Packed[method.Input, method.Type] { input }
+                packed
+            },
+            {},
+        )
+    }
+}
+
+@derive(MakePacked, Execute)
+trait Wide {
+    fn sum(a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, h: UInt64, i: UInt64) -> UInt64
+}
+
+impl Wide for Calculator {
+    fn sum(a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, h: UInt64, i: UInt64) -> UInt64 {
+        a + b + c + d + e + f + g + h + i
+    }
+}
+
+fn main() -> UInt8 {
+    let wide: WideExecute[Calculator] = .{}
+    let packed: WideMakePacked = MakePacked.build()
+    if wide.run() != 90 || packed.sum.input.0.0 != 1 || packed.sum.input.4 != 9 {
+        return 8
+    }
+    let messages: MessagesSelectArguments = .{}
+    if messages.count() != 4 {
+        return 7
+    }
+    let change: CounterChange[Calculator] = .{}
+    if change.run() != 14 {
+        return 6
+    }
+    let execute: ArithmeticExecute[Calculator] = .{}
+    if execute.run() != 45 {
+        return 5
+    }
+    let roles: NestedRolesRoles = .{}
+    if roles.describe_roles() != "inner" {
+        return 8
+    }
+    let marked: MarkedLabels = .{}
+    let label = marked.find_label()
+    let provided: ProvidedLabels = .{}
+    if label != "note" || provided.find_label() != "defaulted" {
+        return 4
+    }
+    let selected: SelectiveFirstParameter = .{}
+    if selected.count_first() != 1 {
+        return 3
+    }
+    let inspect: SearchInspect = Inspect.inspect()
+    let (id, color) = copy(inspect.find.input)
+    let count: SearchCount = .{}
+    if id != 7 || color != "blue" || count.count(UInt64(1)) != 2 {
+        return 1
+    }
+    let catalog: CatalogCount = .{}
+    let published: CatalogInspect = Inspect.inspect()
+    if catalog.count(UInt64(1)) != 2 || published.find.input.0 != 7 {
+        return 2
+    }
+    0
+}

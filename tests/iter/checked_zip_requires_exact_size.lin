@@ -1,0 +1,7 @@
+fn main() -> UInt8 {
+    let left = [UInt8(1), 2]
+    let right = [UInt8(3), 4]
+    let filtered = left.as_slice().filter(|item| *item > 1)
+    let _ = filtered.zip_exact(right.as_slice()).unwrap()
+    0
+}

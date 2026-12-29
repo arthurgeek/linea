@@ -7,12 +7,12 @@ import std.testing
 // or `Status`, which the server alone decides, with `ControlByte` when its value holds a
 // control byte other than a tab, and with `Allocation` when the list could not
 // grow to hold it. `?` turns a refused allocation into `HeaderError.Allocation`.
-@(copyable, derive(Equatable, Debug, From[mem.Oom]))
+@(copyable, derive(Equatable, Debug))
 pub enum HeaderError {
     NotAToken,
     Framing,
     ControlByte,
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl Display for HeaderError {
@@ -208,6 +208,19 @@ impl[A: Allocator] ResponseHeaders[A] {
         testing.assert_eq(headers.get("Vary"), .None, "a value survived its removal")?
         testing.assert_eq(headers.get("Allow"), Option.Some("GET"), "another header was removed")?
         .Ok(())
+    }
+
+    fn matches_entity(self: Self, media: Str) -> Bool {
+        var matched = false
+        for header in self.fields.as_slice() {
+            if header.name.equals_ascii_folded("Content-Type") {
+                if matched || !matches_media(header.value.view(), media) {
+                    return false
+                }
+                matched = true
+            }
+        }
+        matched
     }
 
     // `get` returns the first value of `name`, compared under ASCII case folding.

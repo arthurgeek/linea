@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Contract)
+trait Invalid {
+    @http.get(path: "/items/..")
+    fn list() -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}

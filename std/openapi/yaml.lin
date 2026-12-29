@@ -1,0 +1,93 @@
+import std.json
+import std.mem
+import std.testing
+
+// The JSON tree already bounds nesting. Each container emits its own lines;
+// scalars and empty containers stay on the line with their key or list marker.
+fn write_yaml(inout output: Output, value: json.Value[mem.SystemAllocator], depth: UInt64) -> Result[(), Error] where carries() {
+    if value.kind() == .Object && value.members().unwrap().count() != 0 {
+        for entry in value.members().unwrap() {
+            yaml_indent(&output, depth)?
+            yaml_string(&output, entry.key.view())?
+            &output.append(":")?
+            write_yaml(&output, entry.value, depth + 1)?
+        }
+    } else if value.kind() == .Array && value.elements().unwrap().length() != 0 {
+        for read child in value.elements().unwrap() {
+            yaml_indent(&output, depth)?
+            &output.append("-")?
+            write_yaml(&output, child, depth + 1)?
+        }
+    } else {
+        &output.append(" ")?
+        if value.kind() == .String {
+            yaml_string(&output, value.as_str().unwrap())?
+        } else {
+            json.write(&output, value)?
+        }
+    }
+    if depth == 0 {
+        &output.append("\n")?
+    }
+    .Ok(())
+}
+
+fn yaml_indent(inout output: Output, depth: UInt64) -> Result[(), Error] where carries() {
+    if output.length() != 0 {
+        &output.append("\n")?
+    }
+    for _ in UInt64(0)..depth {
+        &output.append("  ")?
+    }
+    .Ok(())
+}
+
+// YAML double-quoted scalars accept the JSON escapes. Write each unchanged
+// UTF-8 span once, escaping non-printable scalars and line separators before
+// the reader can reject or normalize them. This applies to keys too.
+fn yaml_string(inout output: Output, value: Str) -> Result[(), Error] where carries() {
+    &output.append("\"")?
+    var start: UInt64 = 0
+    for scalar in value.scalars() {
+        let code = scalar.value
+        if code >= 32 && code != 34 && code != 92 && !(code >= 127 && code <= 159) && code != 8232 && code != 8233 && code != 65279 && code != 65534 && code != 65535 {
+            continue
+        }
+        &output.append(value.slice(start, scalar.offset).unwrap())?
+        match read code {
+            34 => &output.append(r#"\""#)?,
+            92 => &output.append(r"\\")?,
+            10 => &output.append(r"\n")?,
+            _ => "\\u{code:04x}".fmt(&output)?,
+        }
+        // All escaped scalars are in the BMP.
+        start = scalar.offset + if code < 128 {
+            1
+        } else if code < 2048 {
+            2
+        } else {
+            3
+        }
+    }
+    &output.append(value.slice(start, value.length()).unwrap())?
+    &output.append("\"")?
+    .Ok(())
+}
+
+test "YAML keeps numeric keys, empty containers and Unicode line separators" {
+    defer let root = json.parse(r#"{"200":["a\u0085b\u2028c\u2029d",{},[]],"\u0085":"line\nend"}"#).unwrap()
+    defer var output = String.new()
+    write_yaml(&output, root, 0).unwrap()
+    testing.assert(output.view().find(r#""200":"#).is_some(), "a numeric key became a number")?
+    testing.assert(output.view().find(r"a\u0085b\u2028c\u2029d").is_some(), "a line separator changed")?
+    testing.assert(output.view().find(r#""\u0085":"#).is_some(), "a key changed")?
+    testing.assert(output.view().find(r"line\nend").is_some(), "a newline changed")?
+    testing.assert(output.view().find(r"- {}").is_some() && output.view().find("- []").is_some(), "an empty container changed")
+}
+
+test "YAML escapes non-printable scalars in keys and values" {
+    defer let root = json.parse(r#"{"\u007f\u0080\u009f":"\u0000\u001f\ufffe\uffff\ufeff"}"#).unwrap()
+    defer var output = String.new()
+    write_yaml(&output, root, 0).unwrap()
+    testing.assert_eq(output.view().trim_ascii(), r#""\u007f\u0080\u009f": "\u0000\u001f\ufffe\uffff\ufeff""#, "a forbidden scalar was emitted literally")
+}

@@ -1,0 +1,5 @@
+error[T-Derive]: multiple HTTP request bodies
+ --> tests/construction_derive/http_binding_duplicate_body.lin:6:8
+  |
+6 |     fn update(@http.body left: UInt64, @http.body right: UInt64) -> UInt64
+  |        ^^^^^^ bind just one body

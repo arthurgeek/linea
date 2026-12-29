@@ -1,0 +1,157 @@
+import std.cli
+import std.cli.path
+import std.testing
+import std.text
+
+struct PortName {}
+
+impl cli.ArgumentInfo for PortName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("PORT"))
+    }
+}
+
+struct ConfigName {}
+
+impl cli.ArgumentInfo for ConfigName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("CONFIG"), together_with: .Some("port"))
+    }
+}
+
+struct IncorrectRelationship {}
+
+impl cli.ArgumentInfo for IncorrectRelationship {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(together_with: .Some("PORT"))
+    }
+}
+
+struct FirstName {}
+
+impl cli.ArgumentInfo for FirstName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("second"))
+    }
+}
+
+struct SecondName {}
+
+impl cli.ArgumentInfo for SecondName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("SECOND"))
+    }
+}
+
+struct NeedsSecond {}
+
+impl cli.ArgumentInfo for NeedsSecond {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(together_with: .Some("second"))
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct OptionalOptions {
+    first: cli.OptionalPositional[UInt16, FirstName],
+    second: cli.OptionalPositional[UInt16, SecondName],
+    flag: cli.Switch[NeedsSecond],
+}
+
+@derive(Release, cli.Arguments)
+struct InvalidOptions {
+    port: cli.RequiredPositional[UInt16, PortName],
+    flag: cli.Switch[IncorrectRelationship],
+}
+
+@(copyable, derive(Release, Equatable, Debug, text.Parse, text.Choice))
+enum Mode {
+    Fast,
+    Slow,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    /// port to use
+    port: cli.RequiredPositional[UInt16, PortName],
+    /// path to open
+    config: path.RequiredPositional[ConfigName],
+    count: cli.RepeatedOption[UInt64],
+    mode: cli.RepeatedChoiceOption[Mode],
+    tag: cli.RepeatedTextOption,
+    /// messages to send
+    message: cli.VariadicTextPositional,
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("tool").unwrap()
+    let input = ["5", "config.json", "--count=1", "--count", "2", "--mode=slow", "--mode", "fast", "--tag", "x", "--tag", "", "--", "a b", "-c"]
+    var cursor = cli.ArgCursor.from_slice(input.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    match read parsed {
+        Parsed(options) => {
+            testing.assert_eq(options.port.value, UInt16(5), "renamed positional was not decoded")?
+            testing.assert_eq(options.config.value.view().as_bytes(), "config.json".as_bytes(), "renamed native positional was not decoded")?
+            testing.assert_eq(options.count.values.as_slice(), [UInt64(1), 2].as_slice(), "typed repeat lost values")?
+            testing.assert_eq(options.mode.values.as_slice(), [Mode.Slow, .Fast].as_slice(), "derived repeated choice lost order")?
+            testing.assert_eq(options.tag.values.length(), UInt64(2), "text repeat lost values")?
+            testing.assert_eq(options.tag.values[1].view(), "", "empty supplied text was lost")?
+            testing.assert_eq(options.message.values.length(), UInt64(2), "variadic text lost values")?
+            testing.assert_eq(options.message.values[0].view(), "a b", "text value boundaries changed")?
+            testing.assert_eq(options.message.values[1].view(), "-c", "terminator was ignored")?
+        },
+        Version(_) => testing.assert(false, "unexpected help")?,
+        Help(_) => testing.assert(false, "unexpected help")?,
+    }
+    let help_args = ["--help"]
+    var help_cursor = cli.ArgCursor.from_slice(help_args.as_slice())
+    defer let help = schema.parse(&help_cursor).unwrap()
+    match read help {
+        Help(text) => {
+            testing.assert(text.view().find("<PORT>").is_some(), "help lost public positional name")?
+            testing.assert(text.view().find("port to use").is_some(), "renamed positional lost documentation")?
+            testing.assert(text.view().find("<CONFIG>").is_some(), "native positional lost public name")?
+            testing.assert(text.view().find("--mode: fast, slow").is_some(), "derived choice help missing")?
+        },
+        Version(_) => testing.assert(false, "unexpected version")?,
+        Parsed(_) => testing.assert(false, "unexpected arguments")?,
+    }
+    let invalid: Result[cli.ArgumentSchema[InvalidOptions], cli.CliError] = cli.ArgumentSchema.new("invalid")
+    testing.assert(
+        match invalid {
+            Err(InvalidValue(_)) => true,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "relationship incorrectly used a public spelling instead of a structural field",
+    )?
+    defer let optional: cli.ArgumentSchema[OptionalOptions] = cli.ArgumentSchema.new("optional").unwrap()
+    let missing_second = ["10", "--flag"]
+    var missing_cursor = cli.ArgCursor.from_slice(missing_second.as_slice())
+    defer let refused = optional.parse(&missing_cursor)
+    testing.assert(
+        match read refused {
+            Err(RequiredTogether(flag, second)) => flag == "--flag" && second == "SECOND",
+            _ => false,
+        },
+        "structural name resolved to a different positional's public spelling",
+    )?
+    let supplied = ["10", "20", "--flag"]
+    var supplied_cursor = cli.ArgCursor.from_slice(supplied.as_slice())
+    defer let accepted = optional.parse(&supplied_cursor).unwrap()
+    testing.assert(
+        match read accepted {
+            Parsed(options) => options.first.value == .Some(UInt16(10)) && options.second.value == .Some(UInt16(20)) && options.flag.value,
+            Version(_) => false,
+            Help(_) => false,
+        },
+        "renamed structural relationships lost supplied values",
+    )?
+    .Ok(0)
+}

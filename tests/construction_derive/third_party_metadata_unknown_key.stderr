@@ -1,0 +1,5 @@
+error[T-Reflection]: use an argument understood by the consuming template
+  --> tests/construction_derive/third_party_metadata_unknown_key/main.lin:20:22
+   |
+20 |     @links.reference(targte: "id")
+   |                      ^^^^^^ this annotation argument has no consumer

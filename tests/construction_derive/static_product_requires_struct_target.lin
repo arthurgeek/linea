@@ -1,0 +1,13 @@
+trait Schema {
+    fn register()
+}
+
+template impl Schema {
+    fn register() {
+        for _component in reflect.product.components {}
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

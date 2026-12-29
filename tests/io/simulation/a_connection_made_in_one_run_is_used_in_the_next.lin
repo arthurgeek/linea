@@ -14,8 +14,8 @@ fn main() -> Result[UInt8, io.IoError] {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let (listener, client, accepted) = &sim.run(
         |inout _| {
-            var listener = net.listen(net.loopback(80)).unwrap()
-            var client = net.connect(net.loopback(80)).unwrap()
+            var listener = net.listen(net.Address.loopback(80)).unwrap()
+            var client = net.connect(net.Address.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
             let _ = io.write_all(&client, "hello".as_bytes()).unwrap()
             (listener, client, connection)

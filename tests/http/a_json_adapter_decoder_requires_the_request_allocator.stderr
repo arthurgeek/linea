@@ -1,0 +1,5 @@
+error[T-Bound]: `H` requires `Endpoint[(), SystemAllocator]`, and `http.JsonToJson[fn(read Input) -> UInt64]` does not implement it
+  --> tests/http/a_json_adapter_decoder_requires_the_request_allocator.lin:14:13
+   |
+14 |     &router.route("POST /", http.json_to_json(wrong)).unwrap()
+   |             ^^^^^ another implementation of `Endpoint[(), mem.SystemAllocator]` for `http.JsonToJson[fn(read Input) -> UInt64]` would overlap the one that matches it; pass a value whose type implements it

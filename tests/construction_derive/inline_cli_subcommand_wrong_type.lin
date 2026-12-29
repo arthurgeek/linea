@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.subcommand
+    command: UInt64,
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { command = 1 }
+    0
+}

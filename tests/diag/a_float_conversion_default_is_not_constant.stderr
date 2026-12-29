@@ -1,0 +1,5 @@
+error[T-Default]: a default is worked out where the parameter is declared, so it is a constant expression
+ --> tests/diag/a_float_conversion_default_is_not_constant.lin:3:26
+  |
+3 | fn rate(value: Float32 = Float32(source)) -> Float32 {
+  |                          ^^^^^^^^^^^^^^^ this is not a constant

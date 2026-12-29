@@ -28,9 +28,9 @@ let schema = embed("../schema.sql")
 // - `InvalidTimestamp` when a stored Unix timestamp is outside Linea's
 //   representable range (years 0000..9999);
 // - `OutOfMemory` when allocating an entry or growing a collection fails.
-@derive(Debug, Release, From[sqlite.Error])
+@derive(Debug, Release)
 pub enum BookError {
-    Sqlite(sqlite.Error),
+    Sqlite(@from sqlite.Error),
     NegativeLimit(Int64),
     InvalidTimestamp(Int64),
     OutOfMemory,
@@ -76,9 +76,9 @@ struct Book {
 // three move into the returned `Entry`. Out-of-range timestamps return
 // `BookError.InvalidTimestamp` rather than fabricating a current time.
 fn read_entry(select: Statement) -> Result[Entry, BookError] where carries() {
-    defer let name = select.text(0)?
-    defer let message = select.text(1)?
-    let seconds = select.integer(2)?
+    defer let name = select.get[String](0)?
+    defer let message = select.get[String](1)?
+    let seconds = select.get[Int64](2)?
     let signed = time.Timestamp.from_unix(seconds, 0) else {
         return .Err(.InvalidTimestamp(seconds))
     }
@@ -477,6 +477,17 @@ impl Book {
         }
         testing.assert(refused, "an invalid timestamp was silently accepted")?
         .Ok(())
+    }
+
+    test "a nonnumeric stored timestamp is refused without coercion" {
+        defer var book = Book.open_in_memory("nonnumeric_timestamp").unwrap()
+        &book.database.execute("INSERT INTO entries (name, message, signed_at) VALUES ('Eve', 'Time traveler', 'not a timestamp')").unwrap()
+        &book.sign("Ada", "Valid newest row").unwrap()
+        defer let result = &book.newest(10)
+        testing.assert(match read result {
+            Err(Sqlite(ColumnType(column, expected, actual))) => column == 2 && expected == .Integer && actual == .Text,
+            _ => false,
+        }, "a nonnumeric timestamp was coerced to zero")?
     }
 
     test "a refused entry push settles the rejected entry and earlier rows" {

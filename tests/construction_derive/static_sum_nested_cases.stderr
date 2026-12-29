@@ -1,0 +1,5 @@
+error[T-Reflection]: walk sum cases outside reflected cases and component loops
+ --> tests/construction_derive/static_sum_nested_cases.lin:8:27
+  |
+8 |             for _inner in reflect.sum.cases {}
+  |                           ^^^^^^^^^^^^^^^^^ this sum traversal has no valid lexical template context

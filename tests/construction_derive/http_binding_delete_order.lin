@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Contract)
+trait Invalid {
+    @http.delete(path: r"/shelves/{title}/entries/{shelf}")
+    fn remove(shelf: UInt64, title: Str) -> http.NoContent
+}
+
+fn main() -> UInt8 {
+    0
+}

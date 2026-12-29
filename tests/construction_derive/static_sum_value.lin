@@ -1,0 +1,46 @@
+trait Lookup {
+    fn from_name(name: Str) -> Option[Self]
+
+    fn name_at(index: UInt64) -> Option[Str] where carries()
+}
+
+template impl Lookup where reflect.target: enum {
+    fn from_name(name: Str) -> Option[Self] {
+        for variant in reflect.sum.cases {
+            if name == variant.lower_name {
+                return .Some(variant.value)
+            }
+        }
+        .None
+    }
+
+    fn name_at(index: UInt64) -> Option[Str] where carries() {
+        for variant in reflect.sum.cases {
+            if index == variant.ordinal {
+                return .Some(variant.lower_name)
+            }
+        }
+        .None
+    }
+}
+
+@derive(Lookup)
+enum Example {
+    Cpu,
+    Gpu,
+}
+
+@derive(Lookup)
+enum Empty {}
+
+fn main() -> UInt8 {
+    let picked = Example.from_name("gpu") else {
+        return 1
+    }
+    let correct = match read picked { Gpu => true, _ => false }
+    if correct && Example.name_at(0) == .Some("cpu") && Example.name_at(2).is_none() && Empty.from_name("x").is_none() {
+        0
+    } else {
+        2
+    }
+}

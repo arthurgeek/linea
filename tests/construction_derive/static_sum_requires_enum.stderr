@@ -1,0 +1,5 @@
+error[T-Reflection]: state `reflect.target: enum` in the template
+ --> tests/construction_derive/static_sum_requires_enum.lin:7:25
+  |
+7 |         for _variant in reflect.sum.cases {}
+  |                         ^^^^^^^^^^^^^^^^^ sum traversal requires an enum target

@@ -1,0 +1,7 @@
+error[T-Derive]: `Event` cannot derive `Encode` because component type `json.Presence` does not implement `Encode`
+ --> tests/json_typed/encode_presence_refused.lin:5:14
+  |
+5 | @derive(json.Encode)
+  |              ^^^^^^ implement `Encode` for `json.Presence`, or write this implementation by hand
+7 |     attachment: json.Presence,
+  |     ---------- this component has type `json.Presence`

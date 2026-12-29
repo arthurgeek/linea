@@ -1,0 +1,5 @@
+error[T-Bound]: `T` requires `Integer`, and `Str` is not a built-in integer type
+ --> tests/construction_derive/typed_annotation_shared_bound/main.lin:7:6
+  |
+7 |     @tags.pair("first", "second")
+  |      ^^^^ supply a built-in integer type or an Integer-constrained parameter

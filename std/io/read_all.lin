@@ -423,20 +423,8 @@ test "whole input rejects unreported destination overflow" {
 @copyable
 @derive(Debug, Release)
 pub enum ReadTextError[E] {
-    Read(ReadAllError[E]),
-    Encoding(text.Utf8Error),
-}
-
-impl[E] From[ReadAllError[E]] for ReadTextError[E] {
-    fn from(sink source: ReadAllError[E]) -> ReadTextError[E] {
-        .Read(source)
-    }
-}
-
-impl[E] From[text.Utf8Error] for ReadTextError[E] {
-    fn from(sink source: text.Utf8Error) -> ReadTextError[E] {
-        .Encoding(source)
-    }
+    Read(@from ReadAllError[E]),
+    Encoding(@from text.Utf8Error),
 }
 
 impl[E] ReadTextError[E] {

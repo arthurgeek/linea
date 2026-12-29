@@ -1,0 +1,5 @@
+error[T-Derive]: positional 'item' is already declared
+ --> tests/construction_derive/inline_cli_duplicate_positional.lin:7:21
+  |
+7 |     @cli.positional("item")
+  |                     ^^^^^^ choose a unique CLI positional name

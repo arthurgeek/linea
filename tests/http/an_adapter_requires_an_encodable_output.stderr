@@ -1,0 +1,12 @@
+error[T-Bound]: `T` requires `Encode`, and `Output` does not implement it
+  --> tests/http/an_adapter_requires_an_encodable_output.lin:12:34
+   |
+12 |     &router.route("POST /", http.text_to_json(wrong)).unwrap()
+   |                                  ^^^^^^^^^^^^ implement it for that type
+error[T-Bound]: `H` requires `Endpoint[(), SystemAllocator]`, and `http.TextToJson[Output]` does not implement it
+  --> tests/http/an_adapter_requires_an_encodable_output.lin:12:13
+   |
+12 |     &router.route("POST /", http.text_to_json(wrong)).unwrap()
+   |             ^^^^^ implement `Encode` for `Output`
+   |
+   = help: `http.TextToJson[T]` implements `Endpoint[(), SystemAllocator]` when `T` implements `Encode`, and `Output` does not

@@ -1,0 +1,9 @@
+pub trait Classify {
+    fn classify(_: Self) -> UInt8
+}
+
+template impl Classify where reflect.target: struct {
+    fn classify(_: Self) -> UInt8 {
+        1
+    }
+}

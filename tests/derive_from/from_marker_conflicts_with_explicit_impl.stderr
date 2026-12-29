@@ -1,0 +1,7 @@
+error[N-Duplicate]: `From` is already implemented for `Failure` with the same arguments
+ --> tests/derive_from/from_marker_conflicts_with_explicit_impl.lin:6:13
+  |
+6 |     Absent(@from Missing),
+  |             ^^^^ a trait is implemented once per arguments and type
+9 | impl From[Missing] for Failure {
+  |      ---- already implemented here

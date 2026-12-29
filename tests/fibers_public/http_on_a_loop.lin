@@ -40,7 +40,7 @@ fn exchange(address: net.Address, home: io.Io) -> Bool {
 fn main() -> UInt8 {
     let home = io.Loop.open(carriers: 1).unwrap()
     let server = sink [home] |sink me: Chan[Send[Bool, End]]| {
-        let listener = net.listen(net.loopback(0)).unwrap()
+        let listener = net.listen(net.Address.loopback(0)).unwrap()
         let address = listener.local_address().unwrap()
         let client_body = sink [sink address, sink home = copy(home)] |sink peer: Chan[Send[Bool, End]]| {
             peer.send(exchange(address, home)).close()

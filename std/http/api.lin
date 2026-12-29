@@ -1,0 +1,2182 @@
+import std.collections
+import std.fmt
+import std.hash
+import std.json as json_format
+import std.mem
+
+/// An operation publishes an entity at 200–203 or a bodyless success at 204.
+/// The output type determines which codes can be used.
+@(copyable, derive(Release, Equatable))
+pub type SuccessCode = UInt16 where it in 200..=204
+
+impl SuccessCode {
+    pub fn as_status(self: Self) -> Status {
+        let SuccessCode(value) = copy(self)
+        Status.of(Code?(value).unwrap())
+    }
+}
+
+/// Successful completion with no entity, such as deleting a resource.
+@(copyable, derive(Release))
+pub struct NoContent {}
+
+/// Resolve the declared success status before any consumer uses the operation.
+/// The default status on an unannotated success is selected by its output type.
+pub trait ResponseStatus: ResponseShape {
+    fn default_status() -> SuccessCode where carries()
+
+    /// Only one layer can map domain failures onto the HTTP response.
+    fn has_domain_failure() -> Bool where carries()
+
+    fn permits_success_header(name: Str) -> Bool where carries()
+
+    fn success_status(declared: SuccessCode, protected: Bool = false) -> Result[SuccessCode, RouteError] where carries()
+}
+
+default impl[T: ResponseShape] ResponseStatus for T {
+    fn has_domain_failure() -> Bool {
+        false
+    }
+
+    fn permits_success_header(_name: Str) -> Bool {
+        true
+    }
+
+    fn default_status() -> SuccessCode {
+        SuccessCode(200)
+    }
+
+    fn success_status(declared: SuccessCode, _protected: Bool) -> Result[SuccessCode, RouteError] {
+        if declared.as_status().is_bodyless() {
+            return .Err(.InvalidPattern)
+        }
+        .Ok(copy(declared))
+    }
+}
+
+impl ResponseStatus for NoContent {
+    fn has_domain_failure() -> Bool {
+        false
+    }
+
+    fn permits_success_header(_name: Str) -> Bool {
+        true
+    }
+
+    fn default_status() -> SuccessCode {
+        SuccessCode(204)
+    }
+
+    fn success_status(declared: SuccessCode, _protected: Bool) -> Result[SuccessCode, RouteError] {
+        let status = declared.as_status()
+        if status != .NoContent {
+            return .Err(.InvalidPattern)
+        }
+        .Ok(SuccessCode(204))
+    }
+}
+
+impl[T: ResponseStatus, E: FailureMapping] ResponseStatus for Result[T, E] {
+    fn has_domain_failure() -> Bool {
+        true
+    }
+
+    fn permits_success_header(_name: Str) -> Bool {
+        false
+    }
+
+    fn default_status() -> SuccessCode {
+        T.default_status()
+    }
+
+    fn success_status(declared: SuccessCode, protected: Bool) -> Result[SuccessCode, RouteError] {
+        if T.has_domain_failure() || !valid_failure_table[E](.None, protected: protected) {
+            return .Err(.InvalidPattern)
+        }
+        T.success_status(declared, protected)
+    }
+}
+
+/// A domain failure may share its status with an infrastructure error.
+@(copyable, derive(Release, Equatable))
+pub type FailureCode = UInt16 where it in 400..=599
+
+impl FailureCode {
+    pub fn as_status(self: Self) -> Status {
+        let FailureCode(value) = copy(self)
+        Status.of(Code?(value).unwrap())
+    }
+}
+
+/// Only the application adapter emits this media type. The status alone
+/// cannot tell a domain error from a refusal by the router or middleware.
+pub let domain_failure_media_type: Str = "application/vnd.linea.domain-error+json"
+
+pub trait DomainFailure {
+    fn status() -> FailureCode where carries()
+}
+
+/// A response status and, for a tagged error, its wire discriminator.
+@(copyable, derive(Release))
+pub struct FailureCase {
+    code: FailureCode,
+    tag: Option[Str],
+}
+
+/// Select a case by index on the server and after decoding on the client.
+/// The ordered table is also the source of the documented responses.
+pub trait FailureMapping {
+    fn case_index(self: Self) -> UInt64 where carries()
+
+    fn case_at(index: UInt64) -> Option[FailureCase] where carries()
+}
+
+/// Map the declaration ordinal of a tagged error to its HTTP status.
+pub trait FailureStatuses {
+    fn status_at(index: UInt64) -> FailureCode where carries()
+}
+
+pub fn failure_status_at[E: FailureStatuses](index: UInt64) -> FailureCode {
+    E.status_at(index)
+}
+
+/// Assign an HTTP failure status to a variant of a tagged error.
+@annotation(variant)
+pub fn failure_code(code: UInt16) {
+    let _ = borrow code
+}
+
+/// A tagged enum derives its own discriminators and ordinal lookup.
+template impl FailureMapping where reflect.target: enum {
+    fn case_index(self: Self) -> UInt64 {
+        reflect.sum.require(reflect.sum.has_annotation(json_format.tagged), "HTTP failure variants need tagged JSON", "add @json.tagged to the error enum")
+        match read self {
+            reflect.case => reflect.case.ordinal,
+        }
+    }
+
+    fn case_at(index: UInt64) -> Option[FailureCase] {
+        for variant in reflect.sum.cases {
+            if variant.ordinal == index {
+                let code = if variant.has_annotation(failure_code) {
+                    FailureCode(variant.annotation(failure_code, "code"))
+                } else {
+                    failure_status_at[Self](index)
+                }
+                return .Some(FailureCase { code, tag = .Some(variant.name) })
+            }
+        }
+        .None
+    }
+}
+
+default impl[E: DomainFailure] FailureMapping for E {
+    fn case_index(self: Self) -> UInt64 {
+        let _ = borrow self
+        0
+    }
+
+    fn case_at(index: UInt64) -> Option[FailureCase] {
+        if index == 0 {
+            return .Some(FailureCase { code = E.status(), tag = .None })
+        }
+        .None
+    }
+}
+
+/// Reject malformed tables consistently on both sides of the connection.
+fn valid_failure_table[E: FailureMapping](status: Option[Status], protected: Bool = true) -> Bool {
+    let first = E.case_at(0) else {
+        return false
+    }
+    if first.tag.is_none() {
+        let mapped = first.code.as_status()
+        return (protected || mapped != .Unauthorized) && (status.is_none() || status == .Some(mapped)) && E.case_at(1).is_none()
+    }
+    var found = status.is_none()
+    for index in UInt64(0)..200 {
+        let mapping = E.case_at(index) else {
+            return found
+        }
+        let mapped = mapping.code.as_status()
+        if mapping.tag.is_none() || (mapped == .Unauthorized && !protected) {
+            return false
+        }
+        if status == .Some(mapped) {
+            found = true
+        }
+    }
+    found && E.case_at(200).is_none()
+}
+
+fn failure_status[E: FailureMapping](failure: E) -> Option[Status] where carries() {
+    let mapping = E.case_at(failure.case_index()) else {
+        return .None
+    }
+    .Some(mapping.code.as_status())
+}
+
+/// Render a successful value or a typed domain failure.
+pub trait ApiResponse {
+    fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] where carries(request)
+}
+
+default impl[T: json_format.Encode + EntityMedia] ApiResponse for T {
+    fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
+        let media = T.entity_content_type()
+        if success.is_bodyless() || !json_media(media) {
+            return .Err(Error.new(.InternalServerError))
+        }
+        .Ok(json_entity(request, self, media)?.with_status(success))
+    }
+}
+
+impl[T: Release, F: EntityFormat[T]] ApiResponse for WireEntity[T, F] {
+    fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
+        if success.is_bodyless() {
+            return .Err(Error.new(.InternalServerError))
+        }
+        let encoded = F.encode_wire(self.value, request.allocator())?
+        var response = bytes(request, encoded).with_status(success)
+        &response.set_header("Content-Type", F.media())?
+        .Ok(response)
+    }
+}
+
+impl ApiResponse for NoContent {
+    fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
+        let _ = borrow self
+        if success != .NoContent {
+            return .Err(Error.new(.InternalServerError))
+        }
+        .Ok(no_content(request))
+    }
+}
+
+impl[T: ApiResponse, E: FailureMapping + json_format.Encode] ApiResponse for Result[T, E] {
+    fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
+        match read self {
+            Ok(value) => value.respond(request, success),
+            Err(failure) => {
+                let status = failure_status(failure) else {
+                    return .Err(Error.new(.InternalServerError))
+                }
+                var response = json(request, failure)?.with_status(status)
+                &response.set_header("Content-Type", domain_failure_media_type)?
+                .Ok(response)
+            },
+        }
+    }
+}
+
+/// A transport-independent operation. Each application supplies the domain
+/// input, result and failure types, and the status for a domain failure.
+pub trait Procedure {
+    type Input
+    type Output
+    type Failure
+
+    fn run(input: Self.Input) -> Result[Self.Output, Self.Failure] where carries()
+
+    fn status(failure: Self.Failure) -> Status where carries()
+}
+
+/// A GET may bind a named header or cookie, alone or after a path capture.
+/// Without either, a second argument is a query value.
+@annotation(component)
+pub fn get(path: Str, status: UInt16 = 200, header: Str = "", cookie: Str = "") {
+    let _ = borrow path
+    let _ = borrow status
+    let _ = borrow header
+    let _ = borrow cookie
+}
+
+/// A GET with one named query parameter. The signature supplies the name.
+@annotation(method)
+pub fn query(path: Str, status: UInt16 = 200) {
+    let _ = borrow path
+    let _ = borrow status
+}
+
+/// A JSON request body decoded in the request arena.
+@annotation(component)
+pub fn post(path: Str, status: UInt16 = 200) {
+    let _ = borrow path
+    let _ = borrow status
+}
+
+/// A JSON request that replaces a resource.
+@annotation(method)
+pub fn put(path: Str, status: UInt16 = 200) {
+    let _ = borrow path
+    let _ = borrow status
+}
+
+/// A JSON request that applies a partial update.
+@annotation(method)
+pub fn patch(path: Str, status: UInt16 = 200) {
+    let _ = borrow path
+    let _ = borrow status
+}
+
+/// Delete one resource identified by a named path segment.
+@annotation(method)
+pub fn delete(path: Str, status: UInt16 = 200) {
+    let _ = borrow path
+    let _ = borrow status
+}
+
+@(copyable, derive(Release))
+pub struct Get[phantom Action] {
+    path: Str,
+}
+
+@(copyable, derive(Release))
+pub struct Post[phantom Action] {
+    path: Str,
+}
+
+pub trait Operation {
+    fn at(path: Str) -> Self where carries(path)
+
+    fn register(self: Self, inout router: ServiceRouter) -> Result[(), RouteError] where retains(router: self), carries()
+}
+
+/// The operation record supplies the paths used by the router and clients.
+pub trait Api {
+    fn contract() -> Self
+
+    fn release_contract(sink self: Self)
+
+    fn router(self: Self, authorize: Option[BearerCheck] = .None) -> Result[ServiceRouter, RouteError] where carries(self, authorize)
+}
+
+template impl Api where reflect.target: struct, reflect.components: Operation {
+    fn release_contract(sink self: Self) {
+        match self {
+            reflect.case => {
+                for method in reflect.components.reversed {
+                    Release.release(method.of(self))
+                }
+            },
+        }
+    }
+
+    fn contract() -> Self {
+        reflect.construct(
+            reflect.product,
+            |component| {
+                let path = if component.has_annotation(get) {
+                    component.require(component.type_head_is(Get) && !component.has_annotation(post), "a GET operation requires a Get field", "declare a single request method")
+                    component.require_text(
+                        component.annotation(get, "path"),
+                        "a GET operation needs one path parameter",
+                        "use an absolute path with one complete named segment",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: " ",
+                        one_span: [r"{", r"}"],
+                        separated_by: "/",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../", r"...}"],
+                    )
+                    component.require_unique(component.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
+                    component.annotation(get, "path")
+                } else {
+                    component.require(component.has_annotation(post) && component.type_head_is(Post), "a POST operation requires a Post field", "declare a single request method")
+                    component.require_text(
+                        component.annotation(post, "path"),
+                        "a POST operation needs a literal path",
+                        "use an absolute path without parameters",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: r"{} ",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../"],
+                    )
+                    component.require_unique(component.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write")
+                    component.annotation(post, "path")
+                }
+                let operation: component.Type = Operation.at(path)
+                operation
+            },
+            {},
+        )
+    }
+
+    fn router(self: Self, authorize: Option[BearerCheck]) -> Result[ServiceRouter, RouteError] where carries(self, authorize) {
+        let _ = borrow authorize
+        defer var router = Router.new()
+        match read self {
+            reflect.case => {
+                for component in reflect.components {
+                    Operation.register(component.of(self), &router)?
+                }
+            },
+        }
+        .Ok(router)
+    }
+}
+
+/// Preserve a method's input and result types and the input's lifetime
+/// when the result can borrow it, as with a slice of a path parameter.
+@(copyable, derive(Release))
+struct ApiMethod[I, O] {
+    handler: fn(input: I) -> O where carries(input),
+}
+
+pub fn api_method[I, O](handler: fn(input: I) -> O where carries(input)) -> ApiMethod[I, O] where carries(handler) {
+    .{ handler = copy(handler) }
+}
+
+impl[I, O] JsonTransform for ApiMethod[I, O] {
+    type Input = I
+    type Output = O
+
+    fn transform(self: Self, input: I) -> O where carries(input), borrows(input) {
+        (self.handler)(input)
+    }
+}
+
+// A trait's implementation supplies the handler directly. The endpoint owns
+// only the callable and finishes serialization before releasing its argument.
+@(copyable, derive(Release))
+struct PathParameterToJson[A, B, O] {
+    handler: fn(key: A, filter: B) -> O where carries(key, filter),
+    operation: OperationInfo,
+}
+
+impl[S, P: Allocator, A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + ResponseStatus + Release] Endpoint[S, P] for PathParameterToJson[A, B, O] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let _ = borrow body
+        defer let cookie = incoming_cookie(request, self.operation)?
+        defer let inputs: (A, B) = paired_input(request, self.operation, borrow cookie)?
+        defer let output = (self.handler)(inputs.0, inputs.1)
+        output.respond(request, self.operation.success.as_status())
+    }
+}
+
+pub fn register_path_query[A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(A, B), O], handler: fn(key: A, filter: B) -> O where carries(key, filter)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
+    let info = method.public_descriptor()?
+    check_paired_binding[B](info)?
+    defer let pattern = operation_pattern(info)?
+    Router.route(&router, pattern.view(), PathParameterToJson[A, B, O] { handler = copy(handler), operation = info })
+}
+
+pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(A, B), O], sink handler: fn(key: A, body: B) -> O where carries(key, body)) -> Result[(), RouteError] where carries(), retains(router: router, handler) {
+    let info = method.public_descriptor()?
+    if !info.path_json_body() {
+        return .Err(.InvalidPattern)
+    }
+    defer let pattern = operation_pattern(info)?
+    let status = info.success.as_status()
+    &router.route_raw(
+        pattern.view(),
+        [sink handler, sink status] |inout state, request, inout body| {
+            let _ = borrow state
+            defer let key: A = parameter_input(request, .None)?
+            defer let item = read_json_body[mem.SystemAllocator, B](request, &body, contract: true)?
+            defer let output = handler(key, item)
+            output.respond(request, status)
+        },
+    )
+}
+
+// Hold decoded cookie storage across parsing, the handler call and response
+// serialization. The parsed value may itself borrow the decoded text.
+fn incoming_cookie[P: Allocator](request: Request[P], info: OperationInfo) -> Result[Option[String[mem.Handle[P]]], Error[P]] where carries(.Ok.Some: request) {
+    match read info.field() {
+        Some(Cookie(name)) => .Ok(request.cookie(name)?),
+        _ => .Ok(.None),
+    }
+}
+
+fn paired_input[A: ParamValue + Release, B: ParamValue + Release, P: Allocator](request: Request[P], info: OperationInfo, cookie: borrow Option[String[mem.Handle[P]]]) -> Result[(A, B), Error[P]] where carries(.Ok: request, cookie), carries(.Err: request) {
+    if info.inputs[1].location == .Path {
+        let values = request.path_params() else {
+            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
+        }
+        if values.count() != 2 {
+            return .Err(error(request, .BadRequest, "expected two path values"))
+        }
+        defer let first: A = values.at(0) else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        let second: B = values.at(1) else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        return .Ok((first, second))
+    }
+    defer let key: A = parameter_input(request, .None)?
+    let filter: B = operation_input(request, info, borrow *cookie)?
+    .Ok((key, filter))
+}
+
+fn operation_input[I: ParamValue, P: Allocator](request: Request[P], info: OperationInfo, cookie: borrow Option[String[mem.Handle[P]]]) -> Result[I, Error[P]] where carries(.Ok: request, cookie), carries(.Err: request) {
+    let binding = info.field() else {
+        return parameter_input(request, info.query_name())
+    }
+    let value: Option[Str] = match read binding {
+        Header(name) => single_header(request, name)?,
+        Cookie(_) => match read *cookie {
+            Some(text) => .Some(text.view()),
+            None => .None,
+        },
+    }
+    let text = value else {
+        let absent: Option[I] = ParamValue.missing()
+        let input = absent else {
+            return .Err(error(request, .BadRequest, "a required header or cookie is missing"))
+        }
+        return .Ok(input)
+    }
+    let parsed: I = ParamValue.from_param(text) else |_| {
+        return .Err(error(request, .BadRequest, "invalid header or cookie value"))
+    }
+    .Ok(parsed)
+}
+
+pub fn register_field[I: ParamValue + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[I, O], sink handler: fn(input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
+    let operation = method.public_descriptor()?
+    if operation.count != 1 || operation.field().is_none() {
+        return .Err(.InvalidPattern)
+    }
+    check_named_binding[I](operation)?
+    defer let pattern = operation_pattern(operation)?
+    &router.route_raw(
+        pattern.view(),
+        [sink operation, sink handler] |inout state, request, inout body| {
+            let _ = borrow state
+            let _ = borrow body
+            defer let cookie = incoming_cookie(request, operation)?
+            defer let input: I = operation_input(request, operation, borrow cookie)?
+            defer let output = handler(input)
+            output.respond(request, operation.success.as_status())
+        },
+    )
+}
+
+fn parameter_input[I: ParamValue, P: Allocator](request: Request[P], query_name: Option[Str]) -> Result[I, Error[P]] where carries(request) {
+    let input: I = if query_name.is_some() {
+        let values = request.query_params() else {
+            return .Err(error(request, .BadRequest, "the query is not percent-encoded UTF-8"))
+        }
+        let found: I = values.field(copy(query_name).unwrap()) else |refusal| {
+            return .Err(refused_query(request, refusal))
+        }
+        found
+    } else {
+        let values = request.path_params() else {
+            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
+        }
+        let found: I = values.only() else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        found
+    }
+    .Ok(input)
+}
+
+@(copyable, derive(Release))
+struct ParameterToJson[F] {
+    success: Status,
+    transform: F,
+    query_name: Option[Str],
+}
+
+impl[S, P: Allocator, F: JsonTransform + Release] Endpoint[S, P] for ParameterToJson[F] where F.Input: ParamValue + Release, F.Output: ApiResponse + Release {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let _ = borrow body
+        defer let input: F.Input = parameter_input(request, self.query_name)?
+        defer let output = self.transform.transform(input)
+        output.respond(request, self.success)
+    }
+}
+
+@(copyable, derive(Release))
+struct EmptyToJson[O] {
+    success: Status,
+    handler: fn() -> O where carries(),
+}
+
+impl[S, P: Allocator, O: ApiResponse + ResponseStatus + Release] Endpoint[S, P] for EmptyToJson[O] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let _ = borrow body
+        defer let value = (self.handler)()
+        value.respond(request, self.success)
+    }
+}
+
+pub fn register_empty[O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(), O], handler: fn() -> O where carries()) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
+    let info = method.public_descriptor()?
+    if info.count != 0 {
+        return .Err(.InvalidPattern)
+    }
+    defer let pattern = operation_pattern(info)?
+    Router.route(&router, pattern.view(), EmptyToJson[O] { success = info.success.as_status(), handler = copy(handler) })
+}
+
+fn default_success[O: ResponseStatus]() -> SuccessCode {
+    O.default_status()
+}
+
+fn resolve_success[O: ResponseStatus](status: SuccessCode, protected: Bool = false) -> Result[SuccessCode, RouteError] {
+    O.success_status(status, protected)
+}
+
+pub fn register_get[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, method: ClientMethod[F.Input, F.Output], transform: F) -> Result[(), RouteError] where F.Input: ParamValue + Release, F.Output: ApiResponse + ResponseStatus + Release, carries(), retains(router: router, method, transform) {
+    let info = method.public_descriptor()?
+    if info.count != 1 || (info.inputs[0].location != .Path && info.inputs[0].location != .Query) {
+        return .Err(.InvalidPattern)
+    }
+    defer let pattern = operation_pattern(info)?
+    Router.route(&router, pattern.view(), ParameterToJson[F] { success = info.success.as_status(), transform = copy(transform), query_name = info.query_name() })
+}
+
+pub fn register_post[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, method: ClientMethod[F.Input, F.Output], transform: F) -> Result[(), RouteError] where F.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, F.Output: ApiResponse + ResponseStatus + Release, carries(), retains(router: router, method, transform) {
+    let info = method.public_descriptor()?
+    if info.count != 1 || !info.json_body(0) {
+        return .Err(.InvalidPattern)
+    }
+    defer let pattern = operation_pattern(info)?
+    Router.route(&router, pattern.view(), JsonToJson[F] { transform = copy(transform), success = .Some(copy(info.success)), contract = true })
+}
+
+/// Client response bodies own their storage after the response is retired.
+pub trait ClientResult {
+    type Value
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self.Value, OperationError] where carries(.Ok: client), carries(.Err: client)
+}
+
+default impl[T: json_format.Decode[mem.SystemAllocator] + EntityMedia] ClientResult for T {
+    type Value = T
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[T, OperationError] {
+        receive_success[T](&client, response, max_bytes, success, media: T.entity_content_type())
+    }
+}
+
+impl[T: Release, F: EntityFormat[T]] ClientResult for WireEntity[T, F] {
+    type Value = WireEntity[T, F]
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self, OperationError] {
+        let status = response.status()
+        if status != success {
+            &client.discard(response)
+            return .Err(.Status(status))
+        }
+        if !has_media(response.headers(), F.media()) {
+            &client.discard(response)
+            return .Err(.Transport(.MalformedResponse))
+        }
+        defer let payload = &client.read_bytes(response, max_bytes) else |problem| {
+            return .Err(.Transport(problem))
+        }
+        let value = F.decode_wire(payload.as_slice()) else |_| {
+            return .Err(.Transport(.MalformedResponse))
+        }
+        .Ok(.{ value })
+    }
+}
+
+impl ClientResult for Str {
+    type Value = String[mem.SystemAllocator]
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[String[mem.SystemAllocator], OperationError] {
+        receive_success[String[mem.SystemAllocator]](&client, response, max_bytes, success)
+    }
+}
+
+impl ClientResult for NoContent {
+    type Value = NoContent
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self.Value, OperationError] {
+        let _ = borrow max_bytes
+        let status = response.status()
+        if status != success || status != .NoContent {
+            &client.discard(response)
+            return .Err(.Status(status))
+        }
+        &client.finish(response)
+        .Ok(NoContent {})
+    }
+}
+
+fn media_parameter(value: Str) -> Bool {
+    if is_token(value) {
+        return true
+    }
+    if !value.starts_with("\"") {
+        return false
+    }
+    var offset = UInt64(1)
+    while offset < value.length() {
+        let byte = value.byte(offset).unwrap()
+        if byte == ascii_quote {
+            return offset + 1 == value.length()
+        }
+        if byte == ascii_backslash {
+            offset += 1
+        }
+        offset += 1
+    }
+    false
+}
+
+// A contract names a concrete type and subtype. Parameters belong on
+// the transmitted Content-Type, where they must be well formed.
+/// Check a concrete media type used in an operation descriptor.
+pub fn valid_entity_media(media: Str) -> Bool where carries() {
+    let (kind, subtype) = media.split_once("/") else {
+        return false
+    }
+    is_token(kind) && is_token(subtype) && kind != "*" && subtype != "*"
+}
+
+fn json_media(media: Str) -> Bool {
+    media.equals_ascii_folded("application/json") || (media.length() > 5 && media.slice(media.length() - 5, media.length()).unwrap().equals_ascii_folded("+json"))
+}
+
+fn utf8_charset(value: Str) -> Bool {
+    if value.byte(0) != .Some(ascii_quote) {
+        return value.equals_ascii_folded("utf-8")
+    }
+    let quoted = value.slice(1, value.length() - 1).unwrap()
+    let utf8 = "utf-8"
+    var start = UInt64(0)
+    for index in UInt64(0)..utf8.length() {
+        if quoted.byte(start) == .Some(ascii_backslash) {
+            start += 1
+        }
+        if start >= quoted.length() || !quoted.slice(start, start + 1).unwrap().equals_ascii_folded(utf8.slice(index, index + 1).unwrap()) {
+            return false
+        }
+        start += 1
+    }
+    start == quoted.length()
+}
+
+fn valid_media_parameters(parameters: Str, utf8: Bool) -> Bool {
+    if parameters.length() == 0 || parameters.ends_with(";") {
+        return false
+    }
+    var start = UInt64(0)
+    var charset = false
+    while start < parameters.length() {
+        let end = separator_at(parameters, start, ascii_semicolon) else {
+            return false
+        }
+        let part = parameters.slice(start, end).unwrap().trim_ascii()
+        let (name, argument) = part.split_once("=") else {
+            return false
+        }
+        if !is_token(name) || !media_parameter(argument) {
+            return false
+        }
+        if name.equals_ascii_folded("charset") {
+            if charset || (utf8 && !utf8_charset(argument)) {
+                return false
+            }
+            charset = true
+        }
+        start = end + 1
+    }
+    true
+}
+
+fn matches_media(value: Str, expected: Str, utf8: Bool = false) -> Bool {
+    let (media, parameters) = value.split_once(";") else {
+        return value.trim_ascii().equals_ascii_folded(expected)
+    }
+    media.trim_ascii().equals_ascii_folded(expected) && valid_media_parameters(parameters, utf8 || json_media(expected) || expected.equals_ascii_folded("text/plain"))
+}
+
+fn is_domain_failure(sink headers: Headers) -> Bool {
+    has_media(headers, domain_failure_media_type)
+}
+
+fn has_media(sink headers: Headers, expected: Str, utf8: Bool = false) -> Bool {
+    var matched = false
+    for field in headers {
+        if field.name.equals_ascii_folded("Content-Type") {
+            if matched || !matches_media(field.value, expected, utf8: utf8) {
+                return false
+            }
+            matched = true
+        }
+    }
+    matched
+}
+
+impl[T: ClientResult, E: FailureMapping + json_format.Decode[mem.SystemAllocator] + Release] ClientResult for Result[T, E] {
+    type Value = Result[T.Value, E]
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self.Value, OperationError] {
+        let status = response.status()
+        if status.code() >= 400 && is_domain_failure(response.headers()) && valid_failure_table[E](.Some(copy(status))) {
+            defer let failure = &client.read_json[E](response, max_bytes) else |reason| {
+                return .Err(.Response(reason))
+            }
+            if failure_status(failure) != .Some(copy(status)) {
+                return .Err(.Status(status))
+            }
+            return .Ok(.Err(failure))
+        }
+        .Ok(.Ok(T.receive_response(&client, response, max_bytes, success)?))
+    }
+}
+
+@(copyable, derive(Release))
+pub enum FieldBinding {
+    Header(Str),
+    Cookie(Str),
+}
+
+// A field binding uses the HTTP token alphabet, and a request header
+// cannot replace the client's framing, credentials, cookie or media type.
+// Both the template and dynamic constructors read these same constants.
+pub let binding_alphabet: Str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~"
+
+pub let reserved_binding_headers: [Str; 8] = ["Host", "Content-Length", "Transfer-Encoding", "Connection", "Cookie", "Content-Type", "Authorization", "Accept"]
+
+fn valid_binding_name(name: Str, header: Bool) -> Bool {
+    if name.length() == 0 {
+        return false
+    }
+    for scalar in name.scalars() {
+        if scalar.value > 127 || binding_alphabet.find(name.slice(scalar.offset, scalar.offset + 1).unwrap()).is_none() {
+            return false
+        }
+    }
+    if header {
+        for reserved in reserved_binding_headers {
+            if name.equals_ascii_folded(reserved) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Each binding occupies one position in the signature, including a JSON body.
+@(copyable, derive(Release, Equatable))
+pub enum ParameterLocation {
+    Path,
+    Query,
+    Header,
+    Cookie,
+    Body,
+}
+
+@(copyable, derive(Release, Equatable))
+pub struct ParameterBinding {
+    location: ParameterLocation,
+    name: Str,
+    required: Bool,
+    repeated: Bool,
+    media: Str,
+    refusals: [Option[FailureCode]; 4],
+}
+
+fn capture() -> ParameterBinding {
+    .{ location = .Path, name = "", required = true, repeated = false, media = "", refusals = no_entity_refusals() }
+}
+
+fn entity(media: Str = "application/json", refusals: Option[[Option[FailureCode]; 4]] = .None) -> ParameterBinding where carries(media) {
+    .{ location = .Body, name = "", required = true, repeated = false, media = copy(media), refusals = copy(refusals).unwrap_or(json_refusals()) }
+}
+
+fn named_field(field: FieldBinding, required: Bool) -> ParameterBinding where carries(field) {
+    match read field {
+        Header(name) => .{ location = .Header, name = copy(name), required, repeated = false, media = "", refusals = no_entity_refusals() },
+        Cookie(name) => .{ location = .Cookie, name = copy(name), required, repeated = false, media = "", refusals = no_entity_refusals() },
+    }
+}
+
+/// Supplies declaration metadata during construction. It is invoked exactly
+/// once for each binding and is never retained by an operation.
+pub alias BindingProjection = fn(index: UInt64, path: Str) -> ParameterBinding where carries(path)
+
+/// All consumers use the same independently validated bindings.
+@(opaque, copyable, derive(Release))
+struct OperationInfo {
+    method: Method,
+    success: SuccessCode,
+    response_media: Option[Str],
+    path: Str,
+    inputs: [ParameterBinding; 8],
+    wide: Option[BindingTableView],
+    count: UInt64,
+    body: Option[UInt64],
+    protected: Bool,
+}
+
+@(opaque, derive(Release))
+struct ParameterBindings {
+    operation: OperationInfo,
+    offset: UInt64,
+}
+
+impl OperationInfo {
+    pub fn method(self: Self) -> Method {
+        self.method
+    }
+
+    pub fn success(self: Self) -> SuccessCode {
+        copy(self.success)
+    }
+
+    pub fn response_media(self: Self) -> Option[Str] where carries(.Some: self) {
+        copy(self.response_media)
+    }
+
+    pub fn path(self: Self) -> Str where carries(self) {
+        copy(self.path)
+    }
+
+    pub fn count(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn binding(self: Self, index: UInt64) -> Option[ParameterBinding] where carries(.Some: self) {
+        if index >= self.count {
+            return .None
+        }
+        match read self.wide {
+            Some(table) => .Some(table.binding(index)),
+            None => .Some(copy(self.inputs[index])),
+        }
+    }
+
+    pub fn body_index(self: Self) -> Option[UInt64] {
+        copy(self.body)
+    }
+
+    pub fn requires_bearer(self: Self) -> Bool {
+        self.protected
+    }
+
+    /// Predictable HTTP failures independent of application error variants.
+    /// The declared format may add refusals specific to its entity decoder.
+    pub fn refusal_statuses(self: Self) -> [Option[Status]; 9] {
+        let body = self.body_index()
+        let entity_refusals = match read body {
+            Some(index) => self.binding(index).unwrap().refusals,
+            None => [.None, .None, .None, .None],
+        }
+        var statuses: [Option[Status]; 9] = [
+            .Some(.BadRequest),
+            if self.protected {
+                .Some(.Unauthorized)
+            } else {
+                .None
+            },
+            if body.is_some() {
+                .Some(.ContentTooLarge)
+            } else {
+                .None
+            },
+            if body.is_some() {
+                .Some(.UnsupportedMediaType)
+            } else {
+                .None
+            },
+            .Some(.InternalServerError),
+            .None,
+            .None,
+            .None,
+            .None,
+        ]
+        for index in UInt64(0)..entity_refusals.length() {
+            statuses[5 + index] = match read entity_refusals[index] {
+                Some(code) => .Some(code.as_status()),
+                None => .None,
+            }
+        }
+        statuses
+    }
+
+    pub fn can_refuse(self: Self, status: Status) -> Bool {
+        for read candidate in self.refusal_statuses() {
+            if candidate == .Some(copy(status)) {
+                return true
+            }
+        }
+        false
+    }
+
+    /// Iterate the non-body parameters in signature order.
+    pub fn parameters(self: Self) -> ParameterBindings where carries(self) {
+        .{ operation = copy(self), offset = 0 }
+    }
+
+    fn field(self: Self) -> Option[FieldBinding] where carries(.Some: self) {
+        if self.count == 0 {
+            return .None
+        }
+        let input = self.binding(self.count - 1) else {
+            return .None
+        }
+        match read input.location {
+            Header => .Some(.Header(copy(input.name))),
+            Cookie => .Some(.Cookie(copy(input.name))),
+            _ => .None,
+        }
+    }
+
+    fn query_name(self: Self) -> Option[Str] where carries(.Some: self) {
+        if self.count == 0 {
+            return .None
+        }
+        let input = self.binding(self.count - 1) else {
+            return .None
+        }
+        if input.location == .Query {
+            return .Some(copy(input.name))
+        }
+        .None
+    }
+
+    fn json_body(self: Self, index: UInt64) -> Bool {
+        let input = self.binding(index) else {
+            return false
+        }
+        input.location == .Body && input.media.equals_ascii_folded("application/json")
+    }
+
+    fn path_json_body(self: Self) -> Bool {
+        self.count == 2 && self.inputs[0].location == .Path && self.json_body(1)
+    }
+}
+
+impl Iterator for ParameterBindings {
+    type Item = ParameterBinding
+
+    fn next(inout self: Self) -> Option[ParameterBinding] where carries(.Some: self.operation) {
+        while self.offset < self.operation.count {
+            let input = self.operation.binding(self.offset).unwrap()
+            self.offset += 1
+            if input.location != .Body {
+                return .Some(input)
+            }
+        }
+        .None
+    }
+}
+
+fn check_named_binding[I: ParamValue + Release](info: OperationInfo) -> Result[(), RouteError] {
+    defer let absent: Option[I] = ParamValue.missing()
+    if info.inputs[info.count - 1].required != absent.is_none() {
+        return .Err(.InvalidPattern)
+    }
+    .Ok(())
+}
+
+fn check_paired_binding[B: ParamValue + Release](info: OperationInfo) -> Result[(), RouteError] {
+    if info.count != 2 || info.inputs[0].location != .Path || info.inputs[1].location == .Body {
+        return .Err(.InvalidPattern)
+    }
+    if info.inputs[1].location == .Path {
+        return .Ok(())
+    }
+    check_named_binding[B](info)
+}
+
+fn operation_info[O: ResponseStatus](verb: Method, path: Str, status: Option[SuccessCode], inputs: [ParameterBinding; 8], count: UInt64, protected: Bool) -> Result[OperationInfo, RouteError] where carries(.Ok: path, inputs) {
+    let success = resolve_success[O](copy(status).unwrap_or(O.default_status()), protected: protected)?
+    let response_media = O.response_media()
+    if response_media.is_some() == success.as_status().is_bodyless() || (response_media.is_some() && !valid_entity_media(copy(response_media).unwrap())) {
+        return .Err(.InvalidPattern)
+    }
+    if !path.starts_with("/") || path.find(r"...}").is_some() {
+        return .Err(.InvalidPattern)
+    }
+    .Ok(.{ method = verb, success, response_media, path = copy(path), inputs = copy(inputs), count, body = .None, protected, wide = .None })
+}
+
+// Resolve unnamed captures supplied by the low-level constructors, and check
+// that every named capture agrees with the path grammar and its declaration.
+fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None, protected: Bool = false) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings) {
+    let count = copy(length).unwrap_or(n)
+    if count > 8 || count > bindings.length() {
+        return .Err(.InvalidPattern)
+    }
+    var inputs: [ParameterBinding; 8] = mem.filled(entity())
+    for index in UInt64(0)..count {
+        inputs[index] = copy(bindings[index])
+    }
+    validate_operation(operation_info[O](verb, path, status, inputs, count, protected)?)
+}
+
+@(copyable, derive(Release))
+struct BindingName {
+    location: ParameterLocation,
+    name: Str,
+}
+
+impl Equatable for BindingName {
+    fn equals(self: Self, other: Self) -> Bool {
+        self.location == other.location && (self.name == other.name || (self.location == .Header && self.name.equals_ascii_folded(other.name)))
+    }
+}
+
+impl Equivalent for BindingName {}
+
+impl hash.Hash for BindingName {
+    fn hash(self: Self) -> UInt64 {
+        if self.location != .Header {
+            return hash.Hash.hash(self.name)
+        }
+        var digest = hash.Hasher.new()
+        for unit in self.name.as_bytes() {
+            let byte = *unit
+            let folded = if byte >= 65 && byte <= 90 {
+                byte + 32
+            } else {
+                byte
+            }
+            &digest.write_byte(folded)
+        }
+        digest.finish()
+    }
+}
+
+fn unique_bindings(operation: OperationInfo) -> Result[(), RouteError] where carries() {
+    if operation.wide.is_none() {
+        for index in UInt64(0)..operation.count {
+            let binding = copy(operation.inputs[index])
+            if binding.location == .Body {
+                continue
+            }
+            let name = BindingName { location = binding.location, name = copy(binding.name) }
+            for prior in UInt64(0)..index {
+                let earlier = copy(operation.inputs[prior])
+                let other = BindingName { location = earlier.location, name = copy(earlier.name) }
+                if name == other {
+                    return .Err(.InvalidPattern)
+                }
+            }
+        }
+        return .Ok(())
+    }
+    defer var names: collections.Map[BindingName, ()] = collections.Map.new()
+    for index in UInt64(0)..operation.count {
+        let binding = operation.binding(index).unwrap()
+        if binding.location != .Body {
+            let name = BindingName { location = binding.location, name = copy(binding.name) }
+            let previous = &names.insert(name, ()).settled()?
+            if previous.is_some() {
+                return .Err(.InvalidPattern)
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn validate_operation(operation: OperationInfo) -> Result[OperationInfo, RouteError] where carries(.Ok: operation) {
+    let path = operation.path()
+    let count = operation.count()
+    let verb = operation.method()
+    var captures = OperationCaptures { operation = copy(operation), next = 0 }
+    let _ = parse_with_index(path, &captures)?
+    var resolved = copy(captures.operation)
+    for index in UInt64(0)..count {
+        let binding = resolved.binding(index).unwrap()
+        if binding.repeated && (binding.location != .Query || binding.required) {
+            return .Err(.InvalidPattern)
+        }
+        if binding.location == .Path {
+            if index >= captures.next || !binding.required {
+                return .Err(.InvalidPattern)
+            }
+        } else if binding.location == .Body {
+            if resolved.body.is_some() || !binding.required || !valid_entity_media(binding.media) {
+                return .Err(.InvalidPattern)
+            }
+            if !resolved.protected {
+                for read refusal in binding.refusals {
+                    if refusal == .Some(FailureCode(401)) {
+                        return .Err(.InvalidPattern)
+                    }
+                }
+            }
+            resolved.body = .Some(index)
+        } else {
+            if binding.name.length() == 0 || (binding.location != .Query && !valid_binding_name(binding.name, binding.location == .Header)) {
+                return .Err(.InvalidPattern)
+            }
+        }
+    }
+    let has_body = resolved.body.is_some()
+    if (has_body && verb != .Post && verb != .Put && verb != .Patch) || (!has_body && verb != .Get && verb != .Delete) {
+        return .Err(.InvalidPattern)
+    }
+    unique_bindings(resolved)?
+    .Ok(resolved)
+}
+
+/// A projected operation has the original input and output types. The
+/// request builder is selected once from the method's transport annotation.
+@(opaque, derive(Release))
+struct ClientMethod[I, phantom O] {
+    checked: Result[OperationInfo, RouteError],
+    table: Option[BindingTable],
+    reverse: fn(info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries(),
+    build: fn(inout request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[(), ClientError] where carries(),
+}
+
+pub fn clone_client_method[I, O](method: ClientMethod[I, O]) -> ClientMethod[I, O] where carries(method) {
+    method.clone()
+}
+
+fn literal_target[I](info: OperationInfo, _input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    let target = fmt.render_owned("{info.path}") else |_| {
+        return .Err(.Allocation)
+    }
+    .Ok(target)
+}
+
+fn no_fields[I](inout _request: ClientRequest, _info: OperationInfo, _input: I) -> Result[(), ClientError] where carries() {
+    .Ok(())
+}
+
+pub fn bind_empty[O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(), O] where carries(path) {
+    let bindings: [ParameterBinding; 0] = []
+    .{ table = .None, checked = checked_operation[O, 0](.Get, path, status, bindings), reverse = literal_target[()], build = no_fields[()] }
+}
+
+fn post_request[I: json_format.Encode](inout request: ClientRequest, _info: OperationInfo, input: I) -> Result[(), ClientError] where carries() {
+    &request.put_json(input)
+}
+
+pub fn get_method[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, handler: fn(input: I) -> O where carries(input), query_name: Option[Str] = .None) -> ClientMethod[I, O] where carries(path, query_name) {
+    let _ = borrow handler
+    bind_get[I, O](path, query_name)
+}
+
+pub fn bind_get[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Option[Str] = .None, status: Option[SuccessCode] = .None, verb: Method = .Get) -> ClientMethod[I, O] where carries(path, query_name) {
+    defer let absent: Option[I] = ParamValue.missing()
+    let binding = match read query_name {
+        Some(name) => ParameterBinding { location = .Query, name = copy(name), required = absent.is_none(), repeated = false, media = "", refusals = no_entity_refusals() },
+        None => capture(),
+    }
+    .{ table = .None, checked = checked_operation[O, 1](verb, path, status, [binding]), reverse = get_target[I], build = no_fields[I] }
+}
+
+fn field_request[I: ParamValue + ParamText + Equatable + Release](inout request: ClientRequest, info: OperationInfo, input: I) -> Result[(), ClientError] where carries() {
+    defer var cookies = String.new()
+    write_field(&request, &cookies, info.inputs[info.count - 1], input)?
+    write_cookies(&request, cookies.view())
+}
+
+fn path_field_request[A, B: ParamValue + ParamText + Equatable + Release](inout request: ClientRequest, info: OperationInfo, input: (A, B)) -> Result[(), ClientError] where carries() {
+    field_request(&request, info, input.1)
+}
+
+pub fn bind_field[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, field: FieldBinding, status: Option[SuccessCode] = .None) -> ClientMethod[I, O] where carries(path, field) {
+    defer let absent: Option[I] = ParamValue.missing()
+    let bindings: [ParameterBinding; 1] = [named_field(field, absent.is_none())]
+    .{ table = .None, checked = checked_operation[O, 1](.Get, path, status, bindings), reverse = literal_target[I], build = field_request[I] }
+}
+
+pub fn bind_path_field[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, field: FieldBinding, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, field) {
+    defer let absent: Option[B] = ParamValue.missing()
+    let bindings: [ParameterBinding; 2] = [capture(), named_field(field, absent.is_none())]
+    .{ table = .None, checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = paired_path_target[A, B], build = path_field_request[A, B] }
+}
+
+fn path_query_target[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](info: OperationInfo, input: (A, B)) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    if info.inputs[1].location == .Path {
+        let (prefix, rest) = info.path.split_once(r"{") else {
+            return .Err(.InvalidRequest)
+        }
+        let (_, suffix) = rest.split_once(r"}") else {
+            return .Err(.InvalidRequest)
+        }
+        defer let first = path_value(input.0)?
+        defer let second = scalar_target(suffix, input.1)?
+        let target = fmt.render_owned("{prefix}{percent_encoded(first.view())}{second.view()}") else |_| {
+            return .Err(.Allocation)
+        }
+        return .Ok(target)
+    }
+    let name = info.query_name() else {
+        return .Err(.InvalidRequest)
+    }
+    defer let path = scalar_target(info.path, input.0)?
+    query_target(path.view(), name, input.1)
+}
+
+/// Two arguments name either two consecutive captures or a capture and
+/// a query parameter. A dynamic caller can still request a query explicitly.
+pub fn bind_get_pair[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, second_name: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, second_name) {
+    if path.split_once(r"{").unwrap_or(("", "")).1.find(r"{").is_none() {
+        return bind_path_query[A, B, O](path, second_name, status: status)
+    }
+    let bindings: [ParameterBinding; 2] = [capture(), capture()]
+    .{ table = .None, checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
+}
+
+pub fn bind_path_query[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, query_name) {
+    defer let absent: Option[B] = ParamValue.missing()
+    let bindings: [ParameterBinding; 2] = [capture(), ParameterBinding { location = .Query, name = copy(query_name), required = absent.is_none(), repeated = false, media = "", refusals = no_entity_refusals() }]
+    .{ table = .None, checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
+}
+
+/// The second argument of a header, cookie or body binding is private
+/// to the request. Reverse URLs only use the captured value.
+fn paired_path_target[A: ParamValue + ParamText + Equatable + Release, B](info: OperationInfo, input: (A, B)) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    scalar_target(info.path, input.0)
+}
+
+fn path_body_request[A, B: json_format.Encode](inout request: ClientRequest, _info: OperationInfo, input: (A, B)) -> Result[(), ClientError] where carries() {
+    &request.put_json(input.1)
+}
+
+pub fn bind_path_body[A: ParamValue + ParamText + Equatable + Release, B: json_format.Encode, O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None, verb: Method = .Post) -> ClientMethod[(A, B), O] where carries(path) {
+    let bindings: [ParameterBinding; 2] = [capture(), entity()]
+    .{ table = .None, checked = checked_operation[O, 2](verb, path, status, bindings), reverse = paired_path_target[A, B], build = path_body_request[A, B] }
+}
+
+pub fn post_method[I: json_format.Encode, O: ResponseStatus](path: Str, handler: fn(input: I) -> O where carries(input)) -> ClientMethod[I, O] where carries(path) {
+    let _ = borrow handler
+    bind_post[I, O](path)
+}
+
+pub fn bind_post[I: json_format.Encode, O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None, verb: Method = .Post) -> ClientMethod[I, O] where carries(path) {
+    let bindings: [ParameterBinding; 1] = [entity()]
+    .{ table = .None, checked = checked_operation[O, 1](verb, path, status, bindings), reverse = literal_target[I], build = post_request[I] }
+}
+
+impl[I, O] ClientMethod[I, O] {
+    pub fn descriptor(self: Self) -> Result[OperationInfo, RouteError] where carries(.Ok: self), borrows(.Ok: self) {
+        var info = copy(self.checked)?
+        match read self.table {
+            Some(table) => info.wide = .Some(table.view()),
+            None => {},
+        }
+        .Ok(info)
+    }
+
+    /// Clone the immutable bindings, sharing the typed builder functions.
+    /// An inline operation needs no allocation.
+    pub fn clone(self: Self) -> Self where carries(self) {
+        let table: Option[BindingTable] = match read self.table {
+            Some(source) => {
+                let snapshot = source.view().clone() else |oom| {
+                    return .{ checked = .Err(.Allocation(oom)), table = .None, reverse = copy(self.reverse), build = copy(self.build) }
+                }
+                .Some(snapshot)
+            },
+            None => Option.None,
+        }
+        .{ checked = copy(self.checked), table, reverse = copy(self.reverse), build = copy(self.build) }
+    }
+
+    fn public_descriptor(self: Self) -> Result[OperationInfo, RouteError] where carries(.Ok: self) {
+        let info = copy(self.checked)?
+        if info.protected || self.table.is_some() {
+            return .Err(.InvalidPattern)
+        }
+        .Ok(info)
+    }
+
+    pub fn request(self: Self, origin: Origin, input: I, credential: Option[ScopedBearer] = .None) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+        let info = self.check_request()?
+        defer let target = (self.reverse)(info, input)?
+        defer var request = contract_request(info.method.token(), origin, target.view())?
+        (self.build)(&request, info, input)?
+        if info.protected != credential.is_some() {
+            return .Err(.InvalidRequest)
+        }
+        if credential.is_some() {
+            let auth = copy(credential).unwrap()
+            if auth.origin != origin || !valid_bearer(auth.token) {
+                return .Err(.InvalidRequest)
+            }
+            return request.with_scoped_bearer(auth.origin, .Some(copy(auth.token)), allow_plaintext: auth.allow_plaintext)
+        }
+        .Ok(request)
+    }
+
+    fn check_request(self: Self) -> Result[OperationInfo, ClientError] where carries(.Ok: self), borrows(.Ok: self) {
+        match read self.descriptor() {
+            Ok(info) => .Ok(copy(info)),
+            Err(reason) => if reason.is_refusal() {
+                .Err(.Allocation)
+            } else {
+                .Err(.InvalidRequest)
+            },
+        }
+    }
+}
+
+impl[I, O] ClientMethod[I, O] {
+    pub fn target(self: Self, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+        let info = self.check_request()?
+        (self.reverse)(info, input)
+    }
+}
+
+impl[I, O: ClientResult] ClientMethod[I, O] {
+    pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Origin, input: I, max_bytes: UInt64, credential: Option[ScopedBearer] = .None) -> Result[O.Value, OperationError] where carries(.Ok: client), carries(.Err: client) {
+        let request = self.request(origin, input, credential: credential) else |error| {
+            return .Err(.Transport(error))
+        }
+        let response = &client.send(request) else |error| {
+            return .Err(.Transport(error))
+        }
+        let contract = copy(self.checked).unwrap()
+        let success = contract.success.as_status()
+        if success == response.status() && contract.response_media.is_some() && !has_media(response.headers(), copy(contract.response_media).unwrap()) {
+            &client.discard(response)
+            return .Err(.Transport(.MalformedResponse))
+        }
+        O.receive_response(&client, response, max_bytes, success)
+    }
+}
+
+/// A client's typed operations depend only on the published signatures.
+pub trait Contract {
+    fn contract() -> Self
+
+    fn release_contract(sink self: Self)
+}
+
+template impl Contract where reflect.target: trait, reflect.implementation: none, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
+    fn release_contract(sink self: Self) {
+        match self {
+            reflect.case => {
+                for method in reflect.components.reversed {
+                    Release.release(method.of(self))
+                }
+            },
+        }
+    }
+
+    fn contract() -> Self {
+        for method in reflect.product.components {
+            if !method.has_annotation(bearer) {
+                for failure in method.result_chain(Result, 1).cases {
+                    if failure.has_annotation(failure_code) {
+                        method.require(
+                            !failure.matches_literal(failure.annotation(failure_code, "code"), 401),
+                            "a 401 domain failure requires a bearer challenge",
+                            "add @http.bearer to the method or choose another failure status",
+                            at: failure.annotation(failure_code, "code"),
+                        )
+                    }
+                }
+            }
+            for marker in method.result_chain(WithHeader, 2) {
+                if marker.has_annotation(response_header) {
+                    method.require_unique(marker.annotation(response_header, "name"), "duplicate HTTP response header name", "use a distinct response header name", group: "response_headers", folded: true)
+                }
+            }
+            method.require(
+                method.has_annotation(get) || method.has_annotation(query) || method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch) || method.has_annotation(delete),
+                "an operation needs an HTTP binding",
+                "choose get, query, post, put, patch or delete",
+            )
+            if method.has_annotation(get) {
+                method.require(
+                    !method.has_annotation(query) && !method.has_annotation(post) && !method.has_annotation(put) && !method.has_annotation(patch) && !method.has_annotation(delete),
+                    "an operation needs exactly one HTTP binding",
+                    "keep only one binding",
+                )
+            }
+            if method.has_annotation(query) {
+                method.require(
+                    !method.has_annotation(post) && !method.has_annotation(put) && !method.has_annotation(patch) && !method.has_annotation(delete),
+                    "an operation needs exactly one HTTP binding",
+                    "keep only one binding",
+                )
+            }
+            if method.has_annotation(post) {
+                method.require(
+                    !method.has_annotation(put) && !method.has_annotation(patch) && !method.has_annotation(delete),
+                    "an operation needs exactly one HTTP binding",
+                    "keep only one binding",
+                )
+            }
+            if method.has_annotation(put) {
+                method.require(
+                    !method.has_annotation(patch) && !method.has_annotation(delete),
+                    "an operation needs exactly one HTTP binding",
+                    "keep only one binding",
+                )
+            }
+            if method.has_annotation(patch) {
+                method.require(
+                    !method.has_annotation(delete),
+                    "an operation needs exactly one HTTP binding",
+                    "keep only one binding",
+                )
+            }
+            method.require(method.parameter_count > 0 || method.has_annotation([get, delete]), "this operation needs an argument", "supply a value or use an empty GET or DELETE")
+            if method.has_annotation(delete) || method.parameter_count > 2 || method.has_parameter_annotation([query_param, repeated, header, cookie, body]) {
+                if method.has_annotation([post, put, patch]) {
+                    method.require(method.has_parameter_annotation(body), "a mixed operation needs a request body", "mark one parameter with @http.body")
+                }
+                method.require(!method.has_annotation(get, "header") && !method.has_annotation(get, "cookie"), "bind fields on individual parameters", "use @http.header or @http.cookie on the parameter")
+                for parameter in method.parameters {
+                    if parameter.has_annotation(header) {
+                        method.require(!parameter.has_annotation(cookie) && !parameter.has_annotation(query_param) && !parameter.has_annotation(repeated) && !parameter.has_annotation(body), "a parameter cannot have multiple sources", "choose one HTTP binding", at: parameter.annotation(header, "name"))
+                        method.require_unique(parameter.annotation(header, "name"), "duplicate HTTP header name", "use a distinct wire name", group: "headers", folded: true)
+                        method.require_text(parameter.annotation(header, "name"), "invalid HTTP header name", "use a nonempty ASCII HTTP token", minimum: 1, alphabet: binding_alphabet)
+                        method.require_text(parameter.annotation(header, "name"), "reserved HTTP header name", "choose a header the HTTP transport does not manage", reject_folded: reserved_binding_headers)
+                    } else if parameter.has_annotation(cookie) {
+                        method.require(!parameter.has_annotation(query_param) && !parameter.has_annotation(repeated) && !parameter.has_annotation(body), "a parameter cannot have multiple sources", "choose one HTTP binding", at: parameter.annotation(cookie, "name"))
+                        method.require_unique(parameter.annotation(cookie, "name"), "duplicate HTTP cookie name", "use a distinct wire name", group: "cookies")
+                        method.require_text(parameter.annotation(cookie, "name"), "invalid HTTP cookie name", "use a nonempty ASCII HTTP token", minimum: 1, alphabet: binding_alphabet)
+                    } else if parameter.has_annotation(query_param) {
+                        method.require(!parameter.has_annotation(repeated) && !parameter.has_annotation(body), "a parameter cannot have multiple sources", "choose one HTTP binding", at: parameter.annotation(query_param, "name"))
+                        method.require_unique(parameter.annotation(query_param, "name"), "duplicate HTTP query name", "use a distinct wire name", group: "queries")
+                        method.require_text(parameter.annotation(query_param, "name"), "empty query name", "name the query parameter", minimum: 1)
+                    } else if parameter.has_annotation(repeated) {
+                        method.require(!parameter.has_annotation(body), "a parameter cannot have multiple sources", "choose one HTTP binding", at: parameter.annotation(repeated, "name"))
+                        method.require_unique(parameter.annotation(repeated, "name"), "duplicate HTTP query name", "use a distinct wire name", group: "queries")
+                        method.require_text(parameter.annotation(repeated, "name"), "empty query name", "name the repeated query parameter", minimum: 1)
+                    } else if parameter.has_annotation(body) {
+                        method.require_unique("body", "multiple HTTP request bodies", "bind just one body", group: "entities")
+                        method.require(method.has_annotation(put) || method.has_annotation(patch) || method.has_annotation(post), "this operation cannot accept a request body", "use a POST, PUT or PATCH")
+                    } else if method.has_annotation(query) {
+                        method.require_unique(parameter.name, "duplicate HTTP query name", "use a distinct wire name", group: "queries")
+                    }
+                }
+                if method.has_annotation(get) {
+                    method.require_text(method.annotation(get, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(query) {
+                    method.require_text(method.annotation(query, "path"), "a query operation needs a literal path", "use an absolute path without captures", prefix: "/", alphabet: route_alphabet, forbid: r"{} ", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../"])
+                    method.require_unique(method.annotation(query, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(post) {
+                    method.require_text(method.annotation(post, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(put) {
+                    method.require_text(method.annotation(put, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(put, "path"), "duplicate PUT operation", "choose a distinct path", group: "put", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(patch) {
+                    method.require_text(method.annotation(patch, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(patch, "path"), "duplicate PATCH operation", "choose a distinct path", group: "patch", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(delete) {
+                    method.require_text(method.annotation(delete, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(delete, "path"), "duplicate DELETE operation", "choose a distinct path", group: "delete", delimiters: [r"{", r"}"])
+                }
+            } else {
+                if method.has_annotation(get, "header") || method.has_annotation(get, "cookie") {
+                    method.require(method.parameter_count != 0, "a named HTTP field needs an argument", "supply a value for the header or cookie")
+                    method.require(!method.has_annotation(get, "header") || !method.has_annotation(get, "cookie"), "a GET argument cannot bind both a header and a cookie", "select one source")
+                    if method.has_annotation(get, "header") {
+                        method.require_text(method.annotation(get, "header"), "empty HTTP header name", "supply a nonempty header name", minimum: 1)
+                        method.require_text(method.annotation(get, "header"), "invalid HTTP header name", "use ASCII HTTP token characters", alphabet: binding_alphabet)
+                        method.require_text(method.annotation(get, "header"), "reserved HTTP header name", "choose a header the HTTP transport does not manage", reject_folded: reserved_binding_headers)
+                    } else {
+                        method.require_text(method.annotation(get, "cookie"), "empty HTTP cookie name", "supply a nonempty cookie name", minimum: 1)
+                        method.require_text(method.annotation(get, "cookie"), "invalid HTTP cookie name", "use ASCII HTTP token characters", alphabet: binding_alphabet)
+                    }
+                }
+                if method.has_annotation(get) && (method.parameter_count == 0 || (method.parameter_count == 1 && (method.has_annotation(get, "header") || method.has_annotation(get, "cookie")))) {
+                    method.require_text(
+                        method.annotation(get, "path"),
+                        "a GET without arguments needs a literal path",
+                        "use an absolute ASCII path without control characters, captures or a query string",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: r"{} ",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../"],
+                    )
+                    method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read")
+                } else if method.has_annotation(get) && method.parameter_count == 2 && !method.has_annotation(get, "header") && !method.has_annotation(get, "cookie") {
+                    method.require_text(
+                        method.annotation(get, "path"),
+                        "a GET path must capture the first argument or both arguments in order",
+                        "use complete segments named after the method parameters",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: " ",
+                        unique_spans: [r"{", r"}"],
+                        span_names: method.parameters,
+                        separated_by: "/",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../", r"...}"],
+                    )
+                    method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(get) {
+                    for parameter in method.parameters {
+                        if parameter.ordinal == 0 {
+                            method.require_text(
+                                method.annotation(get, "path"),
+                                "a GET operation needs one path parameter matching its method argument",
+                                "use the parameter name for the complete captured segment",
+                                prefix: "/",
+                                alphabet: route_alphabet,
+                                forbid: " ",
+                                one_span: [r"{", r"}"],
+                                span_name: parameter.name,
+                                separated_by: "/",
+                                reject_suffixes: ["/.", "/.."],
+                                reject_parts: ["//", "/./", "/../", r"...}"],
+                            )
+                        }
+                    }
+                    method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
+                } else if method.has_annotation(query) {
+                    method.require_text(
+                        method.annotation(query, "path"),
+                        "a query operation needs a literal path",
+                        "use an absolute ASCII path without control characters, captures or a query string",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: r"{} ",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../"],
+                    )
+                    method.require_unique(method.annotation(query, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
+                } else if method.has_annotation(put) {
+                    if method.parameter_count == 2 {
+                        for parameter in method.parameters {
+                            if parameter.ordinal == 0 {
+                                method.require_text(
+                                    method.annotation(put, "path"),
+                                    "a PUT with a body and a path value needs a matching capture",
+                                    "use the first parameter name for the complete captured segment",
+                                    prefix: "/",
+                                    alphabet: route_alphabet,
+                                    forbid: " ",
+                                    one_span: [r"{", r"}"],
+                                    span_name: parameter.name,
+                                    separated_by: "/",
+                                    reject_suffixes: ["/.", "/.."],
+                                    reject_parts: ["//", "/./", "/../", r"...}"],
+                                )
+                            }
+                        }
+                    } else {
+                        method.require_text(
+                            method.annotation(put, "path"),
+                            "a PUT operation needs a literal path",
+                            "use an absolute path without parameters",
+                            prefix: "/",
+                            alphabet: route_alphabet,
+                            forbid: r"{} ",
+                            reject_suffixes: ["/.", "/.."],
+                            reject_parts: ["//", "/./", "/../"],
+                        )
+                    }
+                    method.require_unique(method.annotation(put, "path"), "duplicate PUT operation", "choose a distinct path", group: "put", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(patch) {
+                    if method.parameter_count == 2 {
+                        for parameter in method.parameters {
+                            if parameter.ordinal == 0 {
+                                method.require_text(
+                                    method.annotation(patch, "path"),
+                                    "a PATCH with a body and a path value needs a matching capture",
+                                    "use the first parameter name for the complete captured segment",
+                                    prefix: "/",
+                                    alphabet: route_alphabet,
+                                    forbid: " ",
+                                    one_span: [r"{", r"}"],
+                                    span_name: parameter.name,
+                                    separated_by: "/",
+                                    reject_suffixes: ["/.", "/.."],
+                                    reject_parts: ["//", "/./", "/../", r"...}"],
+                                )
+                            }
+                        }
+                    } else {
+                        method.require_text(
+                            method.annotation(patch, "path"),
+                            "a PATCH operation needs a literal path",
+                            "use an absolute path without parameters",
+                            prefix: "/",
+                            alphabet: route_alphabet,
+                            forbid: r"{} ",
+                            reject_suffixes: ["/.", "/.."],
+                            reject_parts: ["//", "/./", "/../"],
+                        )
+                    }
+                    method.require_unique(method.annotation(patch, "path"), "duplicate PATCH operation", "choose a distinct path", group: "patch", delimiters: [r"{", r"}"])
+                } else {
+                    if method.parameter_count == 2 {
+                        for parameter in method.parameters {
+                            if parameter.ordinal == 0 {
+                                method.require_text(
+                                    method.annotation(post, "path"),
+                                    "a POST with a body and a path value needs a matching capture",
+                                    "use the first parameter name for the complete captured segment",
+                                    prefix: "/",
+                                    alphabet: route_alphabet,
+                                    forbid: " ",
+                                    one_span: [r"{", r"}"],
+                                    span_name: parameter.name,
+                                    separated_by: "/",
+                                    reject_suffixes: ["/.", "/.."],
+                                    reject_parts: ["//", "/./", "/../", r"...}"],
+                                )
+                            }
+                        }
+                    } else {
+                        method.require_text(
+                            method.annotation(post, "path"),
+                            "a POST operation needs a literal path",
+                            "use an absolute path without parameters",
+                            prefix: "/",
+                            alphabet: route_alphabet,
+                            forbid: r"{} ",
+                            reject_suffixes: ["/.", "/.."],
+                            reject_parts: ["//", "/./", "/../"],
+                        )
+                    }
+                    method.require_unique(method.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write", delimiters: [r"{", r"}"])
+                }
+            }
+        }
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let verb: Method = if method.has_annotation(get) || method.has_annotation(query) {
+                    .Get
+                } else if method.has_annotation(put) {
+                    .Put
+                } else if method.has_annotation(patch) {
+                    .Patch
+                } else if method.has_annotation(delete) {
+                    .Delete
+                } else {
+                    .Post
+                }
+                let path = if method.has_annotation(get) {
+                    method.annotation(get, "path")
+                } else if method.has_annotation(query) {
+                    method.annotation(query, "path")
+                } else if method.has_annotation(put) {
+                    method.annotation(put, "path")
+                } else if method.has_annotation(patch) {
+                    method.annotation(patch, "path")
+                } else if method.has_annotation(delete) {
+                    method.annotation(delete, "path")
+                } else {
+                    method.annotation(post, "path")
+                }
+                require_response_shape[method.Type]()
+                let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(get, "status"))]](SuccessCode(method.annotation(get, "status"))))
+                } else if method.has_annotation(query, "status") {
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(query, "status"))]](SuccessCode(method.annotation(query, "status"))))
+                } else if method.has_annotation(put, "status") {
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(put, "status"))]](SuccessCode(method.annotation(put, "status"))))
+                } else if method.has_annotation(patch, "status") {
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(patch, "status"))]](SuccessCode(method.annotation(patch, "status"))))
+                } else if method.has_annotation(delete, "status") {
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(delete, "status"))]](SuccessCode(method.annotation(delete, "status"))))
+                } else if method.has_annotation(post, "status") {
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(post, "status"))]](SuccessCode(method.annotation(post, "status"))))
+                } else {
+                    .None
+                }
+                let lookup: BindingProjection = |index, path| {
+                    let _ = borrow path
+                    let _ = borrow index
+                    for parameter in method.parameters {
+                        if index == parameter.ordinal {
+                            return if parameter.has_annotation(header) {
+                                scalar_binding[parameter.Type](.Header, parameter.annotation(header, "name"))
+                            } else if parameter.has_annotation(cookie) {
+                                scalar_binding[parameter.Type](.Cookie, parameter.annotation(cookie, "name"))
+                            } else if parameter.has_annotation(repeated) {
+                                ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true, media = "", refusals = [.None, .None, .None, .None] }
+                            } else if parameter.has_annotation(query_param) {
+                                scalar_binding[parameter.Type](.Query, parameter.annotation(query_param, "name"))
+                            } else if entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
+                                entity_binding[parameter.Type]()
+                            } else if method.has_annotation(query) {
+                                scalar_binding[parameter.Type](.Query, parameter.name)
+                            } else if method.has_annotation(get, "header") && (method.parameter_count == 1 || parameter.ordinal == 1) {
+                                scalar_binding[parameter.Type](.Header, method.annotation(get, "header"))
+                            } else if method.has_annotation(get, "cookie") && (method.parameter_count == 1 || parameter.ordinal == 1) {
+                                scalar_binding[parameter.Type](.Cookie, method.annotation(get, "cookie"))
+                            } else if method.has_annotation(get) && method.parameter_count == 2 && parameter.ordinal == 1 && !method.has_parameter_annotation([query_param, repeated, header, cookie]) {
+                                legacy_get_input[parameter.Type](path, parameter.name)
+                            } else {
+                                scalar_binding[parameter.Type](.Path, parameter.name)
+                            }
+                        }
+                    }
+                    panic("binding index outside the method signature")
+                }
+                let operation = bind_parameters[method.Input, method.Type](
+                    verb,
+                    path,
+                    status,
+                    lookup,
+                    method.parameter_count,
+                    method.has_annotation(bearer),
+                    |info, input| {
+                        let _ = borrow input
+                        defer var target = TargetBuilder.new(info)
+                        for parameter in method.parameters {
+                            if parameter.has_annotation(repeated) {
+                                &target.add_many(info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
+                            } else if !entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
+                                &target.add(info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
+                            }
+                        }
+                        &target.finish()
+                    },
+                    |inout request, info, input| {
+                        let _ = borrow info
+                        let _ = borrow input
+                        defer var cookies = String.new()
+                        for parameter in method.parameters {
+                            if entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
+                                write_entity(&request, parameter.of(input), media: .Some(info.binding(parameter.ordinal).unwrap().media))?
+                            } else if !parameter.has_annotation(repeated) {
+                                write_field(&request, &cookies, info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
+                            }
+                        }
+                        write_cookies(&request, cookies.view())
+                    },
+                )
+                operation
+            },
+            {},
+        )
+    }
+}
+
+// The decoder depends on the contract signature, independently of how
+// the router obtains the service implementation or its mutable state.
+pub alias RequestDecode[I] = fn(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator], cookies: borrow BoundCookies, info: OperationInfo) -> Result[I, Error[mem.SystemAllocator]] where carries(.Ok: request, cookies), carries(.Err: request)
+
+@copyable
+pub struct OperationDecode[I, phantom O] {
+    decode: RequestDecode[I],
+}
+
+pub fn operation_decoder[I, O](operation: OperationDecode[I, O]) -> RequestDecode[I] where carries(operation) {
+    copy(operation.decode)
+}
+
+pub trait RequestDecoders {
+    fn decoders() -> Self
+}
+
+template impl RequestDecoders where reflect.target: trait, reflect.implementation: none, reflect.project: OperationDecode, reflect.parameters: excluding_leading(inout) {
+    fn decoders() -> Self {
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let decode: RequestDecode[method.Input] = |request, inout body_stream, cookies, info| {
+                    let _ = borrow request
+                    let _ = borrow info
+                    let _ = borrow body_stream
+                    let _ = borrow cookies
+                    let input: method.Input = method.pack(
+                        |parameter| if entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
+                            read_entity[parameter.Type](request, &body_stream, media: .Some(info.binding(parameter.ordinal).unwrap().media))?
+                        } else if parameter.has_annotation(repeated) {
+                            read_repeated(request, info.binding(parameter.ordinal).unwrap())?
+                        } else {
+                            read_binding[parameter.Type](request, cookies, info.binding(parameter.ordinal).unwrap())?
+                        },
+                        release: true,
+                    )
+                    .Ok(input)
+                }
+                let operation = OperationDecode[method.Input, method.Type] { decode }
+                operation
+            },
+            {},
+        )
+    }
+}
+
+template impl Api where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
+    fn release_contract(sink self: Self) {
+        match self {
+            reflect.case => {
+                for method in reflect.components.reversed {
+                    Release.release(method.of(self))
+                }
+            },
+        }
+    }
+
+    fn contract() -> Self {
+        let bindings = reflect.product.projected(Contract, Contract.contract())
+        defer Contract.release_contract(bindings)
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let operation = clone_client_method(method.projected(Contract, borrow bindings))
+                operation
+            },
+            {},
+        )
+    }
+
+    fn router(self: Self, authorize: Option[BearerCheck]) -> Result[ServiceRouter, RouteError] where carries(self, authorize) {
+        defer var router = Router.new()
+        let decoders = reflect.product.projected(RequestDecoders, RequestDecoders.decoders())
+        match read self {
+            reflect.case => {
+                for method in reflect.components {
+                    register_bound[(), method.Input, method.Type](
+                        &router,
+                        method.of(self),
+                        copy(authorize),
+                        operation_decoder(method.projected(RequestDecoders, borrow decoders)),
+                        |inout state, input| {
+                            let _ = borrow state
+                            method.invoke(input)
+                        },
+                    )?
+                }
+            },
+        }
+        .Ok(router)
+    }
+}
+
+impl[A: Procedure] Operation for Get[A] where A.Input: ParamValue + ParamText + Equatable + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+    fn at(path: Str) -> Self where carries(path) {
+        .{ path = copy(path) }
+    }
+
+    fn register(self: Self, inout router: ServiceRouter) -> Result[(), RouteError] where retains(router: self), carries() {
+        defer let pattern = fmt.render_owned("GET {self.path}") else |failure| {
+            return .Err(.Allocation(failure))
+        }
+        Router.route(&router, pattern.view(), copy(self))
+    }
+}
+
+impl[A: Procedure] Operation for Post[A] where A.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+    fn at(path: Str) -> Self where carries(path) {
+        .{ path = copy(path) }
+    }
+
+    fn register(self: Self, inout router: ServiceRouter) -> Result[(), RouteError] where retains(router: self), carries() {
+        defer let pattern = fmt.render_owned("POST {self.path}") else |failure| {
+            return .Err(.Allocation(failure))
+        }
+        Router.route(&router, pattern.view(), copy(self))
+    }
+}
+
+impl[A: Procedure] Endpoint[(), mem.SystemAllocator] for Get[A] where A.Input: ParamValue + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+    fn call(self: Self, inout state: (), request: Request, inout body: RequestBody) -> Result[Response, Error] {
+        let _ = borrow self
+        let _ = borrow state
+        let _ = borrow body
+        let values = request.path_params() else {
+            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
+        }
+        defer let input: A.Input = values.only() else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        defer let result = A.run(input)
+        mapped_json_result(request, result, A.status)
+    }
+}
+
+impl[A: Procedure] Endpoint[(), mem.SystemAllocator] for Post[A] where A.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+    fn call(self: Self, inout state: (), request: Request, inout body: RequestBody) -> Result[Response, Error] {
+        let _ = borrow self
+        let _ = borrow state
+        defer let input = read_json_body[mem.SystemAllocator, A.Input](request, &body, contract: true)?
+        defer let result = A.run(input)
+        mapped_json_result(request, result, A.status)
+    }
+}
+
+@derive(Release)
+pub enum OperationError {
+    Transport(ClientError),
+    Response(ClientJsonError[mem.SystemAllocator]),
+    Status(Status),
+}
+
+// Only a scheme and authority can precede a contract path. In particular,
+// a query or fragment must never absorb an operation's path.
+fn contract_origin(text: Str) -> Result[Origin, ClientError] where carries(.Ok: text) {
+    let origin = Origin.parse(text) else |_| {
+        return .Err(.InvalidRequest)
+    }
+    .Ok(origin)
+}
+
+// Origin fields are public. A host containing a path or query can change
+// the target of the rendered URL, even if a credential uses the same fields.
+fn contract_request(method: Str, origin: Origin, target: Str) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+    defer let request = ClientRequest.new(method, "{origin}{target}")?
+    let url = Url.parse(request.url()) else |_| {
+        return .Err(.InvalidRequest)
+    }
+    if url.origin() != origin {
+        return .Err(.InvalidRequest)
+    }
+    .Ok(request)
+}
+
+fn receive[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.SystemAllocator], sink request: ClientRequest, max_bytes: UInt64) -> Result[T, OperationError] where carries(.Ok: client), carries(.Err: client) {
+    let response = &client.send(request) else |error| {
+        return .Err(.Transport(error))
+    }
+    receive_success[T](&client, response, max_bytes, .Ok)
+}
+
+fn receive_success[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status, media: Str = "application/json") -> Result[T, OperationError] where carries(.Ok: client), carries(.Err: client) {
+    let status = response.status()
+    if status != success {
+        &client.discard(response)
+        return .Err(.Status(status))
+    }
+    if !json_media(media) || !has_media(response.headers(), media, utf8: true) {
+        &client.discard(response)
+        return .Err(.Transport(.MalformedResponse))
+    }
+    match &client.read_json[T](response, max_bytes) {
+        Ok(value) => .Ok(value),
+        Err(error) => .Err(.Response(error)),
+    }
+}
+
+/// Write a transport spelling. An absent optional query is omitted by
+/// the binding, and a present value uses the inner spelling.
+pub trait ParamText {
+    fn write_param[W: Writer](self: Self, inout writer: W) -> Result[(), W.Error] where carries(.Err: writer)
+}
+
+default impl[T: fmt.CanonicalText] ParamText for T {
+    fn write_param[W: Writer](self: Self, inout writer: W) -> Result[(), W.Error] {
+        fmt.CanonicalText.write_canonical(self, &writer)
+    }
+}
+
+impl[T: ParamText] ParamText for Option[T] {
+    fn write_param[W: Writer](self: Self, inout writer: W) -> Result[(), W.Error] {
+        match read self {
+            Some(value) => ParamText.write_param(value, &writer),
+            None => .Ok(()),
+        }
+    }
+}
+
+fn canonical_parameter[I: ParamValue + ParamText + Equatable + Release](input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    defer var value = String.new()
+    if ParamText.write_param(input, &value).is_err() {
+        return .Err(.Allocation)
+    }
+    // The canonical spelling must survive the same parser used by the
+    // server. Human-readable display alone makes no such promise.
+    let matches = {
+        defer let decoded: I = ParamValue.from_param(value.view()) else |_| {
+            return .Err(.InvalidRequest)
+        }
+        decoded == input
+    }
+    if !matches {
+        return .Err(.InvalidRequest)
+    }
+    .Ok(value)
+}
+
+fn get_target[I: ParamValue + ParamText + Equatable + Release](info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    let name = info.query_name() else {
+        return scalar_target(info.path, input)
+    }
+    query_target(info.path, name, input)
+}
+
+fn query_target[I: ParamValue + ParamText + Equatable + Release](path: Str, name: Str, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    defer let missing: Option[I] = ParamValue.missing()
+    let omit = match read missing {
+        Some(value) => value == input,
+        None => false,
+    }
+    if omit {
+        let target = fmt.render_owned("{path}") else |_| {
+            return .Err(.Allocation)
+        }
+        return .Ok(target)
+    }
+    defer let value = canonical_parameter(input)?
+    let rendered = fmt.render_owned("{path}?{percent_encoded(name)}={percent_encoded(value.view())}") else |_| {
+        return .Err(.Allocation)
+    }
+    .Ok(rendered)
+}
+
+fn path_value[I: ParamValue + ParamText + Equatable + Release](input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    defer let value = canonical_parameter(input)?
+    if value.length() == 0 || value.view() == "." || value.view() == ".." {
+        return .Err(.InvalidRequest)
+    }
+    .Ok(value)
+}
+
+/// Render and escape one captured segment, preserving the static path.
+fn scalar_target[I: ParamValue + ParamText + Equatable + Release](path: Str, input: I) -> Result[String[mem.SystemAllocator], ClientError] {
+    let (prefix, rest) = path.split_once(r"{") else {
+        return .Err(.InvalidRequest)
+    }
+    let (name, suffix) = rest.split_once(r"}") else {
+        return .Err(.InvalidRequest)
+    }
+    if name.length() == 0 || name.ends_with("...") || !prefix.ends_with("/") || suffix.find(r"{").is_some() {
+        return .Err(.InvalidRequest)
+    }
+    defer let value = path_value(input)?
+    let rendered = fmt.render_owned("{prefix}{percent_encoded(value.view())}{suffix}") else |_| {
+        return .Err(.Allocation)
+    }
+    .Ok(rendered)
+}
+
+impl[A: Procedure] Get[A] where A.Input: ParamValue + ParamText + Equatable + Release, A.Output: json_format.Decode[mem.SystemAllocator] {
+    pub fn target(self: Self, input: A.Input) -> Result[String[mem.SystemAllocator], ClientError] {
+        scalar_target(self.path, input)
+    }
+
+    pub fn request(self: Self, origin: Str, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
+        let parsed = contract_origin(origin)?
+        self.request_at(parsed, input)
+    }
+
+    pub fn request_at(self: Self, origin: Origin, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
+        defer let target = self.target(input)?
+        contract_request("GET", origin, target.view())
+    }
+
+    pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Str, input: A.Input, max_bytes: UInt64) -> Result[A.Output, OperationError] where carries(.Ok: client), carries(.Err: client) {
+        let request = self.request(origin, input) else |error| {
+            return .Err(.Transport(error))
+        }
+        receive(&client, request, max_bytes)
+    }
+}
+
+impl[A: Procedure] Post[A] where A.Input: json_format.Encode, A.Output: json_format.Decode[mem.SystemAllocator] {
+    pub fn request(self: Self, origin: Str, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
+        let parsed = contract_origin(origin)?
+        self.request_at(parsed, input)
+    }
+
+    pub fn request_at(self: Self, origin: Origin, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
+        contract_request("POST", origin, self.path)?.with_json(input)
+    }
+
+    pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Str, input: A.Input, max_bytes: UInt64) -> Result[A.Output, OperationError] where carries(.Ok: client), carries(.Err: client) {
+        let request = self.request(origin, input) else |error| {
+            return .Err(.Transport(error))
+        }
+        receive(&client, request, max_bytes)
+    }
+}

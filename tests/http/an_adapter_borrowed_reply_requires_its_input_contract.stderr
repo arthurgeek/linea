@@ -1,0 +1,8 @@
+error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
+  --> tests/http/an_adapter_borrowed_reply_requires_its_input_contract.lin:13:5
+   |
+13 |     .{ text = input.text.view() }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ escape observations only from the signature's declared sources
+   |
+   = help: the value comes from `input`; write `where borrows(input)` to say so
+   = help: an owned copy observes nothing and needs no clause: declare `String` where the result holds the view, and store `….to_owned()` there, which copies the text and can fail with `mem.Oom`

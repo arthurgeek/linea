@@ -1,0 +1,343 @@
+import std.collections
+import std.hash
+import std.json
+import std.mem
+import std.text
+import std.testing
+import std.http
+
+use hash.Hash
+
+// Hash the wire tree directly. The position in the document is private to
+// traversal and never appears in a published reference. Distinguish scalar
+// kinds, preserve number tokens and delimit each sequence by its length.
+fn fingerprint(value: json.Value, inout digest: hash.Hasher) {
+    match value.kind() {
+        Null => &digest.write_byte(0),
+        Boolean => {
+            &digest.write_byte(1)
+            &digest.write_u64(value.as_bool().unwrap().hash())
+        },
+        Number => {
+            &digest.write_byte(2)
+            &digest.write_u64(value.number_text().unwrap().hash())
+        },
+        String => {
+            &digest.write_byte(3)
+            &digest.write_u64(value.as_str().unwrap().hash())
+        },
+        Array => {
+            &digest.write_byte(4)
+            let items = value.elements().unwrap()
+            &digest.write_u64(items.length())
+            for read item in items {
+                fingerprint(item, &digest)
+            }
+        },
+        Object => {
+            &digest.write_byte(5)
+            &digest.write_u64(value.members().unwrap().count())
+            // Object equality is independent of insertion order. Hash
+            // each key/value pair together, then sum the two limbs modulo
+            // 2^32 so neither order nor host byte layout affects the result.
+            let base = UInt64(4294967296)
+            var low = UInt64(0)
+            var high = UInt64(0)
+            for entry in value.members().unwrap() {
+                var member = hash.Hasher.new()
+                &member.write_u64(entry.key.hash())
+                fingerprint(entry.value, &member)
+                let key = member.finish()
+                low = (low + key % base) % base
+                high = (high + key / base) % base
+            }
+            &digest.write_u64(high * base + low)
+        },
+    }
+}
+
+// A hash collision must never redirect a reference to a different contract.
+fn same_schema(left: json.Value, right: json.Value) -> Bool {
+    if left.kind() != right.kind() {
+        return false
+    }
+    match left.kind() {
+        Null => true,
+        Boolean => left.as_bool().unwrap() == right.as_bool().unwrap(),
+        Number => left.number_text().unwrap() == right.number_text().unwrap(),
+        String => left.as_str().unwrap() == right.as_str().unwrap(),
+        Array => {
+            let a = left.elements().unwrap()
+            let b = right.elements().unwrap()
+            if a.length() != b.length() {
+                return false
+            }
+            for index in UInt64(0)..a.length() {
+                if !same_schema(a[index], b[index]) {
+                    return false
+                }
+            }
+            true
+        },
+        Object => {
+            if left.members().unwrap().count() != right.members().unwrap().count() {
+                return false
+            }
+            for entry in left.members().unwrap() {
+                let other = right.get(entry.key.view()) else {
+                    return false
+                }
+                if !same_schema(entry.value, *other) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+@(copyable, derive(Release, Equatable))
+enum SchemaPosition {
+    Input,
+    Output,
+    Failure,
+}
+
+@(copyable, derive(Release))
+struct SchemaName {
+    model: Str,
+    position: SchemaPosition,
+    fingerprint: UInt64,
+    collision: UInt64,
+}
+
+impl SchemaName {
+    fn write(self: Self, inout output: Output) -> Result[(), Error] where carries(.Err: output) {
+        if self.model.length() == 0 {
+            "Schema{self.fingerprint}".fmt(&output)?
+        } else {
+            // Encode punctuation and the escape marker injectively as _hh.
+            for index in UInt64(0)..self.model.length() {
+                let byte = self.model.byte(index).unwrap()
+                if (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 46 {
+                    &output.append(self.model.slice(index, index + 1).unwrap())?
+                } else {
+                    &output.append("_")?
+                    &output.append(text.hex_digit(byte / 16).unwrap())?
+                    &output.append(text.hex_digit(byte % 16).unwrap())?
+                }
+            }
+            let suffix = match read self.position {
+                Input => ".Input",
+                Output => ".Output",
+                Failure => ".Failure",
+            }
+            &output.append(suffix)?
+        }
+        if self.collision != 0 {
+            "_{self.collision}".fmt(&output)?
+        }
+        .Ok(())
+    }
+}
+
+@(copyable, derive(Release))
+struct SchemaUse {
+    operation: UInt64,
+    position: SchemaPosition,
+    count: UInt64,
+    name: SchemaName,
+    previous: Option[UInt64],
+}
+
+impl SchemaUse {
+    fn schema(self: Self, operations: mem.Slice[Operation]) -> borrow json.Value where borrows(operations) {
+        let operation = borrow operations[self.operation]
+        match read self.position {
+            Input => if operation.transport.view().count() > 1 {
+                operation.input.at(operation.transport.view().body_index().unwrap()).unwrap()
+            } else {
+                borrow operation.input
+            },
+            Output => borrow operation.output,
+            Failure => match read operation.failure {
+                Some(failure) => borrow failure.body,
+                None => panic("missing indexed failure schema"),
+            },
+        }
+    }
+}
+
+@(copyable, derive(Release))
+struct References {
+    input: Option[UInt64],
+    output: Option[UInt64],
+    failure: Option[UInt64],
+}
+
+@derive(Release)
+struct Components {
+    names: collections.Map[UInt64, UInt64, mem.SystemAllocator],
+    schemas: Vec[SchemaUse, mem.SystemAllocator],
+    references: Vec[References, mem.SystemAllocator],
+    bearer: Bool,
+    shared: Bool,
+}
+
+impl Components {
+    fn collect(operations: mem.Slice[Operation]) -> Result[Self, Error] where carries(.Ok: operations) {
+        defer var index: Self = .{ names = collections.Map.new(), schemas = Vec.new(), references = Vec.new(), bearer = false, shared = false }
+        &index.references.reserve(operations.length())?
+        for read operation in operations {
+            if operation.bearer {
+                index.bearer = true
+            }
+            let id = index.references.length()
+            let input: Option[UInt64] = if operation.transport.view().body_index().is_none() {
+                .None
+            } else if operation.transport.view().count() == 1 {
+                &index.record(operations, operation.input, id, .Input)?
+            } else {
+                &index.record(operations, *operation.input.at(operation.transport.view().body_index().unwrap()).unwrap(), id, .Input)?
+            }
+            let output = &index.record(operations, operation.output, id, .Output)?
+            let failure = match read operation.failure {
+                Some(error) => if error.cases[0].tag.is_none() {
+                    &index.record(operations, error.body, id, .Failure)?
+                } else {
+                    .None
+                },
+                None => .None,
+            }
+            &index.references.push(.{ input, output, failure }).unwrap()
+        }
+        .Ok(index)
+    }
+
+    fn record(inout self: Self, operations: mem.Slice[Operation], schema: json.Value[mem.SystemAllocator], operation: UInt64, position: SchemaPosition) -> Result[Option[UInt64], Error] where carries(), retains(self: self, operations) {
+        // Keep small scalar schemas inline.
+        if schema.get("properties").is_none() && schema.get("oneOf").is_none() && schema.get("items").is_none() {
+            return .Ok(.None)
+        }
+        let model = match read position {
+            Input => copy(operations[operation].input_model),
+            Output => copy(operations[operation].output_model),
+            Failure => match read operations[operation].failure {
+                Some(failure) => copy(failure.model),
+                None => return .Err(.InvalidState),
+            },
+        }
+        var digest = hash.Hasher.new()
+        if model.length() == 0 {
+            fingerprint(schema, &digest)
+        } else {
+            &digest.write_u64(model.hash())
+            &digest.write_byte(match read position { Input => 0, Output => 1, Failure => 2 })
+        }
+        &self.record_key(operations, schema, operation, position, model, digest.finish())
+    }
+
+    fn record_key(inout self: Self, operations: mem.Slice[Operation], schema: json.Value[mem.SystemAllocator], operation: UInt64, position: SchemaPosition, model: Str, key: UInt64) -> Result[Option[UInt64], Error] where carries(), retains(self: self, model) {
+        let first = self.names.get(key)
+        var previous: Option[UInt64] = if first.is_some() {
+            .Some(*first.unwrap())
+        } else {
+            .None
+        }
+        let head = copy(previous)
+        var collision = UInt64(0)
+        loop {
+            let id = match read previous {
+                Some(found) => found,
+                None => break,
+            }
+            let candidate = copy(self.schemas[id].name)
+            if candidate.model == model && (model.length() == 0 || candidate.position == position) {
+                if same_schema(schema, *self.schemas[id].schema(operations)) {
+                    self.schemas[id].count += 1
+                    self.shared = true
+                    return .Ok(.Some(id))
+                }
+                if model.length() != 0 {
+                    return .Err(.InvalidState)
+                }
+                collision += 1
+            }
+            previous = copy(self.schemas[id].previous)
+        }
+        let id = self.schemas.length()
+        &self.schemas.reserve(1)?
+        &self.names.insert(key, id).settled()?.release()
+        let name = SchemaName { fingerprint = key, collision, model = copy(model), position }
+        if model.length() != 0 {
+            self.shared = true
+        }
+        &self.schemas.push(SchemaUse { operation, position, count = 1, name, previous = head }).unwrap()
+        .Ok(.Some(id))
+    }
+
+    fn reference(self: Self, id: Option[UInt64]) -> Option[SchemaName] where carries(.Some: self) {
+        let index = copy(id) else {
+            return .None
+        }
+        if self.schemas[index].name.model.length() != 0 || self.schemas[index].count > 1 {
+            return .Some(copy(self.schemas[index].name))
+        }
+        .None
+    }
+
+    fn write(self: Self, inout encoder: json.Encoder, inout writer: Output, operations: mem.Slice[Operation]) -> Result[(), Error] where carries(.Err: writer) {
+        if !self.shared && !self.bearer {
+            return .Ok(())
+        }
+        &encoder.key(&writer, "components")?
+        &encoder.begin_object(&writer)?
+        if self.bearer {
+            &encoder.key(&writer, "securitySchemes")?
+            &encoder.begin_object(&writer)?
+            &encoder.key(&writer, "bearerAuth")?
+            &encoder.begin_object(&writer)?
+            member(&encoder, &writer, "type", "http")?
+            member(&encoder, &writer, "scheme", "bearer")?
+            &encoder.end_object(&writer)?
+            &encoder.end_object(&writer)?
+        }
+        if self.shared {
+            &encoder.key(&writer, "schemas")?
+            &encoder.begin_object(&writer)?
+            for id in UInt64(0)..self.schemas.length() {
+                let entry = copy(self.schemas[id])
+                if entry.name.model.length() != 0 || entry.count > 1 {
+                    defer var name = String.new()
+                    entry.name.write(&name)?
+                    &encoder.key(&writer, name.view())?
+                    &encoder.value(&writer, *entry.schema(operations))?
+                }
+            }
+            &encoder.end_object(&writer)?
+        }
+        &encoder.end_object(&writer)?
+        .Ok(())
+    }
+}
+
+test "colliding anonymous schemas keep distinct references and reuse equal entries" {
+    defer var document = Document.new("Collisions", "1")
+    defer let first = http.bind_empty[UInt64]("/first")
+    defer let second = http.bind_empty[Bool]("/second")
+    &document.empty("first", "", first).unwrap()
+    &document.empty("second", "", second).unwrap()
+    let operations = document.operations()
+    defer var index = Components.collect(operations).unwrap()
+    let first = &index.record_key(operations, operations[0].output, 0, .Output, "", 17).unwrap()
+    let second = &index.record_key(operations, operations[1].output, 1, .Output, "", 17).unwrap()
+    let repeated = &index.record_key(operations, operations[0].output, 0, .Output, "", 17).unwrap()
+    testing.assert(first != second && first == repeated, "a hash collision altered the component identity")?
+    let other = &index.record_key(operations, operations[1].output, 1, .Output, "", 17).unwrap()
+    testing.assert(second == other, "the second member of the bucket was not reused")?
+    defer var a = String.new()
+    defer var b = String.new()
+    index.reference(first).unwrap().write(&a).unwrap()
+    index.reference(second).unwrap().write(&b).unwrap()
+    testing.assert(a.view() == "Schema17" && b.view() == "Schema17_1", "the two anonymous references collided")
+}

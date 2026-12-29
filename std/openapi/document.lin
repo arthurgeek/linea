@@ -1,0 +1,943 @@
+import std.collections
+import std.http
+import std.html
+import std.json
+import std.mem
+
+pub use http.Contract
+pub use http.NoContent
+pub use http.WithHeader
+pub use http.body
+pub use http.entity_parameter
+pub use http.get
+pub use http.post
+pub use http.put
+pub use http.patch
+
+/// Describe a published operation without changing its HTTP binding.
+@annotation(method)
+pub fn details[let n: UInt64](tags: Option[[Str; n]], summary: Str = "", deprecated: Bool = false) {
+    let _ = borrow summary
+    let _ = borrow tags
+    let _ = borrow deprecated
+}
+
+/// Document a bearer credential enforced by the service or its middleware.
+@annotation(method)
+pub fn bearer() {}
+
+/// Use a local Scalar browser bundle. The configured paths are escaped
+/// as HTML attributes, never interpolated into executable JavaScript.
+pub fn scalar(script: Str, script_path: Str = "/docs/scalar.js") -> http.UiAssets where carries(script, script_path) {
+    .{ page = .Render(scalar_page), script = copy(script), script_path = copy(script_path) }
+}
+
+fn scalar_page(spec_path: Str, script_path: Str) -> Result[Output, mem.Oom] where carries() {
+    defer var page = String.new()
+    &page.append(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>API reference</title></head><body><div id="app" data-spec=""#)?
+    html.escaped(spec_path).fmt(&page)?
+    &page.append(r#""></div><script src=""#)?
+    html.escaped(script_path).fmt(&page)?
+    &page.append(r#""></script><script>Scalar.createApiReference('#app', {url: document.getElementById('app').dataset.spec})</script></body></html>"#)?
+    .Ok(page)
+}
+
+/// Install the JSON representation on an existing router.
+pub fn publish[S, P: Allocator](inout router: http.Router[S, P], document: Str, path: Str = "/openapi.json") -> Result[(), http.RouteError] where carries(), retains(router: router, document, path) {
+    http.Docs.new(document, spec_path: path).install(&router)
+}
+
+/// A document is built outside request execution. The same bytes can be
+/// exported to a file or served by an endpoint.
+pub alias Output = String[mem.SystemAllocator]
+
+@derive(Release, Debug)
+pub enum Error {
+    Encoding(@from json.EncodeError[mem.Oom]),
+    Allocation(@from mem.Oom),
+    Parsing(@from json.ParseError),
+    Route(@from http.RouteError),
+    InvalidState,
+}
+
+impl Display for Error {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        match read self {
+            Encoding(problem) => match read problem {
+                Writer(_) => &w.write_str("out of memory while writing the document"),
+                InvalidState => &w.write_str("invalid JSON encoder state"),
+                DepthLimit => &w.write_str("schema exceeds the JSON nesting limit"),
+                NonFiniteNumber => &w.write_str("a schema contains a non-finite number"),
+            },
+            Allocation(_) => &w.write_str("out of memory while building the document"),
+            Parsing(problem) => "invalid schema ({problem})".fmt(&w),
+            Route(problem) => problem.fmt(&w),
+            InvalidState => &w.write_str("inconsistent operation or duplicate identifier"),
+        }
+    }
+}
+
+@derive(Release)
+pub struct FailureSchema {
+    model: Str,
+    cases: Vec[http.FailureCase, mem.SystemAllocator],
+    body: json.Value[mem.SystemAllocator],
+}
+
+fn is_schema(value: json.Value) -> Bool {
+    value.kind() == .Object || value.kind() == .Boolean
+}
+
+impl FailureSchema {
+    fn validate(self: Self) -> Result[(), Error] {
+        if self.cases.length() == 0 || !is_schema(self.body) {
+            return .Err(.InvalidState)
+        }
+        for index in UInt64(0)..self.cases.length() {
+            let tag = copy(self.cases[index].tag) else {
+                if self.cases.length() != 1 {
+                    return .Err(.InvalidState)
+                }
+                break
+            }
+            if json.tagged_case_schema(self.body, index, tag).is_none() || self.body.get("oneOf").unwrap().elements().unwrap().length() != self.cases.length() {
+                return .Err(.InvalidState)
+            }
+        }
+        .Ok(())
+    }
+}
+
+@derive(Release)
+pub struct ResponseHeader {
+    name: Str,
+    schema: json.Value[mem.SystemAllocator],
+}
+
+@derive(Release)
+pub struct Responses {
+    headers: Vec[ResponseHeader, mem.SystemAllocator],
+    model: Str,
+    media: Str,
+    success: json.Value[mem.SystemAllocator],
+    failure: Option[FailureSchema],
+}
+
+/// The public base name of a model in an OpenAPI document. Override it
+/// when the name is an external contract. The default follows Linea's
+/// qualified type spelling. OpenAPI appends the input, output or failure
+/// suffix and escapes names as component keys.
+pub trait SchemaIdentity {
+    fn schema_name() -> Str where carries()
+}
+
+default impl[T] SchemaIdentity for T {
+    fn schema_name() -> Str {
+        mem.type_spelling[T]()
+    }
+}
+
+pub trait ResponseSchema {
+    fn responses() -> Result[Responses, Error] where carries()
+}
+
+default impl[T: json.Schema + http.EntityMedia + SchemaIdentity] ResponseSchema for T {
+    fn responses() -> Result[Responses, Error] {
+        .Ok(.{ success = wire_schema[T](.Output)?, failure = .None, model = T.schema_name(), media = http.entity_media[T](), headers = Vec.new() })
+    }
+}
+
+impl ResponseSchema for NoContent {
+    fn responses() -> Result[Responses, Error] {
+        .Ok(.{ success = json.Value.null(), failure = .None, model = "", media = "", headers = Vec.new() })
+    }
+}
+
+impl[T: ResponseSchema, H: http.ParamSchema, N: http.HeaderName] ResponseSchema for WithHeader[T, H, N] {
+    fn responses() -> Result[Responses, Error] {
+        defer var result = T.responses()?
+        if result.failure.is_some() {
+            return .Err(.InvalidState)
+        }
+        let name = N.name()
+        for read existing in result.headers {
+            if existing.name.equals_ascii_folded(name) {
+                return .Err(.InvalidState)
+            }
+        }
+        defer var bytes = String.new()
+        var encoder = json.Encoder.new()
+        H.describe_parameter(&encoder, &bytes)?
+        &encoder.finish[mem.Oom]()?
+        let schema = json.parse(bytes.view())?
+        &result.headers.push(ResponseHeader { name, schema }).settled()?
+        .Ok(result)
+    }
+}
+
+impl[T: ResponseSchema, E: http.FailureMapping + json.Schema + SchemaIdentity] ResponseSchema for Result[T, E] {
+    fn responses() -> Result[Responses, Error] {
+        defer var cases: Vec[http.FailureCase, mem.SystemAllocator] = Vec.new()
+        for index in UInt64(0)..200 {
+            let mapping = E.case_at(index) else {
+                break
+            }
+            &cases.reserve(1)?
+            &cases.push(mapping).unwrap()
+        }
+        if cases.length() == 0 || E.case_at(cases.length()).is_some() {
+            return .Err(.InvalidState)
+        }
+        let Responses { success, failure: nested, model, media, headers } = T.responses()?
+        defer headers.release()
+        defer success.release()
+        defer nested.release()
+        if nested.is_some() {
+            return .Err(.InvalidState)
+        }
+        let body = wire_schema[E](.Output)?
+        let failure = FailureSchema { cases, body, model = E.schema_name() }
+        .Ok(.{ success, failure = .Some(failure), model, media, headers })
+    }
+}
+
+/// A typed operation keeps the HTTP descriptor and the wire schemas.
+@derive(Release)
+pub struct Operation {
+    name: Str,
+    description: Str,
+    summary: Str,
+    tags: Vec[Output, mem.SystemAllocator],
+    deprecated: Bool,
+    bearer: Bool,
+    transport: http.OperationSnapshot,
+    input_model: Str,
+    output_model: Str,
+    media: Str,
+    headers: Vec[ResponseHeader, mem.SystemAllocator],
+    input: json.Value[mem.SystemAllocator],
+    output: json.Value[mem.SystemAllocator],
+    failure: Option[FailureSchema],
+}
+
+@(copyable, derive(Release))
+struct PathGroup {
+    first: UInt64,
+    // Each supported method has a single slot, including the first.
+    slots: [Option[UInt64]; 5],
+}
+
+fn method_slot(method: http.Method) -> Option[UInt64] {
+    match read method {
+        Get => .Some(0),
+        Post => .Some(1),
+        Put => .Some(2),
+        Patch => .Some(3),
+        Delete => .Some(4),
+        _ => .None,
+    }
+}
+
+@(opaque, derive(Release))
+struct Document {
+    title: Str,
+    version: Str,
+    description: Str,
+    operations: Vec[Operation, mem.SystemAllocator],
+    names: collections.Map[Str, UInt64, mem.SystemAllocator],
+    shapes: collections.Map[String[mem.SystemAllocator], UInt64, mem.SystemAllocator],
+    paths: Vec[PathGroup, mem.SystemAllocator],
+}
+
+/// An independently derived consumer of the HTTP companion.
+pub trait Describe {
+    fn describe(inout document: Document) -> Result[(), Error] where carries(), retains(document: document)
+}
+
+pub fn generate[T: Describe](title: Str, version: Str, description: Str = "") -> Result[Document, Error] where carries(.Ok: title, version, description) {
+    defer var document = Document.new(title, version, description)
+    T.describe(&document)?
+    .Ok(document)
+}
+
+/// The JSON bytes stay alive while a server borrows the publication settings.
+@(opaque, derive(Release))
+struct Documentation {
+    bytes: Output,
+    path: Str,
+    spec_path: Str,
+    ui: Option[http.UiAssets],
+}
+
+impl Documentation {
+    pub fn view(self: Self) -> http.Docs where borrows(self) {
+        http.Docs.new(self.bytes.view(), path: self.path, spec_path: self.spec_path, ui: self.ui)
+    }
+}
+
+/// Generate once, outside the serving tasks. Supply local UI assets to
+/// publish the page as well as the specification.
+pub fn docs[T: Describe](title: Str, version: Str, description: Str = "", path: Str = "/docs", spec_path: Str = "/openapi.json", ui: Option[http.UiAssets] = .None) -> Result[Documentation, Error] where carries(.Ok: path, spec_path, ui) {
+    defer let document = generate[T](title, version, description)?
+    .Ok(.{ bytes = document.json()?, path = copy(path), spec_path = copy(spec_path), ui = copy(ui) })
+}
+
+fn wire_schema[T: json.Schema](direction: json.SchemaDirection) -> Result[json.Value[mem.SystemAllocator], Error] where carries() {
+    defer var bytes = String.new()
+    json.schema[T, Output](&bytes, direction)?
+    .Ok(json.parse(bytes.view())?)
+}
+
+impl Document {
+    pub fn new(title: Str, version: Str, description: Str = "") -> Self where carries(title, version, description) {
+        .{ title = copy(title), version = copy(version), description = copy(description), operations = Vec.new(), names = collections.Map.new(), shapes = collections.Map.new(), paths = Vec.new() }
+    }
+
+    /// A borrowed view cannot invalidate the name or route indexes.
+    pub fn operations(self: Self) -> mem.Slice[Operation] where borrows(self) {
+        self.operations.as_slice()
+    }
+
+    /// Change one operation's security requirement by its published ID.
+    pub fn require_bearer(inout self: Self, name: Str, required: Bool = true) -> Result[(), Error] where carries() {
+        let slot = self.names.get(name) else {
+            return .Err(.InvalidState)
+        }
+        if !required && self.operations[*slot].transport.view().requires_bearer() {
+            return .Err(.InvalidState)
+        }
+        self.operations[*slot].bearer = required
+        .Ok(())
+    }
+
+    /// Replace documentation for one operation. The operation ID and route
+    /// remain the index keys. Build the replacement before publishing it.
+    pub fn annotate(inout self: Self, name: Str, summary: Str, tags: mem.Slice[Str], deprecated: Bool = false) -> Result[(), Error] where carries(), retains(self: self, summary) {
+        let slot = self.names.get(name) else {
+            return .Err(.InvalidState)
+        }
+        let index = *slot
+        defer var labels: Vec[Output, mem.SystemAllocator] = Vec.new()
+        &labels.reserve(tags.length())?
+        for tag in copy(tags) {
+            if tag.length() == 0 {
+                return .Err(.InvalidState)
+            }
+            &labels.push(tag.to_owned()?).unwrap()
+        }
+        mem.exchange(&self.operations[index].tags, labels).release()
+        self.operations[index].summary = copy(summary)
+        self.operations[index].deprecated = deprecated
+        .Ok(())
+    }
+
+    /// A description builds against a separate document. A refusal during
+    /// composition rolls back only its own keys, without allocating.
+    pub fn add[T: Describe](inout self: Self) -> Result[(), Error] where carries(), retains(self: self) {
+        defer var staged = Document.new(self.title, self.version, self.description)
+        T.describe(&staged)?
+        let start = self.operations.length()
+        let paths = self.paths.length()
+        let empty: Vec[Operation, mem.SystemAllocator] = Vec.new()
+        defer var pending = mem.exchange(&staged.operations, empty).drain()
+        for operation in &pending {
+            let _ = &self.append_operation(operation) else |reason| {
+                &self.rollback(staged.shapes, start, paths)
+                return .Err(reason)
+            }
+        }
+        .Ok(())
+    }
+
+    fn rollback(inout self: Self, shapes: collections.Map[String[mem.SystemAllocator], UInt64, mem.SystemAllocator], start: UInt64, paths: UInt64) {
+        for entry in shapes.entries() {
+            let index = self.shapes.get(entry.key.view()) else {
+                continue
+            }
+            let group = *index
+            if group >= paths {
+                &self.shapes.remove(entry.key.view()).release()
+            } else {
+                for slot in UInt64(0)..self.paths[group].slots.length() {
+                    if copy(self.paths[group].slots[slot]).unwrap_or(0) >= start {
+                        self.paths[group].slots[slot] = .None
+                    }
+                }
+            }
+        }
+        &self.paths.truncate(paths)
+        while self.operations.length() > start {
+            defer let operation = &self.operations.pop().unwrap()
+            &self.names.remove(operation.name).release()
+        }
+    }
+
+    pub fn operation[I: json.Schema + SchemaIdentity, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description) {
+        let transport = method.descriptor()?
+        if transport.count() != 1 || transport.body_index().is_none() {
+            return .Err(.InvalidState)
+        }
+        let input = wire_schema[I](.Input)?
+        &self.add_operation[O](name, description, transport, input, model: I.schema_name())
+    }
+
+    pub fn empty[O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(), O]) -> Result[(), Error] where carries(), retains(self: self, name, description) {
+        let transport = method.descriptor()?
+        if transport.count() != 0 {
+            return .Err(.InvalidState)
+        }
+        &self.add_operation[O](name, description, transport, json.Value.null())
+    }
+
+    pub fn path_body[A: http.ParamSchema, B: json.Schema + SchemaIdentity, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(A, B), O]) -> Result[(), Error] where carries(), retains(self: self, name, description) {
+        let transport = method.descriptor()?
+        if transport.count() != 2 || transport.body_index() != Option.Some(UInt64(1)) || transport.binding(0).unwrap().location != .Path {
+            return .Err(.InvalidState)
+        }
+        defer var bytes = String.new()
+        var encoder = json.Encoder.new()
+        &encoder.begin_array(&bytes)?
+        A.describe_parameter(&encoder, &bytes)?
+        B.describe(&encoder, &bytes, .Input)?
+        &encoder.end_array(&bytes)?
+        &encoder.finish[mem.Oom]()?
+        let input = json.parse(bytes.view())?
+        &self.add_operation[O](name, description, transport, input, model: B.schema_name())
+    }
+
+    pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description) {
+        let transport = method.descriptor()?
+        if transport.count() == 0 || transport.body_index().is_some() {
+            return .Err(.InvalidState)
+        }
+        defer var bytes = String.new()
+        var encoder = json.Encoder.new()
+        I.describe_parameter(&encoder, &bytes)?
+        &encoder.finish[mem.Oom]()?
+        defer let input = json.parse(bytes.view())?
+        if transport.count() > 1 {
+            let schemas = input.elements() else {
+                return .Err(.InvalidState)
+            }
+            if schemas.length() != transport.count() {
+                return .Err(.InvalidState)
+            }
+        }
+        &self.add_operation[O](name, description, transport, input)
+    }
+
+    pub fn bindings[I, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O], schemas: Str, model: Str = "") -> Result[(), Error] where carries(), retains(self: self, name, description, model) {
+        let transport = method.descriptor()?
+        defer let input = json.parse(schemas)?
+        if transport.count() == 1 {
+            if !is_schema(input) {
+                return .Err(.InvalidState)
+            }
+        } else {
+            let elements = input.elements() else {
+                return .Err(.InvalidState)
+            }
+            if elements.length() != transport.count() {
+                return .Err(.InvalidState)
+            }
+            for read item in elements {
+                if !is_schema(item) {
+                    return .Err(.InvalidState)
+                }
+            }
+        }
+        &self.add_operation[O](name, description, transport, input, model: model)
+    }
+
+    fn add_operation[O: ResponseSchema](inout self: Self, name: Str, description: Str, transport: http.OperationInfo, sink input: json.Value[mem.SystemAllocator], model: Str = "") -> Result[(), Error] where carries(), retains(self: self, name, description, input, model) {
+        defer input.release()
+        let Responses { success, failure, model: output_model, media, headers } = O.responses()?
+        defer headers.release()
+        defer success.release()
+        defer failure.release()
+        if !transport.success().as_status().is_bodyless() && (!is_schema(success) || !media.equals_ascii_folded(transport.response_media().unwrap_or(""))) {
+            return .Err(.InvalidState)
+        }
+        match read failure {
+            Some(schema) => schema.validate()?,
+            None => {},
+        }
+        let stored = transport.snapshot()?
+        &self.append_operation(Operation {
+            name = copy(name),
+            description = copy(description),
+            summary = "",
+            tags = Vec.new(),
+            deprecated = false,
+            bearer = transport.requires_bearer(),
+            transport = stored,
+            input_model = copy(model),
+            output_model,
+            media,
+            headers,
+            input,
+            output = success,
+            failure,
+        })
+    }
+
+    fn append_operation(inout self: Self, sink item: Operation) -> Result[(), Error] where carries(), retains(self: item) {
+        defer let operation = item
+        let name = copy(operation.name)
+        let transport = operation.transport.view()
+        let method = method_slot(transport.method()) else {
+            return .Err(.InvalidState)
+        }
+        if self.names.get(name).is_some() {
+            return .Err(.InvalidState)
+        }
+        defer let shape = http.route_shape(transport.path())?
+        let index = self.operations.length()
+        let found = self.shapes.get(shape.view())
+        let group = if found.is_some() {
+            let slot = *found.unwrap()
+            let previous = borrow self.operations[self.paths[slot].first]
+            if previous.transport.view().path() != transport.path() || self.paths[slot].slots[method].is_some() {
+                return .Err(.InvalidState)
+            }
+            slot
+        } else {
+            self.paths.length()
+        }
+        &self.operations.reserve(1)?
+        if group == self.paths.length() {
+            &self.paths.reserve(1)?
+        }
+        &self.names.insert(copy(name), index).settled()?.release()
+        if group == self.paths.length() {
+            let inserted = &self.shapes.insert(shape, group).settled() else |reason| {
+                &self.names.remove(name).release()
+                return .Err(.Allocation(reason))
+            }
+            inserted.release()
+            &self.paths.push(PathGroup { first = index, slots = [.None, .None, .None, .None, .None] }).settled()?
+        } else {
+            shape.release()
+        }
+        self.paths[group].slots[method] = .Some(index)
+        &self.operations.push(operation).unwrap()
+        .Ok(())
+    }
+
+    /// Render the same document as a YAML block mapping. Keep JSON string
+    /// escaping and quote keys so names such as "200" stay strings.
+    pub fn yaml(self: Self) -> Result[Output, Error] where carries() {
+        defer let encoded = self.json()?
+        defer let root = json.parse(encoded.view())?
+        defer var output = String.new()
+        write_yaml(&output, root, 0)?
+        .Ok(output)
+    }
+
+    pub fn json(self: Self) -> Result[Output, Error] where carries() {
+        defer let components = Components.collect(self.operations.as_slice())?
+        defer var output = String.new()
+        var encoder = json.Encoder.new()
+        &encoder.begin_object(&output)?
+        member(&encoder, &output, "openapi", "3.1.1")?
+        &encoder.key(&output, "info")?
+        &encoder.begin_object(&output)?
+        member(&encoder, &output, "title", self.title)?
+        member(&encoder, &output, "version", self.version)?
+        if self.description.length() != 0 {
+            member(&encoder, &output, "description", self.description)?
+        }
+        &encoder.end_object(&output)?
+        &encoder.key(&output, "paths")?
+        &encoder.begin_object(&output)?
+        for read group in self.paths {
+            &encoder.key(&output, self.operations[group.first].transport.view().path())?
+            &encoder.begin_object(&output)?
+            for slot in copy(group.slots) {
+                if slot.is_some() {
+                    let id = slot.unwrap()
+                    write_operation(&encoder, &output, self.operations[id], components, components.references[id])?
+                }
+            }
+            &encoder.end_object(&output)?
+        }
+        &encoder.end_object(&output)?
+        components.write(&encoder, &output, self.operations.as_slice())?
+        &encoder.end_object(&output)?
+        &encoder.finish[mem.Oom]()?
+        .Ok(output)
+    }
+}
+
+fn write_operation(inout encoder: json.Encoder, inout output: Output, operation: Operation, components: Components, refs: References) -> Result[(), Error] where carries(.Err: output) {
+    let method = match read operation.transport.view().method() {
+        Get => "get",
+        Post => "post",
+        Put => "put",
+        Patch => "patch",
+        Delete => "delete",
+        _ => return .Err(.InvalidState),
+    }
+    &encoder.key(&output, method)?
+    &encoder.begin_object(&output)?
+    member(&encoder, &output, "operationId", operation.name)?
+    if operation.summary.length() != 0 {
+        member(&encoder, &output, "summary", operation.summary)?
+    }
+    if operation.tags.length() != 0 {
+        &encoder.key(&output, "tags")?
+        &encoder.begin_array(&output)?
+        for read tag in operation.tags {
+            &encoder.string(&output, tag.view())?
+        }
+        &encoder.end_array(&output)?
+    }
+    if operation.deprecated {
+        &encoder.key(&output, "deprecated")?
+        &encoder.boolean(&output, true)?
+    }
+    if operation.bearer {
+        &encoder.key(&output, "security")?
+        &encoder.begin_array(&output)?
+        &encoder.begin_object(&output)?
+        &encoder.key(&output, "bearerAuth")?
+        &encoder.begin_array(&output)?
+        &encoder.end_array(&output)?
+        &encoder.end_object(&output)?
+        &encoder.end_array(&output)?
+    }
+    if operation.description.length() != 0 {
+        member(&encoder, &output, "description", operation.description)?
+    }
+    describe(&encoder, &output, operation, components, refs)?
+    &encoder.end_object(&output)?
+    .Ok(())
+}
+
+fn member(inout encoder: json.Encoder, inout writer: Output, name: Str, value: Str) -> Result[(), Error] where carries(.Err: writer) {
+    &encoder.key(&writer, name)?
+    &encoder.string(&writer, value)?
+    .Ok(())
+}
+
+fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator], reference: Option[SchemaName], media: Str, infrastructure: Bool = false) -> Result[(), Error] where carries(.Err: writer) {
+    &encoder.key(&writer, "content")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, media)?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "schema")?
+    if reference.is_some() {
+        defer var path = String.new()
+        "#/components/schemas/".fmt(&path)?
+        copy(reference).unwrap().write(&path)?
+        &encoder.begin_object(&writer)?
+        member(&encoder, &writer, "$ref", path.view())?
+        &encoder.end_object(&writer)?
+    } else {
+        &encoder.value(&writer, schema)?
+    }
+    &encoder.end_object(&writer)?
+    if infrastructure {
+        plain_error(&encoder, &writer)?
+    }
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
+fn failure_variants(inout encoder: json.Encoder, inout writer: Output, failure: FailureSchema, index: UInt64, infrastructure: Bool) -> Result[(), Error] where carries(.Err: writer) {
+    let mapped = copy(failure.cases[index])
+    let variant = json.tagged_case_schema(failure.body, index, copy(mapped.tag).unwrap()).unwrap()
+    var alternatives = UInt64(0)
+    for read item in failure.cases {
+        if item.code == mapped.code {
+            alternatives += 1
+        }
+    }
+    if alternatives == 1 {
+        return content(&encoder, &writer, *variant, .None, media: http.domain_failure_media_type, infrastructure: infrastructure)
+    }
+    &encoder.key(&writer, "content")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, http.domain_failure_media_type)?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "schema")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "oneOf")?
+    &encoder.begin_array(&writer)?
+    for ordinal in UInt64(0)..failure.cases.length() {
+        let item = copy(failure.cases[ordinal])
+        if item.code == mapped.code {
+            let schema = json.tagged_case_schema(failure.body, ordinal, copy(item.tag).unwrap()).unwrap()
+            &encoder.value(&writer, *schema)?
+        }
+    }
+    &encoder.end_array(&writer)?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)?
+    if infrastructure {
+        plain_error(&encoder, &writer)?
+    }
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
+fn plain_error(inout encoder: json.Encoder, inout writer: Output) -> Result[(), Error] where carries(.Err: writer) {
+    // HTTP errors are written as UTF-8 plain text with a trailing newline.
+    &encoder.key(&writer, "text/plain")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "schema")?
+    &encoder.begin_object(&writer)?
+    member(&encoder, &writer, "type", "string")?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
+fn bearer_challenge(inout encoder: json.Encoder, inout writer: Output) -> Result[(), Error] where carries(.Err: writer) {
+    &encoder.key(&writer, "headers")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "WWW-Authenticate")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "required")?
+    &encoder.boolean(&writer, true)?
+    &encoder.key(&writer, "schema")?
+    &encoder.begin_object(&writer)?
+    member(&encoder, &writer, "type", "string")?
+    member(&encoder, &writer, "const", "Bearer")?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
+fn parameter_entry(inout encoder: json.Encoder, inout writer: Output, binding: http.ParameterBinding, location: Str, schema: borrow json.Value[mem.SystemAllocator]) -> Result[(), Error] where carries(.Err: writer) {
+    &encoder.begin_object(&writer)?
+    member(&encoder, &writer, "name", binding.name)?
+    member(&encoder, &writer, "in", location)?
+    &encoder.key(&writer, "required")?
+    &encoder.boolean(&writer, binding.required)?
+    if binding.repeated {
+        member(&encoder, &writer, "style", "form")?
+        &encoder.key(&writer, "explode")?
+        &encoder.boolean(&writer, true)?
+    }
+    &encoder.key(&writer, "schema")?
+    &encoder.value(&writer, *schema)?
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
+fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation, components: Components, refs: References) -> Result[(), Error] where carries(.Err: writer) {
+    let transport = operation.transport.view()
+    if transport.count() > 1 || (transport.count() == 1 && transport.body_index().is_none()) {
+        &encoder.key(&writer, "parameters")?
+        &encoder.begin_array(&writer)?
+        var ordinal: UInt64 = 0
+        for binding in transport.parameters() {
+            let location = match read binding.location {
+                Path => "path",
+                Query => "query",
+                Header => "header",
+                Cookie => "cookie",
+                Body => return .Err(.InvalidState),
+            }
+            if transport.body_index() == Option.Some(ordinal) {
+                ordinal += 1
+            }
+            let schema = if transport.count() > 1 {
+                operation.input.at(ordinal).unwrap()
+            } else {
+                borrow operation.input
+            }
+            parameter_entry(&encoder, &writer, binding, location, schema)?
+            ordinal += 1
+        }
+        &encoder.end_array(&writer)?
+    }
+    let body_index = transport.body_index()
+    if body_index.is_some() {
+        let index = body_index.unwrap()
+        &encoder.key(&writer, "requestBody")?
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "required")?
+        &encoder.boolean(&writer, true)?
+        let schema = if transport.count() > 1 {
+            operation.input.at(index).unwrap()
+        } else {
+            borrow operation.input
+        }
+        content(&encoder, &writer, *schema, components.reference(refs.input), media: transport.binding(index).unwrap().media)?
+        &encoder.end_object(&writer)?
+    }
+    &encoder.key(&writer, "responses")?
+    &encoder.begin_object(&writer)?
+    defer var success_key = String.new()
+    "{operation.transport.view().success().as_status().code()}".fmt(&success_key)?
+    &encoder.key(&writer, success_key.view())?
+    &encoder.begin_object(&writer)?
+    if operation.headers.length() != 0 {
+        &encoder.key(&writer, "headers")?
+        &encoder.begin_object(&writer)?
+        for read field in operation.headers {
+            &encoder.key(&writer, field.name)?
+            &encoder.begin_object(&writer)?
+            &encoder.key(&writer, "required")?
+            &encoder.boolean(&writer, true)?
+            &encoder.key(&writer, "schema")?
+            &encoder.value(&writer, field.schema)?
+            &encoder.end_object(&writer)?
+        }
+        &encoder.end_object(&writer)?
+    }
+    if operation.transport.view().success().as_status().is_bodyless() {
+        member(&encoder, &writer, "description", "No content")?
+    } else {
+        member(&encoder, &writer, "description", "Successful response")?
+        content(&encoder, &writer, operation.output, components.reference(refs.output), media: operation.media)?
+    }
+    &encoder.end_object(&writer)?
+    var declared: [Bool; 200] = mem.filled(false)
+    match read operation.failure {
+        Some(failure) => {
+            for index in UInt64(0)..failure.cases.length() {
+                let mapped = copy(failure.cases[index])
+                let status = mapped.code.as_status()
+                let code = status.code()
+                let offset = UInt64(code) - 400
+                if declared[offset] {
+                    continue
+                }
+                declared[offset] = true
+                defer var key = String.new()
+                "{code}".fmt(&key)?
+                &encoder.key(&writer, key.view())?
+                &encoder.begin_object(&writer)?
+                if transport.requires_bearer() && status == .Unauthorized {
+                    bearer_challenge(&encoder, &writer)?
+                }
+                let infrastructure = transport.can_refuse(status)
+                if infrastructure {
+                    member(&encoder, &writer, "description", "Domain failure or HTTP request failure")?
+                } else {
+                    member(&encoder, &writer, "description", status.reason())?
+                }
+                if mapped.tag.is_some() {
+                    failure_variants(&encoder, &writer, failure, index, infrastructure)?
+                } else {
+                    content(&encoder, &writer, failure.body, components.reference(refs.failure), media: http.domain_failure_media_type, infrastructure: infrastructure)?
+                }
+                &encoder.end_object(&writer)?
+            }
+        },
+        None => {},
+    }
+    for read candidate in transport.refusal_statuses() {
+        let status = copy(candidate) else {
+            continue
+        }
+        let offset = UInt64(status.code()) - 400
+        if declared[offset] {
+            continue
+        }
+        declared[offset] = true
+        defer var key = String.new()
+        "{status.code()}".fmt(&key)?
+        &encoder.key(&writer, key.view())?
+        &encoder.begin_object(&writer)?
+        if status == .Unauthorized {
+            bearer_challenge(&encoder, &writer)?
+        }
+        member(&encoder, &writer, "description", status.reason())?
+        &encoder.key(&writer, "content")?
+        &encoder.begin_object(&writer)?
+        plain_error(&encoder, &writer)?
+        &encoder.end_object(&writer)?
+        &encoder.end_object(&writer)?
+    }
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
+/// Write the input schemas in signature order, including the body.
+@derive(Release)
+pub struct BindingSchemas {
+    encoder: json.Encoder,
+    bytes: Output,
+    model: Str,
+    many: Bool,
+}
+
+impl BindingSchemas {
+    pub fn new(count: UInt64) -> Result[Self, Error] where carries() {
+        defer var bytes = String.new()
+        var encoder = json.Encoder.new()
+        let many = count > 1
+        if many {
+            &encoder.begin_array(&bytes)?
+        }
+        .Ok(.{ encoder, bytes, model = "", many })
+    }
+
+    pub fn entity[T: json.Schema + SchemaIdentity](inout self: Self) -> Result[(), Error] where carries() {
+        self.model = T.schema_name()
+        T.describe(&self.encoder, &self.bytes, .Input)?
+        .Ok(())
+    }
+
+    pub fn parameter[T: http.ParamSchema](inout self: Self) -> Result[(), Error] where carries() {
+        T.describe_parameter(&self.encoder, &self.bytes)?
+        .Ok(())
+    }
+
+    pub fn model(self: Self) -> Str where carries(self) {
+        copy(self.model)
+    }
+
+    pub fn finish(sink self: Self) -> Result[Output, Error] where carries() {
+        let BindingSchemas { encoder, bytes, model: _, many } = self
+        defer var output = bytes
+        var writer = encoder
+        if many {
+            &writer.end_array(&output)?
+        }
+        &writer.finish[mem.Oom]()?
+        .Ok(output)
+    }
+}
+
+template impl Describe where reflect.target: trait, reflect.implementation: none, reflect.parameters: excluding_leading(inout) {
+    fn describe(inout document: Document) -> Result[(), Error] where carries(), retains(document: document) {
+        let bindings = reflect.product.projected(Contract, Contract.contract())
+        defer Contract.release_contract(bindings)
+        for method in reflect.product.components {
+            if method.parameter_count == 0 {
+                &document.empty(method.name, method.documentation, method.projected(Contract, borrow bindings))?
+            } else {
+                defer var schemas = BindingSchemas.new(method.parameter_count)?
+                for parameter in method.parameters {
+                    if entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
+                        &schemas.entity[parameter.Type]()?
+                    } else {
+                        &schemas.parameter[parameter.Type]()?
+                    }
+                }
+                let model = schemas.model()
+                defer let bytes = schemas.finish()?
+                &document.bindings(method.name, method.documentation, method.projected(Contract, borrow bindings), bytes.view(), model: model)?
+            }
+            if method.has_annotation(bearer) {
+                &document.require_bearer(method.name)?
+            }
+            if method.has_annotation(details) {
+                if method.has_annotation(details, "tags") {
+                    let tags = method.annotation(details, "tags")
+                    &document.annotate(method.name, method.annotation(details, "summary"), tags.as_slice(), deprecated: method.annotation(details, "deprecated"))?
+                } else {
+                    let tags: [Str; 0] = []
+                    &document.annotate(method.name, method.annotation(details, "summary"), tags.as_slice(), deprecated: method.annotation(details, "deprecated"))?
+                }
+            }
+        }
+        .Ok(())
+    }
+}

@@ -1,0 +1,5 @@
+error[T-TryAnswer]: this `?` may fail with `Other`, and no `From[Other] for Failure` implementation converts it to the function's error type
+  --> tests/derive_from/from_marker_leaves_unmarked_payload_unconverted.lin:15:9
+   |
+15 |     .Ok(other()?)
+   |         ^^^^^^^^ `?` converts a different error through `From`: implement `From[Other]` for `Failure`, or convert it before `?` with `.map_err(…)`

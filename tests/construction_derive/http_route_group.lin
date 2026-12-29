@@ -1,0 +1,28 @@
+import std.http
+
+fn health(request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
+    http.text(request, "ok")
+}
+
+alias HealthCheck = fn(request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body)
+
+@derive(http.Routes)
+struct Service {
+    @http.route(pattern: "GET /health")
+    check: HealthCheck,
+    @http.route(pattern: r"GET /{folder}/{file}/{tail...}")
+    nested: HealthCheck,
+}
+
+fn main() -> UInt8 {
+    let service = Service { check = health, nested = health }
+    defer var router = http.Routes.router(service).unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var sent = exchange.request("GET", "/health").unwrap()
+    let response = &sent.send(&router).unwrap()
+    if response.text().unwrap() != "ok" {
+        return 1
+    }
+    0
+}

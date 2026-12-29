@@ -26,16 +26,16 @@ test "CPU map retains every raw result bit" {
     testing.assert_eq(evolve_value(2.0).to_bits(), Float32(2.0).to_bits(), "two is a fixed point")?
 }
 
-@derive(Display, Release, From[gpu.GpuError], From[tensor.CpuError], From[mem.Oom], From[io.IoError], From[task.PrepareError], From[bench.SampleError[gpu.GpuError]], From[bench.SampleError[tensor.CpuError]], From[bench.SampleError[mem.Oom]])
+@derive(Display, Release)
 enum BenchError {
-    Gpu(gpu.GpuError),
-    Cpu(tensor.CpuError),
-    Allocation(mem.Oom),
-    GpuSample(bench.SampleError[gpu.GpuError]),
-    CpuSample(bench.SampleError[tensor.CpuError]),
-    AllocationSample(bench.SampleError[mem.Oom]),
-    Execution(io.IoError),
-    Task(task.PrepareError),
+    Gpu(@from gpu.GpuError),
+    Cpu(@from tensor.CpuError),
+    Allocation(@from mem.Oom),
+    GpuSample(@from bench.SampleError[gpu.GpuError]),
+    CpuSample(@from bench.SampleError[tensor.CpuError]),
+    AllocationSample(@from bench.SampleError[mem.Oom]),
+    Execution(@from io.IoError),
+    Task(@from task.PrepareError),
     Mismatch,
 }
 

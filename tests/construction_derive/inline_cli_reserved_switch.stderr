@@ -1,0 +1,5 @@
+error[T-Derive]: invalid CLI switch spelling
+ --> tests/construction_derive/inline_cli_reserved_switch.lin:5:17
+  |
+5 |     @cli.option("--help")
+  |                 ^^^^^^^^ write a nonempty long name after two dashes, without '='

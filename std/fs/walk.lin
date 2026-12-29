@@ -654,10 +654,7 @@ fn make_closed[A: Allocator](allocator: A, inout frame: Frame[A], inout record: 
 // answered as an error naming it, with no entries left to report.
 fn read_into_memory[A: Allocator](allocator: A, inout frame: Frame[A], inout record: mem.Buffer[A], follow: Bool) -> Option[WalkError[A]] where carries(.Some: allocator), retains(frame: allocator) {
     let none: Option[mem.DirStream] = .None
-    let stream = match mem.exchange(&frame.stream, none) {
-        Some(stream) => stream,
-        None => panic("a walk read a closed directory into memory"),
-    }
+    let stream = mem.exchange(&frame.stream, none).expect("a walk read a closed directory into memory")
     match list_all(allocator, stream, &record, follow) {
         Ok(listing) => {
             let previous = mem.exchange(&frame.listing, listing)
@@ -679,10 +676,7 @@ fn read_into_memory[A: Allocator](allocator: A, inout frame: Frame[A], inout rec
 // Take the value out of `holder`, which must hold one.
 fn taken_out[T](inout holder: Option[T]) -> T where carries(holder) {
     let empty: Option[T] = .None
-    match mem.exchange(&holder, empty) {
-        Some(value) => value,
-        None => panic("a walk lost the directory it was reading"),
-    }
+    mem.exchange(&holder, empty).expect("a walk lost the directory it was reading")
 }
 
 // Put `value` into the empty `holder`.
@@ -1284,9 +1278,8 @@ impl[A: Allocator] Walk[A] {
                 None => {},
             }
             let empty: Option[Frame[A]] = .None
-            var frame = match mem.exchange(&self.top, empty) {
-                Some(frame) => frame,
-                None => return .None,
+            var frame = mem.exchange(&self.top, empty) else {
+                return .None
             }
             match read_step(self.allocator, &frame, &self.record, self.follow) {
                 Found(entry) => {
@@ -1354,7 +1347,11 @@ impl Walk[mem.SystemAllocator] {
                 directories += 1
             }
         }
+        let exhausted = &walk.next()
+        let ended = exhausted.is_none()
+        exhausted.release()
         walk.close().unwrap()
+        testing.assert(ended, "asking after exhaustion produced another entry")?
         testing.assert_eq(count, UInt64(5), "the walk found another number of entries")?
         testing.assert_eq(directories, UInt64(2), "the walk found another number of directories")?
         testing.assert_eq(bytes, UInt64(9), "the files held another number of bytes")?

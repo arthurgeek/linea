@@ -1,0 +1,15 @@
+trait Schema {
+    fn register()
+}
+
+template impl Schema where reflect.target: struct {
+    fn register() {
+        for _component in reflect.product.components {
+            let _value: _component[UInt64].Type = 1
+        }
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

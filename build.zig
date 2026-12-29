@@ -149,6 +149,28 @@ const Sanitize = enum {
 /// sources are copied beside the generated file so that each `@embedFile` is
 /// an ordinary relative path -- which is also what makes the compiler rebuild
 /// when one of them changes.
+/// Ship the authoring references in the same installation as the compiler.
+fn installAuthoringGuide(b: *std.Build) void {
+    const install = b.getInstallStep();
+    for ([_][]const u8{ "std", "docs/learn", "skills/linea" }) |directory| {
+        install.dependOn(&b.addInstallDirectory(.{
+            .source_dir = b.path(directory),
+            .install_dir = .prefix,
+            .install_subdir = b.fmt("share/linea/{s}", .{directory}),
+        }).step);
+    }
+    const semantics = "docs/linea-semantics.md";
+    install.dependOn(&b.addInstallFile(b.path(semantics), b.fmt("share/linea/{s}", .{semantics})).step);
+    for ([_][]const u8{
+        "tests/construction_derive/structured_refinement.lin",
+        "tests/construction_derive/http_contract.lin",
+        "tests/mem/owner_borrows/try_cannot_return_an_observation_of_local_storage.lin",
+        "tests/patterns/an_empty_refinement_leaves_its_matches_unjudged.lin",
+    }) |recipe| {
+        install.dependOn(&b.addInstallFile(b.path(recipe), b.fmt("share/linea/recipes/{s}", .{std.fs.path.basename(recipe)})).step);
+    }
+}
+
 fn libraryManifest(b: *std.Build) std.Build.LazyPath {
     const wf = b.addWriteFiles();
 
@@ -1581,22 +1603,30 @@ const HeavySteps = struct {
         return run;
     }
 
-    /// `linea test` on every root beneath `examples/`, including a library
-    /// nested under an application, which the application's own run does not
+    /// `linea test` on every root beneath `examples/` and `packages/`,
+    /// including nested libraries which an application's own run does not
     /// reach. The suite runs some of these as cases and compares a transcript,
     /// which `-Dupdate` can rewrite to hold a failure; this step asserts the
     /// exit status, which cannot be accepted.
     fn exampleTests(self: *const HeavySteps, installed: *std.Build.Step) *std.Build.Step.Run {
         const b = self.b;
-        const run = b.addRunArtifact(self.example_tests);
-        shareLibraryCache(run);
-        run.addArg(b.pathFromRoot("examples"));
-        run.addArg(b.getInstallPath(.bin, "linea"));
-        run.step.dependOn(installed);
-        if (toolchain.sanitizeVariable(self.sanitize.flag())) |variable| run.setEnvironmentVariable(variable.name, variable.value);
-        if (self.walkers) |n| run.addArg(b.fmt("{d}", .{n}));
-        run.has_side_effects = true;
-        return run;
+        var previous = installed;
+        var last: *std.Build.Step.Run = undefined;
+        for ([_][]const u8{ "examples", "packages" }) |directory| {
+            const run = b.addRunArtifact(self.example_tests);
+            shareLibraryCache(run);
+            run.addArg(b.pathFromRoot(directory));
+            run.addArg(b.getInstallPath(.bin, "linea"));
+            // Keep the two walks serial: the walker limit applies to both
+            // directories, rather than allowing each to use a separate pool.
+            run.step.dependOn(previous);
+            if (toolchain.sanitizeVariable(self.sanitize.flag())) |variable| run.setEnvironmentVariable(variable.name, variable.value);
+            if (self.walkers) |n| run.addArg(b.fmt("{d}", .{n}));
+            run.has_side_effects = true;
+            previous = &run.step;
+            last = run;
+        }
+        return last;
     }
 
     /// Fresh copies of the heavy steps `order` names, each waiting for the
@@ -2554,6 +2584,7 @@ pub fn build(b: *std.Build) void {
     } else null;
     runtime.addFileArg(rustls.archive);
     checked_runtime.addFileArg(rustls.archive);
+    installAuthoringGuide(b);
     const runtime_installs = [_]*std.Build.Step{
         &b.addInstallLibFile(runtime_archive, runtime_symbols.archive_name).step,
         &b.addInstallLibFile(checked_runtime_archive, runtime_symbols.checked_archive_name).step,
@@ -3457,7 +3488,7 @@ pub fn build(b: *std.Build) void {
     // The loader's rule for a manifest's `source`, which the check of what
     // each example root reaches applies too.
     heavy.example_tests.root_module.addAnonymousImport("manifest_source", .{ .root_source_file = b.path("src/support/manifest_source.zig") });
-    const example_tests_step = b.step("example-tests", "Run `linea test` on every root beneath examples/");
+    const example_tests_step = b.step("example-tests", "Run `linea test` on every root beneath examples/ and packages/");
     example_tests_step.dependOn(&heavy.exampleTests(b.getInstallStep()).step);
 
     // Fidelity, as a checked claim rather than an impression. Reserved-word
@@ -3644,6 +3675,8 @@ pub fn build(b: *std.Build) void {
         .owner = b,
         .makeFn = checkTheDocumentation,
     });
+
+    b.step("docs-check", "Check the decision index, language rules and library documentation").dependOn(documentation_gates);
 
     const suites = .{
         .{ test_roots.Suite.full, "test", "Run unit tests and the conformance suite" },
@@ -3853,7 +3886,7 @@ fn addCorpusPaths(b: *std.Build, run: *std.Build.Step.Run) void {
     // The library too. Its files are Linea, they are compiled into every
     // binary the compiler produces, and leaving them out meant the grammar was
     // never asked to parse the code every program depends on.
-    for ([_][]const u8{ "examples", "tests", "std", "bench" }) |root| {
+    for ([_][]const u8{ "examples", "packages", "tests", "std", "bench" }) |root| {
         var dir = b.build_root.handle.openDir(io, root, .{ .iterate = true }) catch continue;
         defer dir.close(io);
         var walker = dir.walk(b.allocator) catch @panic("OOM");

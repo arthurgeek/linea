@@ -444,6 +444,10 @@ pub const Param = struct {
     argument: ExprId = .none,
     /// The declared type. A parameter is always annotated.
     written: TypeRef,
+    /// Last token of a projected signature parameter, before its default.
+    /// The parser also knows where a callable's ownership clause ends.
+    type_end: TokenId = .none,
+    annotations: AnnotationRange = .empty,
     convention: Convention,
     /// The constant a caller may omit the argument in favour of.
     /// `ExprId.none` for a parameter no call may skip.
@@ -595,6 +599,8 @@ pub const DeriveTrait = struct {
     tokens: TokenRange,
     /// What the item writes after its traits, shared by every trait it names.
     clause: DeriveClause = .{},
+    /// A payload schema requests the trait with the field type as its argument.
+    payload_marker: bool = false,
 };
 
 /// The clause a `derive(...)` item writes after its traits, which decides the
@@ -645,9 +651,28 @@ pub const DeriveClause = struct {
     }
 };
 
-pub const AttributeItemKind = enum(u8) { opaque_, linear, copyable, carrier, unshareable, shareable, derive, unknown };
+pub const AttributeItemKind = enum(u8) { opaque_, linear, copyable, carrier, unshareable, shareable, derive, annotation, unknown };
+
+pub const AnnotationTarget = enum {
+    field,
+    product,
+    sum,
+    variant,
+    payload,
+    both,
+    method,
+    component,
+    parameter,
+
+    pub fn permits(self: AnnotationTarget, site: AnnotationTarget) bool {
+        return self == site or (self == .both and (site == .product or site == .field)) or
+            (self == .component and (site == .field or site == .method));
+    }
+};
 
 pub const AttributeItem = struct {
+    annotation_target: ?AnnotationTarget = null,
+    annotation_derive: TokenId = .none,
     kind: AttributeItemKind,
     name: TokenId,
     tokens: TokenRange,
@@ -715,10 +740,18 @@ pub const TemplateRequirement = struct {
     selector: TokenId,
     bounds: BoundRange = BoundRange.empty,
     target_shape: TargetShape = .struct_,
+    fallback: TokenId = .none,
+    projection: TokenId = .none,
+    excluded_leading: ?Convention = null,
 
     pub const Kind = enum {
         components,
+        discardable,
         derived_supertraits,
+        signature_only,
+        packed_parameters,
+        packed_inputs,
+        project,
         target,
     };
 
@@ -726,12 +759,14 @@ pub const TemplateRequirement = struct {
         struct_,
         enum_,
         newtype,
+        trait_,
 
         pub fn declaration(self: TargetShape) Decl.Tag {
             return switch (self) {
                 .struct_ => .struct_,
                 .enum_ => .enum_,
                 .newtype => .newtype,
+                .trait_ => .trait_,
             };
         }
 
@@ -740,6 +775,7 @@ pub const TemplateRequirement = struct {
                 .struct_ => "struct",
                 .enum_ => "enum",
                 .newtype => "type",
+                .trait_ => "trait",
             };
         }
     };
@@ -960,8 +996,49 @@ pub const TypeRef = struct {
     };
 };
 
-pub const Field = struct {
+/// Metadata attached to a declaration or member. The schema's namespace and
+/// member name are written tokens; its argument values remain ordinary source
+/// expressions for the consuming derive to validate and resolve.
+pub const Annotation = struct {
+    namespace: TokenId,
     name: TokenId = .none,
+    arguments: AnnotationArgumentRange = .empty,
+    tokens: TokenRange,
+};
+
+pub const AnnotationArgument = struct {
+    name: TokenId = .none,
+    value: ExprId,
+};
+
+pub const AnnotationRange = struct {
+    start: u32,
+    end: u32,
+
+    pub const empty: AnnotationRange = .{ .start = 0, .end = 0 };
+    pub fn len(self: AnnotationRange) u32 {
+        return self.end - self.start;
+    }
+};
+
+pub const AnnotationArgumentRange = struct {
+    start: u32,
+    end: u32,
+
+    pub const empty: AnnotationArgumentRange = .{ .start = 0, .end = 0 };
+    pub fn len(self: AnnotationArgumentRange) u32 {
+        return self.end - self.start;
+    }
+};
+
+pub const Field = struct {
+    /// A trait product projects the signature, not a stored field.
+    signature: DeclId = .none,
+    name: TokenId = .none,
+    payload_marker: TokenId = .none,
+    marker_namespace: TokenId = .none,
+    annotations: AnnotationRange = .empty,
+    default_value: ExprId = .none,
     /// Which type the name names is a question about names, so the parser
     /// records what was written and the checker answers it -- the same division
     /// a parameter's annotation already makes.
@@ -984,6 +1061,7 @@ pub const Field = struct {
 /// One alternative of an enum.
 pub const Variant = struct {
     name: TokenId,
+    annotations: AnnotationRange = .empty,
     /// What it carries. Empty where it carries nothing.
     fields: FieldRange = .{ .start = 0, .end = 0 },
 };
@@ -1027,6 +1105,7 @@ pub const Origin = enum { written, external, provided };
 /// statements and blocks, because a declaration is not an expression: it
 /// introduces a name and has no value.
 pub const Decl = struct {
+    annotations: AnnotationRange = .empty,
     tag: Tag,
     /// The `fn` keyword.
     main_token: TokenId,

@@ -5,7 +5,7 @@ import std.net
 use net.Acceptor
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0), backlog: net.Backlog(9000)).unwrap()
+    let listener = net.listen(net.Address.loopback(0), backlog: net.Backlog(9000)).unwrap()
     if listener.close().is_ok() {
         0
     } else {

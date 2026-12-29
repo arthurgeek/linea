@@ -1,0 +1,13 @@
+error[T-Reflection]: derive a structural trait that consumes this annotation
+ --> tests/construction_derive/third_party_annotation_type/main.lin:4:6
+  |
+4 |     @tags.label(text: "one", enabled: 1)
+  |      ^^^^ this annotation has no consumer
+error[T-Mismatch]: expected `Bool`, found `Int64`
+ --> tests/construction_derive/third_party_annotation_type/main.lin:4:39
+  |
+4 |     @tags.label(text: "one", enabled: 1)
+  |                                       ^ expected `Bool`, found `Int64`
+ ::: tests/construction_derive/third_party_annotation_type/tags/tags.lin
+2 | pub fn label(text: Str, enabled: Bool = true) {
+  |                                  ---- expected because of this annotation

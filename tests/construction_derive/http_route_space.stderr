@@ -1,0 +1,5 @@
+error[T-Derive]: invalid route pattern
+ --> tests/construction_derive/http_route_space.lin:9:26
+  |
+9 |     @http.route(pattern: invalid)
+  |                          ^^^^^^^ use an optional supported method and an absolute path with a final remainder only

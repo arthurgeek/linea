@@ -12,6 +12,41 @@ struct Vec[T, A: Allocator = SystemAllocator] {
     len: UInt64,
 }
 
+// Decide the byte extent of row-vector growth independently of the element
+// type. Zero means that the current capacity already covers the request.
+fn vec_growth_bytes(capacity_bytes: UInt64, live: UInt64, additional: UInt64, stride: UInt64) -> Result[UInt64, Oom] where carries() {
+    let limit = UInt64.max / stride
+    if additional > limit - live {
+        return .Err(.Exhausted)
+    }
+    let required = live + additional
+    let capacity = capacity_bytes / stride
+    if required <= capacity {
+        return .Ok(0)
+    }
+    // Start with four element slots, then double capacity to avoid an
+    // allocation per push. Clamp both choices to the byte-size limit.
+    let doubled = if capacity == 0 {
+        if limit < 4 {
+            limit
+        } else {
+            4
+        }
+    } else {
+        if capacity > limit / 2 {
+            limit
+        } else {
+            capacity * 2
+        }
+    }
+    let grown = if required > doubled {
+        required
+    } else {
+        doubled
+    }
+    .Ok(grown * stride)
+}
+
 // A PushFailure returns the value a vector could not take, with the allocation
 // reason.
 @derive(Release)
@@ -1003,51 +1038,63 @@ impl[T, A: Allocator] Vec[T, A] {
     // Reserve room for additional elements without changing the live prefix.
     // Allocate before moving elements so refusal leaves the vector intact.
     pub fn reserve(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {
-        let shape: SlotType[T] = .Type
-        let stride = slot_stride(shape)
-        let limit = UInt64.max / stride
-        if additional > limit - self.len {
-            return .Err(Oom.Exhausted)
-        }
-        let required = self.len + additional
-        let capacity = self.capacity_for_stride(stride)
-        if required <= capacity {
+        // A valid vector's live length never exceeds its existing capacity,
+        // which also proves this no-growth request fits the byte-size limit.
+        if additional <= self.spare_capacity() {
             return .Ok(())
         }
-        // Start with four element slots, then double capacity to avoid an
-        // allocation per push. Clamp both choices to the byte-size limit.
-        let doubled = if capacity == 0 {
-            if limit < 4 {
-                limit
-            } else {
-                4
-            }
-        } else {
-            if capacity > limit / 2 {
-                limit
-            } else {
-                capacity * 2
-            }
+        &self.reserve_growing(additional)
+    }
+
+    // The slow path owns allocation and relocation. Spare-capacity reserve
+    // does not need to carry its temporary owners or relocation state.
+    fn reserve_growing(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {
+        let shape: SlotType[T] = .Type
+        let stride = slot_stride(shape)
+        let bytes = vec_growth_bytes(self.storage.capacity(), self.len, additional, stride)?
+        if bytes == 0 {
+            return .Ok(())
         }
-        let grown = if required > doubled {
-            required
-        } else {
-            doubled
+        // Empty storage has no initialized slots to relocate. Its fresh
+        // allocation and publication also supplies the private-destination
+        // proof used by the dynamic numerical optimizer.
+        if self.len == 0 {
+            return &self.reserve_empty(bytes)
         }
-        let acquired = self.storage.allocator().acquire(grown * stride)?
-        let Vec { storage: previous, len: length } = self
-        var storage = previous
+        let acquired = self.storage.allocator().acquire(bytes)?
         var next: Storage[T, A] = Storage.from_buffer(acquired)
-        for i in 0..length {
-            let element: T = slot_take(&storage, i * stride)
-            slot_put(&next, i * stride, element)
+        if !slot_relocate_rows(&next, &self.storage, self.len) {
+            next.dispose()
+            return .Err(.Exhausted)
         }
-        storage.dispose()
+        exchange(&self.storage, next).dispose()
+        .Ok(())
+    }
+
+    fn reserve_empty(inout self: Self, bytes: UInt64) -> Result[(), Oom] where carries() {
+        if self.len != 0 {
+            return .Err(.Exhausted)
+        }
+        let acquired = self.storage.allocator().acquire(bytes)?
+        let Vec { storage: previous, len: length } = self
+        let next: Storage[T, A] = Storage.from_buffer(acquired)
+        previous.dispose()
         self = .{ storage = next, len = length }
         .Ok(())
     }
 
     test "vec reserved insertions do not allocate" {
+        // Exercise the pure planning boundary without enormous allocations.
+        testing.assert_eq(vec_growth_bytes(0, 0, 0, 8), .Ok(UInt64(0)), "empty zero reserve allocated")?
+        testing.assert_eq(vec_growth_bytes(0, 0, 1, 8), .Ok(UInt64(32)), "initial four slots changed")?
+        testing.assert_eq(vec_growth_bytes(32, 4, 1, 8), .Ok(UInt64(64)), "geometric doubling changed")?
+        testing.assert_eq(vec_growth_bytes(32, 3, 1, 8), .Ok(UInt64(0)), "spare slot allocated")?
+        testing.assert_eq(vec_growth_bytes(32, 4, 6, 8), .Ok(UInt64(80)), "explicit reservation was rounded beyond doubling")?
+        let large_stride = UInt64.max / 2
+        testing.assert_eq(vec_growth_bytes(0, 0, 1, large_stride), .Ok(large_stride * 2), "initial growth exceeded byte limit")?
+        testing.assert_eq(vec_growth_bytes(large_stride * 2, 2, 1, large_stride), .Err(Oom.Exhausted), "overflow was admitted")?
+        testing.assert_eq(vec_growth_bytes(UInt64.max / 2 + 1, 1, UInt64.max - 1, 1), .Ok(UInt64.max), "saturated doubling changed")?
+        testing.assert_eq(vec_growth_bytes(UInt64.max, UInt64.max, 1, 1), .Err(Oom.Exhausted), "live length overflow was admitted")?
         defer let log = testing.allocated(system().acquire(72), "allocation log was refused")?
         let record = VecTestLog { buffer = borrow log }
         let allocator = VecTestAllocator { log = borrow record }
@@ -1073,7 +1120,8 @@ impl[T, A: Allocator] Vec[T, A] {
         // Vec is opaque and keeps len <= byte_capacity / stride. Spare room
         // therefore also proves the checked increment and offset fit.
         if self.len >= self.capacity_for_stride(stride) {
-            match &self.reserve(1) {
+            // The full-vector check already selects the growth path.
+            match &self.reserve_growing(1) {
                 Ok(_) => {},
                 Err(reason) => return .Err(.{ reason, value }),
             }
@@ -1651,6 +1699,40 @@ impl[T: Release, A: Allocator] Vec[T, A] {
         &self.truncate(0)
     }
 
+    test "vector growth transfers nested owners and carried release dependencies" {
+        defer let log = system().acquire(32).unwrap()
+        var tracked: Vec[VecTestElement] = Vec.new()
+        for number in UInt64(0)..3 {
+            push_element(&tracked, number, log)
+        }
+        &tracked.reserve(12).unwrap()
+        let untouched = log.load(0) == 0 && tracked[2].value == 2
+        tracked.release()
+        testing.assert(untouched, "reservation settled or changed live affine elements")?
+        testing.assert(log.load(0) == 3 && log.load(8) == 2 && log.load(16) == 1 && log.load(24) == 0, "relocated elements lost release dependencies")?
+
+        defer var nested: Vec[Vec[UInt64]] = Vec.new()
+        for number in UInt64(0)..7 {
+            var item: Vec[UInt64] = Vec.new()
+            &item.push(number).unwrap()
+            &nested.push(item).unwrap()
+        }
+        &nested.reserve(20).unwrap()
+        for number in UInt64(0)..7 {
+            testing.assert_eq(nested[number][0], number, "relocation changed an owned nested vector")?
+        }
+
+        defer var words: Vec[Float32] = Vec.new()
+        let encodings = [UInt32(2147483648), 2143289345, 1, 2139095040]
+        for encoding in copy(encodings) {
+            &words.push(Float32.from_bits(encoding)).unwrap()
+        }
+        &words.reserve(16).unwrap()
+        for i in UInt64(0)..encodings.length() {
+            testing.assert_eq(words[i].to_bits(), encodings[i], "relocation changed a representation bit")?
+        }
+    }
+
     test "vec clear releases every element and keeps capacity" {
         defer var log = system().acquire(48).unwrap()
         defer var values: Vec[VecTestElement] = Vec.new()
@@ -1658,6 +1740,9 @@ impl[T: Release, A: Allocator] Vec[T, A] {
             push_element(&values, number, log)
         }
         let capacity = values.storage.capacity()
+        testing.assert((&values.reserve_empty(capacity)).is_err(), "empty reservation accepted a live prefix")?
+        testing.assert_eq(values.length(), UInt64(3), "refused empty reservation changed the live prefix")?
+        testing.assert_eq(log.load(0), UInt64(0), "refused empty reservation released a live element")?
         &values.clear()
         testing.assert_eq(values.length(), 0, "clearing left elements")?
         testing.assert(log.load(0) == 3 && log.load(8) == 2 && log.load(24) == 0, "clearing did not release every element last first")?
@@ -1665,6 +1750,14 @@ impl[T: Release, A: Allocator] Vec[T, A] {
         // Growing back into the kept storage allocates nothing new.
         push_element(&values, 9, log)
         testing.assert_eq(values.storage.capacity(), capacity, "refilling a cleared vector reallocated")?
+        &values.clear()
+        let released = log.load(0)
+        &values.reserve(capacity).unwrap()
+        testing.assert_eq(values.length(), UInt64(0), "empty growth changed the live count")?
+        testing.assert(values.storage.capacity() > capacity, "empty growth did not reserve capacity")?
+        testing.assert_eq(log.load(0), released, "empty growth released an absent element")?
+        push_element(&values, 10, log)
+        testing.assert_eq(values[0].value, UInt64(10), "empty growth lost the next element")?
     }
 }
 

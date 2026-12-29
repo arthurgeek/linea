@@ -2,6 +2,8 @@
 
 Status: Accepted — 2026-08-04
 
+Refined by [0432](0432-generated-failure-reporting-settles-owned-errors.md).
+
 ## Context
 
 A program's work can fail. Writing to standard output can fail, and

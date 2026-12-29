@@ -6,17 +6,23 @@ import std.testing
 use io.IoError
 use io.println
 
-@derive(Display, Release, From[gpu.GpuError], From[IoError])
+@derive(Display, Release)
 enum ReadingsError {
-    Gpu(gpu.GpuError),
-    Output(IoError),
+    Gpu(@from gpu.GpuError),
+    Output(@from IoError),
 }
 
 fn calibrate(value: Float32) -> Float32 {
-    if value < 0.0 { 0.0 } else { value * 0.5 }
+    if value < 0.0 {
+        0.0
+    } else {
+        value * 0.5
+    }
 }
 
-fn add(left: Float32, right: Float32) -> Float32 { left + right }
+fn add(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
 
 test "calibration ignores negative readings" {
     testing.assert_eq(calibrate(-2.0), 0.0, "negative readings should be zero")?
@@ -60,7 +66,9 @@ test "GPU computation returns the expected values" {
 test "unavailable opener never invokes GPU computation" {
     var calls = UInt64(0)
     let result = compute_with_device(
-        || -> Result[gpu.Device, gpu.GpuError] { .Err(.Unavailable) },
+        || -> Result[gpu.Device, gpu.GpuError] {
+            .Err(.Unavailable)
+        },
         inout [inout calls] |_| -> Result[Float32, gpu.GpuError] {
             calls += 1
             .Ok(0.0)

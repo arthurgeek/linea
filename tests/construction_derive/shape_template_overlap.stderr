@@ -1,0 +1,15 @@
+error[T-Template]: structural templates for a trait must have disjoint target shapes
+ --> tests/construction_derive/shape_template_overlap.lin:5:15
+  |
+5 | template impl SameShape where reflect.target: struct {}
+  |               ^^^^^^^^^ another template overlaps this target shape
+error[T-Template]: structural templates for a trait must have disjoint target shapes
+  --> tests/construction_derive/shape_template_overlap.lin:11:15
+   |
+11 | template impl WildFirst where reflect.target: type {}
+   |               ^^^^^^^^^ another template overlaps this target shape
+error[T-Template]: structural templates for a trait must have disjoint target shapes
+  --> tests/construction_derive/shape_template_overlap.lin:17:15
+   |
+17 | template impl WildLast {}
+   |               ^^^^^^^^ another template overlaps this target shape

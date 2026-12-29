@@ -1,0 +1,42 @@
+struct Source {}
+
+impl Source {
+    fn value[T: Default](self: Self) -> T where carries() {
+        let _ = borrow self
+        T.default()
+    }
+}
+
+trait Invalid {
+    fn invalid(source: Source) -> UInt8
+}
+
+template impl Invalid where reflect.target: enum {
+    fn invalid(source: Source) -> UInt8 {
+        for variant in reflect.sum.cases {
+            let _ = source.value[variant]()
+        }
+        0
+    }
+}
+
+trait NestedInvalid {
+    fn nested(source: Source) -> UInt8
+}
+
+template impl NestedInvalid where reflect.target: enum {
+    fn nested(source: Source) -> UInt8 {
+        for variant in reflect.sum.cases {
+            let _ = source.value[Option[variant]]()
+        }
+        0
+    }
+}
+
+@derive(Invalid, NestedInvalid)
+enum Record { One, Two }
+
+fn main() -> UInt8 {
+    let _record: Record = .One
+    0
+}

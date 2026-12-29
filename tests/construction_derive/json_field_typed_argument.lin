@@ -1,0 +1,12 @@
+import std.json
+
+@derive(Release, json.Encode)
+struct Settings {
+    @json.field(rename: false)
+    count: UInt64,
+}
+
+fn main() -> UInt8 {
+    defer let _settings = Settings { count = 0 }
+    0
+}

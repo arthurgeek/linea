@@ -1,0 +1,5 @@
+error[T-Derive]: a flattened CLI field cannot combine other field metadata
+  --> tests/construction_derive/inline_cli_flatten_metadata.lin:13:5
+   |
+13 |     common: Common,
+   |     ^^^^^^ declare metadata on the argument record's own fields

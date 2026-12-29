@@ -2,7 +2,7 @@ A statement is linear, so a caller that prepares one and returns without
 finishing it is refused at compile time.
 
   $ mkdir app
-  $ printf '{ "dependencies": { "sqlite": { "path": "%s/examples/guest-book/sqlite", "extern": true } } }\n' "$LINEA_ROOT" > app/linea.json
+  $ printf '{ "dependencies": { "sqlite": { "path": "%s/packages/sqlite", "extern": true } } }\n' "$LINEA_ROOT" > app/linea.json
   $ printf 'import sqlite\n\nuse sqlite.Database\n\npub fn check_count(db: Database) -> Result[(), sqlite.Error] {\n    let statement = db.prepare("SELECT COUNT(*) FROM entries")?\n    let _ = borrow statement\n    .Ok(())\n}\n\nfn main() -> UInt8 {\n    0\n}\n' > app/main.lin
   $ linea check app
   error[O-Leak]: `statement` (a linear `sqlite.Statement`) is still owned when this path leaves
@@ -19,7 +19,7 @@ finishing it is refused at compile time.
 And a program whose manifest does not consent to the library's C declarations
 is refused before any code is checked.
 
-  $ printf '{\n  "dependencies": {\n    "sqlite": {\n      "path": "%s/examples/guest-book/sqlite"\n    }\n  }\n}\n' "$LINEA_ROOT" > app/linea.json
+  $ printf '{\n  "dependencies": {\n    "sqlite": {\n      "path": "%s/packages/sqlite"\n    }\n  }\n}\n' "$LINEA_ROOT" > app/linea.json
   $ linea check app
   error[M-Dependency]: the manifest of `sqlite` grants it `extern`, and this entry does not consent to it
    --> app/linea.json:3:5

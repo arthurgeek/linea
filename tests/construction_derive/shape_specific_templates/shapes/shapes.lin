@@ -1,0 +1,25 @@
+pub trait Classify {
+    fn classify(_: Self) -> UInt8
+}
+
+trait Scalar {}
+
+impl Scalar for UInt8 {}
+
+template impl Classify where reflect.target: type, reflect.components: Scalar {
+    fn classify(_: Self) -> UInt8 {
+        2
+    }
+}
+
+template impl Classify where reflect.target: enum {
+    fn classify(_: Self) -> UInt8 {
+        3
+    }
+}
+
+template impl Classify where reflect.target: struct {
+    fn classify(_: Self) -> UInt8 {
+        1
+    }
+}

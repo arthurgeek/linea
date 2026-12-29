@@ -763,7 +763,8 @@ pub const StaticPart = struct {
     value: Value,
 
     pub const Value = union(enum) {
-        /// An integer, a truth value as 0 or 1, or an enum tag.
+        /// An integer, truth value, enum tag, or the bit representation of a
+        /// float widened exactly to binary64, as for an ordinary constant.
         constant: i128,
         /// The address of a blob of the module's `bytes`, as an integer. A
         /// `Str` constant holds one for the text it views.

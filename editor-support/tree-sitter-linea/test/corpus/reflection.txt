@@ -242,3 +242,25 @@ template impl[A: Allocator] Decode[A] where
             (argument_list
               (variant_reference
                 (type_identifier)))))))))
+
+==================
+Trait signature projection excludes one leading convention
+==================
+
+template impl Inspect where reflect.target: trait, reflect.parameters: excluding_leading(inout) {}
+
+---
+
+(source_file
+  (template_impl_block
+    trait: (trait_reference
+      name: (type_identifier))
+    (template_requirements
+      (template_requirement
+        (reflection_root)
+        target: (identifier))
+      (template_requirement
+        (reflection_root)
+        parameters: (identifier)
+        mode: (identifier)
+        convention: (convention)))))

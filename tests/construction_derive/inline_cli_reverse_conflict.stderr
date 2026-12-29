@@ -1,0 +1,5 @@
+error[T-Derive]: contradictory CLI field relationships
+ --> tests/construction_derive/inline_cli_reverse_conflict.lin:5:28
+  |
+5 |     @cli.option(conflicts: second)
+  |                            ^^^^^^ a field would require both conflicting arguments

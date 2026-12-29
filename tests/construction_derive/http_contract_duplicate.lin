@@ -1,0 +1,38 @@
+import std.http
+
+@derive(Release)
+enum LookupError { Unknown }
+
+struct ReadSize {}
+
+impl http.Procedure for ReadSize {
+    type Input = UInt64
+    type Output = UInt64
+    type Failure = LookupError
+
+    fn run(input: UInt64) -> Result[UInt64, LookupError] {
+        if input == 0 {
+            return .Err(.Unknown)
+        }
+        .Ok(input + 1)
+    }
+
+    fn status(failure: LookupError) -> http.Status {
+        match read failure {
+            Unknown => .NotFound,
+        }
+    }
+}
+
+@derive(http.Api)
+struct Service {
+    @http.get(path: r"/sizes/{id}")
+    size: http.Get[ReadSize],
+    @http.get(path: r"/sizes/{other}")
+    duplicate: http.Get[ReadSize],
+}
+
+fn main() -> UInt8 {
+    let _record: Option[Service] = .None
+    0
+}

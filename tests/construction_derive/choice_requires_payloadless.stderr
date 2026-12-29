@@ -1,0 +1,5 @@
+error[T-Reflection]: a static case value requires a payload-free enum; `Value` has a payload
+ --> tests/construction_derive/choice_requires_payloadless.lin:3:13
+  |
+3 | @derive(cli.Choice)
+  |             ^^^^^^ use `reflect.construct(variant, ...)` for payload-bearing cases

@@ -1,0 +1,5 @@
+error[T-Derive]: CLI relationship must name a different declared field
+  --> tests/construction_derive/inline_cli_flatten_relationship.lin:12:27
+   |
+12 |     @cli.option(requires: group)
+   |                           ^^^^^ unknown or self-dependent argument

@@ -1,0 +1,128 @@
+import std.mem
+
+@(copyable, derive(Release))
+struct BindingEntry {
+    location: ParameterLocation,
+    name: Span,
+    required: Bool,
+    repeated: Bool,
+    media: Span,
+    refusals: [Option[FailureCode]; 4],
+}
+
+/// An immutable, indexed copy of a wide signature. Names and media types
+/// have their own storage, so a projection is read only during construction.
+@derive(Release)
+struct BindingTable {
+    entries: Vec[BindingEntry, mem.SystemAllocator],
+    text: String[mem.SystemAllocator],
+}
+
+@(copyable, derive(Release))
+struct BindingTableView {
+    entries: mem.Slice[BindingEntry],
+    text: Str,
+}
+
+impl BindingTable {
+    fn new() -> Self {
+        .{ entries = Vec.new(), text = String.new() }
+    }
+
+    fn reserve(inout self: Self, count: UInt64) -> Result[(), mem.Oom] where carries(), retains(self: self) {
+        &self.entries.reserve(count)
+    }
+
+    fn append(inout self: Self, binding: ParameterBinding) -> Result[(), mem.Oom] where carries(), retains(self: self) {
+        let name = store_part(&self.text, binding.name)?
+        let media = store_part(&self.text, binding.media)?
+        let entry = BindingEntry {
+            location = binding.location,
+            name,
+            required = binding.required,
+            repeated = binding.repeated,
+            media,
+            refusals = copy(binding.refusals),
+        }
+        &self.entries.push(entry).settled()?
+        .Ok(())
+    }
+
+    fn view(self: Self) -> BindingTableView where borrows(self) {
+        .{ entries = self.entries.as_slice(), text = self.text.view() }
+    }
+}
+
+impl BindingTableView {
+    fn binding(self: Self, index: UInt64) -> ParameterBinding where carries(self) {
+        let entry = copy(self.entries[index])
+        .{
+            location = entry.location,
+            name = stored_part(self.text, entry.name),
+            required = entry.required,
+            repeated = entry.repeated,
+            media = stored_part(self.text, entry.media),
+            refusals = copy(entry.refusals),
+        }
+    }
+
+    fn clone(self: Self) -> Result[BindingTable, mem.Oom] where carries() {
+        defer var table = BindingTable.new()
+        &table.entries.append_slice(self.entries)?
+        &table.text.append(self.text)?
+        .Ok(table)
+    }
+}
+
+/// An independently owned copy for a router or published document.
+@(opaque, derive(Release))
+struct OperationSnapshot {
+    verb: Method,
+    success: SuccessCode,
+    path: Span,
+    media: Option[Span],
+    body: Option[UInt64],
+    protected: Bool,
+    has_cookies: Bool,
+    bindings: BindingTable,
+}
+
+impl OperationInfo {
+    pub fn snapshot(self: Self) -> Result[OperationSnapshot, mem.Oom] where carries() {
+        defer var bindings = BindingTable.new()
+        let path = store_part(&bindings.text, self.path)?
+        let media = match read self.response_media {
+            Some(value) => Option.Some(store_part(&bindings.text, value)?),
+            None => Option.None,
+        }
+        &bindings.reserve(self.count)?
+        var has_cookies = false
+        for index in UInt64(0)..self.count {
+            let binding = self.binding(index).unwrap()
+            has_cookies = has_cookies || binding.location == .Cookie
+            &bindings.append(binding)?
+        }
+        .Ok(.{ verb = self.method, success = copy(self.success), path, media, body = copy(self.body), protected = self.protected, has_cookies, bindings })
+    }
+}
+
+impl OperationSnapshot {
+    pub fn view(self: Self) -> OperationInfo where borrows(self) {
+        let table = self.bindings.view()
+        let media: Option[Str] = match read self.media {
+            Some(span) => .Some(stored_part(table.text, span)),
+            None => .None,
+        }
+        .{
+            method = self.verb,
+            success = copy(self.success),
+            response_media = media,
+            path = stored_part(table.text, self.path),
+            inputs = mem.filled(entity()),
+            wide = .Some(copy(table)),
+            count = table.entries.length(),
+            body = copy(self.body),
+            protected = self.protected,
+        }
+    }
+}

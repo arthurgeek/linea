@@ -1,0 +1,7 @@
+error[T-Derive]: `Wrapped` cannot derive `Parse` because component type `NoParser` does not implement `Parse`
+ --> tests/construction_derive/parse_requires_base.lin:5:14
+  |
+5 | @derive(text.Parse)
+  |              ^^^^^ implement `Parse` for `NoParser`, or write this implementation by hand
+6 | type Wrapped = NoParser
+  |                -------- this component has type `NoParser`

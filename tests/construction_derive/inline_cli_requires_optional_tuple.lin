@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.positional(["A", "B"])
+    bits: Option[UInt64],
+}
+
+fn main() -> UInt8 {
+    let _ = Options { bits = .None }
+    0
+}

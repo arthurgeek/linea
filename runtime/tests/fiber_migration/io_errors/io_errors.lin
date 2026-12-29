@@ -13,7 +13,7 @@ use session.End
 
 pub fn run(mode: UInt8) -> UInt8 {
     let timeout = mode == 0
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var peer = net.connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     listener.release()

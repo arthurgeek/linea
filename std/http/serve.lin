@@ -140,7 +140,7 @@ pub fn serve[L: net.Acceptor + io.Close + io.Pollable, R: MadeHandler[mem.System
 }
 
 test "serving answers each client on its own task" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let client1 = send(bound, health_request)
     let client2 = send(bound, health_request)
@@ -154,7 +154,7 @@ test "serving answers each client on its own task" {
 }
 
 test "serving with a TLS configuration answers over TLS" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let config = tls.ServerConfig.open(embed("../tls/testdata/server.pem"), embed("../tls/testdata/server_key.pem")).unwrap()
     let client = task.start(
@@ -172,7 +172,7 @@ test "serving with a TLS configuration answers over TLS" {
 }
 
 test "a client that fails the handshake is closed and serving goes on" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let config = tls.ServerConfig.open(embed("../tls/testdata/server.pem"), embed("../tls/testdata/server_key.pem")).unwrap()
     let client = task.start(
@@ -193,7 +193,7 @@ test "a client that fails the handshake is closed and serving goes on" {
 }
 
 test "a policy of no threads is refused and closes the listener" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let served = serve(listener, health_router, limits: standard_limits, policy: .Threads(0))
     let refused = match net.connect(bound) {
@@ -209,7 +209,7 @@ test "a policy of no threads is refused and closes the listener" {
 }
 
 test "a handler a sequential server cannot make closes the listener" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let served = serve(listener, no_database, policy: .Sequential)
     let refused = match net.connect(bound) {
@@ -225,7 +225,7 @@ test "a handler a sequential server cannot make closes the listener" {
 }
 
 test "serving by default answers two requests at once" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let client1 = send(bound, health_request)
     let client2 = send(bound, health_request)
@@ -244,7 +244,7 @@ test "serving by default answers two requests at once" {
 }
 
 test "sequential routing with path parameters" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let client1 = send(bound, "GET /items/alpha HTTP/1.1\r\nHost: loopback\r\n\r\n")
     let client2 = send(bound, "GET /items/beta HTTP/1.1\r\nHost: loopback\r\n\r\n")
@@ -258,7 +258,7 @@ test "sequential routing with path parameters" {
 }
 
 test "each task routes path parameters through its own router" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let client1 = send(bound, "GET /items/alpha HTTP/1.1\r\nHost: loopback\r\n\r\n")
     let client2 = send(bound, "GET /items/beta HTTP/1.1\r\nHost: loopback\r\n\r\n")
@@ -272,7 +272,7 @@ test "each task routes path parameters through its own router" {
 }
 
 test "one connection is served and serve returns" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     // The backlog queues the connection before serve accepts it.
     let client = send(listener.local_address().unwrap(), health_request)
     let served = serve(listener, health_router, limits: serving(1), policy: .Sequential)
@@ -283,7 +283,7 @@ test "one connection is served and serve returns" {
 }
 
 test "a malformed request is answered and serving continues" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let malformed = send(bound, "garbage\r\n\r\n")
     let valid = send(bound, health_request)
@@ -297,7 +297,7 @@ test "a malformed request is answered and serving continues" {
 }
 
 test "a silent client times out and the next is served" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     net.connect(bound).unwrap().close().unwrap()
     let silent = net.connect(bound).unwrap()
@@ -316,7 +316,7 @@ test "a silent client times out and the next is served" {
 }
 
 test "a client reset before accept never stops serving and the next is served" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     send(bound, "GET /health HTTP/1.1\r\nHost: a\r\n").reset().unwrap()
     let valid = send(bound, health_request)
@@ -335,7 +335,7 @@ test "a client reset before accept never stops serving and the next is served" {
 }
 
 test "a refused body left unread does not lose the answer" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = send(listener.local_address().unwrap(), "POST /health HTTP/1.1\r\nHost: loopback\r\nContent-Length: 20000\r\n\r\n")
     // 200 writes of 100 bytes send the whole 20000-byte body.
     let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -354,7 +354,7 @@ test "a refused body left unread does not lose the answer" {
 // client ends its side after 3 of the 10 bytes it declared, and the exchange
 // is observed with that failure.
 test "a body cut short after the answer is observed as unread" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = send(listener.local_address().unwrap(), "POST /health HTTP/1.1\r\nHost: loopback\r\nContent-Length: 10\r\n\r\nabc")
     let shut = &client.shutdown_write().is_ok()
     let owner = task.own(Recorded.new()).unwrap()
@@ -371,7 +371,7 @@ test "a body cut short after the answer is observed as unread" {
 }
 
 test "a handler error before headers answers its status" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), health_request)
     let served = serve(listener, unprocessable, limits: serving(1), policy: .Sequential)
     defer let received = read_to_end(client)
@@ -381,7 +381,7 @@ test "a handler error before headers answers its status" {
 }
 
 test "a streamed answer goes out as it is written" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let counted = send(bound, "GET /count HTTP/1.1\r\nHost: loopback\r\n\r\n")
     let broken = send(bound, "GET /broken HTTP/1.1\r\nHost: loopback\r\n\r\n")
@@ -397,7 +397,7 @@ test "a streamed answer goes out as it is written" {
 }
 
 test "transient accept failures are retried until a connection is served" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), health_request)
     let exhausted = io.IoError { operation = .Accept, category = .ResourceExhausted, code = .None, progress = 0 }
     let reset = io.IoError { operation = .Accept, category = .ConnectionReset, code = .None, progress = 0 }
@@ -413,7 +413,7 @@ test "transient accept failures are retried until a connection is served" {
 // before the retry, which doubles while failures repeat and starts again at 5
 // ms once a connection has been accepted.
 test "each accept retry is observed with its pause" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let first = send(bound, health_request)
     let second = send(bound, health_request)
@@ -435,7 +435,7 @@ test "each accept retry is observed with its pause" {
 }
 
 test "a fatal accept failure ends serving and closes the listener" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let invalid = io.IoError { operation = .Accept, category = .InvalidDescriptor, code = .None, progress = 0 }
     let scripted = net.scripted(listener, [.Some(.Io(copy(invalid)))], .None)
@@ -453,7 +453,7 @@ test "a fatal accept failure ends serving and closes the listener" {
 }
 
 test "a failed listener close ends serving with close" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let failure = io.IoError { operation = .Close, category = .InvalidDescriptor, code = .None, progress = 0 }
     let scripted = net.scripted[0](listener, [], .Some(copy(failure)))
     let served = serve(scripted, health_router, limits: serving(0), policy: .Sequential)
@@ -462,7 +462,7 @@ test "a failed listener close ends serving with close" {
 }
 
 test "an arena below the metadata requirement is refused before serving" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let limits = serving(1)
     // The field reads `limits` before the base takes it.
@@ -491,7 +491,7 @@ test "limits beyond every arena are refused without overflowing" {
     ]
     var refused = true
     for limits in candidates {
-        let listener = net.listen(net.loopback(0)).unwrap()
+        let listener = net.listen(net.Address.loopback(0)).unwrap()
         let answer = serve(listener, health_router, limits: limits)
         refused = refused && answer == .Err(.ArenaTooSmall)
     }
@@ -507,7 +507,7 @@ pub fn serve_in[P: Allocator + Shareable, L: net.Acceptor + io.Close + io.Pollab
 }
 
 test "serving in the system allocator answers a request" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), health_request)
     let served = serve_in(mem.system(), listener, health_router, limits: serving(1))
     defer let received = read_to_end(client)
@@ -521,7 +521,7 @@ test "serving in the system allocator answers a request" {
 // although no connection limit would end it, and the handlers that were made,
 // with every arena, are released.
 test "a handler one task cannot make ends serving before anything is accepted" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), health_request)
     defer let tables = testing.SharedTestAllocator.open(mem.system()).unwrap()
     let owner = task.own(Tally { visits = 0 }).unwrap()
@@ -549,7 +549,7 @@ test "a handler one task cannot make ends serving before anything is accepted" {
 // is released when the two tasks' answers are joined, and every handler that
 // was made is released.
 test "two tasks failing with owned reasons report one and release the other" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     defer let tables = testing.SharedTestAllocator.open(mem.system()).unwrap()
     let owner = task.own(Tally { visits = 0 }).unwrap()
     let counter = owner.client()
@@ -589,7 +589,7 @@ test "two tasks failing with owned reasons report one and release the other" {
 // arena by are given back when it is rewound. Each exchange starts from a
 // rewound arena.
 test "every exchange returns its arena to the parent" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let requests = [
         health_request,
@@ -647,7 +647,7 @@ test "every exchange returns its arena to the parent" {
 // A parent that refuses the arena is answered 503, and serving opens the arena
 // again for the next connection.
 test "a refused arena is answered 503" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let refused = send(bound, health_request)
     let valid = send(bound, health_request)
@@ -672,7 +672,7 @@ test "a refused arena is answered 503" {
 // answered 503, so the client reads the answer the observer reports rather
 // than a reset.
 test "every connection is answered 503 while the parent refuses the arena" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let first = send(bound, health_request)
     let second = send(bound, health_request)
@@ -700,7 +700,7 @@ test "every connection is answered 503 while the parent refuses the arena" {
 }
 
 test "a parent that refuses the discard buffer ends serving before accepting" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     defer let parent = testing.SharedTestAllocator.open(mem.system()).unwrap()
     parent.fail_size_from(request_buffer_bytes, 1)
     let routes = parent.handle()
@@ -739,7 +739,7 @@ test "a serving task refused its discard buffer ends serving with memory" {
 // counting the buffers in the order the tasks asked, and check that serving
 // ended with `Memory` and gave back everything it took.
 fn served_refusing_discard_buffers(first: UInt64, from: UInt64) -> Result[(), testing.Failure] {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), health_request)
     defer let parent = testing.SharedTestAllocator.open(mem.system()).unwrap()
     defer let tables = testing.SharedTestAllocator.open(mem.system()).unwrap()
@@ -832,7 +832,7 @@ test "each allocation failure covers every acquisition from the parent" {
 // the acquisition numbered `refuse_at`, or none, check what the client read,
 // and return how many acquisitions serving attempted from the parent.
 fn served_refusing_arenas(refuse_at: Option[UInt64]) -> Result[UInt64, testing.Failure] {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), health_request)
     defer let parent = testing.SharedTestAllocator.open(mem.system(), fail_at: refuse_at).unwrap()
     // The router's tables come from a log of their own, so only the parent's
@@ -901,7 +901,7 @@ test "a request that leaves no room for the response is answered 500" {
 // `headers` header lines holding `length` bytes each, answers it in an
 // arena bounded by `arena_bytes`, and returns what the client read.
 fn exchanged_in_small_arena(headers: UInt64, length: UInt64, arena_bytes: UInt64 = 53256, exhaust_after_head: Bool = false) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     var request = String.new()
     &request.append("POST /health HTTP/1.1\r\nHost: loopback\r\nContent-Length: 8192\r\n").unwrap()
@@ -989,7 +989,7 @@ pub fn listen_and_serve[R: MadeHandler[mem.SystemAllocator], M: Shareable + Copy
 }
 
 test "a listening server answers on every task it serves with" {
-    let served = listen_and_serve(net.loopback(0), health_router, limits: serving(0))
+    let served = listen_and_serve(net.Address.loopback(0), health_router, limits: serving(0))
     testing.assert_ok_eq(served, (), "listening without serving failed")?
     .Ok(())
 }
@@ -1003,7 +1003,7 @@ test "a listening server whose handler cannot be made asks its factory once" {
         let _ = counted(counter)
         .Err(.NoDatabase)
     }
-    let served = listen_and_serve(net.loopback(0), made)
+    let served = listen_and_serve(net.Address.loopback(0), made)
     let tally = owner.close()
     testing.assert_eq(served, .Err(.Serve(.Handler(.NoDatabase))), "a handler that could not be made did not end serving")?
     testing.assert_eq(tally.visits, UInt64(1), "the factory was asked again after it failed")?
@@ -1020,7 +1020,7 @@ test "a listening server makes one handler per serving task and announces once" 
         let _ = counted(counter)
         Announcer { report = file.logger(minimum: .Info) }
     }
-    let served = listen_and_serve(net.loopback(0), made, limits: serving(0), policy: .Threads(2))
+    let served = listen_and_serve(net.Address.loopback(0), made, limits: serving(0), policy: .Threads(2))
     let tally = owner.close()
     defer let lines = file.finish()
     testing.assert_ok_eq(served, (), "serving nothing failed")?
@@ -1044,7 +1044,7 @@ test "a listening server whose second handler cannot be made announces nothing" 
         }
         .Ok(Announcer { report = file.logger(minimum: .Info) })
     }
-    let served = listen_and_serve(net.loopback(0), made, limits: serving(0), policy: .Threads(2))
+    let served = listen_and_serve(net.Address.loopback(0), made, limits: serving(0), policy: .Threads(2))
     let tally = owner.close()
     defer let lines = file.finish()
     testing.assert_eq(served, .Err(.Serve(.Handler(.NoDatabase))), "a handler that could not be made did not end serving")?
@@ -1056,7 +1056,7 @@ test "a listening server whose second handler cannot be made announces nothing" 
 test "a listening server announces the port it bound before accepting" {
     let file = log.capture()
     let announcer = [file] || -> Announcer Announcer { report = file.logger(minimum: .Info) }
-    let served = listen_and_serve(net.loopback(0), announcer, limits: serving(0), policy: .Sequential)
+    let served = listen_and_serve(net.Address.loopback(0), announcer, limits: serving(0), policy: .Sequential)
     defer let lines = file.finish()
     testing.assert_ok_eq(served, (), "serving nothing failed")?
     testing.assert_eq(lines.view(), "INFO announced bound=true\n", "the bound address was not announced")?
@@ -1064,7 +1064,7 @@ test "a listening server announces the port it bound before accepting" {
 }
 
 test "a port that is taken is a listen failure" {
-    let held = net.listen(net.loopback(0)).unwrap()
+    let held = net.listen(net.Address.loopback(0)).unwrap()
     let taken = held.local_address().unwrap()
     let served = listen_and_serve(taken, health_router, limits: serving(1))
     held.close().unwrap()
@@ -1084,7 +1084,7 @@ test "serving that cannot begin announces nothing" {
     primed.release()
     let announcer = [file] || -> Announcer Announcer { report = file.logger(minimum: .Info) }
     let small = Limits { request_arena_bytes = 1, ..serving(1) }
-    let served = listen_and_serve(net.loopback(0), announcer, limits: small, policy: .Sequential)
+    let served = listen_and_serve(net.Address.loopback(0), announcer, limits: small, policy: .Sequential)
     defer let lines = file.finish()
     testing.assert_eq(served, .Err(.Serve(.ArenaTooSmall)), "an arena too small for the limits did not end serving")?
     testing.assert_eq(lines.view(), "", "a server that never accepted announced its address")?
@@ -1103,7 +1103,7 @@ pub fn listen_and_serve_in[P: Allocator + Shareable, R: MadeHandler[P], M: Share
 }
 
 test "listening in the system allocator serves nothing when told to" {
-    let served = listen_and_serve_in(mem.system(), net.loopback(0), health_router, limits: serving(0))
+    let served = listen_and_serve_in(mem.system(), net.Address.loopback(0), health_router, limits: serving(0))
     testing.assert_ok_eq(served, (), "listening without serving failed")?
     .Ok(())
 }
@@ -1146,7 +1146,7 @@ pub fn listen_and_serve_with_in[P: Allocator + Shareable, S: Owned + Isolated + 
 }
 
 test "the state comes back when serving with it ends" {
-    let served = listen_and_serve_with_in(mem.system(), net.loopback(0), visited, Tally { visits = 7 }, limits: serving(0))
+    let served = listen_and_serve_with_in(mem.system(), net.Address.loopback(0), visited, Tally { visits = 7 }, limits: serving(0))
     let kept = match served {
         Ok(tally) => tally.visits,
         Err(_) => 0,
@@ -1171,7 +1171,7 @@ fn serve_opened[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Shareab
 }
 
 test "a bound address that cannot be read closes the listener" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     let invalid = io.IoError { operation = .Listen, category = .InvalidDescriptor, code = .None, progress = 0 }
     let scripted = net.scripted[0](listener, [], .None)
@@ -1189,7 +1189,7 @@ test "a bound address that cannot be read closes the listener" {
 }
 
 test "serving reports an accept failure when closing the listener fails too" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     let invalid = io.IoError { operation = .Accept, category = .InvalidDescriptor, code = .None, progress = 0 }
     let broken = io.IoError { operation = .Close, category = .InvalidDescriptor, code = .None, progress = 0 }
@@ -1200,7 +1200,7 @@ test "serving reports an accept failure when closing the listener fails too" {
 }
 
 test "an announced server answers the connection queued for it" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     let client = send(address, health_request)
     let file = log.capture()
@@ -1215,7 +1215,7 @@ test "an announced server answers the connection queued for it" {
 }
 
 test "the shared state counts every request from every task" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let clients = [send(bound, health_request), send(bound, health_request), send(bound, health_request), send(bound, health_request)]
     let owner = task.own(Tally { visits = 0 }).unwrap()
@@ -1237,7 +1237,7 @@ test "the shared state counts every request from every task" {
 }
 
 test "serve_opened defaults to concurrent worker execution" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let client1 = send(bound, health_request)
     let client2 = send(bound, health_request)
@@ -1397,7 +1397,7 @@ test "a form of one pair too many is refused with 413" {
 // `application/x-www-form-urlencoded`, serves it in `smallest_arena(limits)`,
 // and returns what the client read.
 fn served_form_at_limits(sink limits: Limits, pair_part: Str) -> String {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     var body = String.new()
     var written: UInt64 = 0
@@ -1430,7 +1430,7 @@ fn served_form_at_limits(sink limits: Limits, pair_part: Str) -> String {
 // `smallest_arena(limits)`, and returns what the client read. Each line
 // counts its CRLF.
 fn served_at_limits(sink limits: Limits, header_lines: UInt64, line_length: UInt64, query_part: Str = "q") -> String {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     var request = String.new()
     // `GET /health?` and ` HTTP/1.1` with CRLF take 23 bytes around the query.
@@ -1505,7 +1505,7 @@ fn answer_one[H: Handler[(), P] + Observer, P: Allocator](sink connection: net.C
 // the parent, and rewinding the arena once the answer is written gives the
 // parent back every chunk but the first.
 test "a rewound request arena keeps only its first chunk" {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), "GET /fill HTTP/1.1\r\nHost: loopback\r\n\r\n")
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     defer let log = testing.TestAllocator.open(mem.system()).unwrap()
@@ -1835,7 +1835,7 @@ fn budget[P: Allocator](inout _: (), request: Request[P], inout body: RequestBod
 }
 
 test "a handler is given the request's read deadline" {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), "GET /budget HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n")
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     var router = system_exchanges_router()
@@ -2184,6 +2184,6 @@ fn refuse_reading[H: Observer, P: Allocator](sink reader: Reading, inout handler
 test "streaming body limits do not reserve the body in the arena" {
     let limits = Limits { max_body_bytes = UInt64.max, max_form_pairs = UInt64.max, ..serving(0) }
     testing.assert_eq(smallest_arena(limits), smallest_arena(serving(0)), "streaming limits changed metadata storage")?
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     testing.assert_ok_eq(serve(listener, health_router, limits: limits, policy: .Sequential, shutdown: .Manual), (), "a streamed body was reserved before serving")
 }

@@ -116,7 +116,7 @@ fn main() -> UInt8 {
         max_headers = 8,
         ..http.Limits.default(),
     }
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     io.println("ready {listener.local_address().unwrap()}").unwrap()
     match http.serve(listener, routes, limits: limits, policy: policy, shutdown: .Manual) {
         Ok(_) => 0,

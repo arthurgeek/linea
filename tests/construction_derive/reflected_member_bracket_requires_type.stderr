@@ -1,0 +1,10 @@
+error[T-Reflection]: use product metadata `name`, `ordinal` or written `Type`
+  --> tests/construction_derive/reflected_member_bracket_requires_type.lin:17:34
+   |
+17 |             let _ = source.value[component]()
+   |                                  ^^^^^^^^^ a component descriptor is not a runtime value
+error[T-Reflection]: use product metadata `name`, `ordinal` or written `Type`
+  --> tests/construction_derive/reflected_member_bracket_requires_type.lin:30:41
+   |
+30 |             let _ = source.value[Option[component]]()
+   |                                         ^^^^^^^^^ a component descriptor is not a runtime value

@@ -1,0 +1,8 @@
+import std.fs
+
+fn main() -> UInt8 {
+    let owner = fs.Path.from_str("path").unwrap().to_owned().unwrap()
+    let view = owner.view()
+    owner.release()
+    UInt8(view.as_bytes().length())
+}

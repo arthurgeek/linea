@@ -1805,8 +1805,8 @@ reproduced exactly, not hoped for.
 test fn a_read_past_its_deadline_times_out() {
     var sim = io.Simulation.open(seed: 7).unwrap()
     let outcome = &sim.run(|inout world| {
-        var listener = net.listen(net.loopback(80)).unwrap()
-        var client = net.connect(net.loopback(80)).unwrap()
+        var listener = net.listen(net.Address.loopback(80)).unwrap()
+        var client = net.connect(net.Address.loopback(80)).unwrap()
         let Accepted { connection: server, address: _ } = &listener.accept().unwrap()
         var server = server
         &server.set_deadline(time.Instant.now(), within_ms: 200)

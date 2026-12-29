@@ -39,6 +39,7 @@ impl[I: Element, O: Element] PendingMapBody for fn(value: I) -> O where carries(
 
 /// A queued tensor operation that still owns its unpublished result.
 @(opaque, linear)
+@derive(Release)
 struct Pending[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64] {
     job: mem.GpuJob[B],
     shape: [UInt64; rank],
@@ -262,13 +263,6 @@ test "pending row scatter stages indices and accumulates in source order" {
     testing.assert_eq(result.dimensions(), [UInt64(2), 1], "pending scatter returned the wrong shape")?
     testing.assert_eq(actual[0].to_bits(), UInt32(0), "an untouched destination must start at positive zero")?
     testing.assert_eq(actual[1], Float32(6.0), "scatter lost a mapped update or changed the addition order")?
-}
-
-impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for Pending[R, T, rank] {
-    fn release(sink self: Self) {
-        let Pending { job, shape: _, inputs: _ } = self
-        job.release()
-    }
 }
 
 /// Queue a binary operation after both pending inputs. The result uses the left allocation domain.

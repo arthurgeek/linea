@@ -28,6 +28,13 @@ impl fmt.Display for StorageError {
     }
 }
 
+// Adding a note may fail before allocation when every ID is exhausted.
+@(copyable, derive(Debug, Release))
+pub enum AddError {
+    Allocation(@from mem.Oom),
+    IdExhausted,
+}
+
 // Return whether a read failure was caused specifically by a missing file.
 pub fn is_not_found(error: fs.ReadTextError) -> Bool {
     match read error {
@@ -67,16 +74,10 @@ fn decode_notes(text: Str) -> Result[Vec[Note], StorageError] {
 }
 
 // In-memory note store with file-backed persistence.
+@derive(Release)
 pub struct NoteStore {
     notes: Vec[Note],
     path: fs.Path,
-}
-
-impl Release for NoteStore {
-    fn release(sink self: Self) {
-        let { notes, path: _ } = self
-        notes.release()
-    }
 }
 
 impl NoteStore {
@@ -121,20 +122,20 @@ impl NoteStore {
     }
 
     // Compute the next available note ID (maximum existing ID + 1).
-    fn next_id(self: Self) -> Result[UInt64, mem.Oom] {
+    fn next_id(self: Self) -> Option[NoteId] {
         // `max` answers None for an empty store, whose first note gets ID 1.
-        let max_id = self.notes.as_slice().map(|sink note| note.id).max().unwrap_or(0)
-        if max_id == 18446744073709551615 {
-            return .Err(.Exhausted)
+        let max_id = self.notes.as_slice().map(|sink note| note.id.number()).max().unwrap_or(0)
+        if max_id == UInt64.max {
+            return .None
         }
-        .Ok(max_id + 1)
+        NoteId?(max_id + 1)
     }
 
     // Add a new note and return its assigned ID.
-    pub fn add(inout self: Self, title: Str, priority: Priority, sink tags: Vec[String]) -> Result[UInt64, mem.Oom] {
-        let id = self.next_id() else |_| {
+    pub fn add(inout self: Self, title: Str, priority: Priority, sink tags: Vec[String]) -> Result[NoteId, AddError] {
+        let id = self.next_id() else {
             tags.release()
-            return .Err(.Exhausted)
+            return .Err(.IdExhausted)
         }
         let note = Note.new(id, title, priority, tags)?
         &self.notes.push(note).settled()?
@@ -142,21 +143,13 @@ impl NoteStore {
     }
 
     // Find note by ID.
-    pub fn get(self: Self, id: UInt64) -> Option[borrow Note] where borrows(.Some: self) {
-        let slice = self.notes.as_slice()
-        var i: UInt64 = 0
-        while i < slice.length() {
-            let note = slice.get(i).unwrap()
-            if note.id == id {
-                return .Some(note)
-            }
-            i += 1
-        }
-        .None
+    pub fn get(self: Self, id: NoteId) -> Option[borrow Note] where borrows(.Some: self) {
+        let index = self.notes.as_slice().position([id] |sink note| note.id == id)?
+        self.notes.as_slice().get(index)
     }
 
     // Mark note with `id` as completed. Returns whether it was found.
-    pub fn mark_done(inout self: Self, id: UInt64) -> Bool {
+    pub fn mark_done(inout self: Self, id: NoteId) -> Bool {
         for inout note in self.notes {
             if note.id == id {
                 note.status = Status.Done
@@ -167,7 +160,7 @@ impl NoteStore {
     }
 
     // Remove note with `id` from the store. Returns whether it was found.
-    pub fn remove(inout self: Self, id: UInt64) -> Option[Note] {
+    pub fn remove(inout self: Self, id: NoteId) -> Option[Note] {
         // `position` finds where the note stands, and `remove` takes it out.
         let index = self.notes.as_slice().position([id] |sink note| note.id == id)?
         &self.notes.remove(index)
@@ -209,6 +202,38 @@ impl NoteStore {
         .Ok(())
     }
 
+    test "stored note IDs are positive and keep their numeric JSON representation" {
+        let invalid = decode_notes(r#"[{"id":0,"title":"invalid","status":"open","priority":"normal","tags":[]}]"#)
+        testing.assert(
+            match invalid {
+                Err(DecodeFailed) => true,
+                Ok(notes) => {
+                    notes.release()
+                    false
+                },
+                Err(_) => false,
+            },
+            "zero was accepted as a stored note ID",
+        )?
+        defer let notes = decode_notes(r#"[{"id":18446744073709551615,"title":"last","status":"open","priority":"normal","tags":[]}]"#).unwrap()
+        testing.assert_eq(notes.as_slice()[0].id.number(), UInt64.max, "highest stored ID changed")?
+        defer var encoded = String.new()
+        json.encode(&encoded, notes).unwrap()
+        testing.assert_eq(encoded.view(), r#"[{"id":18446744073709551615,"title":"last","status":"open","priority":"normal","tags":[]}]"#, "note ID encoding changed")
+    }
+
+    test "note ID exhaustion refuses an add without changing the store" {
+        defer var store = NoteStore { notes = Vec.new(), path = fs.Path.from_str("unused-notes.json").unwrap() }
+        &store.notes.push(Note.new(NoteId?(UInt64.max - 1).unwrap(), "penultimate", .Normal, Vec.new()).unwrap()).unwrap()
+        let last = &store.add("last", .Normal, Vec.new()).unwrap()
+        testing.assert_eq(last.number(), UInt64.max, "last representable ID")?
+        var tags: Vec[String] = Vec.new()
+        &tags.push("owned".to_owned().unwrap()).unwrap()
+        let refused = &store.add("exhausted", .Normal, tags)
+        testing.assert(match refused { Err(IdExhausted) => true, _ => false }, "ID exhaustion was not distinguished")?
+        testing.assert_eq(store.count(), UInt64(2), "store changed after ID exhaustion")
+    }
+
     test "note store crud lifecycle" {
         let path = fs.Path.from_str("test_notes.json").unwrap()
         var store = NoteStore.open(path).unwrap()
@@ -217,27 +242,27 @@ impl NoteStore {
         var tags1: Vec[String] = Vec.new()
         &tags1.push("work".to_owned().unwrap()).unwrap()
         let id1 = &store.add("Task 1", .High, tags1).unwrap()
-        testing.assert_eq(id1, UInt64(1), "first note id is not 1")?
+        testing.assert_eq(id1, NoteId(1), "first note id is not 1")?
 
         var tags2: Vec[String] = Vec.new()
         &tags2.push("home".to_owned().unwrap()).unwrap()
         let id2 = &store.add("Task 2", .Low, tags2).unwrap()
-        testing.assert_eq(id2, UInt64(2), "second note id is not 2")?
+        testing.assert_eq(id2, NoteId(2), "second note id is not 2")?
 
         testing.assert_eq(store.count(), UInt64(2), "store count is not 2")?
 
-        let found = store.get(1).unwrap()
+        let found = store.get(NoteId(1)).unwrap()
         testing.assert_eq(found.title.view(), "Task 1", "task 1 title differs")?
         testing.assert_eq(found.status, Status.Open, "task 1 initial status is not open")?
 
-        let marked = &store.mark_done(1)
+        let marked = &store.mark_done(NoteId(1))
         testing.assert(marked, "mark_done returned false for existing note")?
-        testing.assert_eq(store.get(1).unwrap().status, Status.Done, "task 1 status did not become done")?
+        testing.assert_eq(store.get(NoteId(1)).unwrap().status, Status.Done, "task 1 status did not become done")?
 
-        defer let removed = &store.remove(2).unwrap()
-        testing.assert_eq(removed.id, UInt64(2), "wrong note removed")?
+        defer let removed = &store.remove(NoteId(2)).unwrap()
+        testing.assert_eq(removed.id, NoteId(2), "wrong note removed")?
         testing.assert_eq(store.count(), UInt64(1), "count after removal is not 1")?
-        testing.assert(store.get(2).is_none(), "removed note 2 was still found")?
+        testing.assert(store.get(NoteId(2)).is_none(), "removed note 2 was still found")?
         .Ok(())
     }
 }

@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/http/a_reply_cannot_outlive_its_decoded_input.lin:11:5
+   |
+11 |     input.release()
+   |     ^^^^^ keep this place available until the last use of its observation
+12 |     UInt8(reply.length())
+   |           ----- the observation is still used here

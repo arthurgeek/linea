@@ -1,0 +1,34 @@
+trait Checked {
+    fn build(value: UInt8) -> Option[Self]
+}
+
+template impl Checked where reflect.target: type {
+    fn build(value: UInt8) -> Option[Self] {
+        reflect.construct(
+            reflect.checked_newtype,
+            |component| {
+                let base: component.Type = value
+                base
+            },
+            {},
+        )
+    }
+}
+
+@derive(Checked)
+type Percent = UInt8 where it in 0..=100
+
+@derive(Checked)
+type Count = UInt8
+
+fn main() -> UInt8 {
+    let accepted: Option[Percent] = Checked.build(100)
+    let declined: Option[Percent] = Checked.build(101)
+    let nominal: Option[Count] = Checked.build(255)
+    let Percent(value) = accepted.unwrap()
+    let Count(count) = nominal.unwrap()
+    if value == 100 && declined.is_none() && count == 255 {
+        return 0
+    }
+    1
+}

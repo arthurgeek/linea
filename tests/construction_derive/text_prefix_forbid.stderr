@@ -1,0 +1,5 @@
+error[T-Derive]: a label cannot contain a dash
+ --> tests/construction_derive/text_prefix_forbid/main.lin:5:18
+  |
+5 |     @labels.name("pre-name")
+  |                  ^^^^^^^^^^ use only an underscore for separators

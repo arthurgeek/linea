@@ -1,0 +1,94 @@
+import std.http
+import std.openapi
+import std.json
+
+use http.Api
+
+@derive(http.Api, openapi.Describe)
+trait Library {
+    @http.get(path: r"/shelves/{shelf}/entries/{title}")
+    fn entry(shelf: UInt64, title: Str) -> UInt64
+
+    @http.delete(path: r"/shelves/{shelf}/entries/{title}")
+    fn remove(shelf: UInt64, title: Str) -> http.NoContent
+
+    @http.delete(path: "/shelves/expired")
+    fn clear_expired() -> http.NoContent
+}
+
+struct Books {}
+
+impl Library for Books {
+    fn entry(shelf: UInt64, title: Str) -> UInt64 {
+        shelf + title.length()
+    }
+
+    fn remove(shelf: UInt64, title: Str) -> http.NoContent {
+        let _ = borrow shelf
+        let _ = borrow title
+        http.NoContent {}
+    }
+
+    fn clear_expired() -> http.NoContent {
+        http.NoContent {}
+    }
+}
+
+fn main() -> UInt8 {
+    let client: LibraryContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
+    defer let target = client.entry.target((UInt64(7), "a/b+c")).unwrap()
+    if target.view() != "/shelves/7/entries/a%2Fb%2Bc" {
+        return 1
+    }
+    defer let request = client.entry.request(http.Origin.parse("https://example.test").unwrap(), (UInt64(7), "a/b+c")).unwrap()
+    if request.url() != "https://example.test/shelves/7/entries/a%2Fb%2Bc" {
+        return 2
+    }
+    defer let invalid = client.entry.target((UInt64(7), ".."))
+    if invalid.is_ok() {
+        return 3
+    }
+    let api: LibraryApi[Books] = http.Api.contract()
+    defer http.Api.release_contract(api)
+    defer var router = api.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var match_entry = exchange.request("GET", target.view()).unwrap()
+    defer var bad = exchange.request("GET", "/shelves/no/entries/title").unwrap()
+    if &match_entry.send(&router).unwrap().text().unwrap() != "12" || !http.expect_handler_error(&bad.send(&router), .BadRequest).is_ok() {
+        return 4
+    }
+    defer let removal = client.remove.target((UInt64(7), "a/b+c")).unwrap()
+    defer var deleting = exchange.request("DELETE", removal.view()).unwrap()
+    if removal.view() != target.view() || !http.expect_response(&deleting.send(&router), .NoContent).is_ok() {
+        return 9
+    }
+    defer let literal = client.clear_expired.target(()).unwrap()
+    defer var expired = exchange.request("DELETE", literal.view()).unwrap()
+    if literal.view() != "/shelves/expired" || !http.expect_response(&expired.send(&router), .NoContent).is_ok() {
+        return 11
+    }
+    defer let spec = openapi.generate[LibraryDescribe](title: "Books", version: "1").unwrap()
+    defer let bytes = spec.json().unwrap()
+    defer let doc = json.parse(bytes.view()).unwrap()
+    let deleted = doc.get("paths").unwrap().get(r"/shelves/{shelf}/entries/{title}").unwrap().get("delete").unwrap()
+    if deleted.get("parameters").unwrap().elements().unwrap().length() != 2 || deleted.get("responses").unwrap().get("204").unwrap().get("content").is_some() {
+        return 10
+    }
+    let fields = doc.get("paths").unwrap().get(r"/shelves/{shelf}/entries/{title}").unwrap().get("get").unwrap().get("parameters").unwrap()
+    if fields.elements().unwrap().length() != 2 {
+        return 5
+    }
+    let first = fields.at(0).unwrap()
+    let second = fields.at(1).unwrap()
+    if first.get("name").unwrap().as_str().unwrap() != "shelf" || second.get("name").unwrap().as_str().unwrap() != "title" {
+        return 6
+    }
+    if first.get("in").unwrap().as_str().unwrap() != "path" || second.get("in").unwrap().as_str().unwrap() != "path" || !second.get("required").unwrap().as_bool().unwrap() {
+        return 7
+    }
+    if first.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "integer" || second.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "string" {
+        return 8
+    }
+    0
+}

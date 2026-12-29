@@ -1,1 +1,11 @@
-usage: guest-book PORT
+error: missing required argument 'port'
+usage: guest-book <port> [options]
+
+Serve a guest book stored in SQLite.
+
+arguments:
+  <port>             TCP port to listen on
+
+options:
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

@@ -49,6 +49,50 @@ impl Str {
         self.to_owned_in(mem.system())
     }
 
+    /// Copy text with each CRLF pair or solitary CR replaced by LF.
+    pub fn normalized_lf_in[A: Allocator](self: Self, allocator: A) -> Result[String[A], mem.Oom] where carries(.Ok: allocator) {
+        defer var written = String.new_in(allocator)
+        var start: UInt64 = 0
+        loop {
+            let cr = self.find("\r", start: start) else {
+                break
+            }
+            &written.append(self.slice(start, cr).unwrap())?
+            &written.append("\n")?
+            start = cr + 1
+            if self.byte(start) == .Some(UInt8(10)) {
+                start += 1
+            }
+        }
+        &written.append(self.slice(start, self.length()).unwrap())?
+        .Ok(written)
+    }
+
+    pub fn normalized_lf(self: Self) -> Result[String[mem.SystemAllocator], mem.Oom] where carries() {
+        self.normalized_lf_in(mem.system())
+    }
+
+    test "line ending normalization preserves UTF-8 and every logical break" {
+        defer let text = "á\r\n\r\r\n\nB\u{0}\r".normalized_lf().unwrap()
+        testing.assert_eq(text.view(), "á\n\n\n\nB\u{0}\n", "logical breaks or other bytes changed")?
+        defer let unchanged = "plain\ntext".normalized_lf().unwrap()
+        testing.assert_eq(unchanged.view(), "plain\ntext", "an existing LF changed")?
+        defer let empty = "".normalized_lf().unwrap()
+        testing.assert_eq(empty.view(), "", "empty text changed")?
+        defer let arena = mem.Arena.open(mem.system(), 0)
+        let result = "a\r\nb".normalized_lf_in(arena.handle())
+        testing.assert(
+            match result {
+                Err(_) => true,
+                Ok(value) => {
+                    value.release()
+                    false
+                },
+            },
+            "allocator refusal was ignored",
+        )?
+    }
+
     test "owned text copies into the system allocator" {
         defer let text = "olá".to_owned().unwrap()
         testing.assert_eq(text.view(), "olá", "the copy changed the text")?

@@ -416,6 +416,12 @@ impl[T] Iterator for SliceIter[T] {
     }
 }
 
+impl[T] iter.ExactSize for SliceIter[T] {
+    fn remaining(self: Self) -> UInt64 {
+        self.view.length() - self.at
+    }
+}
+
 impl[T] iter.DoubleEnded for SliceIter[T] {
     fn next_back(inout self: Self) -> Option[borrow T] {
         if self.at == self.view.length() {
@@ -486,6 +492,17 @@ impl[T] Iterator for Windows[T] {
         let start = self.at
         self.at += 1
         self.view.subspan(start: start, count: self.size)
+    }
+}
+
+impl[T] iter.ExactSize for Windows[T] {
+    fn remaining(self: Self) -> UInt64 {
+        let available = self.view.length() - self.at
+        if available < self.size {
+            0
+        } else {
+            available - self.size + 1
+        }
     }
 }
 

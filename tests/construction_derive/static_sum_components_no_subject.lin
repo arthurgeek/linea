@@ -1,0 +1,18 @@
+trait Count {
+    fn count(value: Self)
+}
+
+template impl Count where reflect.target: enum {
+    fn count(value: Self) {
+        let _ = borrow value
+        for _variant in reflect.sum.cases {
+            for component in reflect.components {
+                let _ = component.of(value)
+            }
+        }
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

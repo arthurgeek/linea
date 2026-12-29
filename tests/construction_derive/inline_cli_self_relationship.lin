@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.option("--first", requires: "first")
+    first: UInt64 = 0,
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { first = 0 }
+    0
+}

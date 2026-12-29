@@ -1,0 +1,23 @@
+@annotation(field)
+pub fn label(text: Str, visible: Bool = true) {
+    let _ = borrow text
+    let _ = borrow visible
+}
+
+pub trait Labels {
+    fn heading() -> Str
+}
+
+template impl Labels where reflect.target: struct {
+    fn heading() -> Str {
+        for field in reflect.product.components {
+            if field.has_annotation(label) {
+                field.require_unique(field.annotation(label, "text"), "duplicate label", "choose a different label")
+                if field.annotation(label, "visible") {
+                    return field.annotation(label, "text")
+                }
+            }
+        }
+        ""
+    }
+}

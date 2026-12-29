@@ -1,0 +1,7 @@
+error[T-Derive]: `Failure` cannot derive `Display` because component type `Hidden` does not implement `Display`
+  --> tests/construction_derive/variant_display_non_displayable.lin:7:9
+   |
+7  | @derive(Display)
+   |         ^^^^^^^ implement `Display` for `Hidden`, or write this implementation by hand
+10 |     Value(Hidden),
+   |           ------ this component has type `Hidden`

@@ -2,6 +2,13 @@ import std.mem
 import std.testing
 import std.text as strings
 
+// The declaration identifies the annotation. Only structural templates read its arguments.
+/// Wire name of a typed request parameter.
+@annotation(field)
+pub fn param(name: Str) {
+    let _ = borrow name
+}
+
 // `ParamValues` are a request's named text values: the path values its router
 // matched, from `request.path_params()`, or the pairs of its query, decoded,
 // from `request.query_params()`. Each is a name and a value, and a name may
@@ -19,7 +26,7 @@ impl ParamValues {
     // which value the client meant is ambiguous; every by-name reading goes
     // through here, so none can take the first of a repeated name. The scan
     // is bounded by the number of values.
-    pub fn get(self: Self, name: Str) -> Result[Option[Str], ParamError] where carries(self, name) {
+    pub fn get(self: Self, name: Str) -> Result[Option[Str], ParamError] where carries(.Ok: self), carries(.Err: self, name) {
         var found: Option[Str] = .None
         for entry in copy(self.fields) {
             if stored_part(self.stored, entry.name) == name {
@@ -62,7 +69,7 @@ impl ParamValues {
     // `T`'s missing value, such as `None` for an `Option`, or an error when
     // `T` has none. A value named twice is the error `get` gives, and a value
     // `T` cannot be read from is an error that says why.
-    pub fn field[T: ParamValue](self: Self, name: Str) -> Result[T, ParamError] where carries(self, name) {
+    pub fn field[T: ParamValue](self: Self, name: Str) -> Result[T, ParamError] where carries(.Ok: self), carries(.Err: self, name) {
         let found = self.get(name)?
         match found {
             Some(text) => read_value(name, text),
@@ -105,6 +112,16 @@ impl ParamValues {
         read_value(stored_part(self.stored, entry.name), stored_part(self.stored, entry.value))
     }
 
+    // Router captures arrive in segment order. This also avoids searching
+    // for the capture by name after the method signature has been checked.
+    fn at[T: ParamValue](self: Self, index: UInt64) -> Result[T, ParamError] where carries(self) {
+        if index >= self.count() {
+            return .Err(.{ name = "", value = "", problem = .Count(self.count()) })
+        }
+        let entry = copy(self.fields[index])
+        read_value(stored_part(self.stored, entry.name), stored_part(self.stored, entry.value))
+    }
+
     test "only reads the single value whatever its name" {
         defer let exchange = TestExchange.open()
         defer var several = exchange.request("GET", "/?page=1&page=2&id=7").unwrap()
@@ -118,7 +135,7 @@ impl ParamValues {
 }
 
 // Read `text`, the value named `name`, as a `T`.
-fn read_value[T: ParamValue](name: Str, text: Str) -> Result[T, ParamError] where carries(text, name) {
+fn read_value[T: ParamValue](name: Str, text: Str) -> Result[T, ParamError] where carries(.Ok: text), carries(.Err: text, name) {
     let parsed: Result[T, strings.ParseError] = ParamValue.from_param(text)
     match parsed {
         Ok(value) => .Ok(value),
@@ -205,6 +222,22 @@ default impl[T: strings.Parse] ParamValue for T {
     }
 }
 
+impl ParamValue for Bool {
+    fn from_param(text: Str) -> Result[Bool, strings.ParseError] where carries(.Ok: text) {
+        if text == "true" {
+            return .Ok(true)
+        }
+        if text == "false" {
+            return .Ok(false)
+        }
+        .Err(.Syntax(0))
+    }
+
+    fn missing() -> Option[Bool] {
+        .None
+    }
+}
+
 impl ParamValue for Str {
     fn from_param(text: Str) -> Result[Str, strings.ParseError] where carries(.Ok: text) {
         .Ok(copy(text))
@@ -243,7 +276,8 @@ test "a param value parses borrows or is optional" {
 }
 
 // `Params` is a type a request's named values fill. `derive(http.Params)`
-// makes a struct one: each field is read from the value of its own name, as
+// makes a struct one: each field is read by name, or the wire spelling
+// selected by `@http.param(name: ...)`, as
 // its type reads a `ParamValue`, so
 //
 //     @derive(http.Params)
@@ -267,7 +301,19 @@ template impl Params where
         let result: Self = reflect.construct(
             reflect.product,
             |component| {
-                let field: component.Type = values.field(component.name)?
+                let name: Str = if component.has_annotation(param) {
+                    component.require(
+                        component.has_annotation(param, "name"),
+                        "a parameter annotation needs a name",
+                        "supply the wire name",
+                    )
+                    component.require_unique(component.annotation(param, "name"), "duplicate parameter name", "choose a different wire name")
+                    component.annotation(param, "name")
+                } else {
+                    component.require_unique(component.name, "duplicate parameter name", "choose a different wire name")
+                    component.name
+                }
+                let field: component.Type = values.field(name)?
                 field
             },
             {},
@@ -300,8 +346,9 @@ test "a derived params reads each field by its name" {
 // `FromPath` is a type `http.Path` reads from a route's path values. Every
 // `Params` is one, filled by name, and so is each type `std` reads one text
 // value as, which reads the only value the route has, as `Path[UInt64]` does
-// for `/orders/{id}`. A program's own `ParamValue` becomes one with a short
-// `impl http.FromPath` whose `from_path` returns `values.only()`. The
+// for `/orders/{id}`. A nominal scalar can derive `FromPath` alongside
+// `text.Parse`. A custom `ParamValue` can implement `from_path` using
+// `values.only()`. The
 // implementations below follow the `text.Parse` implementations in `std`,
 // so a type `std` makes parse gets one here too.
 pub trait FromPath {
@@ -311,6 +358,24 @@ pub trait FromPath {
 default impl[T: Params] FromPath for T {
     fn from_path(values: ParamValues) -> Result[Self, ParamError] where carries(values) {
         Params.from_params(values)
+    }
+}
+
+/// A nominal scalar uses the same checked parser as a query parameter.
+/// Opting into this derive keeps the structured Params implementation
+/// independent and avoids overlapping blanket implementations.
+template impl FromPath where
+    reflect.target: type,
+    reflect.components: strings.Parse,
+{
+    fn from_path(values: ParamValues) -> Result[Self, ParamError] where carries(values) {
+        values.only()
+    }
+}
+
+impl FromPath for Bool {
+    fn from_path(values: ParamValues) -> Result[Bool, ParamError] where carries(values) {
+        values.only()
     }
 }
 

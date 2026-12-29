@@ -19,11 +19,18 @@ import std.task
 import std.testing
 import std.uuid
 
+use http.RoutesIn
+
 // `Options` holds what the command line asked for: the port to listen on,
 // and how many requests to answer before stopping, or `.None` to serve until
 // killed.
+@derive(Release, cli.Arguments)
+@cli.command(name: "http-json-echo", about: "HTTP JSON echo server")
 struct Options {
+    /// port to listen on
+    @cli.option("--port")
     port: UInt16,
+    /// number of requests to serve
     requests: Option[UInt64],
 }
 
@@ -118,61 +125,16 @@ fn bearer_name(sink header: Option[Str]) -> Option[Str] where carries(.Some: hea
     .Some(name)
 }
 
-// A handler names what it needs as parameters, and the router builds each one
-// from the request before calling it. The first, `inout ctx`, is what the
-// serving task lends; the rest are extractors, read in the order they are written, and the
-// request comes last. When an extractor refuses, the router answers the
-// request with its error and does not call the handler: 401 without a caller,
-// then the refusals of the body. The router releases each extractor, last
-// first, when the handler returns. `http.Request` and `http.Response` name the
-// system allocator the server carves each request's arena from, unless a
-// handler is written for another. What a handler allocates through
-// `request.allocator()` lives in that arena until the response is written.
-//
-// `http.Request` is a carrier, so the answer may borrow from the request. The
-// caller's name and the message's text are views into it.
-fn echo(inout ctx: Ctx, caller: Caller, message: Message, request: http.Request) -> Result[http.Response, http.Error] {
-    let said = message.text.view()
-    ctx.logger.info("echoing a message", log.field("caller", caller.name).and("bytes", said.length()))
-    // The addition runs on the task that owns the `App`, so no echo that
-    // another task answers at the same time is lost.
-    ctx.app.call(|inout app: App| app.echoed += 1)
-    // `http.json` encodes the answer into the arena, escaping any quote.
-    http.json(request, Echo { to = copy(caller.name), echo = said })
-}
-
 // `greet` answers with a `Greeting`, which `derive(json.Encode)` encodes.
 @derive(json.Encode)
 struct Greeting {
     hello: Str,
 }
 
-// `http.Path[Str]` reads the route's only path value, `{name}`, which the
-// router has percent-decoded, and `.value` is the text.
-fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] {
-    ctx.logger.info("greeting", log.field("name", name.value))
-    // `http.json` encodes the greeting, escaping any quote in the name.
-    http.json(request, Greeting { hello = copy(name.value) })
-}
-
 // `Stats` is the answer to GET /stats, such as `{"echoed":2}`.
 @derive(json.Encode)
 struct Stats {
     echoed: UInt64,
-}
-
-// `stats` reads the count `echo` keeps in the shared state. The call answers
-// the count, a copy the owning task hands back.
-fn stats(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
-    let _ = borrow incoming
-    let echoed = ctx.app.call(|inout app: App| app.echoed)
-    http.json(request, Stats { echoed })
-}
-
-// `health` does not use the state, so it does not ask for it.
-fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
-    let _ = borrow incoming
-    http.text(request, "ok")
 }
 
 // `Signup` is the form POST /signup expects, a browser's `<form>` posts as
@@ -190,55 +152,106 @@ struct Signed {
     age: UInt32,
 }
 
-// `signup` reads a form body by field name. `http.Form[T]` answers 415 for a
-// body sent as anything but a form, and 400 for one that is not
-// percent-encoded UTF-8 or a field it cannot read, naming the field, exactly
-// as `http.Query` answers those mistakes in a query.
-fn signup(inout ctx: Ctx, form: http.Form[Signup], request: http.Request) -> Result[http.Response, http.Error] {
-    // The form is lent, so `copy` takes the name's view out of it for the answer.
-    let name = copy(form.value.name)
-    let age = form.value.age
-    ctx.logger.info("signed up", log.field("name", name).and("age", age))
-    http.json(request, Signed { signed_up = name, age })
+// A handler names what it needs as parameters, and the router builds each one
+// from the request before calling it. The first, `inout ctx`, is what the
+// serving task lends; the rest are extractors, read in the order they are written, and the
+// request comes last. When an extractor refuses, the router answers the
+// request with its error and does not call the handler: 401 without a caller,
+// then the refusals of the body. The router releases each extractor, last
+// first, when the handler returns. `http.Request` and `http.Response` name the
+// system allocator the server carves each request's arena from, unless a
+// handler is written for another. What a handler allocates through
+// `request.allocator()` lives in that arena until the response is written.
+//
+// `http.Request` is a carrier, so the answer may borrow from the request. The
+// caller's name and the message's text are views into it.
+@derive(http.RoutesIn[Ctx, mem.SystemAllocator])
+trait EchoService {
+    @http.route("POST /echo")
+    fn echo(inout ctx: Ctx, caller: Caller, message: Message, request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+    // `http.Path[Str]` reads the route's only path value, `{name}`, which the
+    // router has percent-decoded, and `.value` is the text.
+    @http.route(r"GET /greet/{name}")
+    fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+    @http.route("GET /stats")
+    fn stats(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+
+    // `signup` reads a form body by field name. `http.Form[T]` answers 415 for a
+    // body sent as anything but a form, and 400 for one that is not
+    // percent-encoded UTF-8 or a field it cannot read, naming the field, exactly
+    // as `http.Query` answers those mistakes in a query.
+    @http.route("POST /signup")
+    fn signup(inout ctx: Ctx, form: http.Form[Signup], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+    @http.route("GET /health")
+    fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
 }
 
-// Register every route. A pattern names a method and a path, and `{name}`
-// matches one path segment; a raw literal, `r"…"`, keeps its braces as
-// written. `?` stops at the first refused pattern. A handler that
-// asks for the state, the caller or a body is registered by name like any other.
-fn routes(inout router: http.Router[Ctx]) -> Result[(), http.RouteError] {
-    // Only `POST /echo` counts, so `/stats` reports echoes and nothing else.
-    &router.route("POST /echo", echo)?
-    &router.route(r"GET /greet/{name}", greet)?
-    &router.route("GET /stats", stats)?
-    &router.route("POST /signup", signup)?
-    &router.route("GET /health", health)
+struct EchoApplication {}
+
+impl EchoService for EchoApplication {
+    fn echo(inout ctx: Ctx, caller: Caller, message: Message, request: http.Request) -> Result[http.Response, http.Error] where carries(request) {
+        let said = message.text.view()
+        ctx.logger.info("echoing a message", log.field("caller", caller.name).and("bytes", said.length()))
+        // The addition runs on the task that owns the `App`, so no echo that
+        // another task answers at the same time is lost.
+        ctx.app.call(|inout app: App| app.echoed += 1)
+        // `http.json` encodes the answer into the arena, escaping any quote.
+        http.json(request, Echo { to = copy(caller.name), echo = said })
+    }
+
+    fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request) {
+        ctx.logger.info("greeting", log.field("name", name.value))
+        // `http.json` encodes the greeting, escaping any quote in the name.
+        http.json(request, Greeting { hello = copy(name.value) })
+    }
+
+    fn stats(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+        let _ = borrow incoming
+        let echoed = ctx.app.call(|inout app: App| app.echoed)
+        http.json(request, Stats { echoed })
+    }
+
+    fn signup(inout ctx: Ctx, form: http.Form[Signup], request: http.Request) -> Result[http.Response, http.Error] where carries(request) {
+        // The form is lent, so `copy` takes the name's view out of it for the answer.
+        let name = copy(form.value.name)
+        let age = form.value.age
+        ctx.logger.info("signed up", log.field("name", name).and("age", age))
+        http.json(request, Signed { signed_up = name, age })
+    }
+
+    fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+        let _ = borrow incoming
+        http.text(request, "ok")
+    }
+}
+
+fn routed() -> Result[http.Router[Ctx], http.RouteError] {
+    let service: EchoServiceRoutesIn[EchoApplication] = .{}
+    service.router_in(mem.system())
 }
 
 test "echo answers the caller with their text" {
-    defer var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = sent_by(exchange, "Bearer ada", r#"{"text":"hello"}"#)
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let response = &sent.send_to(&router, &ctx).unwrap()
-    testing.assert_eq(response.header("Content-Type"), Option.Some("application/json"), "the content type changed")?
-    testing.assert_ok_eq(response.text(), r#"{"to":"ada","echo":"hello"}"#, "the echo changed")?
+    http.expect_response(&sent.send_to(&router, &ctx), .Ok, body: .Some(r#"{"to":"ada","echo":"hello"}"#), content_type: .Some("application/json"))?
     testing.assert_eq(ctx.app.call(|inout app: App| app.echoed), 1, "the echo was not counted")?
 }
 
 // The scheme is read without regard to case, and a request naming no caller
 // is refused with 401 and the scheme to use.
 test "echo reads the caller from a bearer header" {
-    defer var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var folded = sent_by(exchange, "bearer  alan ", r#"{"text":"hi"}"#)
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let answered = &folded.send_to(&router, &ctx).unwrap()
-    testing.assert_ok_eq(answered.text(), r#"{"to":"alan","echo":"hi"}"#, "a folded scheme was not read")?
+    http.expect_response(&folded.send_to(&router, &ctx), .Ok, body: .Some(r#"{"to":"alan","echo":"hi"}"#))?
     for authorization in ["Basic YWRhOg==", "Bearer "] {
         defer var sent = sent_by(exchange, authorization, r#"{"text":"hi"}"#)
         let refused = match &sent.send_to(&router, &ctx) {
@@ -251,50 +264,32 @@ test "echo reads the caller from a bearer header" {
 }
 
 test "echo refuses a body that is not json" {
-    defer var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = sent_by(exchange, "Bearer ada", "hello")
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let refused = match &sent.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a body that is not JSON was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.BadRequest, "the status changed")?
-    testing.assert_eq(refused.message(), Option.Some("invalid syntax at byte 0"), "the message changed")?
+    http.expect_handler_error(&sent.send_to(&router, &ctx), .BadRequest, message: .Some("invalid syntax at byte 0"))?
     testing.assert_eq(ctx.app.call(|inout app: App| app.echoed), 0, "a refused message was counted")?
 }
 
 // A document that is JSON but not a message is refused with 422 and the
 // field at fault: here the text is missing, and then it is a number.
 test "echo names the field a message gets wrong" {
-    defer var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var untold = sent_by(exchange, "Bearer ada", r"{}")
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let missing = match &untold.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a message without text was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(missing.status(), http.Status.UnprocessableContent, "the status changed")?
-    testing.assert_eq(missing.message(), Option.Some(r#"missing field at $["text"]"#), "the missing field changed")?
+    http.expect_handler_error(&untold.send_to(&router, &ctx), .UnprocessableContent, message: .Some(r#"missing field at $["text"]"#))?
     defer var counted = sent_by(exchange, "Bearer ada", r#"{"text":3}"#)
-    let wrong = match &counted.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a number was accepted as text"),
-        Err(error) => error,
-    }
-    testing.assert_eq(wrong.status(), http.Status.UnprocessableContent, "the status changed")?
-    testing.assert_eq(wrong.message(), Option.Some(r#"wrong kind of value at $["text"]"#), "the wrong field changed")?
+    http.expect_handler_error(&counted.send_to(&router, &ctx), .UnprocessableContent, message: .Some(r#"wrong kind of value at $["text"]"#))?
 }
 
 // An arena that holds the request but not the message decoded from it is the
 // server's shortage, not the caller's mistake, so it is answered 500.
 test "echo answers 500 when the arena cannot hold the message" {
-    defer var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let letters = Vec.filled(3000, UInt8(120)).unwrap()
     defer var body = String.new()
     &body.append(r#"{"text":""#).unwrap()
@@ -304,11 +299,7 @@ test "echo answers 500 when the arena cannot hold the message" {
     defer var sent = sent_by(exchange, "Bearer ada", body.view())
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let refused = match &sent.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a message the arena could not hold was answered"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.InternalServerError, "the status changed")?
+    http.expect_handler_error(&sent.send_to(&router, &ctx), .InternalServerError)?
 }
 
 // A message as long as the default body limit allows is echoed, and so is a
@@ -316,8 +307,7 @@ test "echo answers 500 when the arena cannot hold the message" {
 // besides the request: the one is answered 200 and the other is refused for
 // its field, never 500.
 test "echo answers the largest messages the default limits allow" {
-    defer var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     let limits = http.Limits.default()
     defer var text = String.new()
     &text.append(r#"{"text":""#).unwrap()
@@ -345,19 +335,14 @@ test "echo answers the largest messages the default limits allow" {
     // Each request is served from an arena of its own.
     defer let second = http.TestExchange.open()
     defer var padded = sent_by(second, "Bearer ada", values.view())
-    let refused = match &padded.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a document with an unknown field was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.UnprocessableContent, "the status changed")?
+    http.expect_handler_error(&padded.send_to(&router, &ctx), .UnprocessableContent)?
 }
 
 // `http.with_request_ids` wraps the whole router, so every response carries
 // the id its client sent, or a new UUID when it sent none. A test lends the
 // context itself, `&ctx`, as `http.with_state` does when serving.
 test "each response carries its request id" {
-    var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    let router = routed().unwrap()
     defer var identified = http.with_request_ids(router)
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
@@ -375,75 +360,52 @@ test "each response carries its request id" {
 // The router records the path value `greet` reads, so this request goes
 // through it.
 test "greet escapes the name as a json string" {
-    defer var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/greet/say%22hi%22").unwrap()
-    let response = &sent.send_to(&router, &ctx).unwrap()
-    testing.assert_ok_eq(response.text(), r#"{"hello":"say\"hi\""}"#, "the greeting changed")?
+    http.expect_response(&sent.send_to(&router, &ctx), .Ok, body: .Some(r#"{"hello":"say\"hi\""}"#))?
 }
 
 // POST /signup reads a form's fields by name, exactly as a browser sends
 // one, and answers 415 for a body sent as anything else.
 test "signup reads a form by field name" {
-    defer var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/signup", body: "name=Ada+L%C3%B3pez&age=30", content_type: "application/x-www-form-urlencoded").unwrap()
-    let response = &sent.send_to(&router, &ctx).unwrap()
-    testing.assert_ok_eq(response.text(), r#"{"signed_up":"Ada López","age":30}"#, "the signup changed")?
+    http.expect_response(&sent.send_to(&router, &ctx), .Ok, body: .Some(r#"{"signed_up":"Ada López","age":30}"#))?
     defer var json_sent = exchange.request("POST", "/signup", body: r#"{"name":"Ada"}"#, content_type: "application/json").unwrap()
-    let refused = match &json_sent.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a JSON body was read as a form"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.UnsupportedMediaType, "the status changed")?
+    http.expect_handler_error(&json_sent.send_to(&router, &ctx), .UnsupportedMediaType)?
 }
 
 // GET /stats answers with the count `echo` keeps in the state, which
 // `with_state` lends through `http.with_request_ids` to the router and reads back.
 test "stats counts the messages echoed" {
-    var router: http.Router[Ctx] = http.Router.new()
-    routes(&router).unwrap()
+    let router = routed().unwrap()
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     defer var server = http.with_state(quiet(shared.client()), http.with_request_ids(router))
     defer let exchange = http.TestExchange.open()
     defer var message = sent_by(exchange, "Bearer ada", r#"{"text":"hello"}"#)
-    let echoed = &message.send(&server).unwrap()
-    testing.assert_ok_eq(echoed.text(), r#"{"to":"ada","echo":"hello"}"#, "the echo changed")?
+    http.expect_response(&message.send(&server), .Ok, body: .Some(r#"{"to":"ada","echo":"hello"}"#))?
     defer var asked = exchange.request("GET", "/stats").unwrap()
-    let stats = &asked.send(&server).unwrap()
-    testing.assert_ok_eq(stats.text(), r#"{"echoed":1}"#, "the stats changed")?
+    http.expect_response(&asked.send(&server), .Ok, body: .Some(r#"{"echoed":1}"#))?
     testing.assert_eq(server.state().app.call(|inout app: App| app.echoed), 1, "the state did not keep the count")?
 }
 
-// A router holding the routes, or the reason one was refused. The annotation
-// names what the routes take, `Ctx`. A router that could not be finished is
-// released before the reason is returned.
-fn routed() -> Result[http.Router[Ctx], http.RouteError] {
-    var router: http.Router[Ctx] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok(router),
-        Err(error) => {
-            router.release()
-            .Err(error)
-        },
-    }
+fn main() -> Result[UInt8, Never] {
+    cli.run[Options, Never](run)
 }
 
-fn main() -> UInt8 {
-    let options = parse_options(env.args()) else |status| {
-        return status
-    }
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
     // Request fibers and the task owning App share this loop. Its clients
     // serialize counter updates without binding the callers to one carrier.
     let execution = io.Loop.open(carriers: env.available_parallelism()) else |error| {
         io.eprintln("{error}")
-        return 1
+        return .Ok(1)
     }
     // The logger writes lines at `Info` and above to standard error, building
     // each line in memory from `mem.system()` before writing it whole.
@@ -477,37 +439,13 @@ fn main() -> UInt8 {
     // task while serving, joins every serving task and closes the listener
     // when it stops. It returns the `App`, so `main` reads what the routes
     // changed and releases it.
-    let finished = http.listen_and_serve_with(net.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
-        return 1
+        return .Ok(1)
     }
     logger.info("stopped", log.field("echoed", finished.echoed))
     finished.release()
-    0
-}
-
-// Read `--port PORT` and an optional `--requests N`, in either order, or
-// return the exit status to stop with: a request for help is answered, and a
-// mistake is printed with the help.
-fn parse_options(args: env.Args) -> Result[Options, UInt8] {
-    defer var cmd = cli.Command.new("http-json-echo", "HTTP JSON echo server")
-    &cmd.option("port", "--port", "port to listen on", required: true)
-    &cmd.option("requests", "--requests", "number of requests to serve")
-
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    if matches.is_help() {
-        return .Err(cmd.print_help(borrow matches))
-    }
-    let port: UInt16 = matches.get("port") else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    let requests: Option[UInt64] = matches.get_optional("requests") else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    .Ok(.{ port, requests })
+    .Ok(0)
 }
 
 // Each test builds its requests in an `http.TestExchange`, the arena the

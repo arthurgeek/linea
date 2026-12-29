@@ -1,0 +1,68 @@
+struct Signature[I, phantom O] {
+    sample: I,
+}
+
+trait Describe {
+    fn describe() -> Self
+
+    fn fields(self: Self) -> UInt64
+}
+
+template impl Describe where reflect.target: trait, reflect.project: Signature {
+    fn fields(self: Self) -> UInt64 {
+        var count = UInt64(0)
+        match read self {
+            reflect.case => {
+                for method in reflect.components {
+                    let _ = borrow method.of(self)
+                    if method.parameter_name == "name" || method.parameter_name == "id" {
+                        count += 1
+                    }
+                }
+            },
+        }
+        count
+    }
+
+    fn describe() -> Self {
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let item = if method.name == "length" {
+                    Signature[Str, UInt64] { sample = "sample" }
+                } else {
+                    Signature[UInt64, Bool] { sample = 42 }
+                }
+                item
+            },
+            {},
+        )
+    }
+}
+
+@derive(Describe)
+trait Query {
+    fn length(name: Str) -> UInt64
+
+    fn exists(id: UInt64) -> Bool
+}
+
+struct Local {}
+
+impl Query for Local {
+    fn length(name: Str) -> UInt64 {
+        name.length()
+    }
+
+    fn exists(id: UInt64) -> Bool {
+        id == 42
+    }
+}
+
+fn main() -> UInt8 {
+    let signatures: QueryDescribe[Local] = Describe.describe()
+    if signatures.length.sample != "sample" || signatures.exists.sample != 42 || signatures.fields() != 2 {
+        return 1
+    }
+    0
+}

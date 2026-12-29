@@ -1,0 +1,14 @@
+error[T-Derive]: flattened CLI field identity 'count' is already declared
+  --> tests/construction_derive/inline_cli_flatten_reused.lin:14:5
+   |
+12 |     first: Common,
+   |     ----- the enclosing schema already declares this argument here
+14 |     second: Common,
+   |     ^^^^^^ this flattened schema conflicts with the earlier declaration
+error[T-Derive]: flattened CLI switch '--count' is already declared
+  --> tests/construction_derive/inline_cli_flatten_reused.lin:14:5
+   |
+12 |     first: Common,
+   |     ----- the enclosing schema already declares this argument here
+14 |     second: Common,
+   |     ^^^^^^ this flattened schema conflicts with the earlier declaration

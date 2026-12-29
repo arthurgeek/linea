@@ -2,6 +2,7 @@
 // Newtypes keep percentages and email addresses distinct from raw input.
 import mail
 import std.io
+import std.text
 import std.testing
 
 use mail.Email
@@ -9,7 +10,7 @@ use mail.Email
 // `type Percent = UInt8 where …` declares a new type whose values must pass the
 // check; `it` names the value being checked. Both 0 (no discount) and 100
 // (free) are valid percentages.
-@derive(Equatable, Debug)
+@derive(Equatable, Debug, text.Parse)
 type Percent = UInt8 where it in 0..=100
 
 // `discount Percent(percent)` takes the validated number out of the discount
@@ -48,15 +49,15 @@ fn main() -> Result[UInt8, io.IoError] {
     let discounted = discounted_price(price, Percent(15))
     io.println("Order: {price} cents; after 15% discount: {discounted} cents.")?
 
-    // Offers supplied at run time are checked when the program runs.
-    let offers: [UInt8; _] = [100, 150]
+    // A percentage parsed from text keeps the same checked range.
+    let offers = ["100", "150"]
     for offered in offers {
-        match Percent?(offered) {
-            Some(discount) => {
+        match offered.parse[Percent]() {
+            Ok(discount) => {
                 let total = discounted_price(price, discount)
                 io.println("Offer {offered}%: {total} cents to pay.")?
             },
-            None => io.println("Offer {offered}% rejected: use a percentage from 0 through 100.")?,
+            Err(_) => io.println("Offer {offered}% rejected: use a percentage from 0 through 100.")?,
         }
     }
 

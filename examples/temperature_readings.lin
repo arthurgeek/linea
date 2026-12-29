@@ -5,6 +5,7 @@
 // leave the week whole for the next step.
 import std.testing
 import std.io
+import std.iter
 
 use io.IoError
 use io.println
@@ -63,10 +64,10 @@ fn main() -> Result[UInt8, IoError] {
     // The sensor reads two degrees low. `&week` marks the mutable argument.
     calibrate(&week, 2)
 
-    // `zip` pairs each day name with that day's reading and stops when
-    // either side ends. The pattern `(day, reading)` takes the pair apart.
+    // Each day must have one reading. `zip_arrays` checks their equal lengths
+    // at compile time, and the pattern `(day, reading)` takes the pair apart.
     let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
-    for (day, reading) in days.as_slice().zip(week.readings.as_slice()) {
+    for (day, reading) in iter.zip_arrays(days, week.readings) {
         println("{day}: {reading} degrees")?
     }
 

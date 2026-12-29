@@ -1,0 +1,7 @@
+pub enum Failure {
+    One,
+}
+
+pub fn main() -> Result[UInt8, Failure] {
+    .Ok(7)
+}

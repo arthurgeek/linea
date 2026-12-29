@@ -1,6 +1,6 @@
-//! Runs `linea test` on every root beneath `examples/`.
+//! Runs `linea test` on every root beneath `examples/` or `packages/`.
 //!
-//! Usage: `example-tests <examples directory> <linea> [workers]`.
+//! Usage: `example-tests <roots directory> <linea> [workers]`.
 //! Choosing the roots and reading a run's test count are `source.zig`'s job;
 //! this file only runs the compiler and reports. Which of a root's files
 //! declare tests is the compiler's answer, so this file counts what the runs
@@ -27,7 +27,7 @@ const Outcome = struct {
 const Walk = struct {
     io: std.Io,
     linea: []const u8,
-    examples: []const u8,
+    directory: []const u8,
     roots: []const []const u8,
     outcomes: []Outcome,
 
@@ -38,7 +38,7 @@ const Walk = struct {
     }
 
     fn one(self: Walk, gpa: std.mem.Allocator, root: []const u8) !Outcome {
-        const path = try std.fs.path.join(gpa, &.{ self.examples, root });
+        const path = try std.fs.path.join(gpa, &.{ self.directory, root });
         const finished = try pool.runMerged(gpa, self.io, &.{ self.linea, "test", path }, .inherit, root_timeout_seconds);
         if (finished.timed_out) {
             const command = try std.fmt.allocPrint(gpa, "linea test {s}", .{path});
@@ -64,7 +64,7 @@ pub fn main(init: std.process.Init) !u8 {
     pool.killCommandsOnInterrupt();
     const args = try init.minimal.args.toSlice(gpa);
     if (args.len < 3) {
-        std.debug.print("usage: example-tests <examples directory> <linea> [workers]\n", .{});
+        std.debug.print("usage: example-tests <roots directory> <linea> [workers]\n", .{});
         return 2;
     }
     const wanted: ?usize = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else null;
@@ -72,20 +72,20 @@ pub fn main(init: std.process.Init) !u8 {
     const entries = switch (try source.exampleLayout(gpa, io, std.Io.Dir.cwd(), args[1])) {
         .entries => |entries| entries,
         .symlink => |path| {
-            std.debug.print("{s}/{s} is a symlink; examples hold real files, since `linea` does not follow one inside a root\n", .{ args[1], path });
+            std.debug.print("{s}/{s} is a symlink; source roots hold real files, since `linea` does not follow one inside a root\n", .{ args[1], path });
             return 1;
         },
     };
     const roots = source.exampleRoots(gpa, entries);
     const unreached = source.unreachedSources(gpa, entries, roots);
-    for (unreached.files) |path| std.debug.print("{s}/{s} belongs to no example root\n", .{ args[1], path });
+    for (unreached.files) |path| std.debug.print("{s}/{s} belongs to no source root\n", .{ args[1], path });
     for (unreached.problems) |problem| std.debug.print("{s}/{s}\n", .{ args[1], problem });
     const outcomes = try gpa.alloc(Outcome, roots.len);
     @memset(outcomes, .{});
     try pool.forEach(gpa, roots.len, wanted, Walk{
         .io = io,
         .linea = args[2],
-        .examples = args[1],
+        .directory = args[1],
         .roots = roots,
         .outcomes = outcomes,
     }, Walk.run);
@@ -101,10 +101,10 @@ pub fn main(init: std.process.Init) !u8 {
         failed += 1;
         std.debug.print(">>> {s}: FAILED\n{s}\n", .{ root, failure });
     }
-    std.debug.print("examples: {d} root(s), {d} test(s), {d} root(s) failed\n", .{ roots.len, tests, failed });
+    std.debug.print("{s}: {d} root(s), {d} test(s), {d} root(s) failed\n", .{ std.fs.path.basename(args[1]), roots.len, tests, failed });
     if (unreached.files.len + unreached.problems.len > 0) return 1;
     if (tests == 0) {
-        std.debug.print("no example root ran a test\n", .{});
+        std.debug.print("no source root ran a test\n", .{});
         return 1;
     }
     return if (failed == 0) 0 else 1;

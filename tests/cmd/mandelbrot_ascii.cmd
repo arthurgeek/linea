@@ -9,5 +9,12 @@ mode and supersampling flags.
   $ for flag in --cpu --simd --supersample; do
   >     status=0
   >     ./mandelbrot --headless "$flag" > invalid.out 2> invalid.err || status=$?
-  >     test "$status" = 2 && test ! -s invalid.out && grep -q '^Usage: mandelbrot ' invalid.err || exit 1
+  >     test "$status" = 2 && test ! -s invalid.out && grep -q '^usage: mandelbrot ' invalid.err || exit 1
+  > done
+  $ ./mandelbrot --help > help
+  $ grep -q -- '--ascii' help && grep -q -- '--headless' help
+  $ for args in '--ascii --bogus' '--ascii --once' '--once --ascii' '--headless --once'; do
+  >     status=0
+  >     ./mandelbrot $args > invalid.out 2> invalid.err || status=$?
+  >     test "$status" = 2 && test ! -s invalid.out || exit 1
   > done

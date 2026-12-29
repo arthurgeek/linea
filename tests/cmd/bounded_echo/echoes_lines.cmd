@@ -51,4 +51,5 @@ belongs to.
   options:
     --port <value>           port to listen on
     --connections <value>    maximum connections to accept
+    -h, --help               show help
   [64]

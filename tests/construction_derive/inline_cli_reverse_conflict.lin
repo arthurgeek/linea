@@ -1,0 +1,14 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.option(conflicts: second)
+    first: Bool = false,
+    @cli.option(requires: first)
+    second: Bool = false,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { first = false, second = false }
+    0
+}

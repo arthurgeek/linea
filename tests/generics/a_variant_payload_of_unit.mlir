@@ -137,8 +137,6 @@ module {
     %s5 = llvm.alloca %z5 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %z6 = arith.constant 1 : i64
     %s6 = llvm.alloca %z6 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
-    %z7 = arith.constant 1 : i64
-    %s7 = llvm.alloca %z7 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     llvm.store %a0, %s0 : i64, !llvm.ptr
     cf.br ^b0
   ^b0:
@@ -171,12 +169,12 @@ module {
     %v27 = arith.cmpi eq, %v25, %v26 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
     cf.cond_br %v27, ^b6, ^b5 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
   ^b4:
-    %v44 = llvm.load %s6 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
-    llvm.store %v44, %s5 : i64, !llvm.ptr loc("tests/generics/a_variant_payload_of_unit.lin":30:5)
-    %v46 = llvm.load %s1 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:5)
-    %v47 = llvm.load %s4 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:13)
-    %v48 = arith.addi %v46, %v47 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
-    %k1 = arith.cmpi ult, %v48, %v46 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
+    %v40 = llvm.load %s6 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
+    llvm.store %v40, %s5 : i64, !llvm.ptr loc("tests/generics/a_variant_payload_of_unit.lin":30:5)
+    %v42 = llvm.load %s1 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:5)
+    %v43 = llvm.load %s4 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:13)
+    %v44 = arith.addi %v42, %v43 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
+    %k1 = arith.cmpi ult, %v44, %v42 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
   ^t1:
     %tk1 = arith.constant 0 : i32 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
@@ -187,11 +185,11 @@ module {
     func.call @linea_trap(%tk1, %tf1, %tl1, %tc1) : (i32, !llvm.ptr, i32, i32) -> () loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
     llvm.unreachable loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
   ^c1:
-    %p49 = arith.constant 0 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
-    %v49 = arith.addi %v48, %p49 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
-    %v50 = llvm.load %s5 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:22)
-    %v51 = arith.addi %v49, %v50 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
-    %k2 = arith.cmpi ult, %v51, %v49 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
+    %p45 = arith.constant 0 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
+    %v45 = arith.addi %v44, %p45 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:11)
+    %v46 = llvm.load %s5 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:22)
+    %v47 = arith.addi %v45, %v46 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
+    %k2 = arith.cmpi ult, %v47, %v45 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
     cf.cond_br %k2, ^t2, ^c2 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
   ^t2:
     %tk2 = arith.constant 0 : i32 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
@@ -202,9 +200,9 @@ module {
     func.call @linea_trap(%tk2, %tf2, %tl2, %tc2) : (i32, !llvm.ptr, i32, i32) -> () loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
     llvm.unreachable loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
   ^c2:
-    %p52 = arith.constant 0 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
-    %v52 = arith.addi %v51, %p52 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
-    func.return %v52 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:5)
+    %p48 = arith.constant 0 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
+    %v48 = arith.addi %v47, %p48 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:20)
+    func.return %v48 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":34:5)
   ^b5:
     %v32 = llvm.load %s2 : !llvm.ptr -> i64 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
     %v33 = arith.constant 1 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
@@ -223,12 +221,8 @@ module {
     func.call @linea_trap(%tk3, %tf3, %tl3, %tc3) : (i32, !llvm.ptr, i32, i32) -> () loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
     llvm.unreachable loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
   ^b8:
-    %v36 = arith.constant 8 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
-    %v37 = llvm.getelementptr %s2[%v36] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
-    %v38 = arith.constant 0 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
-    llvm.store %v38, %s7 : i64, !llvm.ptr loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
-    %v40 = arith.constant 0 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":32:20)
-    llvm.store %v40, %s6 : i64, !llvm.ptr loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
+    %v36 = arith.constant 0 : i64 loc("tests/generics/a_variant_payload_of_unit.lin":32:20)
+    llvm.store %v36, %s6 : i64, !llvm.ptr loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
     cf.br ^b4 loc("tests/generics/a_variant_payload_of_unit.lin":30:27)
   }
   func.func @main(%argc: i32, %argv: !llvm.ptr) -> i32 {

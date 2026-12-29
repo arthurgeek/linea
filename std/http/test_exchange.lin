@@ -14,6 +14,7 @@ import std.testing
 // responses a handler builds for them, live in the arena, so they are read
 // before the exchange is released, and a test releases it with `defer`.
 @opaque
+@derive(Release)
 struct TestExchange[P: Allocator = mem.SystemAllocator] {
     arena: mem.Arena[P],
     limits: Limits,
@@ -144,18 +145,12 @@ impl[P: Allocator] TestExchange[P] {
     }
 }
 
-impl[P: Allocator] Release for TestExchange[P] {
-    fn release(sink self: Self) {
-        let TestExchange { arena, limits: _ } = self
-        arena.release()
-    }
-}
-
 // A `TestRequest` is a request a client sent, built by `TestExchange.request`:
 // the request a handler reads and the body it reads from, both in the
 // exchange's arena. It is released with `defer` like the body `serve`
 // releases once the response has been written.
 @(opaque, linear)
+@derive(Release)
 struct TestRequest[P: Allocator = mem.SystemAllocator] {
     message: Message[P],
     body: RequestBody[P],
@@ -254,15 +249,81 @@ impl[P: Allocator] TestRequest[P] {
     }
 }
 
-impl[P: Allocator] Release for TestRequest[P] {
-    fn release(sink self: Self) {
-        let TestRequest { message: _, body, limits: _ } = self
-        body.release()
-    }
-}
-
 // Answer with the body the request was sent with, as text.
 fn echoed[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
     let received = &body.text(request)?
     text(request, received)
+}
+
+// These assertions distinguish the response a handler returned from a handler
+// refusal and a request that could not be constructed. A returned response
+// may itself have a non-success status; it is still a response.
+pub fn expect_response[P: Allocator](result: Result[Response[P], Error[P]], expected: Status, body: Option[Str] = .None, content_type: Option[Str] = .None) -> Result[(), testing.Failure] where carries() {
+    match read result {
+        Err(_) => testing.assert(false, "expected a response, but the handler returned an error"),
+        Ok(response) => {
+            testing.assert_eq(response.status(), expected, "response status")?
+            match read body {
+                Some(text) => testing.assert_ok_eq(response.text(), text, "response body")?,
+                None => (),
+            }
+            match read content_type {
+                Some(media) => testing.assert_eq(response.header("Content-Type"), .Some(copy(media)), "response content type")?,
+                None => (),
+            }
+            .Ok(())
+        },
+    }
+}
+
+pub fn expect_handler_error[P: Allocator](result: Result[Response[P], Error[P]], expected: Status, message: Option[Str] = .None) -> Result[(), testing.Failure] where carries() {
+    match read result {
+        Ok(_) => testing.assert(false, "expected a handler error, but it returned a response"),
+        Err(error) => {
+            testing.assert_eq(error.status(), expected, "handler error status")?
+            match read message {
+                Some(text) => testing.assert_eq(error.message(), .Some(copy(text)), "handler error message")?,
+                None => (),
+            }
+            .Ok(())
+        },
+    }
+}
+
+// An unexpected successful construction owns a body and must be released.
+pub fn expect_request_error[P: Allocator](sink result: Result[TestRequest[P], RequestError], expected: Status) -> Result[(), testing.Failure] where carries() {
+    match result {
+        Ok(request) => {
+            request.release()
+            testing.assert(false, "expected a pre-dispatch request refusal, but construction succeeded")
+        },
+        Err(error) => testing.assert_eq(error.status(), .Some(copy(expected)), "request refusal status"),
+    }
+}
+
+fn returned_failure[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
+    .Ok(status(request, .BadRequest))
+}
+
+fn refused_failure[P: Allocator](inout _: (), _: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(), borrows(body), retains(body: body) {
+    let _ = borrow body
+    .Err(Error.new(.BadRequest))
+}
+
+test "exchange assertions distinguish a returned response from a refusal and request rejection" {
+    defer var router: Router[()] = Router.new()
+    &router.route_raw("GET /returned", returned_failure).unwrap()
+    &router.route_raw("GET /refused", refused_failure).unwrap()
+    defer let exchange = TestExchange.open(limits: Limits { max_body_bytes = 1, ..Limits.default() })
+    defer var returned = exchange.request("GET", "/returned").unwrap()
+    let response = &returned.send(&router)
+    expect_response(response, .BadRequest, body: .Some(""))?
+    testing.assert(expect_handler_error(response, .BadRequest).is_err(), "a response was conflated with a handler error")?
+    defer var refused = exchange.request("GET", "/refused").unwrap()
+    let failure = &refused.send(&router)
+    expect_handler_error(failure, .BadRequest)?
+    testing.assert(expect_response(failure, .BadRequest).is_err(), "an error was conflated with a response")?
+    expect_request_error(exchange.request("POST", "/returned", body: "ab"), .ContentTooLarge)?
+    testing.assert(expect_request_error(exchange.request("GET", "/returned"), .BadRequest).is_err(), "a successfully built request was not distinguished")
 }

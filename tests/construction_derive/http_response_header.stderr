@@ -1,0 +1,10 @@
+error[T-Derive]: invalid HTTP response header name
+ --> tests/construction_derive/http_response_header.lin:4:29
+  |
+4 | @http.response_header(name: "X@Edition")
+  |                             ^^^^^^^^^^^ use a nonempty ASCII HTTP token
+error[T-Derive]: reserved HTTP response header name
+ --> tests/construction_derive/http_response_header.lin:8:29
+  |
+8 | @http.response_header(name: "content-type")
+  |                             ^^^^^^^^^^^^^^ choose a header the HTTP transport does not manage

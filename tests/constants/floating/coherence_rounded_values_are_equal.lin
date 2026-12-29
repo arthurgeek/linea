@@ -1,0 +1,16 @@
+let chosen = later
+
+let later: Float32 = 0.9000000001
+
+trait Select[phantom F] {}
+
+struct Holder {}
+
+impl Select[fn(read value: Float32 = chosen) -> UInt8] for Holder {}
+
+impl Select[fn(read value: Float32 = 0.9) -> UInt8] for Holder {}
+
+fn main() -> UInt8 {
+    let _ = Holder {}
+    0
+}

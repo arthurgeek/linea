@@ -42,7 +42,7 @@ fn main() -> UInt8 {
             return 64
         },
     }
-    let listener = net.listen(net.loopback(port)).unwrap()
+    let listener = net.listen(net.Address.loopback(port)).unwrap()
     let logger = log.to_stderr(minimum: .Info)
     let bound = listener.local_address().unwrap()
     logger.info("listening", log.field("address", bound))

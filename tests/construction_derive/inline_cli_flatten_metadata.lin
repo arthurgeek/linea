@@ -1,0 +1,19 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Common {
+    @cli.option
+    jobs: UInt64 = 1,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.flatten
+    @cli.option
+    common: Common,
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { common = Common { jobs = 1 } }
+    0
+}

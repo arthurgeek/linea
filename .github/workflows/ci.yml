@@ -156,6 +156,13 @@ jobs:
       - name: Build
         run: nix develop --command zig build
 
+      - name: Validate generated OpenAPI, JSON Schema and YAML independently
+        run: |
+          nix develop --command zig-out/bin/linea build tests/cmd/fixtures/openapi_export.lin -o "$RUNNER_TEMP/describe"
+          "$RUNNER_TEMP/describe" --title Catalog --version 1 > "$RUNNER_TEMP/catalog.json"
+          "$RUNNER_TEMP/describe" --title Catalog --version 1 --yaml > "$RUNNER_TEMP/catalog.yaml"
+          nix develop .#schema-reference --command python3 .github/scripts/check-openapi.py "$RUNNER_TEMP/catalog.json" "$RUNNER_TEMP/catalog.yaml"
+
       - name: CPU-only build and execution
         run: nix develop .#cpu --command bash .github/scripts/cpu-only.sh "$RUNNER_TEMP/linea-cpu-only" "$PWD/zig-out/bin/linea"
 
@@ -193,12 +200,14 @@ jobs:
       # The split suites together select the same checks as `test`. Keep the
       # Debug units, editor and example checks, and use a checked ReleaseSafe
       # compiler for the full corpus, transcripts and generated properties.
+      # Two example walkers peaked at 14,703 MiB on the hosted runner.
+      # Keep the 14 GiB limit and run the example analyses one at a time.
       - name: Pull request Debug checks
         if: ${{ github.event_name == 'pull_request' }}
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=2 -Dguide=false -Dslow-tests=false -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+          nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=1 -Dguide=false -Dslow-tests=false -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       - name: Pull request checked corpus
         if: ${{ github.event_name == 'pull_request' }}
@@ -224,17 +233,17 @@ jobs:
       # runs one of these as a case and compares its transcript, so a run that
       # stopped passing can be accepted into the golden.
       #
-      # Every root beneath examples/, rather than a list of them, because a list
+      # Every root beneath examples/ and packages/, rather than a list of them, because a list
       # is a second place to remember: an example gaining a test and not gaining
       # a line here is one nothing runs, and nothing would say so. A root is each
-      # examples/*.lin, each examples/*/ and each deeper directory holding a
+      # top-level source file or directory and each deeper directory holding a
       # linea.json, since `linea test` on an application runs the application's
       # tests alone and a library nested under it needs a run of its own.
       #
       # `zig build example-tests` runs `linea test` on each root and counts the
       # tests the runs report. It fails when any root fails, when a run ends
       # without a count, when the runs report no test at all, when a `.lin` file
-      # lies outside every root's reach, and when examples/ holds a symlink.
+      # lies outside every root's reach, and when either directory holds a symlink.
       # Run the whole example walk here on every event. On PR #219 the
       # optimised unit lane reached this walk with only six minutes left.
       - name: The examples' own tests pass
@@ -301,7 +310,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sanitize == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    # The address-sanitized transcript job reached 75 minutes while still
+    # compiling serially after the examples. Preserve its single walker.
+    timeout-minutes: ${{ matrix.part == 'transcripts' && 120 || 75 }}
     strategy:
       fail-fast: false
       matrix:
@@ -455,10 +466,10 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.optimised-unit == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # On PR #219 the ReleaseSafe unit tests took about 47 minutes including
-    # compilation. The guide and library tests took about 22 minutes more.
-    # The example walk runs in `check`, which has time for it in the same run.
-    timeout-minutes: 75
+    # On PR #264 the ReleaseSafe unit tests and guide took 58 minutes
+    # before the library tests began. A cold build also needs time for
+    # the Debug compiler and the full standard library test executable.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
 
@@ -970,8 +981,10 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.fibers == 'run' && !github.event.pull_request.draft }}
     runs-on: ${{ matrix.runner }}
-    # A cold ARM64 runner builds the native and conformance tools before testing.
-    timeout-minutes: ${{ matrix.runner == 'ubuntu-24.04-arm' && 90 || 45 }}
+    # Both cold runners build the native and conformance tools. On x86-64
+    # the native checks took 25 minutes and the public API walk was still
+    # running when the 45-minute job limit expired.
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:

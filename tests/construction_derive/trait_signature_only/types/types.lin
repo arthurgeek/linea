@@ -1,0 +1,14 @@
+import provider
+
+pub alias Identifier = UInt64
+pub alias ResultText = Str
+
+@derive(provider.NamedRole)
+@provider.role(text: "outer")
+pub struct Outer {}
+
+@derive(provider.NamedRole)
+@provider.role(text: "inner")
+pub struct Inner {}
+
+pub alias Wrapped[T] = provider.Layer[T, Outer]

@@ -1,4 +1,4 @@
-error[T-Reflection]: select `reflect.product` or the active `reflect.case`
+error[T-Reflection]: select `reflect.product`, the active `reflect.case` or `reflect.checked_newtype`
   --> tests/construction_derive/construct_bad_selector.lin:14:13
    |
 14 |             reflect.components,

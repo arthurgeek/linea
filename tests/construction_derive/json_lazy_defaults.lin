@@ -1,0 +1,32 @@
+import std.io
+import std.json
+import std.mem
+
+fn fallback() -> String {
+    io.println("default constructed").unwrap()
+    "fallback".to_owned().unwrap()
+}
+
+@derive(Release, json.Decode[mem.SystemAllocator])
+struct Record {
+    @json.field(rename: "value", aliases: ["old"])
+    text: String = fallback(),
+}
+
+fn main() -> UInt8 {
+    defer let actual = json.decode[Record](r#"{"old":"present"}"#).unwrap()
+    if actual.text.view() != "present" {
+        return 1
+    }
+    for bad in [r#"{"value":null}"#, r#"{"value":1}"#] {
+        defer let invalid = json.decode[Record](bad)
+        if invalid.is_ok() {
+            return 2
+        }
+    }
+    defer let missing = json.decode[Record](r#"{}"#).unwrap()
+    if missing.text.view() != "fallback" {
+        return 3
+    }
+    0
+}

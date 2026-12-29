@@ -1,0 +1,40 @@
+import std.cli
+import std.fs
+
+alias NativePath = fs.OwnedPath
+alias Maybe[T] = Option[T]
+alias ClosedPath = Maybe[NativePath]
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.option
+    config: ClosedPath,
+    @cli.option
+    cache: Maybe[NativePath],
+    @cli.positional
+    input: NativePath,
+}
+
+fn main() -> UInt8 {
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("native").unwrap()
+    let first = [UInt8(255), 97]
+    let second = [UInt8(254), 98]
+    let third = [UInt8(253), 99]
+    let args = ["--config".as_bytes(), first.as_slice(), "--cache".as_bytes(), second.as_slice(), third.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(args.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    match read parsed {
+        Parsed(options) => if match read options.config {
+            Some(path) => path.view().as_bytes() == first.as_slice(),
+            None => false,
+        } && match read options.cache {
+            Some(path) => path.view().as_bytes() == second.as_slice(),
+            None => false,
+        } && options.input.view().as_bytes() == third.as_slice() {
+            0
+        } else {
+            1
+        },
+        _ => 2,
+    }
+}

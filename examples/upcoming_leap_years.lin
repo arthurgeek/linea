@@ -1,11 +1,10 @@
-// List the next five leap years after 2024 from a walk of years that never
-// ends. A chain of `filter` and `take` does no work until something walks it,
-// and then only as much as the walk asks for, so an endless source is safe.
+// List the next five leap years after 2024 from a lazy walk of years. A chain
+// of `filter` and `take` does no work until something walks it, and then
+// only as much as the walk asks for.
 import std.io
 import std.testing
 
-// `YearsAfter` yields every year after `last`, one at a time, forever: its
-// `next` always answers `.Some`.
+// `YearsAfter` yields every representable year after `last`, one at a time.
 struct YearsAfter {
     last: UInt64,
 }
@@ -14,6 +13,9 @@ impl Iterator for YearsAfter {
     type Item = UInt64
 
     fn next(inout self: Self) -> Option[UInt64] where carries() {
+        if self.last == UInt64.max {
+            return .None
+        }
         self.last += 1
         .Some(self.last)
     }
@@ -32,11 +34,19 @@ test "leap years follow the gregorian rule" {
     testing.assert(is_leap(2000), "a year divisible by 400 is a leap year")?
 }
 
+test "the year iterator stops at the maximum representable year" {
+    var years = YearsAfter { last = UInt64.max - 1 }
+    testing.assert_eq(&years.next(), .Some(UInt64.max), "maximum year was skipped")?
+    testing.assert_eq(&years.next(), .None, "iterator overflowed")?
+    testing.assert_eq(&years.next(), .None, "exhaustion was not stable")?
+    .Ok(())
+}
+
 fn main() -> Result[UInt8, io.IoError] {
     var examined: UInt64 = 0
     // `filter` keeps the leap years, and its closure counts every year it is
     // asked about through the `inout` capture of `examined`. `take(5)` stops
-    // asking for years once it has five, so the endless walk stops too.
+    // asking for years once it has five, so the walk stops too.
     let leap_years = YearsAfter { last = 2024 }
         .filter(
             inout [inout examined] |year| {

@@ -49,8 +49,6 @@ module {
     %s4 = llvm.alloca %z4 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %z5 = arith.constant 1 : i64
     %s5 = llvm.alloca %z5 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %z6 = arith.constant 1 : i64
-    %s6 = llvm.alloca %z6 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz35 = arith.constant 8 : i64
     %rs35 = llvm.alloca %rz35 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz46 = arith.constant 8 : i64
@@ -138,23 +136,19 @@ module {
     "llvm.intr.memcpy"(%s3, %rs56, %cl62) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:11)
     cf.br ^b1 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:11)
   ^b8:
-    %lw92 = llvm.load %s5 : !llvm.ptr -> i8 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    %v92 = arith.extui %lw92 : i8 to i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    func.return %v92 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    %lw88 = llvm.load %s5 : !llvm.ptr -> i8 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    %v88 = arith.extui %lw88 : i8 to i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    func.return %v88 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
   ^b9:
-    %v86 = llvm.load %s3 : !llvm.ptr -> i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    %v87 = arith.constant 1 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    %v88 = arith.cmpi eq, %v86, %v87 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    cf.cond_br %v88, ^b12, ^b11 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    %v82 = llvm.load %s3 : !llvm.ptr -> i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    %v83 = arith.constant 1 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    %v84 = arith.cmpi eq, %v82, %v83 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    cf.cond_br %v84, ^b12, ^b11 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
   ^b10:
-    %v75 = arith.constant 8 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    %v76 = llvm.getelementptr %s3[%v75] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    %v77 = arith.constant 0 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    llvm.store %v77, %s6 : i64, !llvm.ptr loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    %v80 = arith.constant 0 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:24)
-    %v82 = llvm.load %s1 : !llvm.ptr -> i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:24)
+    %v76 = arith.constant 0 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:24)
+    %v78 = llvm.load %s1 : !llvm.ptr -> i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:24)
     %k1m = arith.constant 255 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
-    %k1 = arith.cmpi ugt, %v82, %k1m : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
+    %k1 = arith.cmpi ugt, %v78, %k1m : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
   ^t1:
     %tk1 = arith.constant 2 : i32 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
@@ -165,10 +159,10 @@ module {
     func.call @linea_trap(%tk1, %tf1, %tl1, %tc1) : (i32, !llvm.ptr, i32, i32) -> () loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
     llvm.unreachable loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
   ^c1:
-    %p83 = arith.constant 0 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
-    %v83 = arith.addi %v82, %p83 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
-    %sw84 = arith.trunci %v83 : i64 to i8 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
-    llvm.store %sw84, %s5 : i8, !llvm.ptr loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    %p79 = arith.constant 0 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
+    %v79 = arith.addi %v78, %p79 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":30:18)
+    %sw80 = arith.trunci %v79 : i64 to i8 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
+    llvm.store %sw80, %s5 : i8, !llvm.ptr loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
     cf.br ^b8 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)
   ^b11:
     %tk2 = arith.constant 3 : i32 loc("tests/text/a_literal_rendered_where_it_is_written.lin":29:5)

@@ -652,7 +652,7 @@ test "a server refused its buffers stops and gives everything back" {
         &router.route_raw("GET /", hello).unwrap()
         router
     }
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let served = http.serve_in(parent, listener, made, policy: .Threads(4))
     testing.assert_eq(served, .Err(.Memory(.Exhausted)), "serving went on without its buffers")?
     testing.assert(log.all_disposed(), "serving kept memory it took")?
@@ -685,13 +685,19 @@ with its `Content-Length`, a body longer than the limits allow is refused with
 the body through its `http.RequestBody`, as it reads one from a connection. `&sent.send_to(&router,
 &state)` hands the request to the router. A stateless test can use
 `&sent.send(&router)` instead; the examples below show the explicit state
-argument so the same pattern also works with stateful handlers:
+argument so the same pattern also works with stateful handlers. Use
+`http.expect_response` to check a returned status, an optional exact text
+body and content type. `http.expect_handler_error` checks a handler's
+refusal, with an optional exact message; `http.expect_request_error`
+consumes the request-construction result and checks a refusal before
+dispatch. A response carrying a non-success status remains a response.
+For other headers, binary content or streamed bodies, inspect the response
+itself:
 
 `greeting.lin`:
 
 ```linea
 import std.http
-import std.testing
 
 // Answer `hello, NAME` for the name the query holds, and refuse a request
 // that names nobody.
@@ -721,8 +727,7 @@ test "a greeting names the visitor" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/greet?Ada").unwrap()
     var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
-    testing.assert_ok_eq(response.text(), "hello, Ada", "the greeting changed")?
+    http.expect_response(&sent.send_to(&router, &nothing), .Ok, body: .Some("hello, Ada"))?
 }
 
 test "a greeting for nobody is refused" {
@@ -730,12 +735,7 @@ test "a greeting for nobody is refused" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/greet").unwrap()
     var nothing = ()
-    let refused = match &sent.send_to(&router, &nothing) {
-        Ok(_) => return testing.assert(false, "a greeting for nobody was answered"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.BadRequest, "the status changed")?
-    testing.assert_eq(refused.message(), Option.Some("say who to greet"), "the message changed")?
+    http.expect_handler_error(&sent.send_to(&router, &nothing), .BadRequest, message: .Some("say who to greet"))?
 }
 
 // The exchange holds the request to its limits as `serve` does, so a body
@@ -745,16 +745,8 @@ test "a body past the limit is refused" {
     defer let exchange = http.TestExchange.open(limits: http.Limits { max_body_bytes = 4, ..http.Limits.default() })
     defer var fits = exchange.request("POST", "/measure", body: "tea").unwrap()
     var nothing = ()
-    let measured = &fits.send_to(&router, &nothing).unwrap()
-    testing.assert_ok_eq(measured.text(), "3 bytes", "the body changed")?
-    let refused = match exchange.request("POST", "/measure", body: "coffee") {
-        Ok(long) => {
-            long.release()
-            return testing.assert(false, "a body past the limit was sent")
-        },
-        Err(error) => error,
-    }
-    testing.assert_eq(refused, http.RequestError.Status(.ContentTooLarge), "the refusal changed")?
+    http.expect_response(&fits.send_to(&router, &nothing), .Ok, body: .Some("3 bytes"))?
+    http.expect_request_error(exchange.request("POST", "/measure", body: "coffee"), .ContentTooLarge)?
 }
 ```
 
@@ -799,8 +791,7 @@ test "a reading is recorded and counted" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/readings", body: r#"{"celsius":21,"sky":"clear"}"#, content_type: "application/json").unwrap()
     &sent.add_header("Authorization", "Bearer harbour").unwrap()
-    let response = &sent.send_to(&router, &ctx).unwrap()
-    testing.assert_ok_eq(response.text(), r#"{"station":"harbour","sky":"clear","count":1}"#, "the answer changed")?
+    http.expect_response(&sent.send_to(&router, &ctx), .Ok, body: .Some(r#"{"station":"harbour","sky":"clear","count":1}"#))?
     let readings = ctx.app.call(|inout app: App| app.readings)
     testing.assert_eq(readings, 1, "the reading was not counted")?
 }
@@ -813,11 +804,7 @@ test "a reading without a station is refused" {
     defer var ctx = quiet(owner)
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/readings", body: r#"{"celsius":21,"sky":"clear"}"#, content_type: "application/json").unwrap()
-    let refused = match &sent.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a reading without a station was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.Unauthorized, "the status changed")?
+    http.expect_handler_error(&sent.send_to(&router, &ctx), .Unauthorized)?
     let readings = ctx.app.call(|inout app: App| app.readings)
     testing.assert_eq(readings, 0, "a refused reading was counted")?
 }
@@ -843,8 +830,7 @@ test "the root answers with the greeting" {
     defer var ctx = quiet(owner)
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/").unwrap()
-    let response = &sent.send_to(&router, &ctx).unwrap()
-    testing.assert_ok_eq(response.text(), "Weather stations report here.\n", "the greeting changed")?
+    http.expect_response(&sent.send_to(&router, &ctx), .Ok, body: .Some("Weather stations report here.\n"))?
 }
 ```
 

@@ -1,0 +1,17 @@
+import std.http
+
+@derive(http.HeaderName)
+@http.response_header(name: "lOcAtIoN")
+struct Redirect {}
+
+alias Located[T] = http.WithHeader[T, UInt64, http.Location]
+
+@derive(http.Contract)
+trait Duplicate {
+    @http.get(path: "/value")
+    fn value() -> Located[http.WithHeader[UInt64, UInt64, Redirect]]
+}
+
+fn main() -> UInt8 {
+    0
+}

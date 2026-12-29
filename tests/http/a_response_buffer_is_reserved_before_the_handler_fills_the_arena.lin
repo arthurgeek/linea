@@ -27,7 +27,7 @@ fn handler() -> Prepared {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, "GET / HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n".as_bytes()).unwrap()
     let limits = http.Limits { connections = .Some(1), ..http.Limits.default() }

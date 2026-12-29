@@ -1,0 +1,12 @@
+@derive(Display)
+enum Failure {
+    @display("bad {1}")
+    Value(UInt8),
+    @display("missing {0}")
+    Missing,
+}
+
+fn main() -> UInt8 {
+    let _ = Failure.Value(3)
+    0
+}

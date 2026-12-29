@@ -1,0 +1,15 @@
+import shapes
+
+template impl shapes.Classify where reflect.target: type {
+    fn classify(_: Self) -> UInt8 {
+        2
+    }
+}
+
+@derive(shapes.Classify)
+type Count = UInt8
+
+fn main() -> UInt8 {
+    let _count = Count(1)
+    0
+}

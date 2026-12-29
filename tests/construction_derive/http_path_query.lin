@@ -1,0 +1,99 @@
+import std.http
+import std.openapi
+import std.json
+
+use http.Api
+
+@derive(http.Api, openapi.Describe)
+trait Catalog {
+    @openapi.details(summary: "Size by unit", tags: ["items", "storage"], deprecated: true)
+    @http.get(path: r"/items/{id}/size")
+    fn size(id: UInt64, unit: Option[Str]) -> UInt64
+
+    @openapi.details(summary: "Service health")
+    @http.get(path: "/health")
+    fn health() -> Bool
+
+    @http.query(path: "/inventory")
+    fn inventory(active: Option[Bool]) -> Bool
+}
+
+struct Store {}
+
+impl Catalog for Store {
+    fn health() -> Bool {
+        true
+    }
+
+    fn inventory(active: Option[Bool]) -> Bool {
+        copy(active).unwrap_or(false)
+    }
+
+    fn size(id: UInt64, unit: Option[Str]) -> UInt64 {
+        id + copy(unit).unwrap_or("").length()
+    }
+}
+
+fn main() -> UInt8 {
+    let client: CatalogContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
+    defer let present = client.size.target((UInt64(7), Option.Some("a+b c"))).unwrap()
+    defer let absent = client.size.target((UInt64(7), Option.None)).unwrap()
+    if present.view() != "/items/7/size?unit=a%2Bb%20c" || absent.view() != "/items/7/size" {
+        return 1
+    }
+    let origin = http.Origin.parse("https://example.test").unwrap()
+    defer let request = client.size.request(origin, (UInt64(7), Option.Some("a+b c"))).unwrap()
+    if request.url() != "https://example.test/items/7/size?unit=a%2Bb%20c" {
+        return 2
+    }
+    let api: CatalogApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(api)
+    defer var routes = api.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var with_query = exchange.request("GET", present.view()).unwrap()
+    defer var plain = exchange.request("GET", absent.view()).unwrap()
+    if &with_query.send(&routes).unwrap().text().unwrap() != "12" || &plain.send(&routes).unwrap().text().unwrap() != "7" {
+        return 3
+    }
+    defer var repeated = exchange.request("GET", "/items/7/size?unit=a&unit=b").unwrap()
+    if !http.expect_handler_error(&repeated.send(&routes), .BadRequest).is_ok() {
+        return 4
+    }
+    defer let spec = openapi.generate[CatalogDescribe](title: "Catalog", version: "1").unwrap()
+    defer let bytes = spec.json().unwrap()
+    defer let root = json.parse(bytes.view()).unwrap()
+    let paths = root.get("paths").unwrap()
+    defer let enabled = client.inventory.target(Option.Some(true)).unwrap()
+    defer var status = exchange.request("GET", enabled.view()).unwrap()
+    defer var malformed = exchange.request("GET", "/inventory?active=1").unwrap()
+    if enabled.view() != "/inventory?active=true" || &status.send(&routes).unwrap().text().unwrap() != "true" || !http.expect_handler_error(&malformed.send(&routes), .BadRequest).is_ok() {
+        return 10
+    }
+    let active = paths.get("/inventory").unwrap().get("get").unwrap().get("parameters").unwrap().at(0).unwrap()
+    if active.get("required").unwrap().as_bool().unwrap() || active.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "boolean" {
+        return 11
+    }
+    let operation = paths.get(r"/items/{id}/size").unwrap().get("get").unwrap()
+    if operation.get("summary").unwrap().as_str().unwrap() != "Size by unit" || !operation.get("deprecated").unwrap().as_bool().unwrap() {
+        return 7
+    }
+    let tags = operation.get("tags").unwrap()
+    if tags.at(0).unwrap().as_str().unwrap() != "items" || tags.at(1).unwrap().as_str().unwrap() != "storage" {
+        return 8
+    }
+    let health = paths.get("/health").unwrap().get("get").unwrap()
+    if health.get("tags").is_some() || health.get("deprecated").is_some() || health.get("summary").unwrap().as_str().unwrap() != "Service health" {
+        return 9
+    }
+    let parameters = operation.get("parameters").unwrap()
+    let path = parameters.at(0).unwrap()
+    let query = parameters.at(1).unwrap()
+    if path.get("name").unwrap().as_str().unwrap() != "id" || !path.get("required").unwrap().as_bool().unwrap() || path.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "integer" {
+        return 5
+    }
+    if query.get("name").unwrap().as_str().unwrap() != "unit" || query.get("required").unwrap().as_bool().unwrap() || query.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "string" {
+        return 6
+    }
+    0
+}

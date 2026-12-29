@@ -1,0 +1,5 @@
+error[T-Derive]: the help subcommand is reserved
+ --> tests/construction_derive/inline_cli_reserved_command.lin:6:5
+  |
+6 |     Help,
+  |     ^^^^ rename this case to leave help available for the generated command

@@ -8,8 +8,8 @@ error[N-Undefined]: undefined name `nothing_here`
   |
 9 |     let _ = nothing_here[UInt8](3)
   |             ^^^^^^^^^^^^ no binding with this name is in scope
-error[N-Variant]: this name refers to a type, and a type has no parts to select
+error[N-Undefined]: `Seed` declares no `make`
   --> tests/type_arguments/a_call_on_a_name_that_reaches_nothing_is_reported_once.lin:10:13
    |
 10 |     let _ = Seed.make[UInt8](1)
-   |             ^^^^ only an enum has variants
+   |             ^^^^^^^^^ and no trait it implements declares one

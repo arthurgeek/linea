@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate JSON field name
+ --> tests/construction_derive/json_escaped_name_collision.lin:6:25
+  |
+6 |     @json.field(rename: "i\u{64}")
+  |                         ^^^^^^^^^ choose a different wire name

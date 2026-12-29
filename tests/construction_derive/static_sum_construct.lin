@@ -1,0 +1,49 @@
+trait Make {
+    fn make(which: UInt64, input: UInt64) -> Option[Self]
+}
+
+template impl Make where reflect.target: enum {
+    fn make(which: UInt64, input: UInt64) -> Option[Self] {
+        for variant in reflect.sum.cases {
+            if which == variant.ordinal {
+                let built: Self = reflect.construct(
+                    variant,
+                    |component| {
+                        let value: component.Type = input + component.ordinal
+                        value
+                    },
+                    {},
+                )
+                return .Some(built)
+            }
+        }
+        .None
+    }
+}
+
+@derive(Make)
+enum Example {
+    Empty,
+    One(UInt64),
+    Two(UInt64, UInt64),
+}
+
+fn main() -> UInt8 {
+    let one = Example.make(1, 7) else {
+        return 1
+    }
+    let two = Example.make(2, 9) else {
+        return 2
+    }
+    let empty = Example.make(0, 0) else {
+        return 3
+    }
+    let good_one = match read one { One(n) => n == 7, _ => false }
+    let good_two = match read two { Two(a, b) => a == 9 && b == 10, _ => false }
+    let good_empty = match read empty { Empty => true, _ => false }
+    if good_one && good_two && good_empty && Example.make(3, 0).is_none() {
+        0
+    } else {
+        4
+    }
+}

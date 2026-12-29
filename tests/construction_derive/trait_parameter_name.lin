@@ -1,0 +1,40 @@
+trait Named {
+    fn name(self: Self) -> Str
+}
+
+template impl Named where reflect.target: trait {
+    fn name(self: Self) -> Str {
+        let _ = borrow self
+        for method in reflect.product.components {
+            method.require(method.parameter_name == "id", "expected an identifier", "rename the parameter")
+            method.require("id" == (method.parameter_name), "expected an identifier", "rename the parameter")
+            method.require((method.parameter_name) != "key", "unexpected name", "rename the parameter")
+            method.require("key" != method.parameter_name, "unexpected name", "rename the parameter")
+            if (method.parameter_name == "id") {
+                return method.parameter_name
+            }
+        }
+        ""
+    }
+}
+
+@derive(Named)
+trait Catalog {
+    fn lookup(id: UInt64) -> UInt64
+}
+
+struct Local {}
+
+impl Catalog for Local {
+    fn lookup(id: UInt64) -> UInt64 {
+        id
+    }
+}
+
+fn main() -> UInt8 {
+    let value: CatalogNamed[Local] = .{}
+    if value.name() == "id" {
+        return 0
+    }
+    1
+}

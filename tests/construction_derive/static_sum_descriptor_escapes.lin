@@ -1,0 +1,15 @@
+trait Count {
+    fn count()
+}
+
+template impl Count where reflect.target: enum {
+    fn count() {
+        for variant in reflect.sum.cases {
+            let _ = variant
+        }
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

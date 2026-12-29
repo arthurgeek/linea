@@ -1,0 +1,5 @@
+@annotation(field)
+pub fn mark(first: Bool, second: Bool) {
+    let _ = first
+    let _ = second
+}

@@ -47,7 +47,7 @@ fn router() -> http.Router[()] {
 
 fn main() -> UInt8 {
     let label = "the health listener"
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n".as_bytes()).unwrap()
     let labelled = Labelled { listener, label = borrow label }

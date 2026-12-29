@@ -70,6 +70,7 @@ Traits, allocator parameters, borrow contracts, and `From`.
 
 - [cash_register.lin](cash_register.lin): totals coins and notes; a trait and a bounded generic function.
 - [packing_checklist.lin](packing_checklist.lin): reports how much of two checklists is done; a length parameter, `let n: UInt64`, for arrays of any length.
+- [field-labels](field-labels/main.lin) defines a typed field annotation in a library and uses it to derive a heading from a record.
 - [network_allowlist.lin](network_allowlist.lin): checks connections against rules; a generic type and `Equatable` bounds.
 - [release_comparison.lin](release_comparison.lin): plans an upgrade from release versions; derived ordering.
 - [temperature_conversion.lin](temperature_conversion.lin): converts sensor readings; `From` and `TryFrom` conversions.
@@ -126,8 +127,9 @@ Sockets, connections, and what a server owes each one.
 
 HTTP routing, request bodies, and responses, from two routes to a full JSON service, and clients that call such services.
 
+- [storage_plan.lin](storage_plan.lin) derives a router, typed client operations and an OpenAPI 3.1 document from a service trait. Run `linea run examples/storage_plan.lin -- --port 8080 --docs` and visit `http://127.0.0.1:8080/openapi.json`. Use `--export-openapi` for JSON or `--export-yaml` for YAML on standard output.
 - [hello_http.lin](hello_http.lin): an HTTP service with two routes; routing and JSON bodies.
-- [word_count_server.lin](word_count_server.lin): counts the lines, words and bytes of posted text, as `wc` does; a raw handler reading its body under the service's limits, tested through `http.TestExchange` with the same limits.
+- [word_count_server.lin](word_count_server.lin): counts the lines, words and bytes of posted text, as `wc` does; a typed `text_to_json` endpoint under the service's body limits, tested through `http.TestExchange` assertions.
 - [party_rsvp.lin](party_rsvp.lin): collects party replies from a web form; a handler run as a CGI program with `http.serve_cgi`.
 - [site-icon](site-icon/main.lin): serves a page and the icon a browser shows on its tab, as a CGI program; files embedded with `embed` and `embed_bytes`, and bytes answered with `http.bytes`.
 - [countdown-server](countdown-server/main.lin): streams a countdown one line a second; path values, streamed responses, and timer waits on a shared fiber loop.
@@ -141,4 +143,4 @@ HTTP routing, request bodies, and responses, from two routes to a full JSON serv
 
 A complete program combining a C library wrapper, embedded assets, and HTTP routing.
 
-- [guest-book](guest-book/main.lin): HTTP fibers call a restricted system-thread SQLite owner to sign and list a guest book; a library trusted with C, linear statements, embedded templates, a cookie and escaped HTML.
+- [guest-book](guest-book/main.lin): HTTP fibers call a restricted system-thread SQLite owner to sign and list a guest book; the reusable [SQLite package](../packages/sqlite/), linear statements, embedded templates, a cookie and escaped HTML.

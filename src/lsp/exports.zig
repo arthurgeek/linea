@@ -99,7 +99,7 @@ fn kindOf(tag: node.Decl.Tag) ?Kind {
 /// source does not.
 ///
 /// Costs one pass over the declaration's own tokens.
-fn headerSpan(ast: *const Ast, d: DeclId) Span {
+pub fn headerSpan(ast: *const Ast, d: DeclId) Span {
     const whole = ast.declSpan(d);
     const run = ast.declTokens(d);
 

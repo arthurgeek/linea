@@ -1,0 +1,46 @@
+import markers
+
+use markers.Description
+use markers.TotalScore
+use markers.Weights
+
+let present_score = UInt64(35)
+
+@derive(Description, TotalScore)
+enum Event {
+    @markers.score(present_score)
+    @markers.label(text: "Count {0}")
+    Ready(UInt64),
+    @markers.score
+    @markers.label("Missing")
+    Missing,
+}
+
+struct Record {}
+
+alias Report[T] = markers.Layer[T, Event]
+
+@derive(markers.Weights)
+trait Reports {
+    fn first() -> Report[markers.Layer[UInt64, Event]]
+
+    fn second() -> markers.Layer[UInt64, Event]
+
+    fn third() -> markers.Layer[UInt64, Record]
+}
+
+fn main() -> UInt8 {
+    let weights: ReportsWeights = .{}
+    if weights.total_weight() != 56 {
+        return 2
+    }
+    let event: Event = .Ready(42)
+    defer let text = event.describe()
+    let missing: Event = .Missing
+    defer let description = missing.describe()
+    if text.view() == "Count 42" && description.view() == "Missing" && Event.total() == 42 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,51 @@
+import std.cli
+import std.cli.path
+import std.fs
+import std.io
+
+struct FileInfo {}
+
+impl cli.ArgumentInfo for FileInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(short: .Some("-f"), exclusive_with: .Some("directory"))
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    file: path.OptionalOption[FileInfo],
+    directory: path.OptionalPositional,
+    load: cli.Switch,
+}
+
+fn show(file: fs.Path, read_contents: Bool) -> UInt8 {
+    if !read_contents {
+        let _ = io.println("{file}") else |_| {
+            return 1
+        }
+        return 0
+    }
+    defer let content = fs.read_text(file, max_bytes: 4096) else |error| {
+        io.eprintln("{error}")
+        error.release()
+        return 1
+    }
+    let _ = io.print(content.view()) else |_| {
+        return 1
+    }
+    0
+}
+
+fn main() -> UInt8 {
+    defer let options = cli.read_arguments[Options]("native-path") else |status| {
+        return status
+    }
+    match read options.file.value {
+        Some(file) => return show(file.view(), read_contents: options.load.value),
+        None => (),
+    }
+    match read options.directory.value {
+        Some(file) => show(file.view(), read_contents: options.load.value),
+        None => 1,
+    }
+}

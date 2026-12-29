@@ -8,10 +8,10 @@ import std.testing
 use io.IoError
 use io.println
 
-@derive(Display, Release, From[tensor.CpuError], From[IoError])
+@derive(Display, Release)
 enum CenterError {
-    Cpu(tensor.CpuError),
-    Output(IoError),
+    Cpu(@from tensor.CpuError),
+    Output(@from IoError),
 }
 
 fn subtract(left: Float32, right: Float32) -> Float32 {

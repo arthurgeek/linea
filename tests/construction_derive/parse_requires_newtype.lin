@@ -1,0 +1,12 @@
+import std.text
+
+@derive(text.Parse)
+struct Two {
+    x: UInt8,
+    y: UInt8,
+}
+
+fn main() -> UInt8 {
+    let _ = Two { x = 1, y = 2 }
+    0
+}

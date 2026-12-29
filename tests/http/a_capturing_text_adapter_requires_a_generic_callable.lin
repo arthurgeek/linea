@@ -1,0 +1,8 @@
+import std.http
+
+fn main() -> UInt8 {
+    defer var router: http.Router[()] = http.Router.new()
+    let amount = UInt64(3)
+    &router.route("POST /", http.text_to_json([amount] |input: Str| input.length() % amount)).unwrap()
+    0
+}

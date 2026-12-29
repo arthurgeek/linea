@@ -75,6 +75,7 @@ pub const Notes = struct {
     /// marker comments without copying regions that could restore omitted
     /// requests. Normal formatting uses an empty mask and respects hatches.
     omit_derive_traits: []const bool = &.{},
+    omit_site_metadata: bool = false,
 
     /// Every note absent, which is what plain formatting asks for.
     pub const none: Notes = .{};
@@ -1173,7 +1174,12 @@ const Printer = struct {
     /// Written groups preserve their order and grouping. Only the caller's
     /// selected trait mask can remove a request during source materialization.
     fn writeAttributes(self: *Printer, d: DeclId) Error!void {
+        const annotations = self.ast.siteAnnotations(self.ast.declAnnotationRange(d));
+        var next: usize = 0;
         for (self.ast.declAttributeGroups(d)) |group| {
+            while (next < annotations.len and annotations[next].tokens.start.index() < group.at.index()) : (next += 1) {
+                try self.writeSiteAnnotation(annotations[next], .line);
+            }
             try self.flushCommentsBefore(group.at);
             if (self.alreadyCopied(group.at)) continue;
             const items = self.ast.attributeItems(group);
@@ -1216,6 +1222,59 @@ const Printer = struct {
             }
             try self.endLine(group.tokens);
         }
+        while (next < annotations.len) : (next += 1) try self.writeSiteAnnotation(annotations[next], .line);
+    }
+
+    fn writeSiteAnnotation(self: *Printer, annotation: node.Annotation, site: enum { line, parameter }) Error!void {
+        try self.flushCommentsBefore(annotation.tokens.start);
+        if (self.alreadyCopied(annotation.tokens.start)) return;
+        if (self.notes.omit_site_metadata) {
+            try self.flushCommentsBefore(annotation.tokens.end);
+            return;
+        }
+        try self.write("@");
+        try self.flushCommentsBefore(annotation.namespace);
+        try self.write(self.ast.tokenText(annotation.namespace));
+        if (annotation.name != .none) {
+            try self.write(".");
+            try self.flushCommentsBefore(annotation.name);
+            try self.write(self.ast.tokenText(annotation.name));
+        }
+        const args = self.ast.annotationArguments(annotation);
+        const last = TokenId.at(self.significantEnd(annotation.tokens) - 1);
+        if (args.len != 0 or self.ast.tokenTag(last) == .r_paren) {
+            const open = self.firstAt(if (annotation.name == .none) annotation.namespace else annotation.name, .l_paren);
+            try self.flushCommentsBefore(open);
+            const list = try self.openList(self.bracketRange(open), args.len, "(", ")", "", false);
+            for (args, 0..) |argument, i| {
+                const range = self.ast.exprTokens(argument.value);
+                const start = if (argument.name == .none) range.start else argument.name;
+                try self.flushCommentsBefore(start);
+                if (argument.name != .none) {
+                    try self.write(self.ast.tokenText(argument.name));
+                    // Site metadata accepts both delimiters. Preserve the
+                    // written spelling so formatting only changes layout,
+                    // never the significant tokens of accepted source.
+                    const tags = self.ast.tokens.items(.tag);
+                    var separator = argument.name.index() + 1;
+                    while (separator < tags.len and tags[separator].isTrivia()) separator += 1;
+                    const separator_token = TokenId.at(@intCast(separator));
+                    try self.flushCommentsBefore(separator_token);
+                    try self.write(if (self.ast.tokenTag(separator_token) == .equal) " = " else ": ");
+                }
+                try self.writeExpr(argument.value);
+                try self.afterElement(list, i + 1 == args.len, .{
+                    .start = start,
+                    .end = TokenId.at(self.significantEnd(range) - 1),
+                });
+            }
+            try self.closeList(list, args.len);
+        }
+        if (site == .parameter) {
+            try self.write(" ");
+        } else {
+            try self.endLine(annotation.tokens);
+        }
     }
 
     /// The clause a derive item writes after its traits, which every trait
@@ -1229,6 +1288,17 @@ const Printer = struct {
         try self.flushCommentsBefore(item.name);
         if (self.alreadyCopied(item.name)) return;
         try self.write(self.ast.tokenText(item.name));
+        if (item.kind == .annotation) {
+            const target = item.annotation_target orelse return;
+            try self.write("(");
+            try self.write(@tagName(target));
+            if (item.annotation_derive != .none) {
+                try self.write(", derive: ");
+                try self.write(self.ast.tokenText(item.annotation_derive));
+            }
+            try self.write(")");
+            return;
+        }
         if (item.kind != .derive) return;
         const count = self.retainedAttributeTraits(item);
         const open = self.firstAt(item.name, .l_paren);
@@ -1386,11 +1456,17 @@ const Printer = struct {
         if (!self.at_line_start) try self.write(" ");
 
         const variants = self.ast.declVariants(d);
-        const l = try self.openList(self.ast.declTokens(d), variants.len, "{", "}", " ", false);
+        const annotated = for (variants) |v| {
+            if (v.annotations.len() != 0 and !self.notes.omit_site_metadata) break true;
+        } else false;
+        const l = try self.openList(self.ast.declTokens(d), variants.len, "{", "}", " ", annotated);
+        const derive_range = self.ast.attachedDeriveTraitRange(d);
+        var derive_index = derive_range.start;
         for (variants, 0..) |v, i| {
             // A variant carries no expression, so nothing else flushes ahead
             // of it: without this a comment above one is written after it and
             // comes to describe the variant below.
+            for (self.ast.siteAnnotations(v.annotations)) |annotation| try self.writeSiteAnnotation(annotation, .line);
             try self.flushCommentsBefore(v.name);
             if (self.alreadyCopied(v.name)) continue;
             try self.write(self.ast.tokenText(v.name));
@@ -1401,6 +1477,19 @@ const Printer = struct {
                 const open = self.firstAt(v.name, .l_paren);
                 const pl = try self.openList(self.bracketRange(open), carried.len, "(", ")", "", false);
                 for (carried, 0..) |f, j| {
+                    if (f.payload_marker != .none) {
+                        while (derive_index < derive_range.end and self.ast.derive_traits[derive_index].ref.name != f.payload_marker) : (derive_index += 1) {}
+                        try self.flushCommentsBefore(f.payload_marker);
+                        if (!self.alreadyCopied(f.payload_marker) and self.keepsDeriveTrait(derive_index)) {
+                            try self.write("@");
+                            if (f.marker_namespace != .none) {
+                                try self.write(self.ast.tokenText(f.marker_namespace));
+                                try self.write(".");
+                            }
+                            try self.write(self.ast.tokenText(f.payload_marker));
+                            try self.write(" ");
+                        }
+                    }
                     try self.flushCommentsBefore(f.written.at);
                     if (self.alreadyCopied(f.written.at)) continue;
                     try self.writeWrittenType(f.written);
@@ -1429,8 +1518,12 @@ const Printer = struct {
         if (!self.at_line_start) try self.write(" ");
 
         const fields = self.ast.declFields(d);
-        const l = try self.openList(self.ast.declTokens(d), fields.len, "{", "}", " ", false);
+        const annotated = !self.notes.omit_site_metadata and (for (fields) |f| {
+            if (f.annotations.len() != 0) break true;
+        } else false);
+        const l = try self.openList(self.ast.declTokens(d), fields.len, "{", "}", " ", annotated);
         for (fields, 0..) |f, i| {
+            for (self.ast.siteAnnotations(f.annotations)) |annotation| try self.writeSiteAnnotation(annotation, .line);
             // As for a variant: a field has no expression of its own, so this
             // is the only place a comment above it can be written first.
             try self.flushCommentsBefore(f.name);
@@ -1438,6 +1531,10 @@ const Printer = struct {
             try self.write(self.ast.tokenText(f.name));
             try self.write(": ");
             try self.writeWrittenType(f.written);
+            if (f.default_value != .none and !self.notes.omit_site_metadata) {
+                try self.write(" = ");
+                try self.writeExpr(f.default_value);
+            }
             try self.afterElement(l, i + 1 == fields.len, .{
                 .start = f.name,
                 .end = self.elementEnd(f.name),
@@ -1526,7 +1623,25 @@ const Printer = struct {
                     try self.write("reflect.components");
                     try self.writeBounds(self.ast.boundsIn(requirement.bounds));
                 },
+                .discardable => {
+                    try self.write("reflect.discardable: ");
+                    try self.write(self.ast.tokenText(requirement.fallback));
+                },
                 .derived_supertraits => try self.write("reflect.supertraits: derived"),
+                .signature_only => try self.write("reflect.implementation: none"),
+                .packed_parameters => try self.write("reflect.parameters: packed"),
+                .packed_inputs => {
+                    try self.write("reflect.parameters: ");
+                    if (requirement.excluded_leading) |convention| {
+                        try self.write("excluding_leading(");
+                        try self.write(@tagName(convention));
+                        try self.write(")");
+                    } else try self.write("inputs");
+                },
+                .project => {
+                    try self.write("reflect.project: ");
+                    try self.write(self.ast.tokenText(requirement.projection));
+                },
                 .target => {
                     try self.write("reflect.target: ");
                     try self.write(requirement.target_shape.spelling());
@@ -2322,11 +2437,12 @@ const Printer = struct {
         const open = self.firstAt(after, .l_paren);
         const l = try self.openList(self.bracketRange(open), params.len, "(", ")", "", false);
         for (params, 0..) |p, i| {
-            try self.flushCommentsBefore(p.name);
-            if (self.alreadyCopied(p.name)) continue;
+            const start = if (p.annotations.len() != 0) self.ast.siteAnnotations(p.annotations)[0].tokens.start else p.name;
+            try self.flushCommentsBefore(start);
+            if (self.alreadyCopied(start)) continue;
             try self.writeParam(p, true);
             try self.afterElement(l, i + 1 == params.len, .{
-                .start = p.name,
+                .start = start,
                 .end = self.elementEnd(p.name),
             });
         }
@@ -2334,6 +2450,10 @@ const Printer = struct {
     }
 
     fn writeParam(self: *Printer, p: node.Param, require_annotation: bool) Error!void {
+        if (p.annotations.len() != 0) {
+            for (self.ast.siteAnnotations(p.annotations)) |annotation| try self.writeSiteAnnotation(annotation, .parameter);
+            try self.flushCommentsBefore(p.name);
+        }
         switch (p.convention) {
             // `read` is what a parameter has unless it says otherwise, so
             // a parameter that says nothing already reads that way. Whether
@@ -6145,4 +6265,59 @@ test "function requires clauses preserve mixed where source order" {
     ;
     try check(arena.allocator(), source, expected);
     try check(arena.allocator(), expected, expected);
+}
+
+test "enum member annotations preserve conversion and display syntax" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try check(arena.allocator(), "@derive(Display) enum Failure{Allocation(@from mem.Oom),@display(\"Bad {0}\")Invalid(UInt64)}\n",
+        \\@derive(Display)
+        \\enum Failure {
+        \\    Allocation(@from mem.Oom),
+        \\    @display("Bad {0}")
+        \\    Invalid(UInt64),
+        \\}
+        \\
+    );
+}
+
+test "inline parameter annotations stay with their parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try check(arena.allocator(), "trait Catalog{fn locate(@tags.label(text:\"id\") id:UInt64)->Str}\n",
+        \\trait Catalog {
+        \\    fn locate(@tags.label(text: "id") id: UInt64) -> Str
+        \\}
+        \\
+    );
+}
+
+test "declarative site metadata uses ordinary named expressions and defaults" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try check(arena.allocator(), "@derive(cli.Arguments) @cli.about(\"Train XOR\") struct Options{@cli.option(\"--steps\",short:\"-n\") steps:UInt64=150,@cli.positional inputs:Option[(Bit,Bit)]}\n",
+        \\@derive(cli.Arguments)
+        \\@cli.about("Train XOR")
+        \\struct Options {
+        \\    @cli.option("--steps", short: "-n")
+        \\    steps: UInt64 = 150,
+        \\    @cli.positional
+        \\    inputs: Option[(Bit, Bit)],
+        \\}
+        \\
+    );
+}
+
+test "site metadata preserves an accepted equals separator" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try check(arena.allocator(), "@derive(cli.Arguments) @cli.command(name=\"demo\",about:\"a command\") struct Options{@cli.option(long=\"--steps\",short:\"-n\") steps:UInt64=150}\n",
+        \\@derive(cli.Arguments)
+        \\@cli.command(name = "demo", about: "a command")
+        \\struct Options {
+        \\    @cli.option(long = "--steps", short: "-n")
+        \\    steps: UInt64 = 150,
+        \\}
+        \\
+    );
 }

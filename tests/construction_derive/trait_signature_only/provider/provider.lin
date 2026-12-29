@@ -1,0 +1,155 @@
+@copyable
+pub struct Signature[I, phantom O] {
+    input: I,
+}
+
+pub fn without_inputs(count: UInt64) -> Bool {
+    count == 0
+}
+
+pub trait Inspect {
+    fn inspect() -> Self
+}
+
+template impl Inspect where
+    reflect.target: trait,
+    reflect.implementation: none,
+    reflect.project: Signature,
+    reflect.parameters: packed,
+{
+    fn inspect() -> Self {
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let entry = if without_inputs(method.parameter_count) {
+                    Signature[(), method.Type] { input = () }
+                } else {
+                    let first: method.Parameter[0] = 7
+                    let second: method.Parameter[1] = "blue"
+                    Signature[(method.Parameter[0], method.Parameter[1]), method.Type] { input = (first, second) }
+                }
+                entry
+            },
+            {},
+        )
+    }
+}
+
+pub trait Access {
+    fn access() -> Self
+
+    fn total(self: Self) -> UInt64
+}
+
+template impl Access where reflect.target: trait, reflect.implementation: none {
+    fn access() -> Self {
+        .{}
+    }
+
+    fn total(self: Self) -> UInt64 {
+        let _ = borrow self
+        let fields = reflect.product.projected(Inspect, Inspect.inspect())
+        var total = UInt64(0)
+        for method in reflect.product.components {
+            let _entry = copy(method.projected(Inspect, borrow fields))
+            for parameter in method.parameters {
+                let _typed: Option[parameter.Type] = .None
+                if parameter.convention == "read" && (parameter.name == "id" && parameter.ordinal == 0 || parameter.name == "color" && parameter.ordinal == 1) {
+                    total += 1
+                }
+            }
+        }
+        total
+    }
+}
+
+pub trait Count[T] {
+    fn count(self: Self, _value: T) -> UInt64
+}
+
+template impl[T] Count[T] where reflect.target: trait, reflect.implementation: none {
+    fn count(self: Self, _value: T) -> UInt64 {
+        let _ = borrow self
+        let access = reflect.product.projected(Access, Access.access())
+        Access.total(access)
+    }
+}
+
+@annotation(parameter)
+pub fn label(text: Str) {
+    let _ = borrow text
+}
+
+pub fn selected(explicit: Bool, arity: UInt64, position: UInt64) -> Bool {
+    explicit && position < arity
+}
+
+pub fn runtime_check(enabled: Bool, count: UInt64) -> Bool {
+    let present = count > 0
+    enabled && present
+}
+
+pub trait Labels {
+    fn find_label(self: Self) -> Str
+}
+
+template impl Labels where reflect.target: trait, reflect.implementation: none {
+    fn find_label(self: Self) -> Str {
+        let _ = borrow self
+        var result: Str = ""
+        for method in reflect.product.components {
+            method.require(selected(method.has_parameter_annotation(label), method.parameter_count, 0), "missing parameter label", "label an argument")
+            if !runtime_check(true, method.parameter_count) {
+                return ""
+            }
+            for parameter in method.parameters {
+                if selected(parameter.has_annotation(label), method.parameter_count, parameter.ordinal) {
+                    method.require(parameter.annotation_count(label, "text") == 1, "invalid label count", "supply one label")
+                    method.require_text(parameter.annotation(label, "text"), "bad label", "supply a name", minimum: 1)
+                    method.require_unique(parameter.annotation(label, "text"), "duplicate label", "choose distinct labels", group: "labels")
+                    result = parameter.annotation(label, "text")
+                }
+            }
+        }
+        result
+    }
+}
+
+@annotation(product)
+pub fn role(text: Str) {
+    let _ = borrow text
+}
+
+pub trait NamedRole {
+    fn role_name() -> Str where carries()
+}
+
+template impl NamedRole where reflect.target: struct {
+    fn role_name() -> Str {
+        reflect.product.annotation(role, "text")
+    }
+}
+
+pub struct Layer[phantom Value, phantom Role] {}
+
+pub trait Roles {
+    fn describe_roles(self: Self) -> Str
+}
+
+template impl Roles where reflect.target: trait, reflect.implementation: none {
+    fn describe_roles(self: Self) -> Str {
+        let _ = borrow self
+        var result: Str = ""
+        for method in reflect.product.components {
+            for role_type in method.result_chain(Layer, 1) {
+                if role_type.has_annotation(role) {
+                    method.require_unique(role_type.annotation(role, "text"), "duplicate role", "choose distinct roles", group: "roles")
+                    if role_type.ordinal == 1 {
+                        result = role_type.annotation(role, "text")
+                    }
+                }
+            }
+        }
+        result
+    }
+}

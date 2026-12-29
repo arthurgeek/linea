@@ -8,7 +8,7 @@ type Percent = UInt8 where it in 0..=100
 
 fn price_after(price_cents: UInt64, discount: Percent = Percent(10)) -> UInt64 {
     let read Percent(rate) = discount
-    price_cents - price_cents * UInt64(rate) / 100
+    price_cents - (price_cents / 100) * UInt64(rate) - (price_cents % 100) * UInt64(rate) / 100
 }
 
 fn column(position: text.ScalarPosition = .{ value = 65, offset = 0 }) -> UInt64 {

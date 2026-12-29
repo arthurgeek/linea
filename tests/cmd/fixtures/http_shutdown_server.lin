@@ -80,7 +80,7 @@ fn main() -> UInt8 {
     } else {
         .OnSignals
     }
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     io.println("ready {address}").unwrap()
     let limits = http.Limits { read_timeout_ms = 10000, write_timeout_ms = 5000, idle_timeout_ms = 10000, ..http.Limits.default() }

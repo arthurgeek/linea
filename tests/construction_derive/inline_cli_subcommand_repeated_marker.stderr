@@ -1,0 +1,5 @@
+error[N-Duplicate]: this annotation is already declared
+ --> tests/construction_derive/inline_cli_subcommand_repeated_marker.lin:9:5
+  |
+9 |     @cli.subcommand
+  |     ^^^^^^^^^^^^^^^ an annotation identity is unique on its declaration

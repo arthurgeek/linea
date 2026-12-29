@@ -1,0 +1,5 @@
+error[T-Derive]: this trait has no structural template for a `struct` target
+ --> tests/construction_derive/parse_requires_newtype.lin:3:14
+  |
+3 | @derive(text.Parse)
+  |              ^^^^^ derive this trait for a declaration kind supported by its templates

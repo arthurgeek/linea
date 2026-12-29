@@ -211,7 +211,7 @@ fn put_secure(inout slot: Option[tls.Stream[net.Connection]], sink stream: tls.S
 }
 
 test "a plain link carries bytes both ways and closes" {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     var link = Link.plain(connection)
@@ -362,7 +362,7 @@ fn connect_origin(origin: Origin, limits: ClientLimits, deadline: time.Deadline)
 }
 
 test "a connection reaches a listening origin" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let origin = Origin { is_https = false, host = "127.0.0.1", port }
     let reached = match connect_origin(origin, ClientLimits.default(), time.never) {

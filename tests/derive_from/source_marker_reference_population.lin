@@ -1,0 +1,12 @@
+import std.io
+import std.fs
+
+@derive(Release)
+enum _Failure {
+    Prompt(@from io.PromptError[io.IoError, io.IoError]),
+    Save(@from fs.FsFailure),
+}
+
+fn main() -> UInt8 {
+    0
+}

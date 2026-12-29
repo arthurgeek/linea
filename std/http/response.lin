@@ -36,7 +36,19 @@ struct Response[P: Allocator = mem.SystemAllocator] {
 // is sent.
 enum Body[P: Allocator] {
     Held(Vec[UInt8, mem.Handle[P]]),
+    Borrowed(BorrowedBody[P]),
     Streamed(Stream[P]),
+}
+
+// A handler lends immutable bytes for the duration of the exchange.
+// The arena is needed only when a test explicitly records a copy.
+struct BorrowedBody[P: Allocator] {
+    bytes: mem.Slice[UInt8],
+    arena: mem.Handle[P],
+}
+
+fn borrowed_body[P: Allocator](request: Request[P], bytes: mem.Slice[UInt8]) -> Response[P] where carries(request, bytes) {
+    .{ answer = .Ok, headers = ResponseHeaders.new_in(request.allocator()), content = .Borrowed(.{ bytes = copy(bytes), arena = request.allocator() }) }
 }
 
 // A streamed body is written by `produce` after the head is sent. The closure
@@ -127,10 +139,14 @@ struct Greeting {
 // `json` answers 200 with `value` encoded as JSON in the request's arena, and
 // sets `Content-Type: application/json`.
 pub fn json[P: Allocator, T: json_format.Encode](request: Request[P], value: T) -> Result[Response[P], Error[P]] {
+    json_entity(request, value, "application/json")
+}
+
+fn json_entity[P: Allocator, T: json_format.Encode](request: Request[P], value: T, media: Str) -> Result[Response[P], Error[P]] where carries(request) {
     var encoded = String.new_in(request.allocator())
     json_format.encode(&encoded, value)?
     var response = held(request, encoded.into_bytes())
-    &response.set_header("Content-Type", "application/json")?
+    &response.set_header("Content-Type", media)?
     .Ok(response)
 }
 
@@ -388,6 +404,7 @@ impl[P: Allocator] Response[P] {
     pub fn body(self: Self) -> Option[mem.Slice[UInt8]] where borrows(.Some: self) {
         match read self.content {
             Held(bytes) => .Some(bytes.as_slice()),
+            Borrowed(asset) => .Some(copy(asset.bytes)),
             Streamed(_) => .None,
         }
     }
@@ -458,6 +475,11 @@ impl[P: Allocator] Response[P] {
         let Response { answer: _, headers: _, content } = self
         let stream = match content {
             Held(bytes) => return .Ok(bytes),
+            Borrowed(asset) => {
+                var recorded: Vec[UInt8, mem.Handle[P]] = Vec.new_in(asset.arena)
+                &recorded.append_slice(asset.bytes)?
+                return .Ok(recorded)
+            },
             Streamed(stream) => stream,
         }
         let recorded: Vec[UInt8, mem.Handle[P]] = Vec.new_in(stream.request.allocator())
@@ -737,7 +759,7 @@ impl[P: Allocator] Writer for BodyWriter[P] {
 }
 
 test "a failed write is reported by every later write" {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = net.connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     // A connection shut down for writing refuses every write to it.
@@ -786,6 +808,7 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
         KeepAlive(_) => if head_only || answer.is_bodyless() {
             match read content {
                 Held(bytes) => .KeepAlive(bytes.length()),
+                Borrowed(asset) => .KeepAlive(asset.bytes.length()),
                 Streamed(_) => if head_only {
                     .Head
                 } else {
@@ -793,7 +816,11 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
                 },
             }
         } else {
-            match read content { Held(bytes) => .KeepAlive(bytes.length()), Streamed(_) => .Http }
+            match read content {
+                Held(bytes) => .KeepAlive(bytes.length()),
+                Borrowed(asset) => .KeepAlive(asset.bytes.length()),
+                Streamed(_) => .Http,
+            }
         },
         Http => .Http,
         Head => .Head,
@@ -808,10 +835,8 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
         return .Ok(())
     }
     match content {
-        Held(bytes) => match io.write_all(&body, bytes.as_slice()) {
-            Ok(_) => .Ok(()),
-            Err(failure) => .Err(.Io(failure.into())),
-        },
+        Held(bytes) => write_bytes(&body, bytes.as_slice()),
+        Borrowed(asset) => write_bytes(&body, asset.bytes),
         Streamed(stream) => match produce_into(&body, stream) {
             Ok(_) => .Ok(()),
             Err(error) => match read body.failure {
@@ -819,6 +844,13 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
                 None => .Err(.Stream(error)),
             },
         },
+    }
+}
+
+fn write_bytes[P: Allocator](inout body: BodyWriter[P], bytes: mem.Slice[UInt8]) -> Result[(), WriteError[P]] where carries(.Err: body) {
+    match io.write_all(&body, bytes) {
+        Ok(_) => .Ok(()),
+        Err(failure) => .Err(.Io(failure.into())),
     }
 }
 
@@ -877,7 +909,7 @@ test "bodyless statuses emit no content type and no body" {
 
 // A body larger than the arena streams through the 4 KiB buffer.
 test "a streamed body may exceed the arena" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = net.connect(listener.local_address().unwrap()).unwrap()
     var accepting = listener
     let Accepted { connection: accepted, address: _ } = &accepting.accept().unwrap()
@@ -967,29 +999,29 @@ test "an error is answered with its headers" {
 fn write_head[W: io.ByteWriter, A: Allocator](inout writer: W, status: Status, headers: ResponseHeaders[A], framing: Framing) -> Result[UInt64, WriteFailure[W.Error]] where carries(.Err: writer) {
     var written: UInt64 = 0
     match read framing {
-        Http => put(&writer, &written, "HTTP/1.1 ")?,
-        KeepAlive(_) => put(&writer, &written, "HTTP/1.1 ")?,
-        Head => put(&writer, &written, "HTTP/1.1 ")?,
-        Cgi => put(&writer, &written, "Status: ")?,
+        Http => write_piece(&writer, &written, "HTTP/1.1 ")?,
+        KeepAlive(_) => write_piece(&writer, &written, "HTTP/1.1 ")?,
+        Head => write_piece(&writer, &written, "HTTP/1.1 ")?,
+        Cgi => write_piece(&writer, &written, "Status: ")?,
     }
     let code = status.code()
-    put(&writer, &written, digit(code / 100))?
-    put(&writer, &written, digit(code / 10 % 10))?
-    put(&writer, &written, digit(code % 10))?
-    put(&writer, &written, " ")?
-    put(&writer, &written, status.reason())?
+    write_piece(&writer, &written, digit(code / 100))?
+    write_piece(&writer, &written, digit(code / 10 % 10))?
+    write_piece(&writer, &written, digit(code % 10))?
+    write_piece(&writer, &written, " ")?
+    write_piece(&writer, &written, status.reason())?
     match read framing {
-        Http => put(&writer, &written, "\r\nConnection: close\r\n")?,
+        Http => write_piece(&writer, &written, "\r\nConnection: close\r\n")?,
         KeepAlive(length) => {
-            put(&writer, &written, "\r\n")?
+            write_piece(&writer, &written, "\r\n")?
             if !status.is_bodyless() {
-                put(&writer, &written, "Content-Length: ")?
+                write_piece(&writer, &written, "Content-Length: ")?
                 put_number(&writer, &written, length)?
-                put(&writer, &written, "\r\n")?
+                write_piece(&writer, &written, "\r\n")?
             }
         },
-        Head => put(&writer, &written, "\r\n")?,
-        Cgi => put(&writer, &written, "\r\n")?,
+        Head => write_piece(&writer, &written, "\r\n")?,
+        Cgi => write_piece(&writer, &written, "\r\n")?,
     }
     for header in headers.fields.as_slice() {
         // Content-Type is suppressed for all bodyless statuses.
@@ -1005,23 +1037,23 @@ fn write_head[W: io.ByteWriter, A: Allocator](inout writer: W, status: Status, h
                 continue
             }
         }
-        put(&writer, &written, header.name.view())?
-        put(&writer, &written, ": ")?
-        put(&writer, &written, header.value.view())?
-        put(&writer, &written, "\r\n")?
+        write_piece(&writer, &written, header.name.view())?
+        write_piece(&writer, &written, ": ")?
+        write_piece(&writer, &written, header.value.view())?
+        write_piece(&writer, &written, "\r\n")?
     }
     if !status.is_bodyless() && headers.get("Content-Type").is_none() {
-        put(&writer, &written, "Content-Type: ")?
-        put(&writer, &written, default_content_type)?
-        put(&writer, &written, "\r\n")?
+        write_piece(&writer, &written, "Content-Type: ")?
+        write_piece(&writer, &written, default_content_type)?
+        write_piece(&writer, &written, "\r\n")?
     }
-    put(&writer, &written, "\r\n")?
+    write_piece(&writer, &written, "\r\n")?
     .Ok(written)
 }
 
 // Write `piece` and add its length to `written`; a failure counts what came
 // before it as well.
-fn put[W: io.ByteWriter](inout writer: W, inout written: UInt64, piece: Str) -> Result[(), WriteFailure[W.Error]] where carries(.Err: writer) {
+fn write_piece[W: io.ByteWriter](inout writer: W, inout written: UInt64, piece: Str) -> Result[(), WriteFailure[W.Error]] where carries(.Err: writer) {
     match io.write_all(&writer, piece.as_bytes()) {
         Ok(count) => {
             written += count
@@ -1170,7 +1202,7 @@ fn answered(request: Request, answer: Reply) -> Result[Response, Error] where ca
 // Answer a request of `method` as `answer` describes, over a self-connected
 // pair, and return every byte the client received.
 fn exchanged(method: Method, answer: Reply) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     // The backlog queues the connection before accept is called.
     let client = net.connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
@@ -1257,5 +1289,5 @@ fn put_number[W: io.ByteWriter](inout writer: W, inout written: UInt64, number: 
         }
     }
     let text = Str.from_bytes(digits.as_slice().subspan(start: first, count: 20 - first).unwrap()).unwrap()
-    put(&writer, &written, text)
+    write_piece(&writer, &written, text)
 }

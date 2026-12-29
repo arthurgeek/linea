@@ -1,0 +1,12 @@
+import helper
+
+fn main() -> UInt8 {
+    match helper.main() {
+        Ok(value) => if value == 7 {
+            0
+        } else {
+            1
+        },
+        Err(_) => 2,
+    }
+}

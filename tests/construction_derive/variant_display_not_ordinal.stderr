@@ -1,0 +1,10 @@
+error[T-Derive]: this display placeholder is not a payload ordinal
+ --> tests/construction_derive/variant_display_not_ordinal.lin:3:20
+  |
+3 |     @display("bad {unknown}")
+  |                    ^^^^^^^ use a zero-based decimal payload ordinal, such as `{0}`
+error[T-Derive]: this display placeholder is not a payload ordinal
+ --> tests/construction_derive/variant_display_not_ordinal.lin:5:20
+  |
+5 |     @display("bad {0 + 1}")
+  |                    ^^^^^ use a zero-based decimal payload ordinal, such as `{0}`

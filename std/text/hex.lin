@@ -71,11 +71,31 @@ pub fn hex_digit(value: UInt8, case: LetterCase = .Lower) -> Option[Str] {
     if value >= 16 {
         return .None
     }
-    let alphabet = match read case {
+    hex_alphabet(case).slice(UInt64(value), UInt64(value) + 1)
+}
+
+fn hex_alphabet(case: LetterCase) -> Str where carries() {
+    match case {
         Lower => "0123456789abcdef",
         Upper => "0123456789ABCDEF",
     }
-    alphabet.slice(UInt64(value), UInt64(value) + 1)
+}
+
+/// Return the single ASCII byte for a hexadecimal digit, or None when
+/// the value cannot be expressed in one digit.
+pub fn hex_digit_byte(value: UInt8, case: LetterCase = .Lower) -> Option[UInt8] where carries() {
+    hex_alphabet(case).byte(UInt64(value))
+}
+
+test "hex digit bytes match text digits and refuse every larger value" {
+    for case in [LetterCase.Lower, .Upper] {
+        for raw in UInt64(0)..256 {
+            let value = UInt8(raw)
+            let expected = hex_digit(value, case: case).map(|sink digit| digit.byte(0).unwrap())
+            testing.assert_eq(hex_digit_byte(value, case: case), expected, "hexadecimal byte spelling")?
+        }
+    }
+    .Ok(())
 }
 
 test "a value below 16 is one hex_digit" {
@@ -133,11 +153,11 @@ test "two hex digits spell one byte" {
 // hexadecimal digit, at the offset `NotADigit` holds; an odd count of digits
 // (`OddLength`), since each byte is two; or an allocator that refused the
 // storage (`Allocation`). `?` wraps an `Oom` in `Allocation`.
-@(copyable, derive(Equatable, Debug, From[mem.Oom]))
+@(copyable, derive(Equatable, Debug))
 pub enum HexError {
     NotADigit(UInt64),
     OddLength,
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl Display for HexError {

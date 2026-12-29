@@ -1116,9 +1116,17 @@ same-case, component-loop, component-place, metadata and ordinal rows retain
 resolved binding identity and are sorted once by source expression ID. The
 renderer consumes them before the expanded tree freezes: structs and newtypes
 become one ordinary case, enums become one ordinary arm per variant,
-component loops become one ordinary block per component of the active case,
-and `component.of(subject)` becomes the binding introduced for that subject.
-Metadata becomes ordinary literals and `reflect.ordinal_of` becomes one
+observed component loops become one ordinary block per component of the active
+case, and `component.of(subject)` becomes the binding introduced for that
+subject. Type-only product loops require a struct target and expand its one
+product's fields without a subject binding. Their written component types use
+the same substituted source ranges as construction recipes. Site annotation
+and field-default expressions have typed source IDs. Reflection selects them
+during expansion, collects requested expressions once per derive, and copies
+them through the same binding/import replacement as component type text.
+Presence/count/shape descriptors become ordinary literals. The canonical CLI
+schema's literal validation occurs before generated-body checking.
+`reflect.ordinal_of` becomes one
 ordinary match that evaluates its operand once. An uninhabited enum produces an
 ordinary empty match. `reflect.wrap(parameter)` becomes the contextual
 variant reference `.wrap(parameter)`, which names no variant, and expansion
@@ -1134,6 +1142,38 @@ spells each placeholder as the selected variant's constructor. Planning is
 linear in the member tree plus one sort of each
 member's rows; rendering is linear in the generated output, including the
 deliberate case-by-body and component-by-body products.
+
+**Library validation during expansion.** Today a template selects branches
+from reflected metadata and uses `require`, `require_text` and
+`require_unique` for declaration checks. The library supplies the policy and
+diagnostic text. Checks that depend on a callable's runtime result, such as a
+handwritten response header name, run when the operation is constructed.
+
+A result-chain traversal projects a nominal argument along the leading
+type path of each method. Resolution follows written aliases and stores
+annotation ranges and their source tokens in a flat list with per-method
+offsets. A case traversal records one entry per variant of each selected
+enum. The renderer uses ordinary annotation selectors for both traversals.
+The HTTP library uses method-scoped uniqueness for declared response
+headers and checks the status of declared failure variants against the
+method's authentication policy.
+
+The first library predicates are ordinary functions over closed scalar
+metadata. The resolver checks the callable's identity, primitive signature
+and the expression's eligibility in its declaring module. The renderer
+binds the arguments once and uses the same evaluator for `if` and
+`require`. A single expression has a finite tree and can read only
+parameters and literals. It cannot invoke another function or have
+side effects. The normal checker still checks the function declaration.
+The condition plan holds typed declaration and expression IDs. No mutable
+state crosses expansion.
+
+HTTP uses one predicate to select an entity parameter. It reads the explicit
+marker, the method annotations, the arity and the ordinal. The client,
+server and OpenAPI generator use the same policy before checking their
+specialized codec calls. Further evaluation facilities need an explicit
+work limit and must preserve annotation argument locations and checked-library
+reuse.
 
 Construction plans expand a product recipe once per field, in declaration
 order, followed by unit-valued finalization and one complete constructor.
@@ -1406,8 +1446,13 @@ rules out roots that cannot reach any cycle in O(declarations + calls + distinct
 candidate edges) work and storage. Remaining roots use declaration-local
 exact-or-unknown dispatch frames and a sparse graph of parameter heights, retaining outer type heads
 across joins. Canonical implementation-key origins transfer those heights
-through unknown suppliers. A maximum-path analysis refuses unbounded reentry;
-finite closed specializations remain bounded. For V reached height vertices
+through unknown suppliers. The check computes each supplier's parameter paths
+once per implementation and shares them across its queries. Each query owns
+its frames and height edges. A maximum-path analysis refuses unbounded reentry;
+finite closed specializations remain bounded. The three height queries share
+an index of outgoing edges. Each round visits only vertices whose distance
+improved, and a final improvement seeds a single traversal to mark the
+destinations reachable from positive cycles. For V reached height vertices
 and E weighted edges, that analysis costs O(V * E) time and O(V + E) storage.
 Dispatch and type-DAG transfer costs are separate and use reached declarations,
 parameter slots and type alternatives. The graph ends with the check; later
@@ -1910,6 +1955,10 @@ once per compilation. The checker retains those `DeclId`s in
 `Typing.raw_accesses` and validates typed storage signatures independently of
 the foreign ABI. Instantiation discovery and MIR lowering read that record;
 they neither rescan library names nor maintain a second identity cache.
+The private storage type-identity selector uses the same checked intrinsic
+identity table and lowers its substituted concrete TypeId to a process-local
+integer constant. It neither materializes a value of that type nor reveals
+an address.
 
 After bodies are checked, `settleExternSymbols` groups every `extern`
 declaration, retained library ones included, by the symbol it names. A later
@@ -2410,6 +2459,27 @@ checks the recorded predicates and their order. Indirect loads and stores
 handle scalar values. Aggregate moves copy into independent destination
 storage. The library decides
 which slots are live and when ownership moves between them.
+
+Ordinary vector reserve transfers a contiguous live prefix through the
+private compiler-lowered `slot_relocate_rows` declaration (ADR 0459).
+Resolution identifies the declarations; type checking verifies matching
+typed storage, two exclusive parameters and the source dependency retention
+contract, confines invocation to reserve and refuses direct source invocation
+of the runtime entry. Ownership verifies the ordinary call contracts.
+Discovery retains the one registered external entry, and lowering reads both
+Storage header field pairs and the concrete element size. It supplies the
+live count to that direct call and compares the byte result to zero.
+The MIR verifier checks its private reserve growth origin, the ordinary owned
+local destination initialized by the canonical storage constructor immediately
+before the argument reads, and the canonical storage projection from the exclusive
+Vec parameter. It verifies the slot types and storage modes, paired header loads at
+their certified field ordinals, types and offsets, the length load from that same
+Vec, the element-size constant and the registered ABI. No new byte ownership representation or public byte copy is introduced.
+The runtime checks the live geometry and disjointness before the one
+representation copy. The checked runtime also verifies both live ranges
+against actual allocations. The source library owns occupancy:
+reserve exchanges the source storage only on success and disposes a refused fresh
+allocation without writing the original vector header.
 
 The vector's release walk asks a private typed primitive about the exact
 function value selected for `Release.release`. Lowering recognizes a directly

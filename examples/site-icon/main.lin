@@ -45,17 +45,28 @@ fn icon(request: http.Request, inout incoming: http.RequestBody) -> Result[http.
     .Ok(answer)
 }
 
-// A pattern matches its own path alone, so a path no route names answers 404.
-fn routes(inout router: http.Router[()]) -> Result[(), http.RouteError] {
-    &router.route("GET /", home)?
-    &router.route("GET /favicon.ico", icon)
+alias PageHandler = fn(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+
+@derive(http.Routes)
+struct IconService {
+    @http.route("GET /")
+    page_route: PageHandler,
+    @http.route("GET /favicon.ico")
+    icon_route: PageHandler,
+}
+
+fn routed() -> Result[http.Router[()], http.RouteError] {
+    let service = IconService {
+        page_route = home,
+        icon_route = icon,
+    }
+    http.Routes.router(service)
 }
 
 // Each test builds a request in an arena, as `serve_cgi` does, and hands it
 // to the router.
 test "the icon is answered byte for byte" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/favicon.ico").unwrap()
     let answer = &sent.send(&router).unwrap()
@@ -67,8 +78,7 @@ test "the icon is answered byte for byte" {
 }
 
 test "the page names the icon" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/").unwrap()
     let answer = &sent.send(&router).unwrap()
@@ -77,10 +87,8 @@ test "the page names the icon" {
 
 fn main() -> UInt8 {
     let logger = log.to_stderr(minimum: .Info)
-    var router: http.Router[()] = http.Router.new()
-    let _ = routes(&router) else |error| {
+    let router = routed() else |error| {
         logger.error("cannot register a route", log.field("error", error))
-        router.release()
         return 2
     }
     // `serve_cgi` answers the one request this process was started for.

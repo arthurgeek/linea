@@ -1,0 +1,70 @@
+import std.io
+import std.io.core
+import std.text
+
+@derive(Display, Release)
+enum Failure {
+    @display("missing {{file}}")
+    Missing,
+    @display("refused {0:>4}: {1}; code {0:X}")
+    Refused(UInt64, text.String),
+    @display("café: \"quoted\"\nsecond line")
+    Escaped,
+    Default(UInt64),
+}
+
+type CheckedWriter = UInt64
+
+impl core.Writer for CheckedWriter {
+    type Error = UInt8
+
+    fn write_str(inout self: Self, s: Str) -> Result[(), UInt8] where carries() {
+        if s.length() == 0 {
+            return .Err(91)
+        }
+        let read CheckedWriter(calls) = self
+        self = CheckedWriter(calls + 1)
+        .Ok(())
+    }
+}
+
+type RefusingWriter = UInt64
+
+impl core.Writer for RefusingWriter {
+    type Error = UInt8
+
+    fn write_str(inout self: Self, s: Str) -> Result[(), UInt8] where carries() {
+        let _ = s.length()
+        let read RefusingWriter(calls) = self
+        self = RefusingWriter(calls + 1)
+        .Err(73)
+    }
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    defer let missing = Failure.Missing
+    var checked = CheckedWriter(0)
+    let written = missing.fmt(&checked).is_ok()
+    let read CheckedWriter(calls) = checked
+    if !written || calls != 1 {
+        return .Ok(1)
+    }
+    var refusing = RefusingWriter(0)
+    let refused = match missing.fmt(&refusing) {
+        Err(73) => true,
+        _ => false,
+    }
+    let read RefusingWriter(failures) = refusing
+    if !refused || failures != 1 {
+        return .Ok(2)
+    }
+    io.println(missing)?
+    defer let reason = Failure.Refused(15, "bad value".to_owned().unwrap())
+    io.println(reason)?
+    io.println(reason)?
+    defer let escaped = Failure.Escaped
+    defer let fallback = Failure.Default(7)
+    io.println(escaped)?
+    io.println(fallback)?
+    .Ok(0)
+}

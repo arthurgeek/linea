@@ -1,0 +1,5 @@
+error[T-Template]: this structural template is not supported
+ --> tests/construction_derive/shape_template_wrong_module/main.lin:3:1
+  |
+3 | template impl shapes.Classify where reflect.target: type {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the structural template belongs to the module declaring its trait

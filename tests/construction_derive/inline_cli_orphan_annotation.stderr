@@ -1,0 +1,5 @@
+error[T-Reflection]: derive a structural trait that consumes this annotation
+ --> tests/construction_derive/inline_cli_orphan_annotation.lin:3:2
+  |
+3 | @cli.about("No schema consumer.")
+  |  ^^^ this annotation has no consumer

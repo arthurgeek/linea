@@ -1,0 +1,19 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Group {
+    count: UInt64 = 1,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.flatten
+    group: Group,
+    @cli.option(requires: group)
+    verbose: Bool = false,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { group = .{ count = 1 }, verbose = false }
+    0
+}

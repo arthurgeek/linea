@@ -1,0 +1,8 @@
+import std.iter
+
+fn main() -> UInt8 {
+    let left = [UInt8(1), 2]
+    let right = [UInt8(3)]
+    let _ = iter.zip_arrays(left, right)
+    0
+}

@@ -58,10 +58,10 @@ bench "CPU parallel" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
     )
 }
 
-@derive(Display, Release, From[gpu.GpuError], From[bench.SampleError[gpu.GpuError]])
+@derive(Display, Release)
 enum BenchmarkError {
-    Device(gpu.GpuError),
-    Sampling(bench.SampleError[gpu.GpuError]),
+    Device(@from gpu.GpuError),
+    Sampling(@from bench.SampleError[gpu.GpuError]),
 }
 
 bench "GPU resident" -> Result[bench.Measurement, BenchmarkError] {

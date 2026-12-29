@@ -4,7 +4,10 @@ Build in the Nix development shell. Both Linea matrix programs require an
 unsigned decimal seed. An optional second argument, `--verify-only`, runs
 the exact-component checks and exits before timing. The programs print their
 schema revision, seed and successful validation before measurements. Use the
-same seed for every variant you compare.
+same seed for every variant you compare. Each executable provides `--help`
+and standard shell completions. Benchmark invocations retain the seed-first
+protocol with at most one `--verify-only`; help and completion return before
+validation or device creation.
 
 ```sh
 nix develop

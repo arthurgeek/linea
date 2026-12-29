@@ -1,5 +1,21 @@
 const std = @import("std");
 
+/// The text of one documentation comment token. Its marker and one
+/// optional separating space are syntax; the rest is user text.
+pub fn documentationLine(comment: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, comment, "///")) return null;
+    const without_cr = if (comment[comment.len - 1] == '\r') comment[0 .. comment.len - 1] else comment;
+    const body = without_cr[3..];
+    return if (body.len != 0 and body[0] == ' ') body[1..] else body;
+}
+
+test "documentation comment text preserves the authored content" {
+    try std.testing.expectEqualStrings("quoted \"text\"", documentationLine("/// quoted \"text\"\r").?);
+    try std.testing.expectEqualStrings(" second", documentationLine("///  second").?);
+    try std.testing.expectEqualStrings("", documentationLine("///").?);
+    try std.testing.expect(documentationLine("// ordinary") == null);
+}
+
 /// Validates string-literal escapes and optionally appends the decoded bytes.
 /// The lexer passes no output buffer; lowering requests the bytes. Both use
 /// the same escape rules, and validation alone performs no allocation.

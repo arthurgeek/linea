@@ -38,12 +38,12 @@ pub fn show_rgba(pixels: mem.Slice[UInt32], width: UInt64, height: UInt64, prese
 test "the SDL wrapper rejects a short frame before visiting SDL" {
     let pixels = [UInt32(67305985)]
     let expected: Result[(), WindowError] = .Err(.InvalidFrame)
-    testing.assert_eq(show_rgba(pixels.as_slice(), 2, 1, .Headless), expected, "a short framebuffer was accepted")?
+    testing.assert_eq(show_rgba(pixels.as_slice(), width: 2, height: 1, presentation: .Headless), expected, "a short framebuffer was accepted")?
 }
 
 test "SDL interprets the numeric channel layout of packed words" {
     let pixels = [UInt32(67305985), 16909060]
-    testing.assert_eq(show_rgba(pixels.as_slice(), 2, 1, .Headless), .Ok(()), "SDL swapped packed color channels")?
+    testing.assert_eq(show_rgba(pixels.as_slice(), width: 2, height: 1, presentation: .Headless), .Ok(()), "SDL swapped packed color channels")?
 }
 
 // The standalone application's main thread owns the SDL lifecycle.

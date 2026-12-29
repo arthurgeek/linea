@@ -1,0 +1,28 @@
+import std.json
+import std.mem
+
+@derive(Release)
+struct Cache {
+    value: String,
+}
+
+let omit: Bool = false
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+struct Record {
+    id: UInt64,
+    @json.skip
+    cache: Cache = Cache { value = String.new() },
+    @json.field(omit_empty: omit)
+    enabled: Bool = false,
+}
+
+fn main() -> UInt8 {
+    defer let result = json.decode[Record](r#"{"id":1}"#).unwrap()
+    defer var text = String.new()
+    json.encode(&text, result).unwrap()
+    if text.view() != r#"{"id":1,"enabled":false}"# || result.cache.value.view() != "" {
+        return 1
+    }
+    0
+}

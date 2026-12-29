@@ -4,15 +4,45 @@ import std.collections
 import std.hash
 import std.testing
 
+/// Use lower camel case for unrenamed fields of this record.
+@annotation(product)
+pub fn camel_case() {}
+
+/// Wire spelling, decoding aliases and an optional field-specific codec.
+@annotation(field)
+pub fn field[T, W, S, let n: UInt64](
+    rename: Option[Str],
+    omit_empty: Option[Bool],
+    aliases: Option[[Str; n]],
+    codec: Option[FieldCodec[T, W, S]],
+) {
+    let _ = borrow rename
+    let _ = borrow omit_empty
+    let _ = borrow aliases
+    let _ = borrow codec
+}
+
+/// Omit this field from the wire representation.
+@annotation(field)
+pub fn skip() {}
+
+/// Serialize a payloadless enum as its case name.
+@annotation(sum)
+pub fn string_enum() {}
+
+/// Serialize a case as an array containing the name and its payload in declaration order.
+@annotation(sum)
+pub fn tagged() {}
+
 use collections.Map
 
 // EncodeError says why encoding stopped: the writer failed, a codec emitted an
 // invalid sequence of values, containers nested past hard_depth, or a number
 // was not finite. A writer's own error is an encoding failure of that writer,
 // so an encoder propagates a direct write with `?`.
-@derive(From[E], Release, Debug)
+@derive(Release, Debug)
 pub enum EncodeError[E] {
-    Writer(E),
+    Writer(@from E),
     InvalidState,
     DepthLimit,
     NonFiniteNumber,
@@ -44,23 +74,164 @@ pub trait Encode {
     fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer)
 }
 
-// Derived encoding writes a struct as an object, one member per field in
-// declaration order.
+// A codec may define what it means for a member to be empty. Presence takes
+// precedence for Option: Some("") and Some(false) are both present.
+pub trait EmptyMember {
+    fn empty_member(self: Self) -> Bool
+}
+
+impl[T] EmptyMember for Option[T] {
+    fn empty_member(self: Self) -> Bool {
+        self.is_none()
+    }
+}
+
+impl EmptyMember for Str {
+    fn empty_member(self: Self) -> Bool {
+        self.length() == 0
+    }
+}
+
+impl[A: Allocator] EmptyMember for String[A] {
+    fn empty_member(self: Self) -> Bool {
+        self.length() == 0
+    }
+}
+
+impl[T, A: Allocator] EmptyMember for Vec[T, A] {
+    fn empty_member(self: Self) -> Bool {
+        self.length() == 0
+    }
+}
+
+/// A pair of typed conversions between a domain value and its JSON wire
+/// type. The encoder can borrow from the domain value for the duration of
+/// the write. The decoder takes ownership of the decoded wire value.
+/// Use `required: true` when the codec requires a present member even
+/// though its wire type supplies a missing value.
+@(opaque, copyable, derive(Release))
+struct FieldCodec[T, W, phantom S] {
+    encode: fn(value: T) -> W where carries(value),
+    decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire),
+    required: Bool,
+}
+
+pub fn codec[T, W](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire), required: Bool = false) -> FieldCodec[T, W, W] {
+    .{ encode = copy(encode), decode = copy(decode), required }
+}
+
+/// Explicitly describe a codec with a schema more specific than its wire type.
+/// The conversion still owns validation. The schema applies to both directions.
+pub fn codec_with_schema[T, W, S: Schema](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire), required: Bool = false) -> FieldCodec[T, W, S] {
+    .{ encode = copy(encode), decode = copy(decode), required }
+}
+
+/// Supply separate accepted and emitted schemas for a codec that
+/// normalizes older wire values into a narrower canonical representation.
+pub fn codec_with_schemas[T, W, I: Schema, O: Schema](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire), required: Bool = false) -> FieldCodec[T, W, DirectionalSchema[I, O]] {
+    .{ encode = copy(encode), decode = copy(decode), required }
+}
+
+impl[T, V: Encode + Release, S] FieldCodec[T, V, S] {
+    pub fn write[W: Writer](self: Self, inout encoder: Encoder, inout writer: W, name: Str, value: T) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+        let convert = copy(self.encode)
+        defer let wire = convert(value)
+        Encoder.key(&encoder, &writer, name)?
+        Encoder.value(&encoder, &writer, wire)
+    }
+}
+
+template impl Encode where
+    reflect.target: enum,
+    reflect.components: Encode,
+{
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        reflect.sum.require(
+            reflect.sum.has_annotation(string_enum) != reflect.sum.has_annotation(tagged),
+            "JSON enums require one wire representation",
+            "select string_enum or tagged",
+        )
+        match read self {
+            reflect.case => {
+                if reflect.sum.has_annotation(string_enum) {
+                    reflect.sum.require(reflect.case.component_count == 0, "a string enum cannot carry a payload", "use a tagged representation")
+                    Encoder.string(&encoder, &writer, reflect.case.name)?
+                } else {
+                    Encoder.begin_array(&encoder, &writer)?
+                    Encoder.string(&encoder, &writer, reflect.case.name)?
+                    for component in reflect.components {
+                        Encoder.value(&encoder, &writer, component.of(self))?
+                    }
+                    Encoder.end_array(&encoder, &writer)?
+                }
+            },
+        }
+        .Ok(())
+    }
+}
+
+// Derived encoding writes members in declaration order.
 template impl Encode where
     reflect.target: struct,
     reflect.components: Encode,
 {
     fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        reflect.product.exclude_bounds(skip)
+        reflect.product.exclude_bounds(field, "codec")
         Encoder.begin_object(&encoder, &writer)?
         match read self {
             reflect.case => {
                 for component in reflect.components {
-                    Encoder.key(&encoder, &writer, component.name)?
-                    Encoder.value(&encoder, &writer, component.of(self))?
+                    if component.has_annotation(skip) {
+                        component.require(!component.has_annotation(field), "a skipped field has no wire name", "remove the field's wire metadata")
+                    } else {
+                        let name: Str = if component.has_annotation(field, "rename") {
+                            component.require_unique(component.annotation(field, "rename"), "duplicate JSON field name", "choose a different wire name")
+                            component.annotation(field, "rename")
+                        } else if reflect.product.has_annotation(camel_case) {
+                            component.require_unique(component.camel_name, "duplicate JSON field name", "choose a different wire name")
+                            component.camel_name
+                        } else {
+                            component.require_unique(component.name, "duplicate JSON field name", "choose a different wire name")
+                            component.name
+                        }
+                        if component.has_annotation(field, "codec") {
+                            let adapter = component.annotation(field, "codec")
+                            if component.has_annotation(field, "omit_empty") && !component.matches_literal(component.annotation(field, "omit_empty"), false) {
+                                if !component.annotation(field, "omit_empty") || !EmptyMember.empty_member(component.of(self)) {
+                                    adapter.write(&encoder, &writer, name, component.of(self))?
+                                }
+                            } else {
+                                adapter.write(&encoder, &writer, name, component.of(self))?
+                            }
+                        } else if component.has_annotation(field, "omit_empty") && !component.matches_literal(component.annotation(field, "omit_empty"), false) {
+                            Encoder.member(&encoder, &writer, name, component.of(self), omit_empty: component.annotation(field, "omit_empty"))?
+                        } else {
+                            Encoder.key(&encoder, &writer, name)?
+                            Encoder.value(&encoder, &writer, component.of(self))?
+                        }
+                    }
                 }
             },
         }
         Encoder.end_object(&encoder, &writer)
+    }
+}
+
+// A nominal or refined value has exactly the wire representation of its base.
+template impl Encode where
+    reflect.target: type,
+    reflect.components: Encode,
+{
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        match read self {
+            reflect.case => {
+                for component in reflect.components {
+                    Encoder.value(&encoder, &writer, component.of(self))?
+                }
+            },
+        }
+        .Ok(())
     }
 }
 
@@ -310,7 +481,7 @@ impl Encode for SwallowedCodecFailure {
 
 impl Encoder {
     // Start an encoder that has written nothing.
-    fn new() -> Self {
+    pub fn new() -> Self {
         .{ frames = empty_encoder_frames, depth = 0, root = false, failed = false, value_floor = 0 }
     }
 
@@ -431,12 +602,22 @@ impl Encoder {
     }
 
     // Refuse an encoding that wrote no root value or left a container open.
-    fn finish[E](inout self: Self) -> Result[(), EncodeError[E]] {
+    pub fn finish[E](inout self: Self) -> Result[(), EncodeError[E]] {
         if self.failed || !self.root || self.depth != 0 {
             self.failed = true
             return .Err(.InvalidState)
         }
         .Ok(())
+    }
+
+    // Decide omission before writing the key. A skipped member must not
+    // change the encoder's comma or value state.
+    pub fn member[T: Encode + EmptyMember, W: Writer](inout self: Self, inout writer: W, name: Str, value: T, omit_empty: Bool) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+        if omit_empty && value.empty_member() {
+            return .Ok(())
+        }
+        &self.key(&writer, name)?
+        &self.value(&writer, value)
     }
 
     // Encode `value` with its own codec, checking that it wrote exactly one
@@ -607,7 +788,7 @@ impl Encoder {
 
     // Open an array as the next value.
     pub fn begin_array[W: Writer](inout self: Self, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        &self.begin(&writer, false)
+        &self.begin(&writer, object: false)
     }
 
     test "encoder bounds nested containers at 128" {
@@ -635,7 +816,7 @@ impl Encoder {
     // Open an object as the next value; its members follow as a key and a
     // value each.
     pub fn begin_object[W: Writer](inout self: Self, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        &self.begin(&writer, true)
+        &self.begin(&writer, object: true)
     }
 
     test "begin_object opens an object that takes members" {
@@ -689,7 +870,7 @@ impl Encoder {
 
     // Close the innermost container, which must be an array.
     pub fn end_array[W: Writer](inout self: Self, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        &self.end(&writer, false)
+        &self.end(&writer, object: false)
     }
 
     test "end_array closes only an array" {
@@ -707,7 +888,7 @@ impl Encoder {
     // Close the innermost container, which must be an object that is not
     // waiting for a member's value.
     pub fn end_object[W: Writer](inout self: Self, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        &self.end(&writer, true)
+        &self.end(&writer, object: true)
     }
 
     test "end_object refuses an object waiting for a value" {
@@ -770,6 +951,37 @@ test "typed encoding rejects invalid custom codec sequences" {
             _ => false,
         }
         testing.assert(refused, "invalid codec produced a successful encoding")?
+    }
+}
+
+/// A parsed tree can participate in a typed encoding without losing the
+/// original number tokens or bypassing the encoder's container checks.
+impl[A: Allocator] Encode for Value[A] {
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        match read self.node {
+            Null => &encoder.null(&writer),
+            Boolean(flag) => &encoder.boolean(&writer, flag),
+            Number(number) => {
+                &encoder.before_value(&writer)?
+                encoded_write(&encoder, &writer.write_str(number.text()))
+            },
+            String(string) => &encoder.string(&writer, string.view()),
+            Array(values) => {
+                &encoder.begin_array(&writer)?
+                for read child in values {
+                    &encoder.value(&writer, child)?
+                }
+                &encoder.end_array(&writer)
+            },
+            Object(values) => {
+                &encoder.begin_object(&writer)?
+                for entry in values.entries() {
+                    &encoder.key(&writer, entry.key.view())?
+                    &encoder.value(&writer, entry.value)?
+                }
+                &encoder.end_object(&writer)
+            },
+        }
     }
 }
 

@@ -1,0 +1,30 @@
+import links
+
+use links.Related
+
+@derive(links.Related)
+struct Connected {
+    @links.link(next: middle)
+    start: UInt64,
+    @links.link(next: end)
+    middle: UInt64,
+    @links.compare(other: start)
+    end: UInt64,
+}
+
+@derive(links.Related)
+struct Separate {
+    @links.link(next: right)
+    left: UInt64,
+    @links.link(next: left)
+    right: UInt64,
+    @links.compare(other: left)
+    remote: UInt64,
+}
+
+fn main() -> UInt8 {
+    if Connected.connected() && !Separate.connected() {
+        return 0
+    }
+    1
+}

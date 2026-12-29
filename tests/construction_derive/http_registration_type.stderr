@@ -1,0 +1,5 @@
+error[T-Mismatch]: the call names `I` as `Bool` in its brackets, and this is a `UInt64`
+  --> tests/construction_derive/http_registration_type.lin:13:69
+   |
+13 |     http.register_stateful_parameter[UInt64, Bool, UInt64](&router, lookup, read_value).unwrap()
+   |                                                                     ^^^^^^ one type parameter, two types

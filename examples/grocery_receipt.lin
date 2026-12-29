@@ -6,6 +6,8 @@ import std.io
 import std.mem
 import std.testing
 
+use mem.Lender
+
 // One line of the receipt: what was bought, how much of it, in which unit,
 // and what it cost in cents.
 struct Purchase {
@@ -24,14 +26,14 @@ fn write_receipt[W: Writer](inout w: W, purchases: mem.Slice[Purchase]) -> Resul
     // run time, so `fmt.write_display` takes a `fmt.Spec` built for it. The
     // default spec pads with spaces and puts text on the left, and struct
     // update changes only what differs from it.
-    let widest = copy(purchases).map(|sink purchase| purchase.name.length()).max().unwrap_or(0)
+    let widest = copy(purchases).map(|sink purchase| purchase.name.scalars().count()).max().unwrap_or(0)
     // A line is the name, a space, nine columns of amount, a space, three of
     // unit, a space and nine of price.
     let line_width = widest + 24
     let heading = fmt.Spec { fill = "=", align = .Some(.Center), width = line_width, ..fmt.Spec.default() }
     fmt.write_display(" Corner Grocer ", heading, &w)?
     &w.write_str("\n")?
-    let name_column = fmt.Spec { width = widest, ..fmt.Spec.default() }
+    let name_column = fmt.Spec.padded(widest)
     var total: UInt64 = 0
     for purchase in copy(purchases) {
         fmt.write_display(purchase.name, name_column, &w)?
@@ -42,7 +44,7 @@ fn write_receipt[W: Writer](inout w: W, purchases: mem.Slice[Purchase]) -> Resul
     }
     // The label covers the name, amount and unit columns and the spaces
     // between them, so the total sits under every price.
-    let label_column = fmt.Spec { width = line_width - 9, ..fmt.Spec.default() }
+    let label_column = fmt.Spec.padded(line_width - 9)
     fmt.write_display("total", label_column, &w)?
     io.line("{total / 100:>6}.{total % 100:02}", &w)?
     .Ok(())
@@ -64,6 +66,26 @@ test "the receipt lines up its columns" {
         \\total                   5.28
         \\
     testing.assert_eq(written.view(), expected, "the receipt changed")?
+}
+
+test "receipt widths count Unicode scalars and propagate a refused writer" {
+    let purchases: [Purchase; _] = [
+        .{ name = "café", amount = 0.25, unit = "kg", cents = 350 },
+        .{ name = "é", amount = 2.0, unit = "pc", cents = 178 },
+    ]
+    let expected = "====== Corner Grocer =======\ncafé     0.250 kg       3.50\né       2.000 pc       1.78\ntotal                   5.28\n"
+    defer let counting = testing.TestAllocator.open(mem.system()).unwrap()
+    defer var recorder = testing.Recorder.of_in(counting.handle(), 512).unwrap()
+    write_receipt(&recorder, purchases.as_slice()).unwrap()
+    testing.assert(recorder.holds(expected), "receipt scalar columns did not align")?
+    testing.assert_eq(counting.attempts(), UInt64(1), "receipt rendering grew its preallocated output")?
+
+    defer let refusing = testing.TestAllocator.open(mem.system(), fail_at: .Some(1)).unwrap()
+    defer var output = String.new_in(refusing.handle())
+    testing.assert(write_receipt(&output, purchases.as_slice()).is_err(), "receipt rendering lost allocation refusal")?
+    testing.assert_eq(refusing.attempts(), UInt64(1), "receipt rendering continued after refusal")?
+    testing.assert_eq(refusing.outstanding(), UInt64(0), "receipt rendering retained refused storage")?
+    .Ok(())
 }
 
 fn main() -> Result[UInt8, io.IoError] {

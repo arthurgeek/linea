@@ -1,0 +1,28 @@
+import std.http
+import std.json
+import std.text
+
+use http.JsonTransform
+
+@derive(json.Encode, Release)
+struct Reply { text: Str }
+
+@derive(Release)
+struct Transform { saved: text.String }
+
+impl http.JsonTransform for Transform {
+    type Input = UInt64
+    type Output = Reply
+
+    fn transform(self: Self, input: UInt64) -> Reply where carries(input), borrows(input) {
+        let _ = input
+        .{ text = self.saved.view() }
+    }
+}
+
+fn main() -> UInt8 {
+    defer let transform = Transform { saved = "hello".to_owned().unwrap() }
+    let input = UInt64(1)
+    defer let reply = transform.transform(input)
+    UInt8(reply.text.length())
+}

@@ -1,0 +1,36 @@
+trait Zero {
+    fn zero() -> Self
+}
+
+impl Zero for UInt64 {
+    fn zero() -> UInt64 {
+        0
+    }
+}
+
+template impl Zero where reflect.target: struct, reflect.components: Zero {
+    fn zero() -> Self {
+        reflect.construct(
+            reflect.product,
+            |component| {
+                let value: component.Type = Zero.zero()
+                value
+            },
+            {},
+            first_annotation: ("order", "first"),
+            extra: true,
+        )
+    }
+}
+
+@derive(Zero)
+struct One { value: UInt64 }
+
+fn main() -> UInt8 {
+    let value: One = Zero.zero()
+    if value.value == 0 {
+        0
+    } else {
+        1
+    }
+}

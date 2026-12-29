@@ -1,0 +1,26 @@
+import domain
+import std.cli
+
+use domain.Key
+use domain.Wrapped
+
+struct Marker {}
+
+fn main() -> UInt8 {
+    let _ = domain.local_option()
+    defer var command = cli.Command.new("tool")
+    &command.positional("part")
+    let input = ["5"]
+    var cursor = cli.ArgCursor.from_slice(input.as_slice())
+    defer let matches = command.parse(&cursor).unwrap()
+    let part = matches.get_positional[domain.Part]("part").unwrap()
+    let Key(key) = "42".parse[domain.Key[Marker]]().unwrap()
+    let Wrapped(number) = "-7".parse[domain.Wrapped[Int16]]().unwrap()
+    if part.number() != 5 || key != 42 || number != -7 {
+        return 1
+    }
+    if match "8".parse[domain.Part]() { Err(OutOfRange) => false, _ => true } {
+        return 2
+    }
+    0
+}

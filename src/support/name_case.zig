@@ -178,3 +178,27 @@ test "a name is respelled in the case its kind requires" {
         try testing.expectEqualStrings(c.expected, got);
     }
 }
+
+/// An ASCII field-name byte in a conventional hyphenated option spelling.
+pub fn kebabByte(byte: u8) u8 {
+    return if (byte == '_') '-' else std.ascii.toLower(byte);
+}
+
+/// Lower camel case keeps the word boundaries and leading underscores
+/// of a capitalised name, changing only the first alphabetic byte.
+pub fn camel(gpa: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]u8 {
+    const result = try recased(gpa, name, .capital);
+    for (result) |*byte| {
+        if (std.ascii.isAlphabetic(byte.*)) {
+            byte.* = std.ascii.toLower(byte.*);
+            break;
+        }
+    }
+    return result;
+}
+
+test "lower camel names share the word boundaries of capital names" {
+    const result = try camel(testing.allocator, "_item_2_count");
+    defer testing.allocator.free(result);
+    try testing.expectEqualStrings("_item2Count", result);
+}

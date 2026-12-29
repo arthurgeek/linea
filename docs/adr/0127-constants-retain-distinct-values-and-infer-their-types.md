@@ -1,6 +1,6 @@
 # 127. Constants retain distinct values and infer their types
 
-Status: Accepted — 2026-09-09; extended by [0140](0140-aggregate-constants-retain-checked-construction-plans.md)
+Status: Accepted — 2026-09-09; extended by [0140](0140-aggregate-constants-retain-checked-construction-plans.md) and [0420](0420-floating-literal-constants-retain-checked-bits.md)
 
 Supersedes the numeric truth-value representation decision in
 [0078](0078-a-truth-value-is-a-constant-expression.md). Extends the constant

@@ -1,0 +1,5 @@
+error[T-Derive]: a GET path must capture the first argument or both arguments in order
+ --> tests/construction_derive/http_path_pair_mismatch.lin:5:21
+  |
+5 |     @http.get(path: r"/items/{id}/{size}")
+  |                     ^^^^^^^^^^^^^^^^^^^^^ use complete segments named after the method parameters

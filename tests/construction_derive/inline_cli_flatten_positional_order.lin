@@ -1,0 +1,26 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct First {
+    @cli.positional
+    first: Option[UInt64],
+}
+
+@derive(Release, cli.Arguments)
+struct Second {
+    @cli.positional
+    second: UInt64,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.flatten
+    first: First,
+    @cli.flatten
+    second: Second,
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { first = First { first = .None }, second = Second { second = 0 } }
+    0
+}

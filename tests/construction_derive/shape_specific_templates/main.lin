@@ -1,0 +1,20 @@
+import shapes
+
+@derive(shapes.Classify)
+struct Record { value: Bool }
+
+@derive(shapes.Classify)
+type Count = UInt8
+
+@derive(shapes.Classify)
+enum Choice { First }
+
+fn main() -> UInt8 {
+    let record: Record = .{ value = true }
+    let count = Count(42)
+    let choice: Choice = .First
+    if shapes.Classify.classify(record) == 1 && shapes.Classify.classify(count) == 2 && shapes.Classify.classify(choice) == 3 {
+        return 0
+    }
+    1
+}

@@ -1,0 +1,42 @@
+// Typed command declarations must link and execute even with no GPU runtime.
+import std.cli
+import std.text
+
+@(copyable, derive(Release, Equatable))
+type Bit = UInt8 where it in 0..=1
+
+impl text.Parse for Bit {
+    fn parse(text: Str) -> Result[Bit, text.ParseError] where carries() {
+        let raw = text.parse[UInt8]()?
+        let bit = Bit?(raw) else {
+            return .Err(.Syntax(0))
+        }
+        .Ok(bit)
+    }
+}
+
+fn main() -> UInt8 {
+    defer var first = cli.Command.new("tool")
+    defer var second = cli.Command.new("tool")
+    let a = &first.typed_option_default[UInt64]("count", "--count", default: 3).unwrap()
+    let b = &second.typed_option_default[UInt64]("count", "--count", default: 7).unwrap()
+    let bit = &second.typed_positional[Bit]("bit").unwrap()
+    let input = ["1"]
+    var cursor = cli.ArgCursor.from_slice(input.as_slice())
+    defer let matches = second.parse(&cursor).unwrap()
+    if matches.value(a).is_ok() || matches.value(b).unwrap() != 7 || matches.value(bit).unwrap() != Bit(1) {
+        return 1
+    }
+    let invalid = ["2"]
+    var invalid_cursor = cli.ArgCursor.from_slice(invalid.as_slice())
+    match second.parse(&invalid_cursor) {
+        Ok(parsed) => {
+            parsed.release()
+            return 1
+        },
+        Err(error) => if error != .InvalidArgumentValue("bit", "2") {
+            return 1
+        },
+    }
+    0
+}

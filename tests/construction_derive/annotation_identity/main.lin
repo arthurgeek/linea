@@ -1,0 +1,43 @@
+import links as primary
+import links as again
+import other as secondary
+
+trait Names {
+    fn first() -> Str
+
+    fn second() -> Str
+}
+
+template impl Names where reflect.target: struct {
+    fn first() -> Str {
+        for member in reflect.product.components {
+            if member.has_annotation(again.reference) {
+                return member.annotation(again.reference)
+            }
+        }
+        ""
+    }
+
+    fn second() -> Str {
+        for member in reflect.product.components {
+            if member.has_annotation(secondary.reference) {
+                return member.annotation(secondary.reference)
+            }
+        }
+        ""
+    }
+}
+
+@derive(Names)
+struct Record {
+    @primary.reference("one")
+    @secondary.reference("two")
+    id: UInt64,
+}
+
+fn main() -> UInt8 {
+    if Record.first() == "one" && Record.second() == "two" {
+        return 0
+    }
+    1
+}

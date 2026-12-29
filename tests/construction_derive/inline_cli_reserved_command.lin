@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Commands)
+enum Action {
+    Show,
+    Help,
+}
+
+fn main() -> UInt8 {
+    let _ = Action.Show
+    0
+}

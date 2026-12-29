@@ -1,0 +1,72 @@
+trait Shape {
+    fn signature() -> UInt64
+}
+
+template impl Shape where reflect.target: enum {
+    fn signature() -> UInt64 {
+        var code = UInt64(0)
+        for variant in reflect.sum.cases.reversed {
+            code = code * 10 + variant.ordinal + 1
+            var visited = UInt64(0)
+            for index in UInt64(0)..3 {
+                if index == 1 {
+                    break
+                }
+                visited += 1
+            }
+            if visited != 1 {
+                return 0
+            }
+            for component in reflect.components {
+                code = code * 10 + component.ordinal + 1
+            }
+        }
+        code
+    }
+}
+
+struct Source {
+    functions: [fn() -> UInt64; 3],
+}
+
+trait Indexed {
+    fn indexed(source: Source) -> UInt64
+}
+
+template impl Indexed where reflect.target: enum {
+    fn indexed(source: Source) -> UInt64 {
+        var total = UInt64(0)
+        for variant in reflect.sum.cases {
+            total += source.functions[variant.ordinal]()
+        }
+        total
+    }
+}
+
+@derive(Shape, Indexed)
+enum Example {
+    Empty,
+    Pair(UInt8, UInt8),
+    One(UInt16),
+}
+
+fn one() -> UInt64 {
+    1
+}
+
+fn two() -> UInt64 {
+    2
+}
+
+fn three() -> UInt64 {
+    3
+}
+
+fn main() -> UInt8 {
+    let source = Source { functions = [one, two, three] }
+    if Example.signature() == 312121 && Example.indexed(source) == 6 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,164 @@
+import std.http
+import std.fmt
+import std.text
+
+use http.Api
+
+@derive(Release)
+enum LookupError { Unknown }
+
+@(copyable, derive(Release, Equatable, Display, text.Parse, fmt.CanonicalText, http.FromPath))
+type ArtifactId = UInt64 where it in 1..=18446744073709551615
+
+// The default canonical writer for a display-only wrapper produces text
+// its scalar parser cannot read. Reverse routing must refuse that spelling.
+@(copyable, derive(Release, Equatable, Display, text.Parse))
+type DisplayOnly = UInt64 where it in 1..=18446744073709551615
+
+struct DisplayLookup {}
+
+impl http.Procedure for DisplayLookup {
+    type Input = DisplayOnly
+    type Output = UInt64
+    type Failure = LookupError
+
+    fn run(input: DisplayOnly) -> Result[UInt64, LookupError] {
+        let DisplayOnly(value) = copy(input)
+        .Ok(value)
+    }
+
+    fn status(failure: LookupError) -> http.Status {
+        match read failure {
+            Unknown => .NotFound,
+        }
+    }
+}
+
+fn extract_artifact(inout _: (), request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
+    let id = request.extract[http.Path[ArtifactId]]()?
+    let ArtifactId(value) = id
+    http.text(request, "{value}")
+}
+
+struct ReadArtifact {}
+
+impl http.Procedure for ReadArtifact {
+    type Input = ArtifactId
+    type Output = UInt64
+    type Failure = LookupError
+
+    fn run(input: ArtifactId) -> Result[UInt64, LookupError] {
+        let ArtifactId(value) = copy(input)
+        .Ok(value)
+    }
+
+    fn status(failure: LookupError) -> http.Status {
+        match read failure {
+            Unknown => .NotFound,
+        }
+    }
+}
+
+struct ReadSize {}
+
+impl http.Procedure for ReadSize {
+    type Input = UInt64
+    type Output = UInt64
+    type Failure = LookupError
+
+    fn run(input: UInt64) -> Result[UInt64, LookupError] {
+        if input == 0 {
+            return .Err(.Unknown)
+        }
+        .Ok(input + 1)
+    }
+
+    fn status(failure: LookupError) -> http.Status {
+        match read failure {
+            Unknown => .NotFound,
+        }
+    }
+}
+
+@derive(http.Api)
+struct Service {
+    @http.get(path: r"/sizes/{id}")
+    size: http.Get[ReadSize],
+    @http.get(path: r"/artifacts/{id}")
+    artifact: http.Get[ReadArtifact],
+    @http.get(path: r"/display/{id}")
+    display: http.Get[DisplayLookup],
+    @http.post(path: "/sizes")
+    add: http.Post[ReadSize],
+}
+
+fn main() -> UInt8 {
+    let api = Service.contract()
+    defer var router = api.router().unwrap()
+    defer let request = api.size.request("http://localhost", 7).unwrap()
+    if request.url() != "http://localhost/sizes/7" {
+        return 1
+    }
+    for invalid in ["https://example.test?redirect=", "https://example.test#top", "https://example.test/base"] {
+        defer let get = api.size.request(invalid, 7)
+        defer let post = api.add.request(invalid, 7)
+        if get.is_ok() || post.is_ok() {
+            return 7
+        }
+    }
+    let origin = http.Origin.parse("https://example.test:443").unwrap()
+    defer let canonical = api.artifact.request_at(origin, ArtifactId(42)).unwrap()
+    if canonical.url() != "https://example.test/artifacts/42" {
+        return 8
+    }
+    defer let invalid_path = api.display.target(DisplayOnly(42))
+    if invalid_path.is_ok() {
+        return 12
+    }
+    &router.route_raw(r"GET /extract/{id}", extract_artifact).unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var extracted = exchange.request("GET", "/extract/42").unwrap()
+    let extracted_id = &extracted.send(&router).unwrap()
+    if extracted_id.text().unwrap() != "42" {
+        return 13
+    }
+    defer var artifact = exchange.request("GET", "/artifacts/42").unwrap()
+    let received = &artifact.send(&router).unwrap()
+    if received.text().unwrap() != "42" {
+        return 9
+    }
+    defer var refused = exchange.request("GET", "/artifacts/0").unwrap()
+    match &refused.send(&router) {
+        Ok(_) => return 10,
+        Err(error) => if error.status() != .BadRequest {
+            return 11
+        },
+    }
+    defer let path = api.size.target(7).unwrap()
+    defer var got = exchange.request("GET", path.view()).unwrap()
+    let value = &got.send(&router).unwrap()
+    if value.text().unwrap() != "8" {
+        return 2
+    }
+    defer var post = exchange.request("POST", "/sizes", body: "7", content_type: "application/json").unwrap()
+    let posted = &post.send(&router).unwrap()
+    if posted.text().unwrap() != "8" {
+        return 3
+    }
+    defer var client = http.Client.new()
+    defer let invalid = api.size.send(&client, "invalid", 7, max_bytes: 32)
+    if invalid.is_ok() {
+        return 4
+    }
+    defer var absent = exchange.request("GET", "/sizes/0").unwrap()
+    match &absent.send(&router) {
+        Ok(_) => return 5,
+        Err(error) => {
+            if error.status() != .NotFound {
+                return 6
+            }
+        },
+    }
+    0
+}

@@ -1,0 +1,11 @@
+import tags
+
+struct Record {
+    @tags.label(enabled: false)
+    first: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _ = Record { first = 1 }
+    0
+}

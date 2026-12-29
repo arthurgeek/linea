@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Api)
+pub trait Catalog {
+    @http.get(path: r"/items/{unit}/size")
+    fn size(id: UInt64, unit: Option[Str]) -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}

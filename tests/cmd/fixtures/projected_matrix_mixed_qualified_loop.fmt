@@ -1,0 +1,13 @@
+import std.num
+
+fn main() -> UInt8 {
+    let lanes: @simd [UInt8; 2] = [UInt8(1), 2]
+    let m = num.matrix([[UInt8(1), 2], [3, 4]])
+    var sum: UInt8 = 0
+    for row in UInt64(0)..2 {
+        for column in UInt64(0)..2 {
+            sum += m[row, column] + lanes[column]
+        }
+    }
+    sum - 16
+}

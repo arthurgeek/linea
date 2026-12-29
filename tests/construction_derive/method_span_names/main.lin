@@ -1,0 +1,19 @@
+import topics
+
+use topics.Subscription
+
+@derive(topics.Subscription)
+trait Messages {
+    @topics.topic("users.<region>.accounts.<id>")
+    fn account(region: Str, id: UInt64) -> Str
+
+    @topics.topic("users.<region>.updates")
+    fn update(region: Str, message: Str) -> UInt64
+}
+
+fn main() -> UInt8 {
+    if MessagesSubscription.count() == 2 {
+        return 0
+    }
+    1
+}

@@ -21,23 +21,20 @@ struct Measure {
 // Count the words of `text`, separated by spaces, and its sentences, each
 // ending in a full stop.
 fn measure(text: Str) -> Measure {
-    var words = UInt64(0)
-    for _ in text.split(" ").unwrap() {
-        words += 1
-    }
-    // A full stop is byte 46 in UTF-8, and `*byte` reads the byte the loop
-    // points at.
-    var sentences = UInt64(0)
-    for byte in text.as_bytes() {
-        if *byte == 46 {
-            sentences += 1
-        }
-    }
+    let words = text.split(" ").unwrap().count()
+    // A full stop is byte 46 in UTF-8.
+    let sentences = text.as_bytes().filter(|byte| *byte == 46).count()
     .{ words, sentences }
 }
 
 test "measure counts words and sentences" {
     testing.assert_eq(measure("One two. Three four five."), .{ words = 5, sentences = 2 }, "the measure was wrong")?
+}
+
+test "measure preserves literal-space fields and punctuation" {
+    testing.assert_eq(measure(""), .{ words = 1, sentences = 0 }, "empty field semantics changed")?
+    testing.assert_eq(measure("a  b. "), .{ words = 4, sentences = 1 }, "empty space-delimited fields disappeared")?
+    testing.assert_eq(measure("a,b!c?"), .{ words = 1, sentences = 0 }, "other punctuation was counted as a full stop")?
 }
 
 // The minutes an article of `words` words takes at two hundred words a

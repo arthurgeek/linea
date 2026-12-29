@@ -1,0 +1,5 @@
+error[T-Derive]: a skipped field needs a default
+ --> tests/construction_derive/json_skip_missing_default.lin:7:5
+  |
+7 |     value: UInt64,
+  |     ^^^^^ declare the value to use when decoding

@@ -1,0 +1,94 @@
+import std.mem
+
+/// A response shape supplies type witnesses for a static contract. Custom
+/// responders can specify their entity format without changing runtime
+/// validation of manually constructed operations.
+pub trait ResponseShape {
+    type Body
+    type Layers
+
+    fn response_media() -> Option[Str] where carries()
+}
+
+pub struct EntityBody {}
+
+pub struct EmptyBody {}
+
+default impl[T: EntityMedia] ResponseShape for T {
+    type Body = EntityBody
+    type Layers = EndResponse
+
+    fn response_media() -> Option[Str] {
+        .Some(T.entity_content_type())
+    }
+}
+
+impl ResponseShape for NoContent {
+    type Body = EmptyBody
+    type Layers = EndResponse
+
+    fn response_media() -> Option[Str] {
+        .None
+    }
+}
+
+impl[T: ResponseShape, E] ResponseShape for Result[T, E] {
+    type Body = T.Body
+    type Layers = FailureResponse[T.Layers]
+
+    fn response_media() -> Option[Str] {
+        T.response_media()
+    }
+}
+
+impl[T: ResponseShape, H, N: HeaderName] ResponseShape for WithHeader[T, H, N] {
+    type Body = T.Body
+    type Layers = HeaderResponse[T.Layers]
+
+    fn response_media() -> Option[Str] {
+        T.response_media()
+    }
+}
+
+pub struct EndResponse {}
+
+pub struct HeaderResponse[phantom Inner] {}
+
+pub struct FailureResponse[phantom Inner] {}
+
+pub trait SuccessLayers {}
+
+impl SuccessLayers for EndResponse {}
+
+impl[Inner: SuccessLayers] SuccessLayers for HeaderResponse[Inner] {}
+
+pub trait ValidResponseLayers {}
+
+impl ValidResponseLayers for EndResponse {}
+
+impl[Inner: SuccessLayers] ValidResponseLayers for HeaderResponse[Inner] {}
+
+impl[Inner: SuccessLayers] ValidResponseLayers for FailureResponse[Inner] {}
+
+/// A type argument records the declared status as an array extent. No
+/// array value is constructed or stored.
+pub trait PermitsStatus[phantom Code] {}
+
+impl PermitsStatus[[UInt8; 200]] for EntityBody {}
+
+impl PermitsStatus[[UInt8; 201]] for EntityBody {}
+
+impl PermitsStatus[[UInt8; 202]] for EntityBody {}
+
+impl PermitsStatus[[UInt8; 203]] for EntityBody {}
+
+impl PermitsStatus[[UInt8; 204]] for EmptyBody {}
+
+pub fn require_response_shape[O: ResponseShape]() where O.Layers: ValidResponseLayers {
+    let _ = mem.type_spelling[O]()
+}
+
+pub fn declared_response_status[O: ResponseShape, Code](value: SuccessCode) -> SuccessCode where O.Body: PermitsStatus[Code] {
+    let _ = mem.type_spelling[(O, Code)]()
+    copy(value)
+}

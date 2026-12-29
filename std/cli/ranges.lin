@@ -1,0 +1,295 @@
+import std.fmt
+import std.mem
+import std.testing
+
+@derive(Release)
+pub struct RangeBound[T] {
+    value: T,
+    inclusive: Bool,
+}
+
+@derive(Release)
+struct RenderedRangeBound[A: Allocator] {
+    text: String[A],
+    inclusive: Bool,
+}
+
+@copyable
+struct RangeText {
+    text: Str,
+    inclusive: Bool,
+}
+
+@derive(Release)
+struct TypedRange[A: Allocator] {
+    minimum: Option[RenderedRangeBound[A]],
+    maximum: Option[RenderedRangeBound[A]],
+    validate: fn(value: Str, minimum: Option[RangeText], maximum: Option[RangeText], choices: mem.Slice[Str]) -> Bool where carries(),
+    description: String[A],
+}
+
+pub trait RangeValue: Comparable {
+    fn finite(self: Self) -> Bool where carries()
+}
+
+default impl[T: Comparable] RangeValue for T {
+    fn finite(self: Self) -> Bool where carries() {
+        self == self
+    }
+}
+
+impl RangeValue for Float32 {
+    fn finite(self: Self) -> Bool where carries() {
+        self - self == 0.0
+    }
+}
+
+impl RangeValue for Float64 {
+    fn finite(self: Self) -> Bool where carries() {
+        self - self == 0.0
+    }
+}
+
+fn validate_range_value[T: Parse + RangeValue + Release](value: Str, minimum: Option[RangeText], maximum: Option[RangeText], choices: mem.Slice[Str]) -> Bool where carries() {
+    defer let parsed = value.parse[T]() else |_| {
+        return false
+    }
+    validate_range_parsed(parsed, minimum, maximum, choices)
+}
+
+fn validate_range_parsed[T: Parse + RangeValue + Release](parsed: T, minimum: Option[RangeText], maximum: Option[RangeText], choices: mem.Slice[Str]) -> Bool where carries() {
+    if !parsed.finite() {
+        return false
+    }
+    match read minimum {
+        Some(bound) => {
+            defer let lower = bound.text.parse[T]() else |_| {
+                return false
+            }
+            if !(parsed > lower || (bound.inclusive && parsed == lower)) {
+                return false
+            }
+        },
+        None => (),
+    }
+    match read maximum {
+        Some(bound) => {
+            defer let upper = bound.text.parse[T]() else |_| {
+                return false
+            }
+            if !(parsed < upper || (bound.inclusive && parsed == upper)) {
+                return false
+            }
+        },
+        None => (),
+    }
+    choices.length() == 0 || parsed_choice_value(parsed, choices)
+}
+
+impl[A: Allocator] TypedRange[A] {
+    fn bounds(self: Self) -> (Option[RangeText], Option[RangeText]) where borrows(self), carries(self) {
+        let minimum: Option[RangeText] = match read self.minimum {
+            Some(bound) => .Some(.{ text = bound.text.view(), inclusive = bound.inclusive }),
+            None => .None,
+        }
+        let maximum: Option[RangeText] = match read self.maximum {
+            Some(bound) => .Some(.{ text = bound.text.view(), inclusive = bound.inclusive }),
+            None => .None,
+        }
+        (minimum, maximum)
+    }
+
+    fn accepts_with_choices(self: Self, value: Str, choices: mem.Slice[Str]) -> Bool {
+        let (minimum, maximum) = self.bounds()
+        (self.validate)(value, minimum, maximum, choices)
+    }
+
+    fn accepts_parsed[T: Parse + RangeValue + Release](self: Self, value: T) -> Bool {
+        let (minimum, maximum) = self.bounds()
+        let no_choices: [Str; 0] = []
+        validate_range_parsed(value, minimum, maximum, no_choices.as_slice())
+    }
+
+    fn accepts(self: Self, value: Str) -> Bool {
+        let choices: [Str; 0] = []
+        self.accepts_with_choices(value, choices.as_slice())
+    }
+}
+
+impl[A: Allocator] TypedDef[A] {
+    fn accepts(self: Self, value: Str) -> Bool {
+        match read self.range {
+            Some(range) => range.accepts_with_choices(value, self.choices.as_slice()),
+            None => (self.validates)(value, self.choices.as_slice()),
+        }
+    }
+}
+
+fn checked_bound[T: Parse + RangeValue + fmt.CanonicalText + Release, A: Allocator](allocator: A, bound: RangeBound[T]) -> Result[RenderedRangeBound[A], CliError] where carries(.Ok: allocator) {
+    if !bound.value.finite() {
+        return .Err(.InvalidValue("range bound must be finite"))
+    }
+    let text = checked_option_rendering[T, A](allocator, bound.value, "range bound cannot be parsed from its canonical text", "range bound changes when parsed from its canonical text")?
+    .Ok(.{ text, inclusive = bound.inclusive })
+}
+
+fn range_description[A: Allocator](allocator: A, about: Str, minimum: Option[RenderedRangeBound[A]], maximum: Option[RenderedRangeBound[A]]) -> Result[String[A], CliError] where carries(.Ok: allocator) {
+    defer var out = about.to_owned_in(allocator)?
+    if about.length() > 0 {
+        &out.append(" ")?
+    }
+    &out.append("[range:")?
+    match read minimum {
+        Some(bound) => {
+            let relation = if bound.inclusive {
+                " >= "
+            } else {
+                " > "
+            }
+            &out.append_joined([relation, bound.text.view()].as_slice())?
+        },
+        None => (),
+    }
+    match read maximum {
+        Some(bound) => {
+            let relation = if bound.inclusive {
+                " <= "
+            } else {
+                " < "
+            }
+            &out.append_joined([relation, bound.text.view()].as_slice())?
+        },
+        None => (),
+    }
+    &out.append("]")?
+    .Ok(out)
+}
+
+impl[A: Allocator] Command[A] {
+    /// A typed range is attached to an existing field. Bounds use its own
+    /// type's comparison and checked text rendering, preserving integers
+    /// beyond the exact precision of floating-point arithmetic.
+    pub fn range[T: Parse + RangeValue + fmt.CanonicalText + Release](inout self: Self, field: Field[T], sink minimum: Option[RangeBound[T]], sink maximum: Option[RangeBound[T]]) -> Result[(), CliError] where carries() {
+        defer let lower = minimum
+        defer let upper = maximum
+        let key = field.key()
+        let slot = self.field_slot(key) else {
+            return .Err(.InvalidValue("range requires a typed field of this command"))
+        }
+        if slot.kind == .Flag || self.native_field(key.name, key.kind) || (lower.is_none() && upper.is_none()) {
+            return .Err(.InvalidValue("range requires a valued field and at least one bound"))
+        }
+        let definition = self.typed_index(key) else {
+            return .Err(.InvalidValue("range requires a typed field"))
+        }
+        if self.typed[definition].range.is_some() {
+            return .Err(.InvalidValue("typed field already has a range"))
+        }
+        for read alias in self.aliases {
+            if alias.target == key && alias.choice_ordinal.is_some() {
+                return .Err(.InvalidValue("consistent aliases require an option without a numerical range"))
+            }
+        }
+        match read lower {
+            Some(low) => match read upper {
+                Some(high) => if !(low.value < high.value || (low.value == high.value && low.inclusive && high.inclusive)) {
+                    return .Err(.InvalidValue("range is empty or inverted"))
+                },
+                None => (),
+            },
+            None => (),
+        }
+        defer let low: Option[RenderedRangeBound[A]] = match read lower {
+            Some(bound) => .Some(checked_bound[T, A](self.allocator, bound)?),
+            None => .None,
+        }
+        defer let high: Option[RenderedRangeBound[A]] = match read upper {
+            Some(bound) => .Some(checked_bound[T, A](self.allocator, bound)?),
+            None => .None,
+        }
+        let about = match slot.kind {
+            Option => copy(self.options[slot.index].about),
+            Positional => copy(self.positionals[slot.index].about),
+            Flag => "",
+        }
+        let description = range_description(self.allocator, about, low, high)?
+        defer let range: TypedRange[A] = .{ minimum = low, maximum = high, validate = validate_range_value[T], description }
+        match read self.typed[definition].default {
+            Some(initial) => if !range.accepts(initial.view()) {
+                return .Err(.InvalidValue("typed default is outside its declared range"))
+            },
+            None => (),
+        }
+        for read alias in self.aliases {
+            if alias.target == key && !range.accepts(alias.value.view()) {
+                return .Err(.InvalidValue("alias is outside its declared range"))
+            }
+        }
+        for offered in self.typed[definition].choices.as_slice() {
+            if !range.accepts(*offered) {
+                return .Err(.InvalidValue("choice is outside its declared range"))
+            }
+        }
+        mem.exchange(&self.typed[definition].range, .Some(range)).release()
+        .Ok(())
+    }
+
+    fn resolved_positional(self: Self, sink positional: PositionalDef) -> PositionalDef where borrows(self), carries(positional) {
+        var result = positional
+        for read definition in self.typed {
+            if definition.key.kind == .Positional && definition.key.name == result.name {
+                match read definition.range {
+                    Some(range) => result.about = range.description.view(),
+                    None => (),
+                }
+                break
+            }
+        }
+        result
+    }
+}
+
+test "typed ranges preserve integer precision and refuse invalid defaults and inputs" {
+    defer var command = Command.new("demo")
+    let minimum = UInt64(9007199254740993)
+    let field = &command.typed_option_default[UInt64]("count", "--count", default: minimum).unwrap()
+    testing.assert((&command.range(field, minimum: .Some(.{ value = minimum, inclusive = false }), maximum: .None)).is_err(), "out-of-range default was admitted")?
+    &command.range(field, minimum: .Some(.{ value = minimum, inclusive = true }), maximum: .Some(.{ value = minimum + 2, inclusive = false })).unwrap()
+    let valid = ["--count=9007199254740994"]
+    var cursor = ArgCursor.from_slice(valid.as_slice())
+    defer let parsed = command.parse(&cursor).unwrap()
+    testing.assert_eq(parsed.value(field).unwrap(), minimum + 1, "range rounded a wide integer")?
+    for input in [["--count=9007199254740992"], ["--count=9007199254740995"]] {
+        var rejected = ArgCursor.from_slice(input.as_slice())
+        defer let result = command.parse(&rejected)
+        testing.assert(result.is_err(), "range accepted a value beyond its bound")?
+    }
+    defer let help = command.usage().unwrap()
+    testing.assert(help.view().find("9007199254740993").is_some(), "range bound missing from help")
+}
+
+test "bounded float fields reject infinite bounds and nonfinite arguments" {
+    defer var command = Command.new("demo")
+    let field = &command.typed_option[Float32]("rate", "--rate").unwrap()
+    testing.assert((&command.range(field, minimum: .Some(.{ value = Float32(1.0) / 0.0, inclusive = true }), maximum: .None)).is_err(), "infinite bound was admitted")?
+    &command.range(field, minimum: .Some(.{ value = Float32(0.0), inclusive = false }), maximum: .None).unwrap()
+    for input in [["--rate=inf"], ["--rate=nan"], ["--rate=0"]] {
+        var cursor = ArgCursor.from_slice(input.as_slice())
+        defer let result = command.parse(&cursor)
+        testing.assert(result.is_err(), "nonfinite or boundary input was admitted")?
+    }
+    .Ok(())
+}
+
+test "typed range publication validates previously registered aliases and later aliases" {
+    defer var command = Command.new("demo")
+    let field = &command.typed_option_default[UInt64]("count", "--count", default: 5).unwrap()
+    &command.fixed_alias(field, "--seven", UInt64(7)).unwrap()
+    testing.assert((&command.range(field, minimum: .None, maximum: .Some(.{ value = UInt64(6), inclusive = true }))).is_err(), "range accepted an existing invalid alias")?
+    &command.range(field, minimum: .None, maximum: .Some(.{ value = UInt64(8), inclusive = true })).unwrap()
+    testing.assert((&command.fixed_alias(field, "--nine", UInt64(9))).is_err(), "new alias bypassed an existing range")?
+    let args = ["--seven"]
+    var cursor = ArgCursor.from_slice(args.as_slice())
+    defer let parsed = command.parse(&cursor).unwrap()
+    testing.assert_eq(parsed.value(field).unwrap(), UInt64(7), "validated alias lost its value")
+}

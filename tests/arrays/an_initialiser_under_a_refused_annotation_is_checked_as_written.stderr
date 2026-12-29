@@ -1,13 +1,13 @@
 error[N-Undefined]: undefined name `Nope`
- --> tests/arrays/an_initialiser_under_a_refused_annotation_is_checked_as_written.lin:5:14
-  |
-5 | fn scaled(_: Nope = 1 + true) -> UInt8 {
-  |              ^^^^ no type with this name is declared here
-error[N-Undefined]: undefined name `Nope`
  --> tests/arrays/an_initialiser_under_a_refused_annotation_is_checked_as_written.lin:9:12
   |
 9 | let table: Nope = 1 + true
   |            ^^^^ no type with this name is declared here
+error[N-Undefined]: undefined name `Nope`
+ --> tests/arrays/an_initialiser_under_a_refused_annotation_is_checked_as_written.lin:5:14
+  |
+5 | fn scaled(_: Nope = 1 + true) -> UInt8 {
+  |              ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
   --> tests/arrays/an_initialiser_under_a_refused_annotation_is_checked_as_written.lin:15:12
    |

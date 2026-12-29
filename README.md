@@ -322,6 +322,9 @@ controls, benchmark results, and measurement details.
 
 - [Learn Linea](docs/learn/README.md): the guide, one chapter per topic.
 - [Standard library](std/README.md): modules, collections, I/O, and allocators.
+- [Application authoring skill](skills/linea/SKILL.md) for offline API lookup,
+  examples and diagnostics. Each install includes the skill, guide, language
+  rules and matching library sources under `share/linea`.
 - [Language definition](docs/linea-semantics.md): every rule by its diagnostic name.
 
 ## Contribute

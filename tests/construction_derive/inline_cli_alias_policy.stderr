@@ -1,0 +1,5 @@
+error[T-Derive]: CLI consistent aliases require fixed value aliases
+ --> tests/construction_derive/inline_cli_alias_policy.lin:5:48
+  |
+5 |     @cli.option("--count", consistent_aliases: true)
+  |                                                ^^^^ declare aliases for this choice option

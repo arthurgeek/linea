@@ -1,0 +1,5 @@
+error[T-Reflection]: use case metadata inside an active `reflect.case`
+ --> tests/construction_derive/static_product_component_no_case_metadata.lin:8:21
+  |
+8 |             let _ = reflect.case.name
+  |                     ^^^^^^^^^^^^^^^^^ this case metadata has no active case

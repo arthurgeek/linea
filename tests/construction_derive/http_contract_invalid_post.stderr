@@ -1,0 +1,5 @@
+error[T-Derive]: a POST operation needs a literal path
+  --> tests/construction_derive/http_contract_invalid_post.lin:29:22
+   |
+29 |     @http.post(path: r"/sizes/{id}")
+   |                      ^^^^^^^^^^^^^^ use an absolute path without parameters

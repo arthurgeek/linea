@@ -1,0 +1,5 @@
+error[T-Derive]: remove a companion projection
+  --> tests/construction_derive/trait_companion_cycle.lin:23:9
+   |
+23 | @derive(First)
+   |         ^^^^^ these companion templates depend on each other

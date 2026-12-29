@@ -1,0 +1,18 @@
+import tags
+
+use tags.Flag
+
+enum Mood { Calm, Happy }
+
+@derive(tags.Flag)
+struct Entry {
+    @tags.pair(first: .Missing, second: Mood.Happy)
+    id: UInt64,
+}
+
+fn main() -> UInt8 {
+    if Entry.has_pair() {
+        return 0
+    }
+    1
+}

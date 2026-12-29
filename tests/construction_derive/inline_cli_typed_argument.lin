@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Settings {
+    @cli.option(global: 1)
+    count: UInt64,
+}
+
+fn main() -> UInt8 {
+    defer let _settings = Settings { count = 0 }
+    0
+}

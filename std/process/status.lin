@@ -89,12 +89,12 @@ test "an exit status displays how the child ended" {
 // output longer than the limit the caller gave, or an operating-system error,
 // whose category says, for instance, that the program was not found
 // (`NotFound`) or may not be run (`PermissionDenied`).
-@(copyable, derive(Debug, Release, From[mem.Oom], From[io.IoError]))
+@(copyable, derive(Debug, Release))
 pub enum ProcessError {
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
     InvalidArgument,
     TooLong(UInt64),
-    Io(io.IoError),
+    Io(@from io.IoError),
 }
 
 impl ProcessError {

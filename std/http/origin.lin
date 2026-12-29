@@ -1,5 +1,6 @@
 import std.fmt
 import std.testing
+import std.text as strings
 
 // Why parsing an HTTP origin or authority failed:
 // - `Opaque` when the origin text is `"null"`, indicating a unique or sandboxed
@@ -106,16 +107,12 @@ fn parse_port(text: Str) -> Option[UInt16] {
     .Some(UInt16(value))
 }
 
-fn is_hex_digit(byte: UInt8) -> Bool {
-    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)
-}
-
 fn is_valid_h16(text: Str) -> Bool {
     if text.length() == 0 || text.length() > 4 {
         return false
     }
     for byte in text.as_bytes() {
-        if !is_hex_digit(*byte) {
+        if strings.hex_digit_value(*byte).is_none() {
             return false
         }
     }

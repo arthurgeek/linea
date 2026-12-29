@@ -21,7 +21,7 @@ impl io.Pollable for Watching {
 // listener, so the listener is not closed while a wait set watches the
 // source: closing it would leave the set watching a descriptor nothing owns.
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let source = match listener.readiness(.Readable) {
         Now => panic("a listener is never ready at once"),
         Wait(source) => source,

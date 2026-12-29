@@ -280,6 +280,18 @@ test "checked library encoding: two checks of the library encode to the same byt
     try testing.expectEqualSlices(u8, a, again);
 }
 
+test "checked library encoding: the CLI prefix round-trips its declaration constraints" {
+    const library = try CheckedLibrary.initFor(testing.allocator, &.{"std/cli"});
+    defer library.deinit();
+    const bytes = try encode(testing.allocator, library);
+    defer testing.allocator.free(bytes);
+    const decoded = try decode(testing.allocator, bytes);
+    defer decoded.deinit();
+    const again = try encode(testing.allocator, decoded);
+    defer testing.allocator.free(again);
+    try testing.expectEqualSlices(u8, bytes, again);
+}
+
 test "checked library encoding: a truncated encoding is corrupt" {
     const library = try CheckedLibrary.init(testing.allocator);
     defer library.deinit();

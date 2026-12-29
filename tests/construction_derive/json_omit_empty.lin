@@ -1,0 +1,58 @@
+import std.json
+import std.mem
+
+@derive(Release, json.Encode, json.Schema)
+struct Report {
+    @json.field(omit_empty: true)
+    title: Str,
+    @json.field(omit_empty: true)
+    labels: Vec[Str],
+    @json.field(omit_empty: true)
+    note: Option[Str],
+    @json.field(omit_empty: false)
+    raw: Str,
+}
+
+@derive(json.Schema where T: json.Schema)
+struct Wrapper[T] {
+    item: T,
+}
+
+fn main() -> UInt8 {
+    defer var generic = String.new()
+    json.schema[Wrapper[Str], String[mem.SystemAllocator]](&generic).unwrap()
+    if generic.view().length() == 0 {
+        return 5
+    }
+    defer var optional = String.new()
+    json.schema[Wrapper[Option[UInt64]], String[mem.SystemAllocator]](&optional, direction: .Input).unwrap()
+    defer let wrapper = json.parse(optional.view()).unwrap()
+    if wrapper.get("allOf").unwrap().at(1).is_some() {
+        return 6
+    }
+    defer let report = Report { title = "", labels = Vec.new(), note = .Some(""), raw = "" }
+    defer var output = String.new()
+    json.encode(&output, report).unwrap()
+    if output.view() != r#"{"note":"","raw":""}"# {
+        return 1
+    }
+    defer var schema = String.new()
+    json.schema[Report, String[mem.SystemAllocator]](&schema).unwrap()
+    defer let spec = json.parse(schema.view()).unwrap()
+    let properties = spec.get("properties").unwrap()
+    if properties.get("title").unwrap().get("minLength").unwrap().as_uint64().unwrap() != 1 || properties.get("labels").unwrap().get("minItems").unwrap().as_uint64().unwrap() != 1 {
+        return 2
+    }
+    let note = properties.get("note").unwrap()
+    if note.get("type").unwrap().as_str().unwrap() != "string" || note.get("minLength").is_some() || properties.get("raw").unwrap().get("minLength").is_some() {
+        return 3
+    }
+    defer var accepted = String.new()
+    json.schema[Report, String[mem.SystemAllocator]](&accepted, direction: .Input).unwrap()
+    defer let input = json.parse(accepted.view()).unwrap()
+    let fields = input.get("properties").unwrap()
+    if fields.get("note").unwrap().get("anyOf").is_none() || fields.get("title").unwrap().get("minLength").is_some() || fields.get("labels").unwrap().get("minItems").is_some() {
+        return 4
+    }
+    0
+}

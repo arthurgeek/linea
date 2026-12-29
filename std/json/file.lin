@@ -7,10 +7,10 @@ import std.testing
 // read the file or to parse its bytes; bytes that are not UTF-8 are a parse
 // error of kind `InvalidUtf8`. It owns nothing: the bytes that were read are
 // released before the error is returned.
-@(copyable, derive(Debug, Release, From[fs.ReadFileReason], From[ParseError]))
+@(copyable, derive(Debug, Release))
 pub enum ParseFileError {
-    Read(fs.ReadFileReason),
-    Parse(ParseError),
+    Read(@from fs.ReadFileReason),
+    Parse(@from ParseError),
 }
 
 impl Display for ParseFileError {
@@ -111,10 +111,10 @@ test "an empty file fails to parse and a directory fails to read" {
 // the file or to decode its bytes; bytes that are not UTF-8 fail to decode as a
 // parse error of kind `InvalidUtf8`. `Decode` keeps the release obligation of
 // `DecodeError`, which can hold the path of the failing field.
-@derive(Debug, Release, From[fs.ReadFileReason], From[DecodeError[A]])
+@derive(Debug, Release)
 pub enum DecodeFileError[A: Allocator = mem.SystemAllocator] {
-    Read(fs.ReadFileReason),
-    Decode(DecodeError[A]),
+    Read(@from fs.ReadFileReason),
+    Decode(@from DecodeError[A]),
 }
 
 impl[A: Allocator] Display for DecodeFileError[A] {

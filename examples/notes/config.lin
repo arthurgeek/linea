@@ -4,26 +4,16 @@ import std.io
 import std.json
 import std.mem
 import std.testing
+import std.text
 
 // Output format for note listings and details.
-@(copyable, derive(Debug, Equatable, Release))
+@(copyable, derive(Debug, Equatable, Release, text.Parse, text.Choice))
 pub enum OutputFormat {
     Table,
     Json,
 }
 
 impl OutputFormat {
-    // Parse output format: "table" or "json" (case-insensitive).
-    pub fn parse(text: Str) -> Option[OutputFormat] {
-        if text.equals_ascii_folded("table") {
-            .Some(.Table)
-        } else if text.equals_ascii_folded("json") {
-            .Some(.Json)
-        } else {
-            .None
-        }
-    }
-
     // Return format name string.
     pub fn as_str(self: Self) -> Str {
         match read self {
@@ -33,10 +23,10 @@ impl OutputFormat {
     }
 
     test "output format parses and serializes" {
-        testing.assert_eq(OutputFormat.parse("table"), Option.Some(OutputFormat.Table), "table was not parsed")?
-        testing.assert_eq(OutputFormat.parse("TABLE"), Option.Some(OutputFormat.Table), "uppercase TABLE was not parsed")?
-        testing.assert_eq(OutputFormat.parse("json"), Option.Some(OutputFormat.Json), "json was not parsed")?
-        testing.assert(OutputFormat.parse("yaml").is_none(), "invalid format was accepted")?
+        testing.assert_eq("table".parse[OutputFormat]().unwrap(), OutputFormat.Table, "table was not parsed")?
+        testing.assert_eq("TABLE".parse[OutputFormat]().unwrap(), OutputFormat.Table, "uppercase TABLE was not parsed")?
+        testing.assert_eq("json".parse[OutputFormat]().unwrap(), OutputFormat.Json, "json was not parsed")?
+        testing.assert("yaml".parse[OutputFormat]().is_err(), "invalid format was accepted")?
 
         testing.assert_eq(OutputFormat.Table.as_str(), "table", "table serialized incorrectly")?
         testing.assert_eq(OutputFormat.Json.as_str(), "json", "json serialized incorrectly")?
@@ -61,9 +51,9 @@ impl[A: Allocator] json.Decode[A] for OutputFormat {
         let text = value.as_str() else {
             return .Err(json.DecodeError.failure_in(allocator, .WrongKind))
         }
-        match OutputFormat.parse(text) {
-            Some(format) => .Ok(format),
-            None => .Err(json.DecodeError.failure_in(allocator, .OutOfRange)),
+        match text.parse[OutputFormat]() {
+            Ok(format) => .Ok(format),
+            Err(_) => .Err(json.DecodeError.failure_in(allocator, .OutOfRange)),
         }
     }
 

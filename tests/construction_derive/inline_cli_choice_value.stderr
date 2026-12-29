@@ -1,0 +1,5 @@
+error[T-Derive]: CLI choice metadata enables choice validation
+ --> tests/construction_derive/inline_cli_choice_value.lin:5:35
+  |
+5 |     @cli.option("--mode", choice: false)
+  |                                   ^^^^^ write true or omit this annotation

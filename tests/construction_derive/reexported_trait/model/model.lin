@@ -1,0 +1,14 @@
+import facade
+
+@opaque
+@derive(facade.Marker, facade.Echo[facade.Token])
+struct Box[T] {
+    value: T,
+}
+
+pub fn run() -> UInt8 {
+    let box: Box[UInt8] = .{ value = 1 }
+    let input: facade.Token = .{ value = 7 }
+    let answer = facade.Echo.echo(box, input)
+    facade.Marker.mark(box) + answer.value
+}

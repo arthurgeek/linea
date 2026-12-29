@@ -4,8 +4,13 @@ const token = @import("../lexer/token.zig");
 const Ast = @import("../syntax/ast.zig").Ast;
 const node = @import("../syntax/node.zig");
 const ids = @import("ids.zig");
+pub const schema = @import("schema.zig");
+const constfold = @import("constfold.zig");
 const expanded = @import("../syntax/expanded_program.zig");
+const literal_text = @import("../support/text.zig");
+const name_case = @import("../support/name_case.zig");
 
+const StringId = @import("../support/interner.zig").StringId;
 const BindingId = ids.BindingId;
 const DeclId = node.DeclId;
 const ExprId = node.ExprId;
@@ -17,6 +22,10 @@ pub const RenderError = std.mem.Allocator.Error || error{
     GeneratedSourceTooLarge,
     UnsupportedReflectionTarget,
     ComponentPlaceOutsideLoop,
+    MissingAnnotationValue,
+    ComponentRequirementFailed,
+    PayloadCaseValue,
+    MissingParameter,
 };
 
 pub const ReflectedCasePlan = struct {
@@ -27,11 +36,58 @@ pub const ReflectedCasePlan = struct {
     body: ExprId,
 };
 
+/// Project one argument from each occurrence of a nominal family on the
+/// leading type-argument chain of a method result.
+pub const ResultSelection = struct {
+    family: DeclId,
+    argument: u32,
+    cases: bool = false,
+};
+
+/// Reflected traversal spellings, before lexical validation.
+pub const ComponentTraversal = struct {
+    result: ?ResultSelection = null,
+    reversed: bool,
+    kind: Kind,
+
+    pub const Kind = enum { components, product, sum_cases, parameters };
+};
+
+pub fn selectedField(ast: *const Ast, id: ExprId, name: []const u8) ?ExprId {
+    if (id == .none or ast.exprTag(id) != .field) return null;
+    if (!std.mem.eql(u8, ast.tokenText(ast.exprMain(id)), name)) return null;
+    return ast.unaryOperand(id);
+}
+
+pub fn componentTraversal(ast: *const Ast, id: ExprId) ?ComponentTraversal {
+    const reversed = selectedField(ast, id, "reversed");
+    const traversal = reversed orelse id;
+    if (selectedField(ast, traversal, "components")) |root| {
+        if (ast.exprTag(root) == .reflection_root) return .{ .reversed = reversed != null, .kind = .components };
+        const product = selectedField(ast, root, "product") orelse return null;
+        if (ast.exprTag(product) != .reflection_root) return null;
+        return .{ .reversed = reversed != null, .kind = .product };
+    }
+    const cases = selectedField(ast, traversal, "cases") orelse return null;
+    const sum = selectedField(ast, cases, "sum") orelse return null;
+    if (ast.exprTag(sum) != .reflection_root) return null;
+    return .{ .reversed = reversed != null, .kind = .sum_cases };
+}
+
 pub const ComponentLoopPlan = struct {
     loop: ExprId,
     binder: BindingId,
     body: ExprId,
     reversed: bool,
+    packing: enum { none, direct, releasing } = .none,
+    result: ?ResultSelection = null,
+    kind: Kind = .active_components,
+
+    pub const Kind = enum { active_components, product_components, static_cases, static_components, method_parameters };
+
+    pub fn typeOnly(self: ComponentLoopPlan) bool {
+        return self.kind == .product_components or self.kind == .static_components or self.kind == .method_parameters;
+    }
 };
 
 pub const ComponentPlacePlan = struct {
@@ -48,19 +104,304 @@ pub const SameCasePlan = struct {
     other_body: ?ExprId,
 };
 
+/// The resolver associates each written site with its declaration. Only
+/// the argument key remains a spelling local to that declaration.
+pub const AnnotationIds = std.AutoHashMapUnmanaged(token.TokenId, DeclId);
+
+pub const AnnotationSelector = struct {
+    declaration: DeclId = .none,
+    key: token.TokenId = .none,
+};
+
+/// Annotation values are source expressions, not strings containing code.
+/// Their names are resolved in the target declaration and copied through
+/// the same generated import and binding replacement path as field types.
+pub const FieldShape = enum { unknown, ordinary, optional, payloadless_enum, boolean, optional_choice };
+
+/// The nominal declarations reached through aliases. A unary application
+/// also exposes its one argument's head, independently of the outer type.
+pub const FieldInfo = struct {
+    shape: FieldShape = .unknown,
+    decl: DeclId = .none,
+    argument_decl: DeclId = .none,
+};
+
+pub const CopiedMetadataExpression = struct {
+    expression: ExprId,
+    text: []const u8,
+};
+
+/// A failed structural condition points at the input field. The diagnostic
+/// text belongs to the template, and is decoded only when the condition fails.
+pub const Rejection = struct {
+    field: token.TokenId,
+    value: ExprId = .none,
+    message: ExprId,
+    label: ExprId,
+    duplicate: ?[]const u8 = null,
+    unresolved_name: bool = false,
+};
+
 pub const MetadataPlan = struct {
     expression: ExprId,
     kind: Kind,
+    subject: BindingId = .none,
+    annotation: AnnotationSelector = .{},
+    parameter_site: bool = false,
+    result_site: ExprId = .none,
+    variant_site: bool = false,
+    across_parameters: bool = false,
+    type_head: DeclId = .none,
+    signature_only: bool = false,
+    uniqueness: struct {
+        group: token.TokenId = .none,
+        method_scope: bool = false,
+        folded: bool = false,
+        prefix: ExprId = .none,
+        nested: ExprId = .none,
+        fixed: ExprId = .none,
+        delimiters: ExprId = .none,
+        preserve_suffix: ExprId = .none,
+        rank: ?u32 = null,
+        element: ?u32 = null,
+        transform: Kind = .component_name,
+    } = .{},
+    // The descriptors belonging to a component requirement immediately
+    // precede it in the member's metadata run.
+    anchor_default: bool = false,
+    product: bool = false,
+    text: struct {
+        prefix: ExprId = .none,
+        forbid: ExprId = .none,
+        forbid_after_prefix: ExprId = .none,
+        alphabet: ExprId = .none,
+        reject_folded: ExprId = .none,
+        reject: ExprId = .none,
+        reject_parts: ExprId = .none,
+        reject_suffixes: ExprId = .none,
+        span: ExprId = .none,
+        unique_spans: bool = false,
+        final_suffix: ExprId = .none,
+        separator: ExprId = .none,
+        span_name: ExprId = .none,
+        span_names: ExprId = .none,
+        minimum: ?u32 = null,
+        maximum: ?u32 = null,
+        element: ?u32 = null,
+    } = .{},
+    other: AnnotationSelector = .{},
+    strict: bool = false,
+    requirement: Condition = .{},
 
     pub const Kind = enum {
+        case_has_annotation,
+        case_interpolate,
         case_name,
+        case_lower_name,
+        case_documentation,
         case_ordinal,
         components_named,
         component_count,
         component_name,
+        component_kebab_name,
+        component_camel_name,
+        component_documentation,
         component_ordinal,
+        component_implementation,
+        projected,
+        parameter_count,
+        parameter_name,
+        parameter_convention,
+        parameter_value,
+        invoke,
+        component_requirement,
+        require_text,
+        component_matches_literal,
+        component_finite,
+        component_is_constant,
+        component_ordered,
+        component_unique,
+        component_include,
+        component_has_default,
+        component_default,
+        component_has_annotation,
+        component_annotation,
+        component_annotation_count,
+        component_annotation_name,
+        product_has_field,
+        product_common_source,
+        product_exclude_bounds,
+        product_has_annotation,
+        product_annotation,
+        product_annotation_count,
+        product_documentation,
+        component_payloadless_enum,
+        component_boolean,
+        component_type_head,
+        component_argument_head,
+        component_optional,
     };
 };
+
+/// A selector may be one declaration or a nonempty list of alternatives.
+pub fn selectorList(ast: *const Ast, args: []const ExprId, index: usize) []const ExprId {
+    const expression = args[index];
+    return if (ast.exprTag(expression) == .array_literal) ast.call(expression).args else args[index..][0..1];
+}
+
+pub fn selectorText(ast: *const Ast, literal: token.TokenId) []const u8 {
+    if (literal == .none) return "";
+    const raw = ast.tokenText(literal);
+    if (ast.tokenTag(literal) == .identifier) return raw;
+    std.debug.assert(raw.len >= 2);
+    return raw[1 .. raw.len - 1];
+}
+
+/// Select one actual annotation by its namespace and member.
+/// Duplicate annotation identities are diagnosed in ordinary resolution.
+pub fn findAnnotation(ast: *const Ast, annotation_ids: *const AnnotationIds, range: node.AnnotationRange, selector: AnnotationSelector) ?node.Annotation {
+    if (selector.declaration == .none) return null;
+    for (ast.siteAnnotations(range)) |annotation| {
+        if (annotation_ids.get(annotation.namespace) == selector.declaration) return annotation;
+    }
+    return null;
+}
+
+/// All members and derives for one target share these observations. A
+/// presence check acknowledges the site, but only a selected argument or
+/// an emitted default accounts for its expression.
+pub const SiteConsumer = struct {
+    failed: bool = false,
+    rejected: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    sites: std.AutoHashMapUnmanaged(token.TokenId, void) = .empty,
+    arguments: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    names: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    defaults: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+
+    pub fn deinit(self: *SiteConsumer, gpa: std.mem.Allocator) void {
+        self.rejected.deinit(gpa);
+        self.sites.deinit(gpa);
+        self.arguments.deinit(gpa);
+        self.names.deinit(gpa);
+        self.defaults.deinit(gpa);
+    }
+};
+
+/// A type parameter in a schema describes a value whose concrete type is
+/// inferred by the consuming operation. This also admits structural names
+/// with no lexical binding, which are checked by the name selector.
+pub fn inferredArgument(ast: *const Ast, declaration: DeclId, written: node.TypeRef) bool {
+    if (written.kind != .named) return false;
+    for (ast.declTypeParams(declaration)) |param| {
+        if (ast.tokenName(param.name) == ast.tokenName(written.name)) return true;
+    }
+    for (ast.typeArgs(written.args)) |argument| {
+        if (inferredArgument(ast, declaration, argument)) return true;
+    }
+    return false;
+}
+
+/// A typed site uses the declaration's parameter order and names. Legacy
+/// constants have no signature and continue to select the written keys.
+pub fn parameterIndex(ast: *const Ast, declaration: DeclId, argument: node.AnnotationArgument, ordinal: usize) ?usize {
+    const params = ast.declParams(declaration);
+    if (argument.name == .none) return if (ordinal < params.len) ordinal else null;
+    for (params, 0..) |param, index| {
+        if (ast.tokenName(param.name) == ast.tokenName(argument.name)) return index;
+    }
+    return null;
+}
+
+fn writtenArgument(ast: *const Ast, annotation: node.Annotation, selector: AnnotationSelector) ExprId {
+    const key = selectorText(ast, selector.key);
+    const typed = ast.annotationTarget(selector.declaration) != null;
+    for (ast.annotationArguments(annotation), 0..) |argument, ordinal| {
+        if (argument.name == .none and key.len == 0) return argument.value;
+        if (argument.name != .none and std.mem.eql(u8, ast.tokenText(argument.name), key)) return argument.value;
+        if (typed and argument.name == .none and ordinal < ast.declParams(selector.declaration).len) {
+            const param = ast.declParams(selector.declaration)[ordinal];
+            if (std.mem.eql(u8, ast.tokenText(param.name), key)) return argument.value;
+        }
+    }
+    return .none;
+}
+
+pub fn annotationValue(ast: *const Ast, annotation_ids: *const AnnotationIds, range: node.AnnotationRange, selector: AnnotationSelector) ExprId {
+    const annotation = findAnnotation(ast, annotation_ids, range, selector) orelse return .none;
+    const provided = writtenArgument(ast, annotation, selector);
+    if (provided != .none or selector.key == .none or ast.annotationTarget(selector.declaration) == null) return provided;
+    for (ast.declParams(selector.declaration)) |param| {
+        if (std.mem.eql(u8, ast.tokenText(param.name), selectorText(ast, selector.key))) return param.default;
+    }
+    return .none;
+}
+
+pub fn collectMetadataExpressions(
+    gpa: std.mem.Allocator,
+    ast: *const Ast,
+    annotation_ids: *const AnnotationIds,
+    target: DeclId,
+    members: []const ReflectionMemberPlan,
+    result_chains: *const ResultChains,
+    excluded_leading: ?node.Convention,
+    out: *std.AutoHashMapUnmanaged(ExprId, void),
+) std.mem.Allocator.Error!void {
+    for (members) |member| for (member.metadata) |metadata| {
+        switch (metadata.kind) {
+            .product_annotation => {
+                const value = annotationValue(ast, annotation_ids, ast.declAnnotationRange(target), metadata.annotation);
+                if (value != .none) try out.put(gpa, value, {});
+            },
+            .component_default, .component_annotation => {
+                if (metadata.variant_site) {
+                    for (ast.declVariants(target)) |variant| {
+                        const value = annotationValue(ast, annotation_ids, variant.annotations, metadata.annotation);
+                        if (value != .none) try out.put(gpa, value, {});
+                    }
+                    continue;
+                }
+                if (metadata.result_site != .none) {
+                    const chain = result_chains.get(metadata.result_site) orelse unreachable;
+                    for (chain.sites) |site| {
+                        const value = annotationValue(ast, annotation_ids, site.annotations, metadata.annotation);
+                        if (value != .none) try out.put(gpa, value, {});
+                    }
+                    continue;
+                }
+                if (ast.declTag(target) != .struct_ and ast.declTag(target) != .trait_) continue;
+                for (ast.declFields(target)) |field| {
+                    if (metadata.parameter_site) {
+                        if (field.signature == .none) continue;
+                        for (signatureParameters(ast, field.signature, excluded_leading)) |parameter| {
+                            const value = annotationValue(ast, annotation_ids, parameter.annotations, metadata.annotation);
+                            if (value != .none) try out.put(gpa, value, {});
+                        }
+                        continue;
+                    }
+                    const value = if (metadata.kind == .component_default) field.default_value else annotationValue(ast, annotation_ids, field.annotations, metadata.annotation);
+                    if (value != .none) try out.put(gpa, value, {});
+                }
+            },
+            else => {},
+        }
+    };
+}
+
+pub fn annotationPresent(ast: *const Ast, annotation_ids: *const AnnotationIds, range: node.AnnotationRange, selector: AnnotationSelector) bool {
+    if (selector.key == .none) return findAnnotation(ast, annotation_ids, range, selector) != null;
+    const site = findAnnotation(ast, annotation_ids, range, selector) orelse return false;
+    return writtenArgument(ast, site, selector) != .none;
+}
+
+fn annotationCount(ast: *const Ast, annotation_ids: *const AnnotationIds, range: node.AnnotationRange, selector: AnnotationSelector) u64 {
+    const site = findAnnotation(ast, annotation_ids, range, selector) orelse return 0;
+    const value = writtenArgument(ast, site, selector);
+    if (value == .none) return 0;
+    return if (ast.exprTag(value) == .array_literal or ast.exprTag(value) == .tuple_literal)
+        ast.call(value).args.len
+    else
+        1;
+}
 
 /// An interpolated literal whose every value is a descriptor written without
 /// a format. Expansion writes it as the one plain literal it spells, so it is
@@ -71,14 +412,18 @@ pub const TextPlan = struct {
     metadata_start: u32,
 };
 
-/// An `if` whose condition reads descriptors and literals alone. Expansion
-/// evaluates the condition for each case and component and writes only the
-/// branch it selects. The condition's descriptors are
-/// `ReflectionMemberPlan.metadata[metadata_start..metadata_end]`.
+/// A branch or requirement reads the descriptors in this slice of the
+/// member's metadata. A direct predicate binds the resulting arguments to
+/// the ordinary function's parameters.
+pub const Condition = struct {
+    metadata_start: u32 = 0,
+    metadata_end: u32 = 0,
+    predicate: ?Predicate = null,
+};
+
 pub const DecisionPlan = struct {
     conditional: ExprId,
-    metadata_start: u32,
-    metadata_end: u32,
+    condition: Condition,
 };
 
 /// A `let` or `var` a template member declares and uses. Where expansion
@@ -95,48 +440,103 @@ pub const ErasableUse = struct {
     at: token.TokenId,
 };
 
+/// The resolved function and the call which supplies its scalar inputs.
+/// The declaration, rather than the spelling at the call, identifies the
+/// body to evaluate. Only a single expression is admitted.
+pub const Predicate = struct {
+    function: DeclId,
+    call: ExprId,
+    inverted: bool,
+
+    fn body(self: Predicate, ast: *const Ast) ExprId {
+        return ast.blockOf(ast.declBody(self.function)).tail;
+    }
+
+    pub fn admits(self: Predicate, gpa: std.mem.Allocator, ast: *const Ast, metadata: []const MetadataPlan) !bool {
+        const params = ast.declParams(self.function);
+        const args = ast.call(self.call).args;
+        if (params.len != args.len) return false;
+        for (ast.callNames(self.call)) |name| if (name != .none) return false;
+        const block = ast.blockOf(ast.declBody(self.function));
+        if (block.stmts.len() != 0 or block.tail == .none) return false;
+        var descriptors: u32 = 0;
+        for (params, args) |param, arg| {
+            if (param.convention != .read or param.default != .none) return false;
+            if (decidable(ast, arg, metadata, &descriptors, .{}) != inputKind(ast, param)) return false;
+        }
+        if (descriptors == 0) return false;
+        var scratch = std.heap.stackFallback(512, gpa);
+        const allocator = scratch.get();
+        var names = try ast.parameterNames(allocator, params);
+        defer names.deinit(allocator);
+        return decidable(ast, block.tail, &.{}, &descriptors, .{ .params = params, .names = names }) == .boolean;
+    }
+
+    fn inputKind(ast: *const Ast, param: node.Param) Decidable {
+        return if (std.mem.eql(u8, ast.tokenText(param.written.name), "Bool")) .boolean else .integer;
+    }
+};
+
+const Inputs = struct {
+    params: []const node.Param = &.{},
+    names: std.AutoHashMapUnmanaged(StringId, u32) = .empty,
+    values: []const u64 = &.{},
+
+    fn index(self: Inputs, ast: *const Ast, id: ExprId) ?u32 {
+        return self.names.get(ast.tokenName(ast.exprMain(id)));
+    }
+};
+
 /// What a decidable condition's subexpression evaluates to.
-const Decidable = enum { boolean, integer };
+const Decidable = enum { boolean, integer, name };
+
+/// Validation and evaluation share the classification of a reflected value.
+fn descriptorCategory(kind: MetadataPlan.Kind) ?Decidable {
+    return switch (kind) {
+        .components_named, .case_has_annotation, .component_finite, .component_is_constant, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .product_common_source, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
+        .case_ordinal, .component_count, .parameter_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
+        .component_name, .parameter_name, .parameter_convention, .component_annotation_name, .case_name, .case_lower_name => .name,
+        .parameter_value, .invoke, .projected, .component_implementation, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
+    };
+}
 
 /// Whether expansion can evaluate `id` from the descriptors in `metadata`
 /// alone, and to which kind of value: a `Bool` descriptor, an integer one, a
 /// literal, or `!`, `&&`, `||`, `==` and `!=` over two values of one kind,
 /// an order comparison of two integers, or parentheses over those. `descriptors` counts the descriptors read, so a caller can
 /// refuse a condition that reads none.
-fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descriptors: *u32) ?Decidable {
+fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descriptors: *u32, inputs: Inputs) ?Decidable {
     switch (ast.exprTag(id)) {
-        .grouped => return decidable(ast, ast.unaryOperand(id), metadata, descriptors),
-        .not => return if (decidable(ast, ast.unaryOperand(id), metadata, descriptors) == .boolean) .boolean else null,
+        .grouped => return decidable(ast, ast.unaryOperand(id), metadata, descriptors, inputs),
+        .not => return if (decidable(ast, ast.unaryOperand(id), metadata, descriptors, inputs) == .boolean) .boolean else null,
         .logical_and, .logical_or => {
             const operands = ast.binary(id);
-            if (decidable(ast, operands.lhs, metadata, descriptors) != .boolean) return null;
-            if (decidable(ast, operands.rhs, metadata, descriptors) != .boolean) return null;
+            if (decidable(ast, operands.lhs, metadata, descriptors, inputs) != .boolean) return null;
+            if (decidable(ast, operands.rhs, metadata, descriptors, inputs) != .boolean) return null;
             return .boolean;
         },
         .eq, .ne => {
             const operands = ast.binary(id);
-            const lhs = decidable(ast, operands.lhs, metadata, descriptors) orelse return null;
-            if (decidable(ast, operands.rhs, metadata, descriptors) != lhs) return null;
-            if (lhs == .integer and !comparesDescriptor(ast, operands.lhs, operands.rhs, metadata)) return null;
+            const lhs = decidable(ast, operands.lhs, metadata, descriptors, inputs) orelse return null;
+            if (decidable(ast, operands.rhs, metadata, descriptors, inputs) != lhs) return null;
+            if (lhs != .boolean and !comparesDescriptor(ast, operands.lhs, operands.rhs, metadata, inputs)) return null;
             return .boolean;
         },
         .lt, .le, .gt, .ge => {
             const operands = ast.binary(id);
-            if (decidable(ast, operands.lhs, metadata, descriptors) != .integer) return null;
-            if (decidable(ast, operands.rhs, metadata, descriptors) != .integer) return null;
-            if (!comparesDescriptor(ast, operands.lhs, operands.rhs, metadata)) return null;
+            if (decidable(ast, operands.lhs, metadata, descriptors, inputs) != .integer) return null;
+            if (decidable(ast, operands.rhs, metadata, descriptors, inputs) != .integer) return null;
+            if (!comparesDescriptor(ast, operands.lhs, operands.rhs, metadata, inputs)) return null;
             return .boolean;
         },
         .bool_literal => return .boolean,
+        .str_literal => return .name,
         .int_literal => return if (integerLiteral(ast, id) != null) .integer else null,
-        .field => {
+        .name_ref => return Predicate.inputKind(ast, inputs.params[inputs.index(ast, id) orelse return null]),
+        .field, .call => {
             const kind = descriptorKind(id, metadata) orelse return null;
             descriptors.* += 1;
-            return switch (kind) {
-                .components_named => .boolean,
-                .case_ordinal, .component_count, .component_ordinal => .integer,
-                .case_name, .component_name => null,
-            };
+            return descriptorCategory(kind);
         },
         else => return null,
     }
@@ -146,18 +546,35 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
 /// reads a literal on the other side as the descriptor's `UInt64`. Two
 /// literals compared are `Int64`, which may refuse a literal expansion could
 /// read, so that comparison is ordinary code.
-fn comparesDescriptor(ast: *const Ast, lhs: ExprId, rhs: ExprId, metadata: []const MetadataPlan) bool {
+fn comparesDescriptor(ast: *const Ast, lhs: ExprId, rhs: ExprId, metadata: []const MetadataPlan, inputs: Inputs) bool {
+    if (inputs.params.len != 0) {
+        return ast.exprTag(ast.withoutGroups(lhs)) == .name_ref or ast.exprTag(ast.withoutGroups(rhs)) == .name_ref;
+    }
     return descriptorKind(ast.withoutGroups(lhs), metadata) != null or descriptorKind(ast.withoutGroups(rhs), metadata) != null;
 }
 
-fn descriptorKind(id: ExprId, metadata: []const MetadataPlan) ?MetadataPlan.Kind {
+fn descriptorFor(id: ExprId, metadata: []const MetadataPlan) ?MetadataPlan {
     for (metadata) |entry| {
-        if (entry.expression == id) return entry.kind;
+        if (entry.expression == id) return entry;
     }
     return null;
 }
 
-fn integerLiteral(ast: *const Ast, id: ExprId) ?u64 {
+fn descriptorKind(id: ExprId, metadata: []const MetadataPlan) ?MetadataPlan.Kind {
+    return (descriptorFor(id, metadata) orelse return null).kind;
+}
+
+/// Read a positional selector as a decimal ordinal. This is a literal
+/// selector, never an expression evaluated in the target's scope.
+pub fn decimalOrdinal(ast: *const Ast, id: ExprId) ?u32 {
+    if (ast.exprTag(id) != .int_literal) return null;
+    const spelling = ast.tokenText(ast.exprMain(id));
+    if (spelling.len == 0) return null;
+    for (spelling) |byte| if (!std.ascii.isDigit(byte)) return null;
+    return std.math.cast(u32, integerLiteral(ast, id) orelse return null);
+}
+
+pub fn integerLiteral(ast: *const Ast, id: ExprId) ?u64 {
     return std.fmt.parseInt(u64, ast.tokenText(ast.exprMain(id)), 0) catch null;
 }
 
@@ -166,7 +583,7 @@ fn integerLiteral(ast: *const Ast, id: ExprId) ?u64 {
 /// no descriptor is ordinary code.
 pub fn decidesCondition(ast: *const Ast, condition: ExprId, metadata: []const MetadataPlan) bool {
     var descriptors: u32 = 0;
-    return decidable(ast, condition, metadata, &descriptors) == .boolean and descriptors != 0;
+    return decidable(ast, condition, metadata, &descriptors, .{}) == .boolean and descriptors != 0;
 }
 
 pub const OrdinalPlan = struct {
@@ -225,15 +642,38 @@ pub const ParameterPlan = struct {
     references: []ParameterReference,
 };
 
+pub const ConstructionSelector = enum {
+    product,
+    case,
+    checked_newtype,
+    empty_case,
+
+    pub fn admits(self: ConstructionSelector, target: node.Decl.Tag) bool {
+        return switch (self) {
+            .product => target == .struct_ or target == .trait_,
+            .case => target == .struct_ or target == .enum_,
+            .checked_newtype => target == .newtype,
+            .empty_case => target == .enum_,
+        };
+    }
+};
+
 pub const ConstructionPlan = struct {
     call: ExprId,
     recipe: ExprId,
     finalization: ExprId,
     result: BindingId,
-    product: bool,
+    selector: ConstructionSelector,
+    first_annotation: ?AnnotationSelector = null,
 };
 
-pub const ComponentTypePlan = struct { tokens: token.TokenRange, selection_base: bool = false };
+pub const ComponentTypePlan = struct {
+    tokens: token.TokenRange,
+    selection_base: bool = false,
+    parameter: ?u32 = null,
+    is_parameter: bool = false,
+    pack_input: bool = false,
+};
 
 pub const LocalRename = struct {
     at: token.TokenId,
@@ -242,9 +682,33 @@ pub const LocalRename = struct {
     source: BindingId = .none,
 };
 
+/// A selected type or case, retaining its authored diagnostic position.
+pub const ResultSite = struct {
+    name: token.TokenId,
+    annotations: node.AnnotationRange,
+};
+
+pub const ResultChain = struct {
+    offsets: []const u32,
+    sites: []const ResultSite,
+
+    fn at(self: ResultChain, method: usize) []const ResultSite {
+        return self.sites[self.offsets[method]..self.offsets[method + 1]];
+    }
+};
+
+pub const ResultChains = std.AutoHashMapUnmanaged(ExprId, ResultChain);
+
 pub const ComponentTypes = struct {
+    result_chains: *const ResultChains,
     offsets: []const u32,
     text: []const []const u8,
+    parameter_offsets: []const u32 = &.{},
+    parameters: []const []const u8 = &.{},
+
+    pub fn parameter(self: ComponentTypes, method: usize, index: usize) []const u8 {
+        return self.parameters[self.parameter_offsets[method] + index];
+    }
 };
 
 pub const ReflectionMemberPlan = struct {
@@ -351,13 +815,93 @@ const BindingKey = struct {
 const RenderState = struct {
     case: ?CaseOrdinal = null,
     component: ?ComponentOrdinal = null,
+    parameter: ?u32 = null,
+    result: ?ResultSite = null,
+
+    fn ordinal(self: RenderState) RenderError!usize {
+        if (self.parameter) |index| return index;
+        return ordinalIndex(self.component orelse return error.ComponentPlaceOutsideLoop);
+    }
 };
 
 fn ordinalIndex(ordinal: anytype) usize {
     return @intFromEnum(ordinal);
 }
 
+pub fn validPrefixes(memo: *const constfold.Memo, value: constfold.Value) bool {
+    if (value == .string) return value.string.len != 0;
+    if (value != .aggregate) return false;
+    const list = memo.pool.get(value.aggregate);
+    if (list != .array or list.array.len == 0) return false;
+    for (list.array) |item| {
+        const prefix = memo.pool.get(item);
+        if (prefix != .string or prefix.string.len == 0) return false;
+    }
+    return true;
+}
+
+/// The same grouping drives the projected type, a packed expression and
+/// each place selected from it. A wide signature splits into equal runs
+/// of ceil(count / max_tuple_arity), with a possibly shorter final run.
+/// Only groups of two or more need a tuple. The path is logarithmic in
+/// the number of parameters and never uses an oversized tuple.
+pub const PackedPosition = struct {
+    path: [@bitSizeOf(usize)]u8 = undefined,
+    depth: usize = 0,
+    opens: usize = 0,
+    closes: usize = 0,
+
+    pub fn of(count: usize, index: usize) PackedPosition {
+        std.debug.assert(index < count);
+        var result: PackedPosition = .{};
+        var remaining = count;
+        var offset = index;
+        while (remaining > 1) {
+            const width = 1 + (remaining - 1) / node.max_tuple_arity;
+            const field = offset / width;
+            result.path[result.depth] = @intCast(field);
+            result.depth += 1;
+            if (offset == 0) result.opens += 1;
+            if (offset + 1 == remaining) result.closes += 1;
+            remaining = @min(width, remaining - field * width);
+            offset %= width;
+        }
+        return result;
+    }
+};
+
+test "packed signatures retain every place across nested tuple boundaries" {
+    for ([_]usize{ 1, 2, 7, 8, 9, 16, 17, 63, 64, 65, 511, 512, 513 }) |count| {
+        var tree_depth: usize = 0;
+        var previous: ?PackedPosition = null;
+        for (0..count) |index| {
+            const next = PackedPosition.of(count, index);
+            tree_depth += next.opens;
+            try std.testing.expectEqual(next.depth, tree_depth);
+            if (previous) |prior| {
+                const path = next.path[0..next.depth];
+                const prior_path = prior.path[0..prior.depth];
+                try std.testing.expect(std.mem.order(u8, prior_path, path) == .lt);
+                try std.testing.expect(!std.mem.startsWith(u8, path, prior_path));
+            }
+            for (next.path[0..next.depth]) |field| try std.testing.expect(field < node.max_tuple_arity);
+            tree_depth -= next.closes;
+            previous = next;
+        }
+        try std.testing.expectEqual(@as(usize, 0), tree_depth);
+    }
+}
+
+/// Select the same signature slice for projection, traversal and invocation.
+/// Only the first parameter can be supplied separately by the adapter.
+pub fn signatureParameters(ast: *const Ast, signature: DeclId, excluded_leading: ?node.Convention) []const node.Param {
+    const parameters = ast.declParams(signature);
+    if (parameters.len != 0 and parameters[0].convention == excluded_leading) return parameters[1..];
+    return parameters;
+}
+
 const Renderer = struct {
+    excluded_leading: ?node.Convention,
     gpa: std.mem.Allocator,
     ast: *const Ast,
     plan: *const ReflectionMemberPlan,
@@ -367,6 +911,16 @@ const Renderer = struct {
     source: []const u8,
     target: DeclId,
     component_types: ComponentTypes,
+    annotation_ids: *const AnnotationIds,
+    consumer: ?*SiteConsumer,
+    schemas: *schema.Index,
+    schema_key: schema.Key,
+    names: constfold.Names,
+    folded: *constfold.Memo,
+    metadata_expressions: []const CopiedMetadataExpression,
+    component_shapes: []const FieldInfo,
+    rejection: *?Rejection,
+    checked_option_qualifier: ?[]const u8,
     out: std.ArrayList(u8) = .empty,
     origins: std.ArrayList(OriginSegment) = .empty,
     /// The origins begun and not yet ended, innermost last.
@@ -375,6 +929,11 @@ const Renderer = struct {
     operations: []Operation,
     bindings: std.ArrayList([]const u8) = .empty,
     binding_index: std.AutoHashMapUnmanaged(BindingKey, u32) = .empty,
+    field_names: std.StringHashMapUnmanaged(node.Field) = .empty,
+    field_graphs: std.AutoHashMapUnmanaged(ExprId, schema.FieldGraph) = .empty,
+    // One set per expanded member. Keys backed by decoded literals live
+    // until the member is complete, independently of the source tokens.
+    unique_names: std.StringHashMapUnmanaged(u32) = .empty,
     /// The identifiers the target and the derive spell, shared by every
     /// member rendered for one derive.
     spelled: *const Spelled,
@@ -402,6 +961,13 @@ const Renderer = struct {
         for (self.member_type_names) |name| if (name.len != 0) self.gpa.free(name);
         self.gpa.free(self.member_type_names);
         self.binding_index.deinit(self.gpa);
+        self.field_names.deinit(self.gpa);
+        var graphs = self.field_graphs.valueIterator();
+        while (graphs.next()) |graph| graph.deinit(self.gpa);
+        self.field_graphs.deinit(self.gpa);
+        var names = self.unique_names.keyIterator();
+        while (names.next()) |name| self.gpa.free(name.*);
+        self.unique_names.deinit(self.gpa);
         self.occupied.deinit(self.gpa);
     }
 
@@ -412,7 +978,7 @@ const Renderer = struct {
 
     fn caseCount(self: *const Renderer) RenderError!usize {
         return switch (self.ast.declTag(self.target)) {
-            .struct_, .newtype => 1,
+            .struct_, .newtype, .trait_ => 1,
             .enum_ => self.ast.declVariants(self.target).len,
             else => error.UnsupportedReflectionTarget,
         };
@@ -420,7 +986,7 @@ const Renderer = struct {
 
     fn componentCount(self: *const Renderer, case: CaseOrdinal) RenderError!usize {
         return switch (self.ast.declTag(self.target)) {
-            .struct_ => self.ast.declFields(self.target).len,
+            .struct_, .trait_ => self.ast.declFields(self.target).len,
             .newtype => 1,
             .enum_ => self.ast.variantFields(self.ast.declVariants(self.target)[ordinalIndex(case)]).len,
             else => error.UnsupportedReflectionTarget,
@@ -510,44 +1076,27 @@ const Renderer = struct {
                 const component_count = try self.componentCount(case);
                 for (0..component_count) |component_index| {
                     const component: ComponentOrdinal = @enumFromInt(component_index);
-                    var local = std.math.cast(u32, subject_ordinal) orelse return error.Overflow;
-                    while (true) : (local = try std.math.add(u32, local, 1)) {
-                        const candidate = try std.fmt.allocPrint(
-                            self.gpa,
-                            "_linea_derive_{d}_{d}_{d}_{d}",
-                            .{ derive.index(), case_index, component_index, local },
-                        );
-                        if (self.taken(candidate)) {
-                            self.gpa.free(candidate);
-                            continue;
-                        }
-                        const index = std.math.cast(u32, self.bindings.items.len) orelse {
-                            self.gpa.free(candidate);
-                            return error.Overflow;
-                        };
-                        self.occupied.put(self.gpa, candidate, {}) catch |err| {
-                            self.gpa.free(candidate);
-                            return err;
-                        };
-                        self.bindings.append(self.gpa, candidate) catch |err| {
-                            _ = self.occupied.remove(candidate);
-                            self.gpa.free(candidate);
-                            return err;
-                        };
-                        self.binding_index.put(
-                            self.gpa,
-                            .{ .subject = subject, .case = case, .component = component },
-                            index,
-                        ) catch |err| {
-                            _ = self.bindings.pop();
-                            _ = self.occupied.remove(candidate);
-                            self.gpa.free(candidate);
-                            return err;
-                        };
-                        break;
-                    }
+                    const index = try self.freshBinding(derive.index(), case_index, component_index, subject_ordinal);
+                    try self.binding_index.put(self.gpa, .{ .subject = subject, .case = case, .component = component }, index);
                 }
             }
+        }
+    }
+
+    fn freshBinding(self: *Renderer, source: usize, case: usize, component: usize, ordinal: usize) RenderError!u32 {
+        var local = std.math.cast(u32, ordinal) orelse return error.Overflow;
+        while (true) : (local = try std.math.add(u32, local, 1)) {
+            const candidate = try std.fmt.allocPrint(self.gpa, "_linea_derive_{d}_{d}_{d}_{d}", .{ source, case, component, local });
+            if (self.taken(candidate)) {
+                self.gpa.free(candidate);
+                continue;
+            }
+            errdefer self.gpa.free(candidate);
+            const index = std.math.cast(u32, self.bindings.items.len) orelse return error.Overflow;
+            try self.occupied.put(self.gpa, candidate, {});
+            errdefer _ = self.occupied.remove(candidate);
+            try self.bindings.append(self.gpa, candidate);
+            return index;
         }
     }
 
@@ -582,7 +1131,17 @@ const Renderer = struct {
                     const at = self.component_types.offsets[ordinalIndex(case)] + ordinalIndex(component);
                     const plan = self.plan.component_types[operation.index];
                     if (plan.selection_base) try self.append("(");
-                    try self.appendCopied(self.component_types.text[at], state);
+                    if (plan.pack_input) {
+                        try self.appendPackedInput(state);
+                    } else if (state.parameter orelse plan.parameter) |index| {
+                        const field = try self.componentField(state);
+                        const parameters = signatureParameters(self.ast, field.signature, self.excluded_leading);
+                        if (index >= parameters.len) {
+                            self.rejection.* = .{ .field = field.name, .message = .none, .label = .none };
+                            return error.MissingParameter;
+                        }
+                        try self.appendCopied(self.component_types.parameter(at, index), state);
+                    } else try self.appendCopied(self.component_types.text[at], state);
                     if (plan.selection_base) try self.append(")");
                 },
                 .local => try self.renderLocal(self.plan.locals[operation.index], state),
@@ -679,7 +1238,7 @@ const Renderer = struct {
 
     fn fieldsOfCase(self: *const Renderer, case: CaseOrdinal) []const node.Field {
         return switch (self.ast.declTag(self.target)) {
-            .struct_ => self.ast.declFields(self.target),
+            .struct_, .trait_ => self.ast.declFields(self.target),
             .enum_ => self.ast.variantFields(self.ast.declVariants(self.target)[ordinalIndex(case)]),
             .newtype => &.{},
             else => unreachable,
@@ -695,12 +1254,15 @@ const Renderer = struct {
     /// Ordinary struct fields are named. Tuple components, variant payloads
     /// and newtype bases are positional.
     fn componentsNamed(self: *const Renderer) bool {
-        return self.ast.declTag(self.target) == .struct_ and !self.isTuple();
+        return self.ast.declTag(self.target) == .trait_ or (self.ast.declTag(self.target) == .struct_ and !self.isTuple());
     }
 
     fn caseName(self: *const Renderer, case: CaseOrdinal) []const u8 {
         return switch (self.ast.declTag(self.target)) {
             .struct_, .newtype => self.ast.tokenText(self.ast.declName(self.target)),
+            // A trait template matches the generated companion, whose name
+            // and implementation parameter are supplied by the enclosing impl.
+            .trait_ => "Self",
             .enum_ => self.ast.tokenText(self.ast.declVariants(self.target)[ordinalIndex(case)].name),
             else => unreachable,
         };
@@ -804,22 +1366,73 @@ const Renderer = struct {
     }
 
     fn renderLoop(self: *Renderer, plan: ComponentLoopPlan, state: RenderState) RenderError!void {
-        const case = state.case orelse return error.ComponentPlaceOutsideLoop;
-        std.debug.assert(state.component == null);
+        const static_cases = plan.kind == .static_cases;
+        const parameters = plan.kind == .method_parameters;
+        const case: ?CaseOrdinal = switch (plan.kind) {
+            .static_cases => blk: {
+                if (self.ast.declTag(self.target) != .enum_ or state.case != null) return error.UnsupportedReflectionTarget;
+                break :blk null;
+            },
+            .product_components => blk: {
+                switch (self.ast.declTag(self.target)) {
+                    .struct_, .newtype, .trait_ => {},
+                    else => return error.UnsupportedReflectionTarget,
+                }
+                break :blk @enumFromInt(0);
+            },
+            .active_components, .static_components, .method_parameters => state.case orelse return error.ComponentPlaceOutsideLoop,
+        };
+        std.debug.assert((state.component != null) == parameters);
         const body = self.ast.exprSpan(plan.body);
-        const count = try self.componentCount(case);
+        const results = if (plan.result != null)
+            (self.component_types.result_chains.get(plan.loop) orelse return error.UnsupportedReflectionTarget).at(ordinalIndex(state.component.?))
+        else
+            &[_]ResultSite{};
+        const count = if (static_cases) try self.caseCount() else if (plan.result != null) results.len else if (parameters)
+            signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len
+        else
+            try self.componentCount(case.?);
         const loop_origin = try self.beginOrigin(plan.body, state);
-        try self.append("{\n");
+        // A fallible pack must commit each successful transfer before the
+        // next expression can leave. Keep the final tuple free of fallible work.
+        const staged = plan.packing == .releasing and count > 1;
+        const first_binding = self.bindings.items.len;
+        if (plan.packing == .none or staged) try self.append("{\n");
+        if (plan.packing != .none and count <= 1) try self.append("(");
         for (0..count) |step| {
-            const component_index = if (plan.reversed) count - 1 - step else step;
-            const component: ComponentOrdinal = @enumFromInt(component_index);
-            const component_state: RenderState = .{ .case = case, .component = component };
-            const component_origin = try self.beginOrigin(plan.body, component_state);
-            try self.renderRange(body.start, body.end, component_state);
-            try self.endOrigin(component_origin);
-            try self.append("\n");
+            const index = if (plan.reversed) count - 1 - step else step;
+            const child_state: RenderState = if (static_cases)
+                .{ .case = @enumFromInt(index) }
+            else if (parameters)
+                .{ .case = case, .component = state.component, .parameter = @intCast(index), .result = if (plan.result != null) results[index] else null }
+            else
+                .{ .case = case, .component = @enumFromInt(index) };
+            const child_origin = try self.beginOrigin(plan.body, child_state);
+            const part = if (plan.packing == .direct) try self.beginPackedPart(count, step) else null;
+            if (staged) {
+                const local = try self.freshBinding(plan.loop.index(), ordinalIndex(case.?), ordinalIndex(state.component.?), step);
+                try self.append(if (step + 1 == count) "let " else "defer let ");
+                try self.append(self.bindings.items[local]);
+                try self.append(": ");
+                try self.appendPackedParameter(child_state, index);
+                try self.append(" = ");
+            }
+            try self.renderRange(body.start, body.end, child_state);
+            if (staged) try self.append(";");
+            try self.endOrigin(child_origin);
+            if (part) |position| {
+                try self.endPackedPart(position);
+            } else if (plan.packing == .none or staged) try self.append("\n");
         }
-        try self.append("}");
+        if (staged) {
+            for (0..count) |step| {
+                const position = try self.beginPackedPart(count, step);
+                try self.append(self.bindings.items[first_binding + step]);
+                try self.endPackedPart(position);
+            }
+        }
+        if (plan.packing == .none or staged) try self.append("}");
+        if (plan.packing != .none and count <= 1) try self.append(")");
         try self.endOrigin(loop_origin);
     }
 
@@ -847,9 +1460,25 @@ const Renderer = struct {
     }
 
     fn renderConstruction(self: *Renderer, plan: ConstructionPlan, state: RenderState) RenderError!void {
-        const case: CaseOrdinal = if (plan.product) @enumFromInt(0) else state.case orelse return error.UnsupportedReflectionTarget;
-        if (self.ast.declTag(self.target) == .newtype or
-            (plan.product and self.ast.declTag(self.target) != .struct_)) return error.UnsupportedReflectionTarget;
+        const case: CaseOrdinal = switch (plan.selector) {
+            .case, .empty_case => state.case orelse return error.UnsupportedReflectionTarget,
+            else => @enumFromInt(0),
+        };
+        if (!plan.selector.admits(self.ast.declTag(self.target))) return error.UnsupportedReflectionTarget;
+        if (plan.selector == .empty_case) {
+            if (try self.componentCount(case) != 0) {
+                self.rejection.* = .{ .field = self.ast.declVariants(self.target)[ordinalIndex(case)].name, .message = .none, .label = .none };
+                return error.PayloadCaseValue;
+            }
+            const origin = try self.beginOrigin(plan.call, .{ .case = case });
+            try self.append(self.ast.tokenText(self.ast.declName(self.target)));
+            try self.append(".");
+            try self.append(self.caseName(case));
+            try self.endOrigin(origin);
+            return;
+        }
+        const checked_newtype = plan.selector == .checked_newtype;
+        const refined = checked_newtype and self.ast.newtypeRefinement(self.target) != null;
         const origin = try self.beginOrigin(plan.call, .{ .case = case });
         try self.append("{\n");
         const block = self.ast.blockOf(plan.recipe);
@@ -857,7 +1486,7 @@ const Renderer = struct {
         const start = self.ast.tokenSpan(tokens.start).end;
         const end = self.ast.exprSpan(block.tail).start;
         const count = try self.componentCount(case);
-        const struct_target = self.ast.declTag(self.target) == .struct_;
+        const struct_target = self.ast.declTag(self.target) == .struct_ or self.ast.declTag(self.target) == .trait_;
         const positional = self.isTuple();
         var closing = tokens.end.index();
         while (closing > tokens.start.index() and self.ast.tokenTag(token.TokenId.at(closing - 1)).isTrivia()) closing -= 1;
@@ -866,20 +1495,45 @@ const Renderer = struct {
             self.ast.tokenSpan(token.TokenId.at(closing - 1)).start
         else
             tail_end;
-        for (0..count) |index| {
-            const component: ComponentOrdinal = @enumFromInt(index);
-            const component_state: RenderState = .{ .case = case, .component = component };
-            const component_origin = try self.beginOrigin(plan.recipe, component_state);
-            try self.renderRange(start, end, component_state);
-            try self.renderRange(tail_end, trailing_end, component_state);
-            try self.append("\n");
-            try self.endOrigin(component_origin);
+        // Explicitly prioritized components materialize before their peers,
+        // preserving declaration order within each partition. The final
+        // constructor below always uses the original declaration ordinals.
+        const passes: usize = if (plan.first_annotation != null) 2 else 1;
+        for (0..passes) |pass| {
+            for (0..count) |index| {
+                if (plan.first_annotation) |selector| {
+                    const range = self.fieldsOfCase(case)[index].annotations;
+                    _ = try self.observe(range, selector, false);
+                    const prioritized = findAnnotation(self.ast, self.annotation_ids, range, selector) != null;
+                    if (prioritized != (pass == 0)) continue;
+                }
+                const component: ComponentOrdinal = @enumFromInt(index);
+                const component_state: RenderState = .{ .case = case, .component = component };
+                const component_origin = try self.beginOrigin(plan.recipe, component_state);
+                try self.renderRange(start, end, component_state);
+                try self.renderRange(tail_end, trailing_end, component_state);
+                try self.append("\n");
+                try self.endOrigin(component_origin);
+            }
         }
         try self.append("let _: () = ");
         const finalization = self.ast.exprSpan(plan.finalization);
         try self.renderRange(finalization.start, finalization.end, .{ .case = case });
         try self.append(";\n");
-        if (positional) {
+        if (checked_newtype) {
+            if (!refined) {
+                // Total nominal construction still answers the prelude's
+                // Option. The resolver supplies its declaring module's route
+                // when the generated member belongs to a different module.
+                if (self.checked_option_qualifier) |qualifier| {
+                    try self.append(qualifier);
+                    try self.append(".");
+                }
+                try self.append("Option.Some(");
+            }
+            try self.append(self.ast.tokenText(self.ast.declName(self.target)));
+            try self.append(if (refined) "?(" else "(");
+        } else if (positional) {
             try self.append("(");
         } else if (struct_target) {
             try self.append(".{ ");
@@ -901,6 +1555,7 @@ const Renderer = struct {
             try self.endOrigin(component_origin);
         }
         if (struct_target and !positional) try self.append(" }") else if (count != 0) try self.append(")");
+        if (checked_newtype and !refined) try self.append(")");
         try self.append("\n}");
         try self.endOrigin(origin);
     }
@@ -913,10 +1568,737 @@ const Renderer = struct {
         try self.endOrigin(origin);
     }
 
+    fn componentField(self: *const Renderer, state: RenderState) RenderError!node.Field {
+        const case = state.case orelse return error.ComponentPlaceOutsideLoop;
+        const component = state.component orelse return error.ComponentPlaceOutsideLoop;
+        return self.fieldsOfCase(case)[ordinalIndex(component)];
+    }
+
+    fn copiedMetadataExpression(self: *Renderer, expression: ExprId, state: RenderState) RenderError!void {
+        if (expression == .none) return error.MissingAnnotationValue;
+        // Metadata expressions are collected once per derive, deduplicated
+        // by typed expression identity and sorted before rendering.
+        var lo: usize = 0;
+        var hi = self.metadata_expressions.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const candidate = self.metadata_expressions[mid];
+            if (candidate.expression.index() < expression.index()) lo = mid + 1 else hi = mid;
+        }
+        if (lo == self.metadata_expressions.len or self.metadata_expressions[lo].expression != expression)
+            return error.MissingAnnotationValue;
+        try self.append("(");
+        try self.appendCopied(self.metadata_expressions[lo].text, state);
+        try self.append(")");
+    }
+
+    fn componentInfo(self: *const Renderer, state: RenderState) RenderError!FieldInfo {
+        const case = state.case orelse return error.ComponentPlaceOutsideLoop;
+        const component = state.component orelse return error.ComponentPlaceOutsideLoop;
+        const at = self.component_types.offsets[ordinalIndex(case)] + ordinalIndex(component);
+        return self.component_shapes[at];
+    }
+
+    /// A descriptor name is either a field's declared spelling or an
+    /// annotation argument written as a name or a string literal.
+    fn observeName(self: *Renderer, range: node.AnnotationRange, selector: AnnotationSelector) RenderError!ExprId {
+        const value = try self.observe(range, selector, true);
+        if (value != .none and self.ast.exprTag(value) == .name_ref) {
+            if (self.consumer) |consumer| try consumer.names.put(self.gpa, value, {});
+        }
+        return value;
+    }
+
+    fn annotationParameter(self: *const Renderer, state: RenderState) RenderError!node.Param {
+        const field = try self.componentField(state);
+        const index = state.parameter orelse return error.UnsupportedReflectionTarget;
+        const params = signatureParameters(self.ast, field.signature, self.excluded_leading);
+        if (index >= params.len) return error.UnsupportedReflectionTarget;
+        return params[index];
+    }
+
+    fn annotationAnchor(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!token.TokenId {
+        if (plan.product) return self.ast.declName(self.target);
+        if (plan.result_site != .none) {
+            return (state.result orelse return error.UnsupportedReflectionTarget).name;
+        }
+        if (plan.parameter_site) return (try self.annotationParameter(state)).name;
+        return (try self.componentField(state)).name;
+    }
+
+    fn annotationSite(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!node.AnnotationRange {
+        if (plan.variant_site) return self.caseAnnotations(state);
+        if (plan.result_site != .none) {
+            return (state.result orelse return error.UnsupportedReflectionTarget).annotations;
+        }
+        if (plan.parameter_site) return (try self.annotationParameter(state)).annotations;
+        return (try self.componentField(state)).annotations;
+    }
+
+    fn parameterText(self: *const Renderer, state: RenderState, kind: MetadataPlan.Kind) RenderError![]const u8 {
+        const signature = (try self.componentField(state)).signature;
+        const params = signatureParameters(self.ast, signature, self.excluded_leading);
+        const index = state.parameter orelse if (params.len == 1) 0 else return error.UnsupportedReflectionTarget;
+        return if (kind == .parameter_convention) @tagName(params[index].convention) else self.ast.tokenText(params[index].name);
+    }
+
+    fn nameOperand(self: *Renderer, id: ExprId, metadata: []const MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
+        const operand = self.ast.withoutGroups(id);
+        if (descriptorFor(operand, metadata)) |plan| {
+            if (plan.kind == .case_name or plan.kind == .case_lower_name) {
+                const name = self.caseName(state.case orelse return error.UnsupportedReflectionTarget);
+                if (plan.kind == .case_name) return name;
+                for (name) |byte| try scratch.append(self.gpa, std.ascii.toLower(byte));
+                return scratch.items;
+            }
+            return self.descriptorName(plan, state, scratch);
+        }
+        if (!try self.ast.literalText(self.gpa, scratch, operand)) return error.MissingAnnotationValue;
+        return scratch.items;
+    }
+
+    fn descriptorName(self: *Renderer, plan: MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
+        if (plan.kind == .parameter_name or plan.kind == .parameter_convention) return self.parameterText(state, plan.kind);
+        const field = try self.componentField(state);
+        if (plan.kind == .component_name or plan.annotation.declaration == .none) return self.ast.tokenText(field.name);
+        const value = try self.observeName(field.annotations, plan.annotation);
+        if (value == .none) return error.MissingAnnotationValue;
+        if (self.ast.exprTag(value) == .name_ref) return self.ast.tokenText(self.ast.exprMain(value));
+        if (self.ast.exprTag(value) != .str_literal or !try self.ast.literalText(self.gpa, scratch, value)) return error.MissingAnnotationValue;
+        return scratch.items;
+    }
+
+    fn indexFields(self: *Renderer) RenderError!void {
+        if (self.field_names.count() == 0) {
+            for (self.ast.declFields(self.target)) |field| {
+                if (field.name != .none) try self.field_names.put(self.gpa, self.ast.tokenText(field.name), field);
+            }
+        }
+    }
+
+    fn hasField(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!bool {
+        try self.indexFields();
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(self.gpa);
+        const target = self.field_names.get(try self.descriptorName(plan, state, &scratch)) orelse return false;
+        const args = self.ast.call(plan.expression).args;
+        if (args.len == 1) return true;
+        const reverse_lookup = args.len == 3;
+        for (selectorList(self.ast, args, 1)) |marker| {
+            const declaration = self.annotation_ids.get(self.ast.exprMain(marker)) orelse return error.UnsupportedReflectionTarget;
+            const selector: AnnotationSelector = .{ .declaration = declaration };
+            if (!reverse_lookup) {
+                if (findAnnotation(self.ast, self.annotation_ids, target.annotations, selector) != null) return false;
+                continue;
+            }
+            // A reverse lookup inspects a structural name on the other field.
+            // Its own expansion must still consume the referenced metadata.
+            for (selectorList(self.ast, args, 2)) |key| {
+                const reverse = annotationValue(self.ast, self.annotation_ids, target.annotations, .{
+                    .declaration = declaration,
+                    .key = self.ast.exprMain(key),
+                });
+                if (reverse == .none) continue;
+                const other = try self.referencedField(reverse, &scratch) orelse continue;
+                if (other.name == (try self.componentField(state)).name) return true;
+            }
+        }
+        return !reverse_lookup;
+    }
+
+    fn referencedField(self: *Renderer, value: ExprId, scratch: *std.ArrayList(u8)) RenderError!?node.Field {
+        if (self.ast.exprTag(value) == .name_ref) return self.field_names.get(self.ast.tokenText(self.ast.exprMain(value)));
+        scratch.clearRetainingCapacity();
+        if (self.ast.exprTag(value) != .str_literal or !try self.ast.literalText(self.gpa, scratch, value)) return null;
+        return self.field_names.get(scratch.items);
+    }
+
+    fn commonSource(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!bool {
+        try self.indexFields();
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(self.gpa);
+        const target = self.field_names.get(try self.descriptorName(plan, state, &scratch)) orelse return false;
+        const source = try self.componentField(state);
+        const graph = try self.field_graphs.getOrPut(self.gpa, plan.expression);
+        if (!graph.found_existing) {
+            graph.value_ptr.* = .{};
+            const args = self.ast.call(plan.expression).args;
+            const symmetric = if (args.len == 4) selectorText(self.ast, self.ast.exprMain(args[3])) else "";
+            const keys = selectorList(self.ast, args, 2);
+            for (selectorList(self.ast, args, 1)) |marker| {
+                const declaration = self.annotation_ids.get(self.ast.exprMain(marker)) orelse return error.UnsupportedReflectionTarget;
+                for (self.ast.declFields(self.target)) |field| {
+                    if (field.name == .none) continue;
+                    for (keys) |key| {
+                        const selector: AnnotationSelector = .{ .declaration = declaration, .key = self.ast.exprMain(key) };
+                        const link = annotationValue(self.ast, self.annotation_ids, field.annotations, selector);
+                        if (link == .none) continue;
+                        const other = try self.referencedField(link, &scratch) orelse continue;
+                        try graph.value_ptr.add(self.gpa, field.name, other.name);
+                        if (std.mem.eql(u8, selectorText(self.ast, selector.key), symmetric)) {
+                            try graph.value_ptr.add(self.gpa, other.name, field.name);
+                        }
+                    }
+                }
+            }
+        }
+        return graph.value_ptr.commonSource(self.gpa, source.name, target.name);
+    }
+
+    fn fieldSpelling(self: *Renderer, name: []const u8, kind: MetadataPlan.Kind, out: *std.ArrayList(u8)) RenderError!void {
+        switch (kind) {
+            .component_kebab_name => for (name) |byte| try out.append(self.gpa, name_case.kebabByte(byte)),
+            .component_camel_name => {
+                const spelling = try name_case.camel(self.gpa, name);
+                defer self.gpa.free(spelling);
+                try out.appendSlice(self.gpa, spelling);
+            },
+            else => try out.appendSlice(self.gpa, name),
+        }
+    }
+
+    const ParameterNames = struct {
+        ast: *const Ast,
+        parameters: []const node.Param,
+        exact: bool = false,
+    };
+
+    /// Each item is plain text or a complete delimited name. An ordered
+    /// prefix of a signature is already unique, so that check needs no map.
+    fn uniqueSpans(gpa: std.mem.Allocator, text: []const u8, first: []const u8, last: []const u8, separator: []const u8, suffix: []const u8, expected: ?ParameterNames) RenderError!bool {
+        var ordinal: usize = 0;
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        defer names.deinit(gpa);
+        var items = std.mem.splitSequence(u8, text, separator);
+        while (items.next()) |item| {
+            if (std.mem.indexOf(u8, item, first) == null and std.mem.indexOf(u8, item, last) == null) continue;
+            if (item.len < first.len + last.len or !std.mem.startsWith(u8, item, first) or !std.mem.endsWith(u8, item, last)) return false;
+            var name = item[first.len .. item.len - last.len];
+            if (suffix.len != 0 and std.mem.endsWith(u8, name, suffix)) {
+                if (items.peek() != null) return false;
+                name = name[0 .. name.len - suffix.len];
+            }
+            if (name.len == 0 or std.mem.indexOf(u8, name, first) != null or std.mem.indexOf(u8, name, last) != null) return false;
+            if (expected) |signature| {
+                if (ordinal >= signature.parameters.len or !std.mem.eql(u8, name, signature.ast.tokenText(signature.parameters[ordinal].name))) return false;
+                ordinal += 1;
+            } else if ((try names.getOrPut(gpa, name)).found_existing) return false;
+        }
+        if (expected) |signature| return if (signature.exact) ordinal == signature.parameters.len else ordinal != 0;
+        return true;
+    }
+
+    /// Validate a single nonempty delimited value. With a separator it
+    /// must occupy a whole item, including at the start or end of the text.
+    fn matchesSpan(self: *Renderer, plan: MetadataPlan, text: []const u8, state: RenderState) RenderError!bool {
+        const parts = self.ast.call(plan.text.span).args;
+        var first: std.ArrayList(u8) = .empty;
+        defer first.deinit(self.gpa);
+        var last: std.ArrayList(u8) = .empty;
+        defer last.deinit(self.gpa);
+        if (!try self.ast.literalText(self.gpa, &first, parts[0]) or !try self.ast.literalText(self.gpa, &last, parts[1])) return false;
+        if (first.items.len == 0 or last.items.len == 0) return false;
+        var separator: std.ArrayList(u8) = .empty;
+        defer separator.deinit(self.gpa);
+        if (plan.text.separator != .none and (!try self.ast.literalText(self.gpa, &separator, plan.text.separator) or separator.items.len == 0)) return false;
+        if (plan.text.unique_spans) {
+            var suffix: std.ArrayList(u8) = .empty;
+            defer suffix.deinit(self.gpa);
+            if (plan.text.final_suffix != .none and (!try self.ast.literalText(self.gpa, &suffix, plan.text.final_suffix) or suffix.items.len == 0)) return false;
+            var expected: ?ParameterNames = null;
+            var selected: std.ArrayList(node.Param) = .empty;
+            defer selected.deinit(self.gpa);
+            if (plan.text.span_names != .none) {
+                const parameters = signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading);
+                if (self.ast.exprTag(plan.text.span_names) == .call) {
+                    const markers = selectorList(self.ast, self.ast.call(plan.text.span_names).args, 0);
+                    next: for (parameters) |parameter| {
+                        for (markers) |marker| {
+                            const declaration = self.annotation_ids.get(self.ast.exprMain(marker)) orelse return error.UnsupportedReflectionTarget;
+                            if (try self.observesPresence(parameter.annotations, .{ .declaration = declaration })) continue :next;
+                        }
+                        try selected.append(self.gpa, parameter);
+                    }
+                    expected = .{ .ast = self.ast, .parameters = selected.items, .exact = true };
+                } else expected = .{ .ast = self.ast, .parameters = parameters };
+            }
+            return uniqueSpans(self.gpa, text, first.items, last.items, separator.items, suffix.items, expected);
+        }
+        const start = std.mem.indexOf(u8, text, first.items) orelse return false;
+        const body = start + first.items.len;
+        const end = std.mem.indexOfPos(u8, text, body, last.items) orelse return false;
+        const tail = text[end + last.items.len ..];
+        if (end == body or std.mem.indexOf(u8, text[0..start], last.items) != null) return false;
+        if (std.mem.indexOf(u8, text[body..end], first.items) != null) return false;
+        if (std.mem.indexOf(u8, tail, first.items) != null or std.mem.indexOf(u8, tail, last.items) != null) return false;
+        if (plan.text.span_name != .none) {
+            var spelling: std.ArrayList(u8) = .empty;
+            defer spelling.deinit(self.gpa);
+            const key = try self.nameOperand(plan.text.span_name, self.plan.metadata, state, &spelling);
+            if (!std.mem.eql(u8, key, text[body..end])) return false;
+        }
+        if (plan.text.separator == .none) return true;
+        if (start != 0 and !std.mem.endsWith(u8, text[0..start], separator.items)) return false;
+        if (tail.len != 0 and !std.mem.startsWith(u8, tail, separator.items)) return false;
+        return std.mem.indexOf(u8, text[body..end], separator.items) == null;
+    }
+
+    fn textMatches(self: *Renderer, plan: MetadataPlan, value: ExprId, state: RenderState) RenderError!bool {
+        const folded = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, value);
+        if (folded != .string) return false;
+        const text = folded.string;
+        const count = std.unicode.utf8CountCodepoints(text) catch return error.MissingAnnotationValue;
+        if (count < (plan.text.minimum orelse 0) or count > (plan.text.maximum orelse std.math.maxInt(u32))) return false;
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(self.gpa);
+        var prefix_len: usize = 0;
+        if (plan.text.prefix != .none) {
+            const prefixes = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, plan.text.prefix);
+            if (prefixes == .string) {
+                if (!std.mem.startsWith(u8, text, prefixes.string)) return false;
+                prefix_len = prefixes.string.len;
+            } else {
+                if (prefixes != .aggregate) return false;
+                const list = self.folded.pool.get(prefixes.aggregate);
+                if (list != .array) return false;
+                for (list.array) |item| {
+                    const prefix = self.folded.pool.get(item);
+                    if (prefix == .string and std.mem.startsWith(u8, text, prefix.string)) {
+                        prefix_len = @max(prefix_len, prefix.string.len);
+                    }
+                }
+                if (prefix_len == 0) return false;
+            }
+        }
+        if (plan.text.forbid != .none) {
+            if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid) or std.mem.indexOfAny(u8, text, scratch.items) != null) return false;
+        }
+        if (plan.text.forbid_after_prefix != .none) {
+            scratch.clearRetainingCapacity();
+            if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid_after_prefix) or std.mem.indexOfAny(u8, text[prefix_len..], scratch.items) != null) return false;
+        }
+        if (plan.text.alphabet != .none) {
+            const alphabet = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, plan.text.alphabet);
+            if (alphabet != .string or std.mem.indexOfNone(u8, text, alphabet.string) != null) return false;
+        }
+        if (plan.text.reject_folded != .none) {
+            const rejected = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, plan.text.reject_folded);
+            if (rejected != .aggregate) return false;
+            const list = self.folded.pool.get(rejected.aggregate);
+            if (list != .array) return false;
+            for (list.array) |item| {
+                const spelling = self.folded.pool.get(item);
+                if (spelling != .string or std.ascii.eqlIgnoreCase(text, spelling.string)) return false;
+            }
+        }
+        if (plan.text.span != .none and !try self.matchesSpan(plan, text, state)) return false;
+        if (plan.text.reject_parts != .none) {
+            for (self.ast.call(plan.text.reject_parts).args) |literal| {
+                scratch.clearRetainingCapacity();
+                if (!try self.ast.literalText(self.gpa, &scratch, literal) or std.mem.indexOf(u8, text, scratch.items) != null) return false;
+            }
+        }
+        if (plan.text.reject_suffixes != .none) {
+            for (self.ast.call(plan.text.reject_suffixes).args) |literal| {
+                scratch.clearRetainingCapacity();
+                if (!try self.ast.literalText(self.gpa, &scratch, literal) or std.mem.endsWith(u8, text, scratch.items)) return false;
+            }
+        }
+        if (plan.text.reject != .none) {
+            for (self.ast.call(plan.text.reject).args) |literal| {
+                scratch.clearRetainingCapacity();
+                if (!try self.ast.literalText(self.gpa, &scratch, literal) or std.mem.eql(u8, text, scratch.items)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn requireText(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
+        const range = if (plan.product) self.ast.declAnnotationRange(self.target) else try self.annotationSite(plan, state);
+        const value = try self.observe(range, plan.annotation, true);
+        if (value == .none) {
+            const args = self.ast.call(plan.expression).args;
+            self.rejection.* = .{
+                .field = try self.annotationAnchor(plan, state),
+                .message = args[1],
+                .label = args[2],
+            };
+            return error.ComponentRequirementFailed;
+        }
+        const values = if (self.ast.exprTag(value) == .array_literal) self.ast.call(value).args else &[_]ExprId{value};
+        for (values) |entry| {
+            const item = if (plan.text.element) |index| selected: {
+                if (self.ast.exprTag(entry) != .tuple_literal or index >= self.ast.call(entry).args.len) return error.MissingAnnotationValue;
+                break :selected self.ast.call(entry).args[index];
+            } else entry;
+            if (try self.textMatches(plan, item, state)) continue;
+            const args = self.ast.call(plan.expression).args;
+            self.rejection.* = .{ .field = .none, .value = item, .message = args[1], .label = args[2] };
+            return error.ComponentRequirementFailed;
+        }
+    }
+
+    fn requireUnique(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
+        const field = try self.componentField(state);
+        if (plan.uniqueness.transform == .parameter_name) {
+            return self.addName(plan, field, .none, try self.parameterText(state, .parameter_name));
+        }
+        if (plan.uniqueness.fixed != .none) {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(self.gpa);
+            if (!try self.ast.literalText(self.gpa, &text, plan.uniqueness.fixed)) return error.MissingAnnotationValue;
+            return self.addName(plan, field, .none, text.items);
+        }
+        const value = if (plan.annotation.declaration == .none)
+            ExprId.none
+        else if (plan.uniqueness.transform == .component_annotation_name)
+            try self.observeName(field.annotations, plan.annotation)
+        else
+            try self.observe(try self.annotationSite(plan, state), plan.annotation, true);
+        if (value == .none and plan.annotation.declaration != .none) return error.MissingAnnotationValue;
+        const values = if (value != .none and self.ast.exprTag(value) == .array_literal) self.ast.call(value).args else &[_]ExprId{value};
+        for (values) |entry| {
+            const item = if (plan.uniqueness.element) |index| selected: {
+                if (entry == .none or self.ast.exprTag(entry) != .tuple_literal) return error.MissingAnnotationValue;
+                const elements = self.ast.call(entry).args;
+                if (index >= elements.len) return error.MissingAnnotationValue;
+                break :selected elements[index];
+            } else entry;
+            if (item == .none) {
+                try self.addName(plan, field, item, self.ast.tokenText(field.name));
+            } else if (plan.uniqueness.transform == .component_annotation_name and self.ast.exprTag(item) == .name_ref) {
+                try self.addName(plan, field, item, self.ast.tokenText(self.ast.exprMain(item)));
+            } else {
+                // A value selector reads the same constant the generated member
+                // will use. Only an explicit name selector reads an identifier.
+                const folded = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, item);
+                if (folded == .string) {
+                    try self.addName(plan, field, item, folded.string);
+                } else if (folded == .aggregate and self.folded.pool.get(folded.aggregate) == .array) {
+                    for (self.folded.pool.get(folded.aggregate).array) |element| {
+                        const entry_value = self.folded.pool.get(element);
+                        if (entry_value != .string) return self.rejectName(plan, field, item);
+                        try self.addName(plan, field, item, entry_value.string);
+                    }
+                } else return self.rejectName(plan, field, item);
+            }
+        }
+    }
+
+    fn rejectName(self: *Renderer, plan: MetadataPlan, field: node.Field, item: ExprId) RenderError {
+        const args = self.ast.call(plan.expression).args;
+        self.rejection.* = .{
+            .field = field.name,
+            .value = item,
+            .message = args[1],
+            .label = args[2],
+            .unresolved_name = true,
+        };
+        return error.ComponentRequirementFailed;
+    }
+
+    // Compare names by the text outside delimited spans. The library
+    // selects the delimiters and any significant suffix within a span.
+    fn projectName(self: *Renderer, projection: MetadataPlan, text: []const u8, out: *std.ArrayList(u8)) RenderError!void {
+        const parts = self.ast.call(projection.uniqueness.delimiters).args;
+        var start: std.ArrayList(u8) = .empty;
+        defer start.deinit(self.gpa);
+        var end: std.ArrayList(u8) = .empty;
+        defer end.deinit(self.gpa);
+        var suffix: std.ArrayList(u8) = .empty;
+        defer suffix.deinit(self.gpa);
+        if (!try self.ast.literalText(self.gpa, &start, parts[0]) or !try self.ast.literalText(self.gpa, &end, parts[1])) return error.MissingAnnotationValue;
+        if (start.items.len == 0 or end.items.len == 0) return error.MissingAnnotationValue;
+        if (projection.uniqueness.preserve_suffix != .none and !try self.ast.literalText(self.gpa, &suffix, projection.uniqueness.preserve_suffix)) return error.MissingAnnotationValue;
+        var remaining = text;
+        while (std.mem.indexOf(u8, remaining, start.items)) |left| {
+            const body = left + start.items.len;
+            const right = std.mem.indexOfPos(u8, remaining, body, end.items) orelse break;
+            try out.appendSlice(self.gpa, remaining[0..body]);
+            if (std.mem.endsWith(u8, remaining[body..right], suffix.items)) try out.appendSlice(self.gpa, suffix.items);
+            try out.appendSlice(self.gpa, end.items);
+            remaining = remaining[right + end.items.len ..];
+        }
+        try out.appendSlice(self.gpa, remaining);
+    }
+
+    fn addName(self: *Renderer, plan: MetadataPlan, field: node.Field, item: ExprId, text: []const u8) RenderError!void {
+        var name: std.ArrayList(u8) = .empty;
+        defer name.deinit(self.gpa);
+        // Group identifiers cannot contain NUL, so keys may contain NUL.
+        try name.appendSlice(self.gpa, selectorText(self.ast, plan.uniqueness.group));
+        if (plan.uniqueness.method_scope) {
+            try name.append(self.gpa, 0);
+            try name.appendSlice(self.gpa, self.ast.tokenText(field.name));
+        }
+        try name.append(self.gpa, 0);
+        const spelling = name.items.len;
+        if (plan.uniqueness.prefix != .none and !try self.ast.literalText(self.gpa, &name, plan.uniqueness.prefix)) return error.MissingAnnotationValue;
+        if (plan.uniqueness.delimiters != .none) {
+            try self.projectName(plan, text, &name);
+        } else {
+            try self.fieldSpelling(text, plan.uniqueness.transform, &name);
+        }
+        if (plan.uniqueness.folded) {
+            for (name.items[spelling..]) |*byte| byte.* = std.ascii.toLower(byte.*);
+        }
+        const args = self.ast.call(plan.expression).args;
+        const rank = plan.uniqueness.rank;
+        if (self.unique_names.getPtr(name.items)) |previous| {
+            if (rank != null and rank.? >= previous.*) {
+                previous.* = rank.?;
+                try self.schemas.add(self.schema_key, .{
+                    .source = field.name,
+                    .name = name.items,
+                    .message = args[1],
+                    .nested = plan.uniqueness.nested,
+                    .rank = rank,
+                });
+                return;
+            }
+            self.rejection.* = .{
+                .field = field.name,
+                .value = item,
+                .message = args[1],
+                .label = args[2],
+                .duplicate = try self.gpa.dupe(u8, name.items[spelling..]),
+            };
+            return error.ComponentRequirementFailed;
+        }
+        // Once inserted, the member owns this key even if the schema
+        // contribution fails. The index makes its own arena-backed copy.
+        const owned = inserted: {
+            const key = try name.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(key);
+            try self.unique_names.put(self.gpa, key, rank orelse 0);
+            break :inserted key;
+        };
+        try self.schemas.add(self.schema_key, .{
+            .source = if (item == .none) field.name else self.ast.exprMain(item),
+            .name = owned,
+            .message = args[1],
+            .nested = plan.uniqueness.nested,
+            .rank = rank,
+        });
+    }
+
+    // Defer comparisons whose ordering depends on the eventual type to
+    // the typed expression. Never decide equality from rounding alone.
+    fn literalNumber(self: *Renderer, value: ExprId) ?f64 {
+        if (value == .none) return null;
+        return switch (self.ast.exprTag(value)) {
+            .grouped => self.literalNumber(self.ast.unaryOperand(value)),
+            .negate => if (self.literalNumber(self.ast.unaryOperand(value))) |number| -number else null,
+            .int_literal => blk: {
+                // A wider value or unsupported spelling is left to ordinary
+                // typed checking rather than estimated as a numeric bound.
+                const number = std.fmt.parseInt(i128, self.ast.tokenText(self.ast.exprMain(value)), 0) catch break :blk null;
+                break :blk @floatFromInt(number);
+            },
+            .float_literal => std.fmt.parseFloat(f64, self.ast.tokenText(self.ast.exprMain(value))) catch null,
+            else => null,
+        };
+    }
+
+    fn ordered(self: *Renderer, a: ExprId, b: ExprId, strict: bool) RenderError!bool {
+        if (a == .none or b == .none) return true;
+        const left_value = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, a);
+        const right_value = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, b);
+        if (left_value == .integer and right_value == .integer) {
+            return if (strict) left_value.integer < right_value.integer else left_value.integer <= right_value.integer;
+        }
+
+        if (left_value == .floating and right_value == .floating) {
+            const left: f64 = @bitCast(left_value.floating);
+            const right: f64 = @bitCast(right_value.floating);
+            return if (strict) left < right else left <= right;
+        }
+
+        // Float widths may still depend on the generated call. Only decide
+        // at expansion when the two possible widths give the same order.
+        const left = if (left_value == .floating) @as(f64, @bitCast(left_value.floating)) else self.literalNumber(a) orelse return true;
+        const right = if (right_value == .floating) @as(f64, @bitCast(right_value.floating)) else self.literalNumber(b) orelse return true;
+        if (!std.math.isFinite(left) or !std.math.isFinite(right)) return true;
+        const wide = std.math.order(left, right);
+        const narrow_left = if (left_value == .floating) left else @as(f64, @as(f32, @floatCast(left)));
+        const narrow_right = if (right_value == .floating) right else @as(f64, @as(f32, @floatCast(right)));
+        const narrow = std.math.order(narrow_left, narrow_right);
+        if (wide != narrow) return true;
+        return wide != .gt and !(strict and wide == .eq and (left_value == .floating or right_value == .floating or self.identicalLiteral(a, b)));
+    }
+
+    fn identicalLiteral(self: *Renderer, a: ExprId, b: ExprId) bool {
+        if (a == .none or b == .none) return false;
+        const tag = self.ast.exprTag(a);
+        if (tag != self.ast.exprTag(b)) return false;
+        return switch (tag) {
+            .grouped, .negate => self.identicalLiteral(self.ast.unaryOperand(a), self.ast.unaryOperand(b)),
+            .int_literal, .float_literal => std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(a)), self.ast.tokenText(self.ast.exprMain(b))),
+            else => false,
+        };
+    }
+
+    fn observe(self: *Renderer, range: node.AnnotationRange, selector: AnnotationSelector, read_value: bool) RenderError!ExprId {
+        const value = annotationValue(self.ast, self.annotation_ids, range, selector);
+        if (self.consumer) |consumer| {
+            if (findAnnotation(self.ast, self.annotation_ids, range, selector)) |site| {
+                try consumer.sites.put(self.gpa, site.namespace, {});
+                if (value != .none and (read_value or selector.key != .none))
+                    try consumer.arguments.put(self.gpa, value, {});
+            }
+        }
+        return value;
+    }
+
+    fn selectedValue(self: *Renderer, state: RenderState, selector: AnnotationSelector) RenderError!ExprId {
+        const field = try self.componentField(state);
+        if (selector.declaration != .none) return self.observe(field.annotations, selector, true);
+        if (self.consumer) |consumer| {
+            if (field.default_value != .none) try consumer.defaults.put(self.gpa, field.default_value, {});
+        }
+        return field.default_value;
+    }
+
+    fn observesPresence(self: *Renderer, range: node.AnnotationRange, selector: AnnotationSelector) RenderError!bool {
+        _ = try self.observe(range, selector, false);
+        return annotationPresent(self.ast, self.annotation_ids, range, selector);
+    }
+
+    fn hasAnnotation(self: *Renderer, plan: MetadataPlan, range: node.AnnotationRange) RenderError!bool {
+        if (plan.annotation.declaration != .none) return self.observesPresence(range, plan.annotation);
+        const args = self.ast.call(plan.expression).args;
+        for (selectorList(self.ast, args, 0)) |marker| {
+            const declaration = self.annotation_ids.get(self.ast.exprMain(marker)) orelse return error.UnsupportedReflectionTarget;
+            if (args.len == 1) {
+                if (try self.observesPresence(range, .{ .declaration = declaration })) return true;
+            } else {
+                for (selectorList(self.ast, args, 1)) |key| {
+                    if (try self.observesPresence(range, .{ .declaration = declaration, .key = self.ast.exprMain(key) })) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn metadataNumber(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!u64 {
+        const ast = self.ast;
+        return switch (plan.kind) {
+            .component_payloadless_enum => @intFromBool(switch ((try self.componentInfo(state)).shape) {
+                .payloadless_enum, .optional_choice => true,
+                else => false,
+            }),
+            .component_type_head => @intFromBool((try self.componentInfo(state)).decl == plan.type_head),
+            .component_argument_head => @intFromBool((try self.componentInfo(state)).argument_decl == plan.type_head),
+            .component_boolean => @intFromBool((try self.componentInfo(state)).shape == .boolean),
+            .component_optional => @intFromBool(switch ((try self.componentInfo(state)).shape) {
+                .optional, .optional_choice => true,
+                else => false,
+            }),
+            .component_is_constant => constant: {
+                const value = try self.selectedValue(state, plan.annotation);
+                if (value == .none) break :constant 0;
+                const folded = try constfold.foldConstant(self.gpa, ast, self.names, self.folded, value);
+                break :constant @intFromBool(folded.checked() != null);
+            },
+            .component_finite => finite: {
+                const value = try self.selectedValue(state, plan.annotation);
+                const number = self.literalNumber(value) orelse break :finite 1;
+                break :finite @intFromBool(std.math.isFinite(number));
+            },
+            .component_ordered => ordered: {
+                const left = try self.selectedValue(state, plan.annotation);
+                const right = try self.selectedValue(state, plan.other);
+                break :ordered @intFromBool(try self.ordered(left, right, plan.strict));
+            },
+            .component_matches_literal => matched: {
+                const value = if (plan.result_site != .none)
+                    try self.observe(try self.annotationSite(plan, state), plan.annotation, true)
+                else
+                    try self.selectedValue(state, plan.annotation);
+                if (value == .none) break :matched 0;
+                const expected = ast.call(plan.expression).args[1];
+                if (ast.exprTag(expected) == .bool_literal or ast.exprTag(expected) == .int_literal) {
+                    const folded = try constfold.foldConstant(self.gpa, ast, self.names, self.folded, value);
+                    if (ast.exprTag(expected) == .bool_literal)
+                        break :matched @intFromBool(folded == .truth and folded.truth == ast.boolIsTrue(expected));
+                    const literal = integerLiteral(ast, expected) orelse return error.UnsupportedReflectionTarget;
+                    break :matched @intFromBool(folded == .integer and folded.integer == literal);
+                }
+                break :matched @intFromBool(ast.exprTag(value) == ast.exprTag(expected) and
+                    std.mem.eql(u8, ast.tokenText(ast.exprMain(value)), ast.tokenText(ast.exprMain(expected))));
+            },
+            .component_has_default => @intFromBool((try self.componentField(state)).default_value != .none),
+            .component_has_annotation => found: {
+                if (plan.across_parameters) {
+                    const signature = (try self.componentField(state)).signature;
+                    for (signatureParameters(ast, signature, self.excluded_leading)) |parameter| {
+                        if (try self.hasAnnotation(plan, parameter.annotations)) break :found 1;
+                    }
+                    break :found 0;
+                }
+                break :found @intFromBool(try self.hasAnnotation(plan, try self.annotationSite(plan, state)));
+            },
+            .component_annotation_count => count: {
+                const range = try self.annotationSite(plan, state);
+                _ = try self.observe(range, plan.annotation, true);
+                break :count annotationCount(ast, self.annotation_ids, range, plan.annotation);
+            },
+            .product_has_field => @intFromBool(try self.hasField(plan, state)),
+            .product_common_source => @intFromBool(try self.commonSource(plan, state)),
+            .product_has_annotation => @intFromBool(try self.hasAnnotation(plan, ast.declAnnotationRange(self.target))),
+            .product_annotation_count => count: {
+                const range = ast.declAnnotationRange(self.target);
+                _ = try self.observe(range, plan.annotation, true);
+                break :count annotationCount(ast, self.annotation_ids, range, plan.annotation);
+            },
+            else => error.UnsupportedReflectionTarget,
+        };
+    }
+
+    fn beginPackedPart(self: *Renderer, count: usize, index: usize) RenderError!PackedPosition {
+        const position = PackedPosition.of(count, index);
+        if (index != 0) try self.append(", ");
+        for (0..position.opens) |_| try self.append("(");
+        return position;
+    }
+
+    fn endPackedPart(self: *Renderer, position: PackedPosition) RenderError!void {
+        for (0..position.closes) |_| try self.append(")");
+    }
+
+    fn appendPackedParameter(self: *Renderer, state: RenderState, index: usize) RenderError!void {
+        const case = state.case orelse return error.UnsupportedReflectionTarget;
+        const component = state.component orelse return error.ComponentPlaceOutsideLoop;
+        const at = self.component_types.offsets[ordinalIndex(case)] + ordinalIndex(component);
+        try self.appendCopied(self.component_types.parameter(at, index), state);
+    }
+
+    fn appendPackedInput(self: *Renderer, state: RenderState) RenderError!void {
+        const count = signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len;
+        if (count == 0) try self.append("()");
+        for (0..count) |index| {
+            const position = try self.beginPackedPart(count, index);
+            try self.appendPackedParameter(state, index);
+            try self.endPackedPart(position);
+        }
+    }
+
+    fn renderPackedValue(self: *Renderer, subject: ExprId, state: RenderState, index: usize, count: usize) RenderError!void {
+        const span = self.ast.exprSpan(subject);
+        try self.renderRange(span.start, span.end, state);
+        if (count > 1) {
+            const position = PackedPosition.of(count, index);
+            for (position.path[0..position.depth]) |field| {
+                try self.append(".");
+                try self.appendOrdinal(field);
+            }
+        }
+    }
+
     fn renderMetadata(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
         const origin = try self.beginOrigin(plan.expression, state);
         switch (plan.kind) {
-            .case_name, .component_name => {
+            .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .product_documentation => {
                 try self.append("\"");
                 try self.appendMetadataText(plan.kind, state);
                 try self.append("\"");
@@ -927,31 +2309,260 @@ const Renderer = struct {
                 try self.append(")");
             },
             .components_named => try self.appendMetadataText(plan.kind, state),
+            .parameter_count => {
+                const signature = (try self.componentField(state)).signature;
+                try self.append("UInt64(");
+                try self.appendOrdinal(signatureParameters(self.ast, signature, self.excluded_leading).len);
+                try self.append(")");
+            },
+            .parameter_name, .parameter_convention => {
+                try self.append("\"");
+                try self.append(try self.parameterText(state, plan.kind));
+                try self.append("\"");
+            },
+            .parameter_value, .invoke => {
+                const field = try self.componentField(state);
+                const parameters = signatureParameters(self.ast, field.signature, self.excluded_leading);
+                const count = parameters.len;
+                const args = self.ast.call(plan.expression).args;
+                if (plan.kind == .parameter_value) {
+                    const index = state.parameter orelse return error.UnsupportedReflectionTarget;
+                    try self.renderPackedValue(args[0], state, index, count);
+                } else {
+                    // Check the complete input before selecting individual
+                    // places. A tuple with trailing fields is not a signature.
+                    try self.append("{ let _: borrow ");
+                    try self.appendPackedInput(state);
+                    try self.append(" = borrow ");
+                    try self.renderPackedValue(args[0], state, 0, 0);
+                    try self.append("; ");
+                    try self.append("LineaImplementation.");
+                    try self.append(self.ast.tokenText(field.name));
+                    try self.append("(");
+                    if (args.len == 2) {
+                        const prefix = self.ast.exprSpan(args[1]);
+                        try self.renderRange(prefix.start, prefix.end, state);
+                    }
+                    for (0..count) |index| {
+                        if (index != 0 or args.len == 2) try self.append(", ");
+                        if (parameters[index].convention == .inout) try self.append("&");
+                        try self.renderPackedValue(args[0], state, index, count);
+                    }
+                    try self.append(")");
+                    try self.append(" }");
+                }
+            },
+            .projected => {
+                const value = self.ast.call(plan.expression).args[1];
+                const subject = self.ast.exprSpan(value);
+                try self.append("{ let projected: ");
+                if (self.ast.exprTag(self.ast.withoutGroups(value)) == .borrow) try self.append("borrow ");
+                try self.append(self.ast.tokenText(self.ast.declName(self.target)));
+                try self.append(self.ast.tokenText(self.ast.declName(plan.type_head)));
+                if (!plan.signature_only) try self.append("[LineaImplementation]");
+                try self.append(" = ");
+                try self.renderRange(subject.start, subject.end, state);
+                try self.append("; projected");
+                if (!plan.product) {
+                    try self.append(".");
+                    try self.append(self.ast.tokenText((try self.componentField(state)).name));
+                }
+                try self.append(" }");
+            },
+            .component_implementation => {
+                try self.append("LineaImplementation.");
+                try self.append(self.ast.tokenText((try self.componentField(state)).name));
+            },
+            .case_has_annotation => try self.append(if (try self.caseHasAnnotation(plan, state)) "true" else "false"),
+            .case_interpolate => try self.renderInterpolation(plan, state),
+            .component_include => {
+                try self.schemas.include(self.schema_key, (try self.componentField(state)).name, (try self.componentInfo(state)).decl);
+                try self.append("{}");
+            },
+            .component_unique => {
+                try self.requireUnique(plan, state);
+                try self.append("{}");
+            },
+            .require_text => {
+                try self.requireText(plan, state);
+                try self.append("{}");
+            },
+            .component_requirement => {
+                const args = self.ast.call(plan.expression).args;
+                if (!try self.evaluateCondition(args[0], plan.requirement, state)) {
+                    const field = if (plan.product) null else try self.componentField(state);
+                    const range = if (field != null) try self.annotationSite(plan, state) else self.ast.declAnnotationRange(self.target);
+                    const anchor = if (field != null) try self.annotationAnchor(plan, state) else if (state.case != null and self.ast.declTag(self.target) == .enum_)
+                        self.ast.declVariants(self.target)[ordinalIndex(state.case.?)].name
+                    else
+                        self.ast.declName(self.target);
+                    self.rejection.* = .{
+                        .field = anchor,
+                        .value = if (plan.anchor_default) field.?.default_value else if (plan.annotation.declaration != .none) annotationValue(self.ast, self.annotation_ids, range, plan.annotation) else .none,
+                        .message = args[1],
+                        .label = args[2],
+                    };
+                    return error.ComponentRequirementFailed;
+                }
+                // A leading parenthesis could continue the line above.
+                try self.append("{}");
+            },
+            .component_default => try self.copiedMetadataExpression(try self.selectedValue(state, plan.annotation), state),
+            .component_annotation => try self.copiedMetadataExpression(try self.observe(try self.annotationSite(plan, state), plan.annotation, true), state),
+            .component_annotation_name => {
+                const value = try self.observeName((try self.componentField(state)).annotations, plan.annotation);
+                if (value == .none) return error.MissingAnnotationValue;
+                switch (self.ast.exprTag(value)) {
+                    .name_ref => {
+                        try self.append("\"");
+                        try self.append(self.ast.tokenText(self.ast.exprMain(value)));
+                        try self.append("\"");
+                    },
+                    .str_literal => try self.append(self.ast.tokenText(self.ast.exprMain(value))),
+                    else => return error.MissingAnnotationValue,
+                }
+            },
+            .product_exclude_bounds => try self.append("{}"),
+            .product_annotation => try self.copiedMetadataExpression(try self.observe(self.ast.declAnnotationRange(self.target), plan.annotation, true), state),
+            .component_finite, .component_is_constant, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .product_common_source, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => try self.append(if (try self.metadataNumber(plan, state) != 0) "true" else "false"),
+            .component_annotation_count, .product_annotation_count => {
+                try self.append("UInt64(");
+                try self.appendOrdinal(@intCast(try self.metadataNumber(plan, state)));
+                try self.append(")");
+            },
         }
         try self.endOrigin(origin);
     }
 
     /// The value a descriptor stands for in this case and component, written
     /// as `Display` writes it: a name as its text, a number in decimal, and a
-    /// `Bool` as `true` or `false`. Every name is an identifier or a decimal
-    /// ordinal, so the text needs no escape inside a string literal.
+    /// `Bool` as `true` or `false`. Documentation is escaped as literal
+    /// syntax, including braces when the descriptor was interpolated.
     fn appendMetadataText(self: *Renderer, kind: MetadataPlan.Kind, state: RenderState) RenderError!void {
+        if (kind == .product_documentation) {
+            var first = self.ast.declMain(self.target);
+            for (self.ast.declAttributeGroups(self.target)) |group| {
+                if (group.at != .none and group.at.index() < first.index()) first = group.at;
+            }
+            const range = self.ast.declAnnotationRange(self.target);
+            for (self.ast.annotations[range.start..range.end]) |annotation| {
+                if (annotation.tokens.len() != 0 and annotation.tokens.start.index() < first.index()) first = annotation.tokens.start;
+            }
+            return self.appendDocumentation(first);
+        }
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
+            .parameter_value, .invoke, .projected, .parameter_count, .parameter_name, .parameter_convention, .component_implementation, .case_has_annotation => return error.UnsupportedReflectionTarget,
+            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .component_finite, .component_is_constant, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count => return error.UnsupportedReflectionTarget,
             .case_name => try self.append(self.caseName(case)),
+            .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
+            .case_documentation => {
+                if (self.ast.declTag(self.target) != .enum_) return error.UnsupportedReflectionTarget;
+                const variant = self.ast.declVariants(self.target)[ordinalIndex(case)];
+                const annotations = self.ast.siteAnnotations(variant.annotations);
+                const documentation_at = if (annotations.len == 0) variant.name else annotations[0].tokens.start;
+                try self.appendDocumentation(documentation_at);
+            },
             .case_ordinal => try self.appendOrdinal(ordinalIndex(case)),
             .components_named => try self.append(if (self.componentsNamed()) "true" else "false"),
             .component_count => try self.appendOrdinal(try self.componentCount(case)),
-            .component_name => {
+            .component_name, .component_kebab_name, .component_camel_name => {
                 const component = state.component orelse return error.ComponentPlaceOutsideLoop;
                 if (self.componentsNamed()) {
-                    try self.append(self.ast.tokenText(self.fieldsOfCase(case)[ordinalIndex(component)].name));
+                    const name = self.ast.tokenText(self.fieldsOfCase(case)[ordinalIndex(component)].name);
+                    var spelling: std.ArrayList(u8) = .empty;
+                    defer spelling.deinit(self.gpa);
+                    try self.fieldSpelling(name, kind, &spelling);
+                    try self.append(spelling.items);
                 } else {
                     try self.appendOrdinal(ordinalIndex(component));
                 }
             },
-            .component_ordinal => try self.appendOrdinal(ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop)),
+            .component_documentation => {
+                const component = state.component orelse return error.ComponentPlaceOutsideLoop;
+                if (self.componentsNamed()) {
+                    const field = self.fieldsOfCase(case)[ordinalIndex(component)];
+                    var first = field.name;
+                    for (self.ast.annotations[field.annotations.start..field.annotations.end]) |annotation| {
+                        if (annotation.tokens.len() != 0 and annotation.tokens.start.index() < first.index()) first = annotation.tokens.start;
+                    }
+                    try self.appendDocumentation(first);
+                }
+            },
+            .component_ordinal => try self.appendOrdinal(try state.ordinal()),
         }
+    }
+
+    fn caseAnnotations(self: *const Renderer, state: RenderState) node.AnnotationRange {
+        if (self.ast.declTag(self.target) != .enum_ or state.case == null) return .empty;
+        return self.ast.declVariants(self.target)[ordinalIndex(state.case.?)].annotations;
+    }
+
+    fn caseHasAnnotation(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!bool {
+        const range = self.caseAnnotations(state);
+        _ = try self.observe(range, plan.annotation, false);
+        return annotationPresent(self.ast, self.annotation_ids, range, plan.annotation);
+    }
+
+    /// Copy the user's literal, replacing each admitted ordinal with the
+    /// already bound payload place. Escapes and format specs remain the
+    /// ordinary interpolation syntax and are checked by the normal checker.
+    fn renderInterpolation(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
+        const case = state.case orelse return error.UnsupportedReflectionTarget;
+        const subject = plan.subject;
+        const expression = try self.observe(self.caseAnnotations(state), plan.annotation, true);
+        if (expression == .none) return self.append("\"\"");
+        const span = self.ast.exprSpan(expression);
+        const source = self.ast.partOf(self.ast.exprMain(expression)).source;
+        if (self.ast.exprTag(expression) == .str_literal) return self.append(source[span.start..span.end]);
+        if (self.ast.exprTag(expression) != .interp) return self.copiedMetadataExpression(expression, state);
+        const pieces = self.ast.interpolation(expression).pieces;
+        // A malformed annotation is already diagnosed at its source. Do not
+        // emit arbitrary expressions or a dangling generated binder.
+        for (pieces, 0..) |piece, i| {
+            if (i % 2 == 0) continue;
+            const ordinal = decimalOrdinal(self.ast, piece) orelse return self.append("\"\"");
+            if (ordinal >= try self.componentCount(case)) return self.append("\"\"");
+        }
+        var copied = span.start;
+        for (pieces, 0..) |piece, i| {
+            if (i % 2 == 0) continue;
+            const ordinal = decimalOrdinal(self.ast, piece).?;
+            const hole = self.ast.exprSpan(piece);
+            const component: ComponentOrdinal = @enumFromInt(ordinal);
+            try self.append(source[copied..hole.start]);
+            try self.append(try self.binding(subject, case, component));
+            copied = hole.end;
+        }
+        try self.append(source[copied..span.end]);
+    }
+
+    fn appendDocumentation(self: *Renderer, name: token.TokenId) RenderError!void {
+        if (name == .none) return;
+        const comments = self.ast.documentationBefore(name);
+        const part = self.ast.partOf(name);
+        for (comments.start.index()..comments.end.index()) |ordinal| {
+            if (ordinal != comments.start.index()) try self.append("\\n");
+            const comment = self.ast.tokenSpan(token.TokenId.at(@intCast(ordinal))).slice(part.source);
+            // The token range contains only admitted documentation comments.
+            try self.appendLiteralText(literal_text.documentationLine(comment).?);
+        }
+    }
+
+    fn appendLiteralText(self: *Renderer, text: []const u8) RenderError!void {
+        const hex = "0123456789abcdef";
+        for (text) |byte| switch (byte) {
+            '\n' => try self.append("\\n"),
+            '\r' => try self.append("\\r"),
+            '\t' => try self.append("\\t"),
+            0 => try self.append("\\0"),
+            '\\' => try self.append("\\\\"),
+            '"' => try self.append(&.{ '\\', '"' }),
+            '{' => try self.append("{{"),
+            '}' => try self.append("}}"),
+            1...8, 11, 12, 14...31, 127 => try self.append(&.{ '\\', 'u', '{', hex[byte >> 4], hex[byte & 15], '}' }),
+            else => try self.append(&.{byte}),
+        };
     }
 
     /// Writes an interpolated literal of descriptors as one plain literal.
@@ -982,8 +2593,7 @@ const Renderer = struct {
     fn renderDecision(self: *Renderer, plan: DecisionPlan, state: RenderState) RenderError!void {
         const origin = try self.beginOrigin(plan.conditional, state);
         const conditional = self.ast.conditional(plan.conditional);
-        const metadata = self.plan.metadata[plan.metadata_start..plan.metadata_end];
-        const selected = try self.evaluate(conditional.cond, metadata, state) != 0;
+        const selected = try self.evaluateCondition(conditional.cond, plan.condition, state);
         if (conditional.otherwise == ExprId.none) {
             if (selected) {
                 const span = self.ast.exprSpan(conditional.then);
@@ -1000,22 +2610,52 @@ const Renderer = struct {
         try self.endOrigin(origin);
     }
 
-    /// Evaluates a condition `decidesCondition` accepted, a `Bool` as 0 or 1.
-    fn evaluate(self: *Renderer, id: ExprId, metadata: []const MetadataPlan, state: RenderState) RenderError!u64 {
-        const case = state.case orelse return error.UnsupportedReflectionTarget;
+    fn evaluateCondition(self: *Renderer, expression: ExprId, condition: Condition, state: RenderState) RenderError!bool {
+        const metadata = self.plan.metadata[condition.metadata_start..condition.metadata_end];
+        const predicate = condition.predicate orelse return try self.evaluate(expression, metadata, state, .{}) != 0;
+        const args = self.ast.call(predicate.call).args;
+        var scratch = std.heap.stackFallback(512, self.gpa);
+        const allocator = scratch.get();
+        const params = self.ast.declParams(predicate.function);
+        var names = try self.ast.parameterNames(allocator, params);
+        defer names.deinit(allocator);
+        const values = try allocator.alloc(u64, args.len);
+        defer allocator.free(values);
+        for (args, values) |arg, *value| value.* = try self.evaluate(arg, metadata, state, .{});
+        const inputs: Inputs = .{ .params = params, .names = names, .values = values };
+        const answer = try self.evaluate(predicate.body(self.ast), &.{}, state, inputs);
+        return (answer != 0) != predicate.inverted;
+    }
+
+    /// Evaluate a checked scalar expression, representing a Bool as 0 or 1.
+    fn evaluate(self: *Renderer, id: ExprId, metadata: []const MetadataPlan, state: RenderState, inputs: Inputs) RenderError!u64 {
         switch (self.ast.exprTag(id)) {
-            .grouped => return self.evaluate(self.ast.unaryOperand(id), metadata, state),
-            .not => return @intFromBool(try self.evaluate(self.ast.unaryOperand(id), metadata, state) == 0),
+            .grouped => return self.evaluate(self.ast.unaryOperand(id), metadata, state, inputs),
+            .not => return @intFromBool(try self.evaluate(self.ast.unaryOperand(id), metadata, state, inputs) == 0),
             .logical_and, .logical_or => {
                 const operands = self.ast.binary(id);
-                const lhs = try self.evaluate(operands.lhs, metadata, state) != 0;
-                const rhs = try self.evaluate(operands.rhs, metadata, state) != 0;
-                return @intFromBool(if (self.ast.exprTag(id) == .logical_and) lhs and rhs else lhs or rhs);
+                const lhs = try self.evaluate(operands.lhs, metadata, state, inputs) != 0;
+                if (self.ast.exprTag(id) == .logical_and and !lhs) return 0;
+                if (self.ast.exprTag(id) == .logical_or and lhs) return 1;
+                return self.evaluate(operands.rhs, metadata, state, inputs);
             },
             .eq, .ne, .lt, .le, .gt, .ge => |tag| {
                 const operands = self.ast.binary(id);
-                const lhs = try self.evaluate(operands.lhs, metadata, state);
-                const rhs = try self.evaluate(operands.rhs, metadata, state);
+                if (tag == .eq or tag == .ne) {
+                    const first = self.ast.withoutGroups(operands.lhs);
+                    const category = if (descriptorKind(first, metadata)) |kind| descriptorCategory(kind) else null;
+                    if (self.ast.exprTag(first) == .str_literal or category == .name) {
+                        var a: std.ArrayList(u8) = .empty;
+                        defer a.deinit(self.gpa);
+                        var b: std.ArrayList(u8) = .empty;
+                        defer b.deinit(self.gpa);
+                        const lhs = try self.nameOperand(operands.lhs, metadata, state, &a);
+                        const rhs = try self.nameOperand(operands.rhs, metadata, state, &b);
+                        return @intFromBool(std.mem.eql(u8, lhs, rhs) == (tag == .eq));
+                    }
+                }
+                const lhs = try self.evaluate(operands.lhs, metadata, state, inputs);
+                const rhs = try self.evaluate(operands.rhs, metadata, state, inputs);
                 return @intFromBool(switch (tag) {
                     .eq => lhs == rhs,
                     .ne => lhs != rhs,
@@ -1028,12 +2668,22 @@ const Renderer = struct {
             },
             .bool_literal => return @intFromBool(std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(id)), "true")),
             .int_literal => return integerLiteral(self.ast, id) orelse unreachable,
-            .field => return switch (descriptorKind(id, metadata) orelse unreachable) {
-                .components_named => @intFromBool(self.componentsNamed()),
-                .case_ordinal => ordinalIndex(case),
-                .component_count => try self.componentCount(case),
-                .component_ordinal => ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop),
-                .case_name, .component_name => unreachable,
+            .name_ref => return inputs.values[inputs.index(self.ast, id) orelse unreachable],
+            .field, .call => {
+                for (metadata) |plan| {
+                    if (plan.expression != id) continue;
+                    return switch (plan.kind) {
+                        .component_finite, .component_is_constant, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => self.metadataNumber(plan, state),
+                        .components_named => @intFromBool(self.componentsNamed()),
+                        .case_has_annotation => @intFromBool(try self.caseHasAnnotation(plan, state)),
+                        .case_ordinal => ordinalIndex(state.case orelse return error.UnsupportedReflectionTarget),
+                        .component_count => try self.componentCount(state.case orelse return error.UnsupportedReflectionTarget),
+                        .parameter_count => signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len,
+                        .component_ordinal => try state.ordinal(),
+                        .parameter_value, .invoke, .projected, .parameter_name, .parameter_convention, .component_implementation, .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
+                    };
+                }
+                unreachable;
             },
             else => unreachable,
         }
@@ -1216,6 +2866,17 @@ pub fn renderMember(
     qualifier: ?[]const u8,
     template_arguments: []const []const u8,
     component_types: ComponentTypes,
+    annotation_ids: *const AnnotationIds,
+    consumer: ?*SiteConsumer,
+    schemas: *schema.Index,
+    schema_key: schema.Key,
+    names: constfold.Names,
+    folded: *constfold.Memo,
+    metadata_expressions: []const CopiedMetadataExpression,
+    component_shapes: []const FieldInfo,
+    rejection: *?Rejection,
+    checked_option_qualifier: ?[]const u8,
+    excluded_leading: ?node.Convention,
 ) RenderError!RenderedMember {
     const existing_reflection_operations = try std.math.add(
         usize,
@@ -1362,6 +3023,17 @@ pub fn renderMember(
         .target = target,
         .spelled = spelled,
         .component_types = component_types,
+        .annotation_ids = annotation_ids,
+        .consumer = consumer,
+        .schemas = schemas,
+        .schema_key = schema_key,
+        .names = names,
+        .folded = folded,
+        .metadata_expressions = metadata_expressions,
+        .component_shapes = component_shapes,
+        .rejection = rejection,
+        .checked_option_qualifier = checked_option_qualifier,
+        .excluded_leading = excluded_leading,
         .operations = operations,
         .parameter_used = parameter_used,
         .member_type_names = member_type_names,
@@ -1378,4 +3050,14 @@ pub fn renderMember(
     errdefer gpa.free(origins);
     const wraps = try renderer.wraps.toOwnedSlice(gpa);
     return .{ .text = text, .origins = origins, .wraps = wraps };
+}
+
+test "unique spans compare names within separated text and reserve the final suffix" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "literal", "a.<one>.<two>", "<one>.<two!>", "a.<one>." }) |text| {
+        try std.testing.expect(try Renderer.uniqueSpans(gpa, text, "<", ">", ".", "!", null));
+    }
+    for ([_][]const u8{ "<a>.<a>", "<a>.<a!>", "<a!>.b", "a.<!>", "<>", "<x", "x>", "pre<x>", "<x>post", "<<x>>" }) |text| {
+        try std.testing.expect(!try Renderer.uniqueSpans(gpa, text, "<", ">", ".", "!", null));
+    }
 }

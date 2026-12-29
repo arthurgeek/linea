@@ -1,0 +1,16 @@
+import tags
+
+use tags.Flag
+
+@derive(tags.Flag)
+struct Entry {
+    @tags.pair(first: (UInt64(1), true), second: ["wrong"])
+    id: UInt64,
+}
+
+fn main() -> UInt8 {
+    if Entry.has_pair() {
+        return 0
+    }
+    1
+}

@@ -1,6 +1,11 @@
 # 142. Construction derives expand to ordinary source
 
-Status: Accepted — 2026-09-21
+Status: Accepted — 2026-09-21; extended by [0422](0422-checked-newtype-construction-supports-derived-parsing.md) and
+[0425](0425-type-only-sum-cases-expand-without-a-subject.md) and
+[0450](0450-reflected-construction-can-prioritize-annotated-fields.md).
+
+The one-template clause is superseded by
+[0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md).
 
 Partially superseded by [0165](0165-an-attached-derive-requires-each-field-type.md):
 expansion of an attached request adds one predicate per field type naming a
@@ -20,6 +25,8 @@ generic call cycles; instantiation remains a backend responsibility. Preserves
 [0079](0079-a-projection-is-one-structural-step.md)'s opaque projection measure
 and [0093](0093-two-implementations-that-could-answer-once-are-refused.md)'s
 complete-key coherence rule.
+Extended by [0419](0419-type-only-product-components-expand-without-a-subject.md)
+for type-only traversal of a struct product, reusing written component types.
 
 ## Context
 

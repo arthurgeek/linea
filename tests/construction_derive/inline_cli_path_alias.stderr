@@ -1,0 +1,5 @@
+error[T-Derive]: native path arguments cannot have numeric bounds, fixed aliases or choices
+ --> tests/construction_derive/inline_cli_path_alias.lin:9:5
+  |
+9 |     path: Native,
+  |     ^^^^ use a parsed value type for typed constraints

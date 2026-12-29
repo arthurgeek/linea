@@ -1,0 +1,5 @@
+error[T-Mismatch]: use the same length for both arrays
+ --> tests/construction_derive/typed_annotation_shared_length/main.lin:7:44
+  |
+7 |     @tags.pair(first: [UInt64(1)], second: [UInt64(2), UInt64(3)])
+  |                                            ^^^^^^^^^^^^^^^^^^^^^^ annotation arguments disagree on their shared array length

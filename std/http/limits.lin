@@ -5,7 +5,8 @@ import std.testing
 // bytes. `max_query_pairs` bounds how many `name=value` pairs a query may
 // hold, and `max_form_pairs` how many a body sent as
 // `application/x-www-form-urlencoded` may, since the server decodes each into
-// the arena. Timeouts are milliseconds, and zero waits forever.
+// the arena. Timeouts are milliseconds. Zero and an unrepresentable
+// duration wait forever.
 // `first_byte_timeout_ms` bounds how long the server waits for the first byte
 // after accepting a connection, so an idle speculative connection is closed
 // without occupying a serving task. The dispatcher registers its buffered

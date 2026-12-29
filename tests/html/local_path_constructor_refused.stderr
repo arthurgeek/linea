@@ -1,0 +1,5 @@
+error[M-Opaque]: `LocalPath` is opaque outside `html`
+ --> tests/html/local_path_constructor_refused.lin:4:13
+  |
+4 |     let _ = html.LocalPath("//example.test/")
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ only its own module can build one

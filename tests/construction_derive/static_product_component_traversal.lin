@@ -1,0 +1,91 @@
+trait FieldKind {
+    fn code() -> UInt64
+}
+
+impl FieldKind for UInt8 {
+    fn code() -> UInt64 {
+        1
+    }
+}
+
+impl FieldKind for UInt64 {
+    fn code() -> UInt64 {
+        2
+    }
+}
+
+struct Wrapped[T] {
+    value: T,
+}
+
+impl[T: FieldKind] FieldKind for Wrapped[T] {
+    fn code() -> UInt64 {
+        T.code() + 3
+    }
+}
+
+fn field_code[T: FieldKind]() -> UInt64 {
+    T.code()
+}
+
+trait Schema {
+    fn forward(inout output: UInt64)
+
+    fn reverse(inout output: UInt64)
+}
+
+template impl Schema where reflect.target: struct, reflect.components: FieldKind {
+    fn forward(inout output: UInt64) {
+        for component in reflect.product.components {
+            output = output * 10 + field_code[component.Type]()
+            if component.ordinal == 0 {
+                if component.name != "first" {
+                    output = 999
+                }
+            }
+        }
+    }
+
+    fn reverse(inout output: UInt64) {
+        for component in reflect.product.components.reversed {
+            output = output * 10 + component.ordinal
+        }
+    }
+}
+
+@derive(Schema)
+struct Record[T] {
+    first: T,
+    nested: Wrapped[T],
+    last: UInt64,
+}
+
+@derive(Schema)
+struct Empty {}
+
+fn forward_schema[T: Schema](inout output: UInt64) {
+    T.forward(&output)
+}
+
+fn reverse_schema[T: Schema](inout output: UInt64) {
+    T.reverse(&output)
+}
+
+fn main() -> UInt8 {
+    var forward = UInt64(0)
+    var reverse = UInt64(0)
+    forward_schema[Record[UInt8]](&forward)
+    reverse_schema[Record[UInt8]](&reverse)
+    forward_schema[Empty](&forward)
+    reverse_schema[Empty](&reverse)
+    if forward != 142 || reverse != 210 {
+        return 1
+    }
+    forward = 0
+    forward_schema[Record[UInt64]](&forward)
+    if forward == 252 {
+        0
+    } else {
+        1
+    }
+}

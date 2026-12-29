@@ -137,8 +137,10 @@ A port that is not a number is named in the error, before the usage.
   HTTP JSON echo server
   
   options:
-    --port <value>        port to listen on
-    --requests <value>    number of requests to serve
+    --port <value>                    port to listen on
+    --requests <value>                number of requests to serve
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
   [64]
 
 Asking for help prints the help to standard output and succeeds.
@@ -149,5 +151,7 @@ Asking for help prints the help to standard output and succeeds.
   HTTP JSON echo server
   
   options:
-    --port <value>        port to listen on
-    --requests <value>    number of requests to serve
+    --port <value>                    port to listen on
+    --requests <value>                number of requests to serve
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)

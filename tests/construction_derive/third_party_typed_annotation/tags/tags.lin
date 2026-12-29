@@ -1,0 +1,26 @@
+@annotation(field)
+pub fn label(text: Str, enabled: Bool = true) {
+    let _ = borrow text
+    let _ = enabled
+}
+
+@annotation(field)
+pub fn hidden() {}
+
+pub trait Labels {
+    fn label_text() -> Str
+}
+
+template impl Labels where reflect.target: struct {
+    fn label_text() -> Str {
+        for component in reflect.product.components {
+            if component.has_annotation([hidden, label], ["enabled", "text"]) {
+                component.require_unique(component.annotation(label, "text"), "duplicate label", "choose a distinct label")
+                if component.annotation(label, "enabled") {
+                    return component.annotation(label, "text")
+                }
+            }
+        }
+        ""
+    }
+}

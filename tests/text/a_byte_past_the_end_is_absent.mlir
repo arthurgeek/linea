@@ -37,8 +37,6 @@ module {
     %s7 = llvm.alloca %z7 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     %z8 = arith.constant 1 : i64
     %s8 = llvm.alloca %z8 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %z9 = arith.constant 1 : i64
-    %s9 = llvm.alloca %z9 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     %rz11 = arith.constant 16 : i64
     %rs11 = llvm.alloca %rz11 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz38 = arith.constant 16 : i64
@@ -176,17 +174,17 @@ module {
     llvm.store %sw58, %s5 : i8, !llvm.ptr loc("tests/text/a_byte_past_the_end_is_absent.lin":18:25)
     cf.br ^b6 loc("tests/text/a_byte_past_the_end_is_absent.lin":18:25)
   ^b11:
-    %lw85 = llvm.load %s8 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %v85 = arith.extui %lw85 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %sw86 = arith.trunci %v85 : i64 to i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:5)
-    llvm.store %sw86, %s7 : i8, !llvm.ptr loc("tests/text/a_byte_past_the_end_is_absent.lin":25:5)
-    %lw87 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:5)
-    %v87 = arith.extui %lw87 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:5)
-    %lw88 = llvm.load %s4 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:13)
-    %v88 = arith.extui %lw88 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:13)
-    %v89 = arith.addi %v87, %v88 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
+    %lw81 = llvm.load %s8 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    %v81 = arith.extui %lw81 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    %sw82 = arith.trunci %v81 : i64 to i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:5)
+    llvm.store %sw82, %s7 : i8, !llvm.ptr loc("tests/text/a_byte_past_the_end_is_absent.lin":25:5)
+    %lw83 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:5)
+    %v83 = arith.extui %lw83 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:5)
+    %lw84 = llvm.load %s4 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:13)
+    %v84 = arith.extui %lw84 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:13)
+    %v85 = arith.addi %v83, %v84 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
     %k5m = arith.constant 255 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
-    %k5 = arith.cmpi ugt, %v89, %k5m : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
+    %k5 = arith.cmpi ugt, %v85, %k5m : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
     cf.cond_br %k5, ^t5, ^c5 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
   ^t5:
     %tk5 = arith.constant 0 : i32 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
@@ -197,13 +195,13 @@ module {
     func.call @linea_trap(%tk5, %tf5, %tl5, %tc5) : (i32, !llvm.ptr, i32, i32) -> () loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
     llvm.unreachable loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
   ^c5:
-    %p90 = arith.constant 0 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
-    %v90 = arith.addi %v89, %p90 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
-    %lw91 = llvm.load %s7 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:22)
-    %v91 = arith.extui %lw91 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:22)
-    %v92 = arith.addi %v90, %v91 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
+    %p86 = arith.constant 0 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
+    %v86 = arith.addi %v85, %p86 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:11)
+    %lw87 = llvm.load %s7 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:22)
+    %v87 = arith.extui %lw87 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:22)
+    %v88 = arith.addi %v86, %v87 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
     %k6m = arith.constant 255 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
-    %k6 = arith.cmpi ugt, %v92, %k6m : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
+    %k6 = arith.cmpi ugt, %v88, %k6m : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
     cf.cond_br %k6, ^t6, ^c6 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
   ^t6:
     %tk6 = arith.constant 0 : i32 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
@@ -214,24 +212,18 @@ module {
     func.call @linea_trap(%tk6, %tf6, %tl6, %tc6) : (i32, !llvm.ptr, i32, i32) -> () loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
     llvm.unreachable loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
   ^c6:
-    %p93 = arith.constant 0 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
-    %v93 = arith.addi %v92, %p93 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
-    func.return %v93 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:5)
+    %p89 = arith.constant 0 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
+    %v89 = arith.addi %v88, %p89 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:20)
+    func.return %v89 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":31:5)
   ^b12:
-    %v77 = llvm.load %rs65 : !llvm.ptr -> i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %v78 = arith.constant 0 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %v79 = arith.cmpi eq, %v77, %v78 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    cf.cond_br %v79, ^b15, ^b14 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    %v73 = llvm.load %rs65 : !llvm.ptr -> i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    %v74 = arith.constant 0 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    %v75 = arith.cmpi eq, %v73, %v74 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    cf.cond_br %v75, ^b15, ^b14 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
   ^b13:
-    %v70 = arith.constant 8 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %v71 = llvm.getelementptr %rs65[%v70] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %iw72 = llvm.load %v71 : !llvm.ptr -> i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %v72 = arith.extui %iw72 : i8 to i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %sw73 = arith.trunci %v72 : i64 to i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    llvm.store %sw73, %s9 : i8, !llvm.ptr loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    %v74 = arith.constant 100 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":26:20)
-    %sw75 = arith.trunci %v74 : i64 to i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    llvm.store %sw75, %s8 : i8, !llvm.ptr loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    %v70 = arith.constant 100 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":26:20)
+    %sw71 = arith.trunci %v70 : i64 to i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    llvm.store %sw71, %s8 : i8, !llvm.ptr loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
     cf.br ^b11 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
   ^b14:
     %tk7 = arith.constant 3 : i32 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
@@ -242,9 +234,9 @@ module {
     func.call @linea_trap(%tk7, %tf7, %tl7, %tc7) : (i32, !llvm.ptr, i32, i32) -> () loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
     llvm.unreachable loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
   ^b15:
-    %v81 = arith.constant 4 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":27:17)
-    %sw82 = arith.trunci %v81 : i64 to i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
-    llvm.store %sw82, %s8 : i8, !llvm.ptr loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    %v77 = arith.constant 4 : i64 loc("tests/text/a_byte_past_the_end_is_absent.lin":27:17)
+    %sw78 = arith.trunci %v77 : i64 to i8 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
+    llvm.store %sw78, %s8 : i8, !llvm.ptr loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
     cf.br ^b11 loc("tests/text/a_byte_past_the_end_is_absent.lin":25:23)
   }
   func.func private @"lin.std.text;Str.byte"(%sret: !llvm.ptr, %a0: !llvm.ptr, %a1: i64) attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {

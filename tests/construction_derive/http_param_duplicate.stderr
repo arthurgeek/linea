@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate parameter name
+ --> tests/construction_derive/http_param_duplicate.lin:6:23
+  |
+6 |     @http.param(name: "size")
+  |                       ^^^^^^ choose a different wire name

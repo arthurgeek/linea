@@ -203,8 +203,8 @@ test "uint64 renderers preserve decimal boundaries" {
     .Ok(())
 }
 
-// Count the decimal digits of `n`; zero has one.
-fn decimal_digits(n: UInt64) -> UInt64 {
+// Count the unsigned decimal digits of `n`; zero has one.
+pub fn decimal_digits(n: UInt64) -> UInt64 {
     var count: UInt64 = 1
     var rest = n / 10
     while rest > 0 {

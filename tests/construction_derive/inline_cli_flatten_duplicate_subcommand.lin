@@ -1,0 +1,25 @@
+import std.cli
+
+@derive(Release, cli.Commands)
+enum Action {
+    Show,
+}
+
+@derive(Release, cli.Arguments)
+struct Common {
+    @cli.subcommand
+    action: Action,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.flatten
+    first: Common,
+    @cli.flatten
+    second: Common,
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { first = Common { action = .Show }, second = Common { action = .Show } }
+    0
+}

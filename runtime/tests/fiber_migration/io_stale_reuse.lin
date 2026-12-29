@@ -29,7 +29,7 @@ fn read_byte(inout stream: net.Connection) {
 }
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let (first_peer, first_connection) = pair(&listener)
     let (second_peer, second_connection) = pair(&listener)
     listener.release()

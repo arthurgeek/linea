@@ -1,0 +1,552 @@
+import std.mem
+import std.text
+
+/// Decoders accept aliases and missing members that encoders never emit.
+@(copyable, derive(Release, Equatable))
+pub enum SchemaDirection {
+    Input,
+    Output,
+}
+
+/// Describe the wire representation without constructing a domain value.
+pub trait Schema: MemberPresence {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer)
+}
+
+@(copyable, derive(Release))
+pub struct SchemaOf[phantom T] {
+    direction: SchemaDirection,
+}
+
+impl[T: Schema] Encode for SchemaOf[T] {
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        T.describe(&encoder, &writer, self.direction)
+    }
+}
+
+pub fn schema[T: Schema, W: Writer](inout writer: W, direction: SchemaDirection = .Output) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    encode(&writer, SchemaOf[T] { direction })
+}
+
+fn primitive[W: Writer](inout encoder: Encoder, inout writer: W, kind: Str) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "type")?
+    &encoder.string(&writer, kind)?
+    &encoder.end_object(&writer)
+}
+
+impl[T: Integer + MemberPresence] Schema for T {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        let _ = borrow direction
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "integer")?
+        &encoder.key(&writer, "minimum")?
+        &encoder.integer(&writer, T.min)?
+        &encoder.key(&writer, "maximum")?
+        &encoder.integer(&writer, T.max)?
+        &encoder.end_object(&writer)
+    }
+}
+
+pub fn schema_bound[W: Writer](inout encoder: Encoder, inout writer: W, limit: mem.IntegerBound) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    if !limit.negative {
+        return &encoder.integer(&writer, limit.magnitude)
+    }
+    if limit.magnitude == 9223372036854775808 {
+        return &encoder.integer(&writer, Int64.min)
+    }
+    &encoder.integer(&writer, -Int64(limit.magnitude))
+}
+
+pub fn schema_refinement[T]() -> Option[mem.IntegerRefinement] where carries() {
+    text.refinement[T]()
+}
+
+template impl Schema where reflect.target: type, reflect.components: Schema {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        let range = schema_refinement[Self]() else {
+            for component in reflect.product.components {
+                schema_describe[component.Type, W](&encoder, &writer, direction)?
+            }
+            return .Ok(())
+        }
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "integer")?
+        &encoder.key(&writer, "minimum")?
+        schema_bound(&encoder, &writer, range.lower)?
+        &encoder.key(&writer, "maximum")?
+        schema_bound(&encoder, &writer, range.upper)?
+        &encoder.end_object(&writer)
+    }
+}
+
+impl Schema for Bool {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        let _ = borrow direction
+        primitive(&encoder, &writer, "boolean")
+    }
+}
+
+impl Schema for Float32 {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        let _ = borrow direction
+        primitive(&encoder, &writer, "number")
+    }
+}
+
+impl Schema for Float64 {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        let _ = borrow direction
+        primitive(&encoder, &writer, "number")
+    }
+}
+
+impl Schema for Str {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        let _ = borrow direction
+        primitive(&encoder, &writer, "string")
+    }
+}
+
+impl[A: Allocator] Schema for String[A] {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        let _ = borrow direction
+        primitive(&encoder, &writer, "string")
+    }
+}
+
+impl[T: Schema] Schema for Option[T] {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "anyOf")?
+        &encoder.begin_array(&writer)?
+        T.describe(&encoder, &writer, direction)?
+        primitive(&encoder, &writer, "null")?
+        &encoder.end_array(&writer)?
+        &encoder.end_object(&writer)
+    }
+}
+
+impl[T: Schema, A: Allocator] Schema for Vec[T, A] {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "array")?
+        &encoder.key(&writer, "items")?
+        T.describe(&encoder, &writer, direction)?
+        &encoder.end_object(&writer)
+    }
+}
+
+pub fn schema_describe[T: Schema, W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    T.describe(&encoder, &writer, direction)
+}
+
+/// With omit_empty the writer emits only present members. In particular,
+/// Some("") is present even though a bare empty string would be omitted.
+pub trait PresentSchema {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer)
+}
+
+default impl[T: Schema] PresentSchema for T {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        T.describe(&encoder, &writer, .Output)
+    }
+}
+
+impl[T: Schema] PresentSchema for Option[T] {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        T.describe(&encoder, &writer, .Output)
+    }
+}
+
+fn nonempty_text[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "type")?
+    &encoder.string(&writer, "string")?
+    &encoder.key(&writer, "minLength")?
+    &encoder.integer(&writer, UInt64(1))?
+    &encoder.end_object(&writer)
+}
+
+impl PresentSchema for Str {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        nonempty_text(&encoder, &writer)
+    }
+}
+
+impl[A: Allocator] PresentSchema for String[A] {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        nonempty_text(&encoder, &writer)
+    }
+}
+
+impl[T: Schema, A: Allocator] PresentSchema for Vec[T, A] {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "array")?
+        &encoder.key(&writer, "minItems")?
+        &encoder.integer(&writer, UInt64(1))?
+        &encoder.key(&writer, "items")?
+        T.describe(&encoder, &writer, .Output)?
+        &encoder.end_object(&writer)
+    }
+}
+
+pub fn present_property[T: PresentSchema, W: Writer](inout encoder: Encoder, inout writer: W, name: Str, documentation: Str) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.key(&writer, name)?
+    if documentation.length() == 0 {
+        return T.describe_present(&encoder, &writer)
+    }
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "description")?
+    &encoder.string(&writer, documentation)?
+    &encoder.key(&writer, "allOf")?
+    &encoder.begin_array(&writer)?
+    T.describe_present(&encoder, &writer)?
+    &encoder.end_array(&writer)?
+    &encoder.end_object(&writer)
+}
+
+pub fn schema_property[T: Schema, W: Writer](inout encoder: Encoder, inout writer: W, name: Str, documentation: Str, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.key(&writer, name)?
+    if documentation.length() != 0 {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "description")?
+        &encoder.string(&writer, documentation)?
+        &encoder.key(&writer, "allOf")?
+        &encoder.begin_array(&writer)?
+    }
+    T.describe(&encoder, &writer, direction)?
+    if documentation.length() != 0 {
+        &encoder.end_array(&writer)?
+        &encoder.end_object(&writer)?
+    }
+    .Ok(())
+}
+
+/// An input schema may publish a folded default if the wire value can
+/// be encoded. A schema-only type can still describe the property.
+pub trait SchemaDefault {
+    fn write_default[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer)
+}
+
+default impl[T] SchemaDefault for T {
+    fn write_default[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        let _ = borrow self
+        let _ = borrow encoder
+        let _ = borrow writer
+        .Ok(())
+    }
+}
+
+impl[T: Encode] SchemaDefault for T {
+    fn write_default[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        &encoder.key(&writer, "default")?
+        &encoder.value(&writer, self)
+    }
+}
+
+pub fn schema_default_property[T: Schema + SchemaDefault, W: Writer](inout encoder: Encoder, inout writer: W, name: Str, documentation: Str, direction: SchemaDirection, value: T) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.key(&writer, name)?
+    &encoder.begin_object(&writer)?
+    if documentation.length() != 0 {
+        &encoder.key(&writer, "description")?
+        &encoder.string(&writer, documentation)?
+    }
+    value.write_default(&encoder, &writer)?
+    &encoder.key(&writer, "allOf")?
+    &encoder.begin_array(&writer)?
+    T.describe(&encoder, &writer, direction)?
+    &encoder.end_array(&writer)?
+    &encoder.end_object(&writer)
+}
+
+/// A field codec can advertise different wire domains without storing
+/// metadata in the runtime value.
+pub struct DirectionalSchema[phantom I: Schema, phantom O: Schema] {}
+
+impl[I: Schema, O: Schema] Schema for DirectionalSchema[I, O] {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        if direction == .Input {
+            return I.describe(&encoder, &writer, direction)
+        }
+        O.describe(&encoder, &writer, direction)
+    }
+}
+
+/// Whether a decoder accepts an omitted member. This is independent of
+/// whether the member's value schema allows null. Schema generation reads
+/// this policy without constructing a default or invoking a conversion.
+pub trait MemberPresence {
+    fn accepts_missing() -> Bool where carries()
+}
+
+default impl[T] MemberPresence for T {
+    fn accepts_missing() -> Bool {
+        false
+    }
+}
+
+impl[T] MemberPresence for Option[T] {
+    fn accepts_missing() -> Bool {
+        true
+    }
+}
+
+impl[T] MemberPresence for Defaulted[T] {
+    fn accepts_missing() -> Bool {
+        true
+    }
+}
+
+impl MemberPresence for Presence {
+    fn accepts_missing() -> Bool {
+        true
+    }
+}
+
+/// A newtype can opt in to its underlying decoder's omission policy.
+template impl MemberPresence where reflect.target: type, reflect.components: MemberPresence {
+    fn accepts_missing() -> Bool {
+        var optional = false
+        for component in reflect.product.components {
+            optional = accepts_missing_member[component.Type]()
+        }
+        optional
+    }
+}
+
+pub fn accepts_missing_member[T: MemberPresence]() -> Bool where carries() {
+    T.accepts_missing()
+}
+
+impl[T, V: MemberPresence, S] FieldCodec[T, V, S] {
+    pub fn accepts_missing(self: Self) -> Bool where carries() {
+        !self.required && V.accepts_missing()
+    }
+}
+
+/// The codec uses its wire type unless supplied an explicit schema.
+impl[T, V, S: Schema] FieldCodec[T, V, S] {
+    pub fn describe_property[W: Writer](self: Self, inout encoder: Encoder, inout writer: W, name: Str, documentation: Str, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+        let _ = borrow self
+        schema_property[S, W](&encoder, &writer, name, documentation, direction)
+    }
+}
+
+pub fn schema_requires[W: Writer](inout encoder: Encoder, inout writer: W, name: Str) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "required")?
+    &encoder.begin_array(&writer)?
+    &encoder.string(&writer, name)?
+    &encoder.end_array(&writer)?
+    &encoder.end_object(&writer)
+}
+
+// Exactly one spelling may occur. For a missing member with a default, the
+// additional alternative accepts none of the spellings, never two of them.
+pub fn schema_spellings[W: Writer, let n: UInt64](inout encoder: Encoder, inout writer: W, name: Str, aliases: [Str; n], optional: Bool) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "oneOf")?
+    &encoder.begin_array(&writer)?
+    schema_requires(&encoder, &writer, name)?
+    for alias_name in copy(aliases) {
+        schema_requires(&encoder, &writer, alias_name)?
+    }
+    if optional {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "not")?
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "anyOf")?
+        &encoder.begin_array(&writer)?
+        schema_requires(&encoder, &writer, name)?
+        for alias_name in copy(aliases) {
+            schema_requires(&encoder, &writer, alias_name)?
+        }
+        &encoder.end_array(&writer)?
+        &encoder.end_object(&writer)?
+        &encoder.end_object(&writer)?
+    }
+    &encoder.end_array(&writer)?
+    &encoder.end_object(&writer)
+}
+
+template impl Schema where reflect.target: struct, reflect.components: Schema {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        reflect.product.exclude_bounds(skip)
+        reflect.product.exclude_bounds(field, "codec")
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "object")?
+        &encoder.key(&writer, "additionalProperties")?
+        &encoder.boolean(&writer, direction == .Input && object_policy[Self]() == .Ignore)?
+        &encoder.key(&writer, "properties")?
+        &encoder.begin_object(&writer)?
+        for component in reflect.product.components {
+            if !component.has_annotation(skip) {
+                let name: Str = if component.has_annotation(field, "rename") {
+                    component.annotation(field, "rename")
+                } else if reflect.product.has_annotation(camel_case) {
+                    component.camel_name
+                } else {
+                    component.name
+                }
+                if component.has_annotation(field, "codec") {
+                    component.annotation(field, "codec").describe_property(&encoder, &writer, name, component.documentation, direction)?
+                } else {
+                    var described = false
+                    if component.has_annotation(field, "omit_empty") && !component.matches_literal(component.annotation(field, "omit_empty"), false) {
+                        if direction == .Output && component.annotation(field, "omit_empty") {
+                            present_property[component.Type, W](&encoder, &writer, name, component.documentation)?
+                            described = true
+                        }
+                    }
+                    if !described {
+                        if component.has_default && component.is_constant(component.default) {
+                            if direction == .Input {
+                                defer let value: component.Type = component.default
+                                schema_default_property[component.Type, W](&encoder, &writer, name, component.documentation, direction, value)?
+                            } else {
+                                schema_property[component.Type, W](&encoder, &writer, name, component.documentation, direction)?
+                            }
+                        } else {
+                            schema_property[component.Type, W](&encoder, &writer, name, component.documentation, direction)?
+                        }
+                    }
+                }
+                if component.has_annotation(field, "aliases") {
+                    if direction == .Input {
+                        for alternate in component.annotation(field, "aliases") {
+                            if component.has_annotation(field, "codec") {
+                                component.annotation(field, "codec").describe_property(&encoder, &writer, alternate, component.documentation, direction)?
+                            } else {
+                                schema_property[component.Type, W](&encoder, &writer, alternate, component.documentation, direction)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        &encoder.end_object(&writer)?
+        &encoder.key(&writer, "allOf")?
+        &encoder.begin_array(&writer)?
+        // Keep an empty product valid and use an object even for the
+        // identity schema, which some OpenAPI readers expect in allOf.
+        &encoder.begin_object(&writer)?
+        &encoder.end_object(&writer)?
+        for component in reflect.product.components {
+            if !component.has_annotation(skip) {
+                let name: Str = if component.has_annotation(field, "rename") {
+                    component.annotation(field, "rename")
+                } else if reflect.product.has_annotation(camel_case) {
+                    component.camel_name
+                } else {
+                    component.name
+                }
+                if direction == .Input {
+                    let optional = if component.has_default {
+                        true
+                    } else if component.has_annotation(field, "codec") {
+                        component.annotation(field, "codec").accepts_missing()
+                    } else {
+                        accepts_missing_member[component.Type]()
+                    }
+                    if component.has_annotation(field, "aliases") {
+                        schema_spellings(&encoder, &writer, name, component.annotation(field, "aliases"), optional)?
+                    } else if !optional {
+                        schema_requires(&encoder, &writer, name)?
+                    }
+                } else if component.has_annotation(field, "omit_empty") {
+                    if !component.annotation(field, "omit_empty") {
+                        schema_requires(&encoder, &writer, name)?
+                    }
+                } else {
+                    schema_requires(&encoder, &writer, name)?
+                }
+            }
+        }
+        &encoder.end_array(&writer)?
+        &encoder.end_object(&writer)
+    }
+}
+
+template impl Schema where reflect.target: enum, reflect.components: Schema {
+    fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
+        reflect.sum.require(
+            reflect.sum.has_annotation(string_enum) != reflect.sum.has_annotation(tagged),
+            "JSON enums require one wire representation",
+            "select string_enum or tagged",
+        )
+        &encoder.begin_object(&writer)?
+        if reflect.sum.has_annotation(string_enum) {
+            &encoder.key(&writer, "type")?
+            &encoder.string(&writer, "string")?
+            &encoder.key(&writer, "enum")?
+            &encoder.begin_array(&writer)?
+            for variant in reflect.sum.cases {
+                reflect.sum.require(variant.component_count == 0, "a string enum cannot carry a payload", "use a tagged representation")
+                &encoder.string(&writer, variant.name)?
+            }
+        } else {
+            &encoder.key(&writer, "oneOf")?
+            &encoder.begin_array(&writer)?
+            for variant in reflect.sum.cases {
+                &encoder.begin_object(&writer)?
+                &encoder.key(&writer, "type")?
+                &encoder.string(&writer, "array")?
+                &encoder.key(&writer, "minItems")?
+                &encoder.integer(&writer, variant.component_count + 1)?
+                &encoder.key(&writer, "maxItems")?
+                &encoder.integer(&writer, variant.component_count + 1)?
+                &encoder.key(&writer, "prefixItems")?
+                &encoder.begin_array(&writer)?
+                &encoder.begin_object(&writer)?
+                &encoder.key(&writer, "const")?
+                &encoder.string(&writer, variant.name)?
+                &encoder.end_object(&writer)?
+                for component in reflect.components {
+                    schema_describe[component.Type, W](&encoder, &writer, direction)?
+                }
+                &encoder.end_array(&writer)?
+                &encoder.end_object(&writer)?
+            }
+        }
+        &encoder.end_array(&writer)?
+        &encoder.end_object(&writer)
+    }
+}
+
+/// Select the schema of a tagged enum case in declaration order. A custom
+/// schema must describe the same tag before it can be used for this case.
+pub fn tagged_case_schema[A: mem.Allocator](schema: Value[A], index: UInt64, tag: Str) -> Option[borrow Value[A]] where borrows(.Some: schema) {
+    // A bare arm can only stand alone when the root adds no constraints.
+    let root = schema.members() else {
+        return .None
+    }
+    if root.count() != 1 {
+        return .None
+    }
+    let cases = schema.get("oneOf") else {
+        return .None
+    }
+    let variant = cases.at(index) else {
+        return .None
+    }
+    let items = variant.get("prefixItems") else {
+        return .None
+    }
+    let first = items.at(0) else {
+        return .None
+    }
+    let name = first.get("const") else {
+        return .None
+    }
+    if name.as_str() != .Some(copy(tag)) {
+        return .None
+    }
+    .Some(variant)
+}

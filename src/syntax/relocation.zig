@@ -26,6 +26,8 @@ pub const Mark = struct {
     derive_traits: u32 = 0,
     attribute_items: u32 = 0,
     attribute_groups: u32 = 0,
+    annotations: u32 = 0,
+    annotation_arguments: u32 = 0,
     template_requirements: u32 = 0,
     type_refs: u32 = 0,
     callable_types: u32 = 0,
@@ -48,7 +50,7 @@ pub const Mark = struct {
         return result;
     }
 };
-pub const Domain = enum { parts, tokens, exprs, stmts, blocks, block_stmts, decls, decl_attribute_groups, params, captures, type_params, bounds, where_predicates, preconditions, contracts, contract_steps, derive_traits, attribute_items, attribute_groups, template_requirements, type_refs, callable_types, lambda_headers, variants, fields, extra, call_names, interpolation_formats, struct_literal_heads, bracket_types, files };
+pub const Domain = enum { parts, tokens, exprs, stmts, blocks, block_stmts, decls, decl_attribute_groups, params, captures, type_params, bounds, where_predicates, preconditions, contracts, contract_steps, derive_traits, attribute_items, attribute_groups, annotations, annotation_arguments, template_requirements, type_refs, callable_types, lambda_headers, variants, fields, extra, call_names, interpolation_formats, struct_literal_heads, bracket_types, files };
 
 /// Source IDs remain fixed; generated IDs move after the destination source.
 /// String IDs remain fixed because the destination interner contains the full
@@ -170,6 +172,16 @@ pub const Relocation = struct {
         if (T == node.AttributeGroupRange) {
             if (input.end == 0) return input;
             const mapped = self.range(.attribute_groups, input.start, input.end);
+            return .{ .start = mapped.start, .end = mapped.end };
+        }
+        if (T == node.AnnotationRange) {
+            if (input.end == 0) return input;
+            const mapped = self.range(.annotations, input.start, input.end);
+            return .{ .start = mapped.start, .end = mapped.end };
+        }
+        if (T == node.AnnotationArgumentRange) {
+            if (input.end == 0) return input;
+            const mapped = self.range(.annotation_arguments, input.start, input.end);
             return .{ .start = mapped.start, .end = mapped.end };
         }
         if (T == node.TemplateRequirementRange) {

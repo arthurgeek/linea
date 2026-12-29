@@ -291,6 +291,8 @@ pub const Modules = struct {
             .derive_traits = self.builder.derive_traits.items,
             .attribute_items = self.builder.attribute_items.items,
             .attribute_groups = self.builder.attribute_groups.items,
+            .annotations = self.builder.annotations.items,
+            .annotation_arguments = self.builder.annotation_arguments.items,
             .template_requirements = self.builder.template_requirements.items,
             .type_refs = self.builder.type_refs.items,
             .callable_types = self.builder.callable_types.items,
@@ -918,13 +920,13 @@ const Parser = struct {
             else if (self.cursor.at(.keyword_extern))
                 try self.parseExtern()
             else if (self.cursor.at(.keyword_trait))
-                try self.parseTrait()
+                try self.parseTrait(attributes.derive_traits.len() != 0)
             else if (self.cursor.at(.keyword_import))
                 try self.parseImport()
             else if (self.cursor.at(.keyword_use))
                 try self.parseUse()
             else if (self.cursor.at(.keyword_enum))
-                try self.parseEnum()
+                try self.parseEnum(attributes.derive_traits)
             else if (self.cursor.at(.keyword_struct))
                 try self.parseStruct()
             else if (self.cursor.at(.keyword_let))
@@ -938,18 +940,31 @@ const Parser = struct {
 
             if (declared) |d| {
                 self.builder.markAttributeGroups(d, attributes.groups);
+                self.builder.decls.items(.annotations)[d.index()] = attributes.annotations;
                 const type_target = switch (self.builder.decls.items(.tag)[d.index()]) {
                     .struct_, .enum_, .newtype => true,
                     else => false,
                 };
-                if (attributes.recognized and !type_target) {
+                if (attributes.annotation != .none and self.builder.decls.items(.tag)[d.index()] != .function) {
+                    try self.reportAt(.s_entry, attributes.annotation, "an annotation schema declares a function signature", "place this attribute before a function");
+                }
+                const trait_derive = self.builder.decls.items(.tag)[d.index()] == .trait_ and attributes.derive_traits.len() != 0;
+                if (trait_derive) {
+                    for (self.builder.attribute_groups.items[attributes.groups.start..attributes.groups.end]) |group| {
+                        for (self.builder.attribute_items.items[group.items.start..group.items.end]) |item| {
+                            if (item.kind != .derive) try self.reportAt(.s_entry, item.name, "a trait accepts only structural derivation", "place representation and ownership attributes on a type");
+                        }
+                    }
+                    self.builder.markAttachedDeriveTraits(d, attributes.derive_traits);
+                }
+                if (attributes.recognized and !type_target and !trait_derive) {
                     try self.reportAt(.s_entry, attributes.first, "attributes attach only to a type declaration", "place them before a struct, enum, or newtype");
                 }
                 if (attributes.carrier != .none and self.builder.decls.items(.tag)[d.index()] == .newtype) {
                     try self.reportAt(.s_entry, attributes.carrier, "a carrier is a struct or an enum", "a newtype names one existing type; mark a struct or an enum instead");
                 }
                 if (type_target and attributes.shareable != .none) try self.checkShareable(attributes, self.builder.decls.items(.tag)[d.index()] == .newtype);
-                if (type_target) self.builder.markAttachedDeriveTraits(d, attributes.derive_traits);
+                if (type_target and self.builder.decls.items(.tag)[d.index()] != .enum_) self.builder.markAttachedDeriveTraits(d, attributes.derive_traits);
                 if (type_target and attributes.sealed) {
                     if (visibility != .private) {
                         try self.reportAt(.s_entry, attributes.first, "opaque does not combine with another visibility", "remove `pub` or `internal`");
@@ -1050,12 +1065,14 @@ const Parser = struct {
     const ParsedAttributes = struct {
         first: TokenId = .none,
         groups: node.AttributeGroupRange = node.AttributeGroupRange.empty,
+        annotations: node.AnnotationRange = .empty,
         policy: node.OwnershipPolicy = .affine,
         sealed: bool = false,
         derive_traits: node.DeriveTraitRange = node.DeriveTraitRange.empty,
         /// Whether any item named a closed attribute. An attribute that named
         /// nothing is already reported, so its target is not judged again.
         recognized: bool = false,
+        annotation: TokenId = .none,
         saw_linear: bool = false,
         saw_copyable: bool = false,
         /// The `carrier` item, where one was written.
@@ -1078,8 +1095,15 @@ const Parser = struct {
     /// read by this same routine rather than merged field by field.
     fn continueAttributes(self: *Parser, result: *ParsedAttributes) !void {
         const group_start = if (result.first == .none) self.builder.attributeGroupMark() else result.groups.start;
+        const annotation_start: u32 = if (result.annotations.len() == 0) @intCast(self.builder.annotations.items.len) else result.annotations.start;
         const exclusive_reported = result.saw_linear and result.saw_copyable;
         while (self.cursor.at(.at_sign)) {
+            if (self.atSiteAnnotation()) {
+                if (result.first == .none) result.first = self.cursor.current();
+                try self.parseSiteAnnotation();
+                result.recognized = true;
+                continue;
+            }
             const at = self.cursor.advance();
             if (result.first == .none) result.first = at;
             const item_start = self.builder.attributeItemMark();
@@ -1102,6 +1126,8 @@ const Parser = struct {
                 const item_at = self.cursor.current();
                 var kind: node.AttributeItemKind = .unknown;
                 var traits = node.DeriveTraitRange.empty;
+                var annotation_target: ?node.AnnotationTarget = null;
+                var annotation_derive: TokenId = .none;
                 if (self.cursor.eat(.keyword_opaque) != null) {
                     kind = .opaque_;
                     if (result.sealed) try self.reportAt(.s_entry, item_at, "an attribute is written once", "remove the repeated `opaque`");
@@ -1128,6 +1154,29 @@ const Parser = struct {
                     kind = .shareable;
                     if (result.shareable != .none) try self.reportAt(.s_entry, item_at, "an attribute is written once", "remove the repeated `shareable`");
                     if (result.shareable == .none) result.shareable = item_at;
+                } else if (self.cursor.at(.identifier) and std.mem.eql(u8, self.cursor.textOf(item_at), "annotation")) {
+                    kind = .annotation;
+                    if (result.annotation != .none) try self.reportAt(.s_entry, item_at, "an annotation schema has one target declaration", "remove the repeated attribute");
+                    result.annotation = item_at;
+                    _ = self.cursor.advance();
+                    if (self.cursor.eat(.l_paren) != null) {
+                        const target = self.cursor.current();
+                        if (self.cursor.at(.identifier)) {
+                            annotation_target = std.meta.stringToEnum(node.AnnotationTarget, self.cursor.textOf(target));
+                            _ = self.cursor.advance();
+                        }
+                        if (self.cursor.eat(.comma) != null) {
+                            if (self.cursor.eat(.keyword_derive) == null or self.cursor.eat(.colon) == null) {
+                                try self.reportAt(.s_entry, self.cursor.current(), "expected a derive request", "write derive: followed by a trait");
+                            }
+                            annotation_derive = try self.expectName(.s_entry, "expected a trait name", "name the trait requested by the payload");
+                        }
+                        if ((annotation_target == .payload) != (annotation_derive != .none)) {
+                            try self.reportAt(.s_entry, item_at, "a payload schema names a derive request", "write annotation(payload, derive: Trait)");
+                        }
+                        if (self.cursor.eat(.r_paren) == null) try self.reportAt(.s_paren, self.cursor.current(), "expected `)`", "close the annotation target");
+                    }
+                    if (annotation_target == null) try self.reportAt(.s_entry, item_at, "an annotation declares its permitted targets", "choose a field, product, sum, both or payload annotation schema");
                 } else if (self.cursor.eat(.keyword_derive) != null) {
                     kind = .derive;
                     const binders_open = if (self.cursor.at(.l_bracket)) self.cursor.current() else TokenId.none;
@@ -1156,9 +1205,11 @@ const Parser = struct {
                         while (!self.cursor.atEnd() and !self.cursor.at(.comma) and !self.cursor.at(.r_paren) and !self.atDeclaration()) _ = self.cursor.advance();
                     }
                 }
-                if (kind != .unknown) result.recognized = true;
+                if (kind != .unknown and kind != .annotation) result.recognized = true;
                 try self.builder.addAttributeItem(.{
                     .kind = kind,
+                    .annotation_target = annotation_target,
+                    .annotation_derive = annotation_derive,
                     .name = item_at,
                     .tokens = .{ .start = item_at, .end = self.cursor.current() },
                     .derive_traits = traits,
@@ -1196,6 +1247,53 @@ const Parser = struct {
             try self.reportAt(.s_entry, result.unshareable, "copyable and unshareable are exclusive", "drop `unshareable` and reach the shared state through a borrow of an `@unshareable` owner");
         }
         result.groups = .{ .start = group_start, .end = self.builder.attributeGroupMark() };
+        result.annotations = if (annotation_start == self.builder.annotations.items.len) .empty else .{ .start = annotation_start, .end = @intCast(self.builder.annotations.items.len) };
+    }
+
+    // Site metadata is separate from closed built-in ownership and derive
+    // attributes. Qualified spellings name the namespace and member.
+    fn atSiteAnnotation(self: *const Parser) bool {
+        return self.cursor.at(.at_sign) and self.cursor.peekAt(1) == .identifier and self.cursor.peekAt(2) == .dot;
+    }
+
+    fn parseSiteAnnotation(self: *Parser) std.mem.Allocator.Error!void {
+        const at = self.cursor.advance();
+        const namespace = self.cursor.advance();
+        const name = if (self.cursor.eat(.dot) != null)
+            try self.expectName(.s_entry, "expected an annotation name", "name the metadata member after the namespace")
+        else
+            TokenId.none;
+        const first: u32 = @intCast(self.builder.annotation_arguments.items.len);
+        if (self.cursor.eat(.l_paren) != null) {
+            var naming = false;
+            self.lists += 1;
+            defer self.lists -= 1;
+            while (!self.cursor.atEnd() and !self.cursor.at(.r_paren) and !self.atDeclaration()) {
+                const before = self.cursor.current();
+                var key: TokenId = .none;
+                if (self.cursor.at(.identifier) and (self.cursor.peekAt(1) == .colon or self.cursor.peekAt(1) == .equal)) {
+                    key = self.cursor.advance();
+                    _ = self.cursor.advance();
+                    naming = true;
+                } else if (naming) {
+                    try self.reportAt(.s_args, before, "a positional annotation argument follows a named one", "move it before the named arguments");
+                }
+                const value = try self.parseFull();
+                try self.builder.annotation_arguments.append(self.gpa, .{ .name = key, .value = value });
+                if (self.cursor.eat(.comma) == null) break;
+                if (self.cursor.current() == before) _ = self.cursor.advance();
+            }
+            if (self.cursor.eat(.r_paren) == null) {
+                try self.reportAt(.s_paren, self.cursor.current(), "expected `)`", "this annotation is never closed");
+            }
+        }
+        const end: u32 = @intCast(self.builder.annotation_arguments.items.len);
+        try self.builder.annotations.append(self.gpa, .{
+            .namespace = namespace,
+            .name = name,
+            .arguments = if (first == end) .empty else .{ .start = first, .end = end },
+            .tokens = self.rangeFrom(at),
+        });
     }
 
     /// `shareable` vouches for the C object a sealed newtype names: a struct
@@ -2605,7 +2703,7 @@ const Parser = struct {
     /// Its signatures are owned by it, exactly as an `impl`'s members are owned
     /// by the type they belong to -- so a trait's namespace is the mechanism a
     /// type's already is, and nothing downstream needs a case for it.
-    fn parseTrait(self: *Parser) std.mem.Allocator.Error!node.DeclId {
+    fn parseTrait(self: *Parser, derived: bool) std.mem.Allocator.Error!node.DeclId {
         const start = self.cursor.current();
         _ = self.cursor.advance();
 
@@ -2635,8 +2733,12 @@ const Parser = struct {
             return self.traitDecl(start, name, type_params, bounds, where_at, where_predicates);
         }
 
+        const first = self.builder.fieldMark();
         while (!self.cursor.atEnd() and !self.cursor.at(.r_brace)) {
             const before = self.cursor.current();
+            const annotation_start: u32 = @intCast(self.builder.annotations.items.len);
+            while (self.atSiteAnnotation()) try self.parseSiteAnnotation();
+            const annotation_end: u32 = @intCast(self.builder.annotations.items.len);
             const at = self.cursor.current();
 
             // A test may sit in a trait, beside the provided operation it
@@ -2690,10 +2792,11 @@ const Parser = struct {
             // `test` was refused above and stays the member it is, so nothing
             // reports it again as a test or as a name nothing uses.
             const at_test_name = is_test and self.atTestName();
+            var result_end = TokenId.none;
             const declared: ?node.DeclId = if (at_test_name)
                 try self.parseCase(is_benchmark)
             else if (self.cursor.at(.keyword_fn))
-                try self.parseSignature()
+                try self.parseSignature(&result_end)
             else if (self.atProjection())
                 try self.parseProjection(.signature)
             else if (self.atAssociatedType())
@@ -2702,6 +2805,24 @@ const Parser = struct {
                 null;
 
             if (declared) |d| {
+                const params = self.builder.decls.items(.params)[d.index()];
+                const has_parameter_metadata = for (self.builder.params.items[params.start..params.end]) |parameter| {
+                    if (parameter.annotations.len() != 0) break true;
+                } else false;
+                if (self.builder.decls.items(.tag)[d.index()] == .function and !at_test_name and (derived or annotation_end != annotation_start or has_parameter_metadata)) {
+                    const annotations: node.AnnotationRange = .{ .start = annotation_start, .end = annotation_end };
+                    self.builder.decls.items(.annotations)[d.index()] = annotations;
+                    const result = self.builder.decls.items(.returns)[d.index()];
+                    try self.builder.addField(.{
+                        .signature = d,
+                        .name = self.builder.decls.items(.name)[d.index()],
+                        .annotations = annotations,
+                        .written = result,
+                        .type_end = result_end,
+                    });
+                } else if (annotation_start != annotation_end) {
+                    try self.reportAt(.s_entry, before, "method annotations belong on signatures", "place the annotation before a function signature");
+                }
                 // No visibility of its own. Every signature is reachable
                 // wherever the trait is -- a trait with a requirement nobody
                 // outside could see would be one nobody outside could
@@ -2735,7 +2856,9 @@ const Parser = struct {
         if (self.cursor.eat(.r_brace) == null) {
             try self.reportAt(.s_brace, self.cursor.current(), "expected `}`", "this trait is never closed");
         }
-        return self.traitDecl(start, name, type_params, bounds, where_at, where_predicates);
+        const trait = try self.traitDecl(start, name, type_params, bounds, where_at, where_predicates);
+        self.builder.decls.items(.fields)[trait.index()] = .{ .start = first, .end = self.builder.fieldMark() };
+        return trait;
     }
 
     /// Whether a member begins with `type`.
@@ -3147,7 +3270,8 @@ const Parser = struct {
 
     /// `enum Name { A, B }`. Declares a type rather than a value, so it has no
     /// parameters, no return type and no body.
-    fn parseEnum(self: *Parser) !node.DeclId {
+    fn parseEnum(self: *Parser, attached: node.DeriveTraitRange) !node.DeclId {
+        const first_derive = self.builder.deriveTraitMark();
         const start = self.cursor.current();
         _ = self.cursor.advance(); // enum
 
@@ -3169,6 +3293,12 @@ const Parser = struct {
             while (!self.cursor.atEnd() and !self.cursor.at(.r_brace)) {
                 const before = self.cursor.current();
 
+                const annotation_start: u32 = @intCast(self.builder.annotations.items.len);
+                while (self.cursor.at(.at_sign) and self.cursor.peekAt(1) == .identifier) {
+                    try self.parseSiteAnnotation();
+                }
+                const annotation_end: u32 = @intCast(self.builder.annotations.items.len);
+                const annotations: node.AnnotationRange = if (annotation_start == annotation_end) .empty else .{ .start = annotation_start, .end = annotation_end };
                 if (try self.stepOverTypeIntruders(.s_enum, "an enum lists its variants, and `impl Name { .. }` holds what it can do")) continue;
                 if (self.cursor.at(.r_brace)) break;
 
@@ -3177,7 +3307,7 @@ const Parser = struct {
                 const vname = try self.expectName(.s_enum, "expected a variant name", "a variant is a name");
                 if (vname != .none) {
                     const fields = try self.parsePayload();
-                    if (self.cursor.tags[vname.index()] == .identifier) try self.builder.addVariant(.{ .name = vname, .fields = fields });
+                    if (self.cursor.tags[vname.index()] == .identifier) try self.builder.addVariant(.{ .name = vname, .fields = fields, .annotations = annotations });
                 }
 
                 // A trailing comma is allowed: a variant list is edited a line
@@ -3206,6 +3336,7 @@ const Parser = struct {
             .returns = .{ .name = .none },
             .body = .none,
             .variants = .{ .start = first, .end = self.builder.variantMark() },
+            .derive_traits = if (first_derive == self.builder.deriveTraitMark()) attached else .{ .start = if (attached.len() == 0) first_derive else attached.start, .end = self.builder.deriveTraitMark() },
         });
     }
 
@@ -3221,6 +3352,15 @@ const Parser = struct {
         while (!self.cursor.atEnd() and !self.cursor.at(.r_paren)) {
             const before = self.cursor.current();
 
+            var payload_marker: TokenId = .none;
+            var marker_namespace: TokenId = .none;
+            if (self.cursor.eat(.at_sign) != null) {
+                payload_marker = try self.expectName(.s_enum, "expected a payload annotation", "name an annotation declared for a payload");
+                if (self.cursor.eat(.dot) != null) {
+                    marker_namespace = payload_marker;
+                    payload_marker = try self.expectName(.s_enum, "expected a payload annotation", "name the annotation after its module");
+                }
+            }
             const ty = self.cursor.current();
             if (self.startsWrittenType()) {
                 // Positional, so no name -- what a variant carries is reached
@@ -3229,7 +3369,18 @@ const Parser = struct {
                 try self.builder.addField(.{
                     .written = written,
                     .type_end = self.justPassed(),
+                    .payload_marker = payload_marker,
+                    .marker_namespace = marker_namespace,
                 });
+                if (payload_marker != .none) {
+                    const arg = self.builder.typeRefMark();
+                    try self.builder.addTypeRef(written);
+                    try self.builder.addDeriveTrait(.{
+                        .ref = .{ .name = payload_marker, .args = .{ .start = arg, .end = self.builder.typeRefMark() } },
+                        .tokens = self.rangeFrom(payload_marker),
+                        .payload_marker = true,
+                    });
+                }
             } else {
                 try self.reportAt(.s_type, ty, "expected a type", "a variant carries values of some type");
             }
@@ -3272,10 +3423,13 @@ const Parser = struct {
             while (!self.cursor.atEnd() and !self.cursor.at(.r_brace)) {
                 const before = self.cursor.current();
 
+                const annotation_start: u32 = @intCast(self.builder.annotations.items.len);
+                while (self.atSiteAnnotation()) try self.parseSiteAnnotation();
+                const annotation_end: u32 = @intCast(self.builder.annotations.items.len);
                 if (try self.stepOverTypeIntruders(.s_struct, "a struct holds its fields, and `impl Name { .. }` holds what it can do")) continue;
                 if (self.cursor.at(.r_brace)) break;
 
-                const fname = if (self.cursor.at(.int_literal) and self.cursor.textOf(before).len == 1)
+                const fname = if (self.cursor.at(.int_literal) and self.cursor.textOf(self.cursor.current()).len == 1)
                     self.cursor.advance()
                 else
                     try self.expectName(.s_field, "expected a field name", "a field is a name and a type");
@@ -3285,12 +3439,16 @@ const Parser = struct {
                     const ty = self.cursor.current();
                     if (self.startsWrittenType()) {
                         const written = try self.parseWrittenType();
+                        const type_end = self.justPassed();
+                        const default_value = if (self.cursor.eat(.equal) != null) try self.parseFull() else ExprId.none;
                         // A keyword taken in the field's name declares no
                         // field, so no literal is asked to give it a value.
                         if (isFieldName(self.cursor.tags[fname.index()])) try self.builder.addField(.{
                             .name = fname,
                             .written = written,
-                            .type_end = self.justPassed(),
+                            .type_end = type_end,
+                            .annotations = if (annotation_start == annotation_end) .empty else .{ .start = annotation_start, .end = annotation_end },
+                            .default_value = default_value,
                         });
                     } else {
                         try self.reportAt(.s_type, ty, "expected a type", "a `:` introduces a type");
@@ -3635,13 +3793,13 @@ const Parser = struct {
     /// `fn name(params) -> Type { body }`, or `fn name(params) { body }` for
     /// one that returns nothing. A function with a body, which is every one outside a trait.
     fn parseFunction(self: *Parser, site: Site) !node.DeclId {
-        return self.parseCallable(.required, .function, site);
+        return self.parseCallable(.required, .function, site, null);
     }
 
     /// A signature: the same header, ended by a newline rather than a body.
     /// The one declaration form that carries no code.
-    fn parseSignature(self: *Parser) !node.DeclId {
-        return self.parseCallable(.signature, .function, .member);
+    fn parseSignature(self: *Parser, result_end: *TokenId) !node.DeclId {
+        return self.parseCallable(.signature, .function, .member, result_end);
     }
 
     /// An `extern fn`, which names a symbol and declares no body.
@@ -3649,7 +3807,7 @@ const Parser = struct {
         // Past `extern`, so that what follows is the `fn` every other callable
         // starts at and one reader of a signature serves all three.
         _ = self.cursor.advance();
-        return self.parseCallable(.external, .function, .member);
+        return self.parseCallable(.external, .function, .member, null);
     }
 
     /// `proj at(inout self: Self, i: I) -> Elem`, with a body where an
@@ -3659,7 +3817,7 @@ const Parser = struct {
     /// projection differs in is what its braces mean, and that is settled where
     /// the body is judged rather than where it is read.
     fn parseProjection(self: *Parser, body_rule: Body) !node.DeclId {
-        return self.parseCallable(body_rule, .projection, .member);
+        return self.parseCallable(body_rule, .projection, .member, null);
     }
 
     /// What a callable does about a body.
@@ -3823,7 +3981,7 @@ const Parser = struct {
         try testing.expectEqualSlices(?Code, &.{.s_type}, try codesOf(arena.allocator(), "trait T { proj at(inout self: Self) }\n"));
     }
 
-    fn parseCallable(self: *Parser, body_rule: Body, kind: Callable, site: Site) !node.DeclId {
+    fn parseCallable(self: *Parser, body_rule: Body, kind: Callable, site: Site, result_end: ?*TokenId) !node.DeclId {
         const wants_body = body_rule == .required;
         const start = self.cursor.current();
         _ = self.cursor.advance(); // fn, or proj
@@ -3832,7 +3990,7 @@ const Parser = struct {
         _ = try self.expectName(.s_name, kind.wantsAName(), kind.needsAName());
 
         const type_params = try self.parseTypeParams(.admitted);
-        const params = try self.parseParams(.declaration);
+        const params = try self.parseParams(if (body_rule == .signature and kind == .function) .signature else .declaration);
 
         var returns: node.TypeRef = .{ .name = .none };
         var return_type: TokenId = .none;
@@ -3867,6 +4025,10 @@ const Parser = struct {
             // answers its default `Result`. A projection names a place, and a
             // place has a type that has to be written.
             try self.reportAt(.s_type, self.cursor.current(), "expected `->`", "a projection declares the type of the place it names");
+        }
+
+        if (result_end) |end| {
+            if (returns.wasWritten()) end.* = self.cursor.previousToken();
         }
 
         const where_clause = try self.parseFunctionWhere();
@@ -5096,14 +5258,22 @@ const Parser = struct {
 
             const selector = self.cursor.current();
             const selector_text = self.cursor.textOf(selector);
-            const kind: node.TemplateRequirement.Kind = if (self.cursor.eat(.identifier) == null)
+            var kind: node.TemplateRequirement.Kind = if (self.cursor.eat(.identifier) == null)
                 .components
             else if (std.mem.eql(u8, selector_text, "components"))
                 .components
+            else if (std.mem.eql(u8, selector_text, "discardable"))
+                .discardable
             else if (std.mem.eql(u8, selector_text, "supertraits"))
                 .derived_supertraits
             else if (std.mem.eql(u8, selector_text, "target"))
                 .target
+            else if (std.mem.eql(u8, selector_text, "project"))
+                .project
+            else if (std.mem.eql(u8, selector_text, "implementation"))
+                .signature_only
+            else if (std.mem.eql(u8, selector_text, "parameters"))
+                .packed_parameters
             else blk: {
                 try self.reportAt(.s_name, selector, "expected `components`, `supertraits`, or `target`", "a template requirement names structural evidence");
                 break :blk .components;
@@ -5111,6 +5281,9 @@ const Parser = struct {
 
             var bounds = node.BoundRange.empty;
             var target_shape: node.TemplateRequirement.TargetShape = .struct_;
+            var fallback: TokenId = .none;
+            var projection: TokenId = .none;
+            var excluded_leading: ?node.Convention = null;
             if (self.cursor.eat(.colon) != null) switch (kind) {
                 .components => {
                     const bound_start = self.builder.boundMark();
@@ -5120,12 +5293,52 @@ const Parser = struct {
                         bounds = try self.parseBoundList(bound_start);
                     }
                 },
+                .project => projection = try self.expectName(.s_name, "expected a type name", "name a generic type for the projected signatures"),
+                .signature_only => {
+                    const mode = self.cursor.current();
+                    if (self.cursor.eat(.identifier) == null or !std.mem.eql(u8, self.cursor.textOf(mode), "none")) {
+                        try self.reportAt(.s_name, mode, "expected `none`", "a signature-only companion has no implementation parameter");
+                    }
+                },
+                .packed_parameters, .packed_inputs => {
+                    const mode = self.cursor.current();
+                    const choice = self.cursor.textOf(mode);
+                    if (self.cursor.eat(.identifier) == null) {
+                        try self.reportAt(.s_name, mode, "expected a parameter selection", "use `packed`, `inputs` or `excluding_leading(convention)`");
+                    } else if (std.mem.eql(u8, choice, "inputs")) {
+                        kind = .packed_inputs;
+                    } else if (std.mem.eql(u8, choice, "excluding_leading")) {
+                        kind = .packed_inputs;
+                        if (self.cursor.eat(.l_paren) == null) {
+                            try self.reportAt(.s_bracket, self.cursor.current(), "expected `(`", "enclose the leading convention in parentheses");
+                        }
+                        excluded_leading = switch (self.cursor.peek()) {
+                            .keyword_read => .read,
+                            .keyword_inout => .inout,
+                            .keyword_sink => .sink,
+                            else => null,
+                        };
+                        if (excluded_leading != null) {
+                            _ = self.cursor.advance();
+                        } else {
+                            try self.reportAt(.s_name, self.cursor.current(), "expected a parameter convention", "choose `read`, `inout` or `sink`");
+                        }
+                        if (self.cursor.eat(.r_paren) == null) {
+                            try self.reportAt(.s_bracket, self.cursor.current(), "expected `)`", "the leading convention ends here");
+                        }
+                    } else if (!std.mem.eql(u8, choice, "packed")) {
+                        try self.reportAt(.s_name, mode, "expected a parameter selection", "use `packed`, `inputs` or `excluding_leading(convention)`");
+                    }
+                },
+                .discardable => fallback = try self.expectName(.s_name, "expected a fallback function", "name a function for discardable components"),
                 .target => {
                     const shape = self.cursor.current();
                     if (self.cursor.eat(.keyword_struct) != null) {
                         target_shape = .struct_;
                     } else if (self.cursor.eat(.keyword_enum) != null) {
                         target_shape = .enum_;
+                    } else if (self.cursor.eat(.keyword_trait) != null) {
+                        target_shape = .trait_;
                     } else if (self.cursor.at(.identifier) and std.mem.eql(u8, self.cursor.textOf(shape), token.contextual_words.declared_type)) {
                         _ = self.cursor.advance();
                         target_shape = .newtype;
@@ -5156,6 +5369,9 @@ const Parser = struct {
                 .selector = selector,
                 .bounds = bounds,
                 .target_shape = target_shape,
+                .fallback = fallback,
+                .projection = projection,
+                .excluded_leading = excluded_leading,
             });
 
             if (self.cursor.eat(.comma) == null) break;
@@ -5173,7 +5389,7 @@ const Parser = struct {
     /// What owns the list, which decides whether a parameter may take its
     /// argument apart: a pattern binds where a body begins, and a callable
     /// type has no body.
-    const ParamSite = enum { declaration, callable_type };
+    const ParamSite = enum { declaration, signature, callable_type };
 
     fn parseParams(self: *Parser, site: ParamSite) !node.ParamRange {
         return self.parseParameterRun(.parens, .required, site);
@@ -5220,6 +5436,11 @@ const Parser = struct {
                 }
             }
 
+            const annotation_start: u32 = @intCast(self.builder.annotations.items.len);
+            if (site == .signature) {
+                while (self.atSiteAnnotation()) try self.parseSiteAnnotation();
+            }
+            const annotation_end: u32 = @intCast(self.builder.annotations.items.len);
             const convention: node.Convention = if (self.cursor.eat(.keyword_inout) != null)
                 .inout
             else if (self.cursor.eat(.keyword_sink) != null)
@@ -5246,6 +5467,7 @@ const Parser = struct {
                 recovered = true;
             }
 
+            const type_end = if (written.wasWritten()) self.cursor.previousToken() else TokenId.none;
             var default: ExprId = ExprId.none;
             const eq = self.cursor.current();
             if (self.cursor.eat(.equal) != null) {
@@ -5259,7 +5481,7 @@ const Parser = struct {
                     break :blk try self.builder.addLiteral(.caller_location, word, self.rangeFrom(word));
                 } else switch (site) {
                     .callable_type => try self.parseTypeExpression(),
-                    .declaration => try self.parseFull(),
+                    .declaration, .signature => try self.parseFull(),
                 };
                 if (convention == .inout) {
                     try self.reportAt(
@@ -5288,6 +5510,8 @@ const Parser = struct {
                 .name = pname,
                 .pattern = pattern,
                 .argument = argument,
+                .type_end = type_end,
+                .annotations = if (annotation_start == annotation_end) .empty else .{ .start = annotation_start, .end = annotation_end },
                 .written = written,
                 .convention = convention,
                 .default = default,
@@ -5337,7 +5561,7 @@ const Parser = struct {
     /// every pattern: a capitalised name opens a struct or newtype pattern.
     fn parseParameterHead(self: *Parser, delimiter: ParamDelimiter, site: ParamSite) !ParamHead {
         const at = self.cursor.current();
-        if (delimiter == .parens and site == .declaration and self.atCapitalisedLabel()) {
+        if (delimiter == .parens and site != .callable_type and self.atCapitalisedLabel()) {
             // `Entry (a, b)`: a newtype pattern is written against its
             // bracket, so a capitalised name set apart from one is a label in
             // a type's case. Read as the label it stands for, which [N-Case]
@@ -11219,6 +11443,8 @@ fn expectSourcePrefix(expected: *const Ast, actual: *const Ast) !void {
     try testing.expect(expected.bounds.len <= actual.bounds.len);
     try testing.expect(expected.where_predicates.len <= actual.where_predicates.len);
     try testing.expect(expected.derive_traits.len <= actual.derive_traits.len);
+    try testing.expect(expected.annotations.len <= actual.annotations.len);
+    try testing.expect(expected.annotation_arguments.len <= actual.annotation_arguments.len);
     try testing.expect(expected.template_requirements.len <= actual.template_requirements.len);
     try testing.expect(expected.type_refs.len <= actual.type_refs.len);
     try testing.expect(expected.callable_types.len <= actual.callable_types.len);
@@ -11269,6 +11495,8 @@ fn expectSourcePrefix(expected: *const Ast, actual: *const Ast) !void {
     try testing.expectEqualDeep(expected.bounds, actual.bounds[0..expected.bounds.len]);
     try testing.expectEqualDeep(expected.where_predicates, actual.where_predicates[0..expected.where_predicates.len]);
     try testing.expectEqualDeep(expected.derive_traits, actual.derive_traits[0..expected.derive_traits.len]);
+    try testing.expectEqualDeep(expected.annotations, actual.annotations[0..expected.annotations.len]);
+    try testing.expectEqualDeep(expected.annotation_arguments, actual.annotation_arguments[0..expected.annotation_arguments.len]);
     try testing.expectEqualDeep(expected.template_requirements, actual.template_requirements[0..expected.template_requirements.len]);
     try testing.expectEqualDeep(expected.type_refs, actual.type_refs[0..expected.type_refs.len]);
     try testing.expectEqualDeep(expected.callable_types, actual.callable_types[0..expected.callable_types.len]);
@@ -13152,4 +13380,91 @@ test "requires stays on declarations rather than lambda and callable type header
         "fn main() { let callback = |active: Bool| -> Bool where requires(active) { active }; let _answer = callback(true) }",
     };
     for (refused) |source| try testing.expect((try parseProgramText(gpa, source)).errors != 0);
+}
+
+test "enum member annotations retain display formats and explicit conversion arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const source: Source = .{ .path = "t.lin", .text =
+        \\@derive(Display)
+        \\enum Failure {
+        \\    Allocation(@from mem.Oom),
+        \\    @display("Invalid input {0}")
+        \\    Invalid(UInt64),
+        \\}
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    const ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    try testing.expectEqual(@as(usize, 0), sink.items().len);
+    const d = for (0..ast.declCount()) |i| {
+        const id = node.DeclId.at(@intCast(i));
+        if (ast.declTag(id) == .enum_) break id;
+    } else return error.TestUnexpectedResult;
+    const variants = ast.declVariants(d);
+    try testing.expectEqual(@as(usize, 2), variants.len);
+    const field = ast.variantFields(variants[0])[0];
+    try testing.expectEqualStrings("from", ast.tokenText(field.payload_marker));
+    const annotation = ast.siteAnnotations(variants[1].annotations)[0];
+    try testing.expectEqualStrings("display", ast.tokenText(annotation.namespace));
+    try testing.expect(ast.annotationArguments(annotation)[0].value != .none);
+    const traits = ast.attachedDeriveTraits(d);
+    try testing.expectEqual(@as(usize, 2), traits.len);
+    try testing.expect(!traits[0].payload_marker);
+    try testing.expect(traits[1].payload_marker);
+    try testing.expectEqualDeep(field.written, ast.typeArgs(traits[1].ref.args)[0]);
+}
+
+test "site annotations retain typed field defaults and named or positional metadata" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const source: Source = .{ .path = "t.lin", .text =
+        \\@derive(cli.Arguments)
+        \\@cli.about("Train XOR")
+        \\struct Options {
+        \\    @cli.option("--steps", short: "-n", min: 1)
+        \\    steps: UInt64 = 150,
+        \\    @cli.option(long = "--device", aliases = [("--cpu", .Cpu), ("--gpu", .Gpu)])
+        \\    device: Device = .Cpu,
+        \\    @cli.positional
+        \\    inputs: Option[(Bit, Bit)],
+        \\}
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    const ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    try testing.expectEqual(@as(usize, 0), sink.items().len);
+    const d = for (0..ast.declCount()) |i| {
+        const id = node.DeclId.at(@intCast(i));
+        if (ast.declTag(id) == .struct_) break id;
+    } else return error.TestUnexpectedResult;
+    const attributes = ast.siteAnnotations(ast.declAnnotationRange(d));
+    try testing.expectEqual(@as(usize, 1), attributes.len);
+    try testing.expectEqualStrings("cli", ast.tokenText(attributes[0].namespace));
+    try testing.expectEqualStrings("about", ast.tokenText(attributes[0].name));
+    const fields = ast.declFields(d);
+    try testing.expectEqual(@as(usize, 3), fields.len);
+    const option = ast.siteAnnotations(fields[0].annotations)[0];
+    try testing.expectEqualStrings("option", ast.tokenText(option.name));
+    const args = ast.annotationArguments(option);
+    try testing.expectEqual(@as(usize, 3), args.len);
+    try testing.expectEqual(TokenId.none, args[0].name);
+    try testing.expectEqualStrings("short", ast.tokenText(args[1].name));
+    try testing.expectEqualStrings("min", ast.tokenText(args[2].name));
+    try testing.expectEqual(node.Expr.Tag.int_literal, ast.exprTag(fields[0].default_value));
+    const named = ast.siteAnnotations(fields[1].annotations)[0];
+    try testing.expectEqualStrings("option", ast.tokenText(named.name));
+    try testing.expectEqualStrings("long", ast.tokenText(ast.annotationArguments(named)[0].name));
+    try testing.expectEqualStrings("aliases", ast.tokenText(ast.annotationArguments(named)[1].name));
+    try testing.expectEqualStrings("positional", ast.tokenText(ast.siteAnnotations(fields[2].annotations)[0].name));
+    try testing.expectEqual(ExprId.none, fields[2].default_value);
+
+    var prefix = try Modules.initPrefix(gpa, &sink, &interner, &ast);
+    defer prefix.deinit();
+    const cloned = prefix.view();
+    try expectSourcePrefix(&ast, &cloned);
 }

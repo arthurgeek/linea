@@ -1,0 +1,29 @@
+import links
+
+trait Marker {
+    fn selected() -> Bool
+}
+
+template impl Marker where reflect.target: struct {
+    fn selected() -> Bool {
+        for field in reflect.product.components {
+            if field.has_annotation(links.reference, "target") {
+                return true
+            }
+        }
+        false
+    }
+}
+
+@derive(Marker)
+struct Record {
+    @links.reference(targte: "id")
+    parent: UInt64,
+}
+
+fn main() -> UInt8 {
+    if Record.selected() {
+        return 0
+    }
+    1
+}

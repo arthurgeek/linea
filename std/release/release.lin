@@ -142,7 +142,7 @@ test "discarding a copyable value runs nothing" {
 // A derived `Release` settles components last first. A component that
 // implements `Release` is released; one that is discardable without it is
 // discarded; any other one must implement `Release` for the derive to apply.
-template impl Release where reflect.components: Release {
+template impl Release where reflect.components: Release, reflect.discardable: discard {
     fn release(sink self: Self) {
         match self {
             reflect.case => {

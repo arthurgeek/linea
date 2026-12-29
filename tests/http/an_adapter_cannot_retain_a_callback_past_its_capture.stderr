@@ -1,0 +1,18 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/http/an_adapter_cannot_retain_a_callback_past_its_capture.lin:14:19
+   |
+14 |         defer let local = "hello".to_owned().unwrap()
+   |                   ^^^^^ keep this place available until the last use of its observation
+29 |     let reply = &request.send(&router).unwrap()
+   |                                ------ the observation is still used here
+error[O-Borrow]: `saved` ends while a value borrowing it is still used
+  --> tests/http/an_adapter_cannot_retain_a_callback_past_its_capture.lin:26:5
+   |
+16 |         &router.route(
+   |         -------------- borrowed here
+26 |     }
+   |     ^ `saved` ends here
+29 |     let reply = &request.send(&router).unwrap()
+   |                                ------ the observation is still used here
+   |
+   = help: keep the borrowing value inside the scope, or declare what it borrows outside it

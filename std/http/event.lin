@@ -28,6 +28,35 @@ default impl[T] Observer for T {
     }
 }
 
+// A middleware for applications that need to report the actual bound
+// address. The existing listening event is delivered after every serving task
+// has constructed its handler and before accepting a connection.
+@(opaque, derive(Release))
+struct OnListening[H] {
+    handler: H,
+    announce: fn(address: net.Address),
+}
+
+impl[P: Allocator, S, H: Handler[S, P]] Handler[S, P] for OnListening[H] {
+    fn serve_http(inout self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        &self.handler.serve_http(&state, request, &body)
+    }
+}
+
+impl[H: Observer] Observer for OnListening[H] {
+    fn observe[P: Allocator](inout self: Self, event: Event[P]) {
+        match read event {
+            Listening(address) => (self.announce)(address),
+            _ => (),
+        }
+        &self.handler.observe(event)
+    }
+}
+
+pub fn on_listening[H](sink handler: H, sink announce: fn(address: net.Address)) -> OnListening[H] where carries(handler, announce) {
+    .{ handler, announce }
+}
+
 // An `Event` is what `serve` tells its handler through `Observer.observe`: an
 // exchange that has ended, or a failed accept it is about to retry.
 // `listen_and_serve` also announces the address its listener is bound to, once

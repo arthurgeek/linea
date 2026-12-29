@@ -233,6 +233,66 @@ impl Date {
     }
 }
 
+// Dates in one checked Gregorian year, from January 1 to December 31.
+// The cursor retains the current month's length rather than revalidating
+// the date or recalculating the month length for every item.
+@opaque
+struct YearDates {
+    year: UInt64,
+    month: UInt64,
+    day: UInt64,
+    last_day: UInt64,
+}
+
+/// Visit every date in a supported Gregorian year in calendar order. None
+/// means the year is outside 0000 through 9999. The cursor allocates nothing.
+pub fn dates_in_year(year: UInt64) -> Option[YearDates] {
+    let last_day = days_in_month(year, 1)?
+    .Some(.{ year, month = 1, day = 1, last_day })
+}
+
+impl Iterator for YearDates {
+    type Item = Date
+
+    fn next(inout self: Self) -> Option[Date] where carries() {
+        if self.month > 12 {
+            return .None
+        }
+        let current: Date = .{ year = self.year, month = self.month, day = self.day }
+        if self.day < self.last_day {
+            self.day += 1
+        } else {
+            self.month += 1
+            self.day = 1
+            if self.month <= 12 {
+                self.last_day = days_in_month(self.year, self.month).unwrap()
+            }
+        }
+        .Some(current)
+    }
+}
+
+test "year dates visit every Gregorian day and stop at the year boundary" {
+    for (year, expected) in [(UInt64(0), UInt64(366)), (1, 365), (1900, 365), (2000, 366), (2024, 366), (9999, 365)] {
+        var dates = dates_in_year(year).unwrap()
+        var count = UInt64(0)
+        for date in &dates {
+            count += 1
+            testing.assert_eq(date.year(), year, "cursor crossed the year boundary")?
+            testing.assert_eq(date.day_of_year(), count, "cursor skipped or repeated a date")?
+            testing.assert_eq(date, Date.new(year, date.month(), date.day()).unwrap(), "cursor produced an invalid date")?
+        }
+        testing.assert_eq(count, expected, "calendar length changed")?
+        testing.assert(&dates.next().is_none(), "an exhausted year cursor yielded another date")?
+    }
+    .Ok(())
+}
+
+test "year dates refuse unsupported years before traversal" {
+    testing.assert(dates_in_year(10000).is_none(), "year past 9999 was accepted")?
+    testing.assert(dates_in_year(UInt64.max).is_none(), "maximal unsigned year was accepted")
+}
+
 impl Display for Date {
     fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
         "{self.year:04}-{self.month:02}-{self.day:02}".fmt(&w)
@@ -499,9 +559,22 @@ impl Duration {
         .{ nanoseconds = milliseconds * nanoseconds_per_millisecond }
     }
 
+    /// Make a duration from untrusted milliseconds, refusing overflow.
+    pub fn checked_from_milliseconds(milliseconds: UInt64) -> Option[Duration] {
+        if milliseconds > UInt64.max / nanoseconds_per_millisecond {
+            return .None
+        }
+        .Some(Duration.from_milliseconds(milliseconds))
+    }
+
     test "a duration is made from_milliseconds" {
         testing.assert_eq(Duration.from_milliseconds(250), Duration.from_nanoseconds(250000000), "a quarter second changed")?
         testing.assert_eq(Duration.from_milliseconds(0), Duration.from_nanoseconds(0), "no time changed")?
+        let largest = UInt64.max / nanoseconds_per_millisecond
+        testing.assert_eq(Duration.checked_from_milliseconds(0), .Some(Duration.from_nanoseconds(0)), "checked zero milliseconds changed")?
+        testing.assert_eq(Duration.checked_from_milliseconds(largest), .Some(Duration.from_milliseconds(largest)), "largest milliseconds refused")?
+        testing.assert_eq(Duration.checked_from_milliseconds(largest + 1), .None, "first overflowing millisecond admitted")?
+        testing.assert_eq(Duration.checked_from_milliseconds(UInt64.max), .None, "maximum integer milliseconds admitted")?
         .Ok(())
     }
 
@@ -511,9 +584,22 @@ impl Duration {
         .{ nanoseconds = seconds * nanoseconds_per_second }
     }
 
+    /// Make a duration from untrusted seconds, refusing overflow.
+    pub fn checked_from_seconds(seconds: UInt64) -> Option[Duration] {
+        if seconds > UInt64.max / nanoseconds_per_second {
+            return .None
+        }
+        .Some(Duration.from_seconds(seconds))
+    }
+
     test "a duration is made from_seconds" {
         testing.assert_eq(Duration.from_seconds(2), Duration.from_milliseconds(2000), "two seconds changed")?
         testing.assert_eq(Duration.from_seconds(0), Duration.from_nanoseconds(0), "no time changed")?
+        let largest = UInt64.max / nanoseconds_per_second
+        testing.assert_eq(Duration.checked_from_seconds(0), .Some(Duration.from_nanoseconds(0)), "checked zero seconds changed")?
+        testing.assert_eq(Duration.checked_from_seconds(largest), .Some(Duration.from_seconds(largest)), "largest seconds refused")?
+        testing.assert_eq(Duration.checked_from_seconds(largest + 1), .None, "first overflowing second admitted")?
+        testing.assert_eq(Duration.checked_from_seconds(UInt64.max), .None, "maximum integer seconds admitted")?
         .Ok(())
     }
 }
@@ -563,7 +649,10 @@ impl Deadline {
     // clock. A moment past the clock's range, about 584 years from its start,
     // is `never`.
     pub fn after(duration: Duration) -> Deadline {
-        let now = Instant.now().nanoseconds
+        Deadline.after_at(duration, Instant.now().nanoseconds)
+    }
+
+    fn after_at(duration: Duration, now: UInt64) -> Deadline {
         if duration.nanoseconds >= never_nanoseconds - now {
             return never
         }
@@ -578,6 +667,10 @@ impl Deadline {
 
     test "a deadline too far away never passes" {
         testing.assert_eq(Deadline.after(Duration.from_nanoseconds(UInt64.max)), never, "a deadline past the clock's range was not never")?
+        let now = UInt64(100)
+        testing.assert_eq(Deadline.after_at(Duration.from_nanoseconds(never_nanoseconds - now - 1), now), Deadline { nanoseconds = never_nanoseconds - 1 }, "last finite deadline changed")?
+        testing.assert_eq(Deadline.after_at(Duration.from_nanoseconds(never_nanoseconds - now), now), never, "reserved never reading was finite")?
+        testing.assert_eq(Deadline.after_at(Duration.from_nanoseconds(never_nanoseconds - now + 1), now), never, "overflowing addition was finite")?
     }
 
     // `remaining` returns how long is left until the deadline: zero once it

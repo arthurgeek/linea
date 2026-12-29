@@ -1,0 +1,14 @@
+import std.json
+import std.mem
+
+@derive(Release, json.Decode[mem.SystemAllocator])
+struct Conflicting {
+    id: UInt64,
+    @json.field(aliases: ["old", "id"])
+    value: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _record: Option[Conflicting] = .None
+    0
+}

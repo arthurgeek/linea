@@ -1,0 +1,7 @@
+error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
+  --> tests/http/a_json_transform_cannot_return_a_view_of_its_own_state.lin:19:9
+   |
+19 |         .{ text = self.saved.view() }
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ escape observations only from the signature's declared sources
+   |
+   = help: `transform` implements `http.JsonTransform`, whose signature does not permit `where borrows(input, self)`, so it cannot be added here: return what that signature permits

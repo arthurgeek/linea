@@ -59,10 +59,6 @@ module {
     %s6 = llvm.alloca %z6 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %z7 = arith.constant 1 : i64
     %s7 = llvm.alloca %z7 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %z8 = arith.constant 1 : i64
-    %s8 = llvm.alloca %z8 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
-    %z9 = arith.constant 40 : i64
-    %s9 = llvm.alloca %z9 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz65 = arith.constant 48 : i64
     %rs65 = llvm.alloca %rz65 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz76 = arith.constant 48 : i64
@@ -237,22 +233,18 @@ module {
     "llvm.intr.memcpy"(%s5, %rs128, %cl134) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:11)
     cf.br ^b1 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:11)
   ^b16:
-    %lw166 = llvm.load %s7 : !llvm.ptr -> i8 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %v166 = arith.extui %lw166 : i8 to i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    func.return %v166 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    %lw158 = llvm.load %s7 : !llvm.ptr -> i8 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    %v158 = arith.extui %lw158 : i8 to i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    func.return %v158 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
   ^b17:
-    %v154 = llvm.load %s5 : !llvm.ptr -> i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %v155 = arith.constant 1 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %v156 = arith.cmpi eq, %v154, %v155 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    cf.cond_br %v156, ^b20, ^b19 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    %v150 = llvm.load %s5 : !llvm.ptr -> i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    %v151 = arith.constant 1 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    %v152 = arith.cmpi eq, %v150, %v151 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    cf.cond_br %v152, ^b20, ^b19 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
   ^b18:
-    %v147 = arith.constant 8 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %v148 = llvm.getelementptr %s5[%v147] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %v149 = arith.constant 0 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    llvm.store %v149, %s8 : i64, !llvm.ptr loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %v151 = arith.constant 0 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":19:18)
-    %sw152 = arith.trunci %v151 : i64 to i8 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    llvm.store %sw152, %s7 : i8, !llvm.ptr loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    %v147 = arith.constant 0 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":19:18)
+    %sw148 = arith.trunci %v147 : i64 to i8 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    llvm.store %sw148, %s7 : i8, !llvm.ptr loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
     cf.br ^b16 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
   ^b19:
     %tk1 = arith.constant 3 : i32 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
@@ -263,13 +255,9 @@ module {
     func.call @linea_trap(%tk1, %tf1, %tl1, %tc1) : (i32, !llvm.ptr, i32, i32) -> () loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
     llvm.unreachable loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
   ^b20:
-    %v158 = arith.constant 8 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %v159 = llvm.getelementptr %s5[%v158] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %cl161 = arith.constant 40 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    "llvm.intr.memcpy"(%s9, %v159, %cl161) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    %v162 = arith.constant 1 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":20:19)
-    %sw163 = arith.trunci %v162 : i64 to i8 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
-    llvm.store %sw163, %s7 : i8, !llvm.ptr loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    %v154 = arith.constant 1 : i64 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":20:19)
+    %sw155 = arith.trunci %v154 : i64 to i8 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
+    llvm.store %sw155, %s7 : i8, !llvm.ptr loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
     cf.br ^b16 loc("tests/text/an_interpolation_stops_at_the_first_failure.lin":18:5)
   }
   func.func private @"lin.std.io.core;descriptor"(%a0: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {

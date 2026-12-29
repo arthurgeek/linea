@@ -1,0 +1,10 @@
+error[S-Entry]: a Result-returning executable `main` is only called by the runtime
+ --> tests/decl/a_result_entry_is_not_a_callable.lin:5:5
+  |
+5 |     main()
+  |     ^^^^^^ move the callable work into a separate function
+error[S-Entry]: a Result-returning executable `main` is only called by the runtime
+ --> tests/decl/a_result_entry_is_not_a_callable.lin:9:49
+  |
+9 |     let entry: fn() -> Result[UInt8, Failure] = main
+  |                                                 ^^^^ move the callable work into a separate function

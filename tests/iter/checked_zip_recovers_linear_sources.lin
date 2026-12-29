@@ -1,0 +1,67 @@
+import std.iter
+
+@linear
+struct Delivery { number: UInt8 }
+
+@linear
+struct Cursor { next_value: UInt8, end: UInt8 }
+
+impl Iterator for Cursor {
+    type Item = Delivery
+
+    fn next(inout self: Self) -> Option[Delivery] {
+        if self.next_value == self.end {
+            return .None
+        }
+        let number = self.next_value
+        self.next_value += 1
+        .Some(.{ number })
+    }
+}
+
+impl iter.ExactSize for Cursor {
+    fn remaining(self: Self) -> UInt64 {
+        UInt64(self.end - self.next_value)
+    }
+}
+
+fn close(sink cursor: Cursor) -> UInt8 {
+    let Cursor { next_value, end: _ } = cursor
+    next_value
+}
+
+fn main() -> UInt8 {
+    let result = (Cursor { next_value = 0, end = 2 }).zip_exact(Cursor { next_value = 5, end = 6 })
+    let mismatch = match result {
+        Err(mismatch) => mismatch,
+        Ok(pairs) => {
+            let (left, right) = pairs.into_parts()
+            let _ = close(left) + close(right)
+            return 1
+        },
+    }
+    let { first, second, left_length, right_length } = mismatch
+    let left_position = close(first)
+    let right_position = close(second)
+    if left_position != 0 || right_position != 5 || left_length != 2 || right_length != 1 {
+        return 2
+    }
+    var pairs = match (Cursor { next_value = 0, end = 2 }).zip_exact(Cursor { next_value = 5, end = 7 }) {
+        Ok(pairs) => pairs,
+        Err(mismatch) => {
+            let { first, second, left_length: _, right_length: _ } = mismatch
+            let _ = close(first) + close(second)
+            return 3
+        },
+    }
+    let (left, right) = &pairs.next().unwrap()
+    let Delivery { number: a } = left
+    let Delivery { number: b } = right
+    let (first, second) = pairs.into_parts()
+    let left_position = close(first)
+    let right_position = close(second)
+    if a != 0 || b != 5 || left_position != 1 || right_position != 6 {
+        return 4
+    }
+    0
+}

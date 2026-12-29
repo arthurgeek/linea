@@ -1,0 +1,5 @@
+error[T-Derive]: `@from` requires a variant with exactly one payload field
+ --> tests/derive_from/from_marker_requires_one_payload.lin:6:13
+  |
+6 |     Absent(@from Missing, UInt8),
+  |             ^^^^ write a conversion implementation explicitly when other payload fields require context

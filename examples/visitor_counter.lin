@@ -68,7 +68,7 @@ fn read_greeting(sink visitor: net.Connection) {
 }
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0)) else |error| {
+    var listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }

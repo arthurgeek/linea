@@ -37,6 +37,7 @@ pub const Constraints = struct {
         defer gpa.free(counts);
         @memset(counts, 0);
 
+        var parameter_count: usize = 0;
         var projected_count: u32 = 0;
         var projected_requirements: u32 = 0;
 
@@ -47,6 +48,7 @@ pub const Constraints = struct {
             const d = node.DeclId.at(@intCast(i));
             const params = ast.declTypeParams(d);
             const range = ast.declTypeParamRange(d);
+            parameter_count += params.len;
             names.clearRetainingCapacity();
             try names.ensureTotalCapacity(gpa, @intCast(params.len));
             for (params, 0..) |p, k| {
@@ -98,7 +100,9 @@ pub const Constraints = struct {
             }
         }
 
-        const records = try gpa.alloc(Constraint, ast.type_params.len + projected_count);
+        // Rows belong to declarations, not to the parser's backing table.
+        // Only declaration ranges contribute records to the checked prefix.
+        const records = try gpa.alloc(Constraint, parameter_count + projected_count);
         errdefer gpa.free(records);
         var record_at: u32 = 0;
         var item_at = total;
@@ -137,6 +141,7 @@ pub const Constraints = struct {
             declaration_ranges[i] = .{ .start = start, .end = record_at };
         }
 
+        std.debug.assert(record_at == records.len);
         return .{
             .parameter_ranges = parameter_ranges,
             .declaration_ranges = declaration_ranges,

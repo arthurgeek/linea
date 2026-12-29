@@ -99,7 +99,10 @@ path         ::= name ("." name)*
 declaration  ::= visibility? "export"? (external | trait | reexport | constant | alias)
                | attribute* visibility? "export"? (function | typedecl) | test | impl | template_impl
 visibility   ::= "pub" | "internal"
-attribute    ::= "@" attribute_item | "@" "(" attribute_item ("," attribute_item)* ","? ")"
+attribute    ::= "@" attribute_item | "@" "(" attribute_item ("," attribute_item)* ","? ")" | site_annotation
+site_annotation ::= "@" name "." name annotation_arguments?
+annotation_arguments ::= "(" (annotation_argument ("," annotation_argument)* ","?)? ")"
+annotation_argument ::= (name (":" | "="))? expression
 attribute_item ::= "opaque" | "linear" | "copyable" | "carrier" | "unshareable" | "shareable" | "derive" generics? "(" derive_item ")"
 derive_item  ::= trait_ref ("," trait_ref)* ","? | clause_item
 clause_item  ::= trait_ref derive_clause | trait_ref "," clause_item
@@ -167,7 +170,7 @@ capture ::= convention? name ("=" expression)?
 convention   ::= "read" | "inout" | "sink"
 
 fields       ::= field ("," field)* ","?
-field        ::= name ":" type_name
+field        ::= site_annotation* name ":" type_name ("=" expression)?
 variants     ::= variant ("," variant)* ","?
 variant      ::= name ("(" type_name ("," type_name)* ","? ")")?
 
@@ -370,9 +373,13 @@ binary emits none of its code.
 The second signature lets a failure leave the program. An `Ok` payload becomes
 the exit status, exactly as a bare `UInt8` result does. An `Err` is rendered to
 standard error, and the process exits non-zero. The success carries `UInt8`;
-the failure implements `Display`. [S-Entry] checks the signature's shape; the
+the failure implements `Display`. A linear failure also implements `Release`: the
+entry point releases it after rendering it. [S-Entry] checks the signature's shape; the
 type checker checks the payload types and reports a missing failure
-implementation as [T-Bound].
+implementation as [T-Bound]. The root's Result-returning entry point is
+not callable from source and cannot be taken as a function value ([S-Entry]):
+its runtime ABI adapts the result to a process status. A bare UInt8 entry and
+a function named main in an imported module use their ordinary callable ABI.
 
 The restrictions apply to the whole signature. The success value must be
 `UInt8`, the emitted entry point's exit-status representation. The entry point
@@ -493,7 +500,8 @@ result type. Assertions still propagate with `?`, and explicit deferred cleanup
 runs on both success and failure. Returning `Err(testing.skip(reason))` in the
 canonical `testing.Failure` result reports a skipped prerequisite, separately
 from passes and failures; `linea test --deny-skips` rejects selected skips. A
-custom Display error retains failure semantics. A written return annotation keeps its
+custom Display error retains failure semantics. A linear test failure also
+implements `Release` and is released after rendering. A written return annotation keeps its
 ordinary meaning. A function that is not a test and writes no result returns
 `()` ([S-UnitResult]).
 
@@ -1142,16 +1150,22 @@ construction supplies its payload, as in `Shape.Circle(3)`, using the same form
 as the declaration.
 
 **[S-Struct]** A struct declares a name and a brace-enclosed, comma-separated
-field list. Each field is a name, `:`, and a type. A trailing comma is allowed.
+field list. Each field is a name, `:`, and a type, optionally preceded by site
+metadata and followed by a default expression for a consuming derive. A
+trailing comma is allowed.
 
 A type's braces contain only its representation. A function among its fields
 is diagnosed with a reference to `impl`, where behaviour is declared
-([§3.8](#38-visibility)). A field or variant takes no visibility or attribute
-of its own: the type's reaches its parts. Each such misplaced member is
+([§3.8](#38-visibility)). A field or variant takes no visibility or declaration-policy attribute
+of its own: the type's reaches its parts. Site metadata on a struct field
+is separate from those policy attributes. Each such misplaced member is
 diagnosed where it is written, and the parts after it are still read.
 
 **[S-Field]** A field requires a name and an explicit type; there is no
-initialiser from which to infer one.
+initializer from which to infer one. A field default written with `=`
+provides metadata to a structural template. It does not change the
+construction rules of struct literals. An unconsumed field default is
+[T-Reflection].
 
 **[S-Mutation]** A place passed to an `inout` parameter must carry `&`; an
 argument to a `read` or `sink` parameter must not. A value that is not a place,
@@ -1945,6 +1959,8 @@ they are the traits and types most programs write in signatures and bounds:
 | `Equivalent` | `std.cmp` | equality that is reflexive, symmetric and transitive |
 | `Ordered` | `std.cmp` | a total order consistent with that equality |
 | `From` | `std.convert` | a total conversion defined on its destination |
+| `from` | `std.convert` | payload annotation requesting a conversion from its field type |
+| `display` | `std.fmt` | variant annotation selecting a format for derived display |
 | `Into` | `std.convert` | the same conversion called on its source |
 | `TryFrom` | `std.convert` | a conversion that returns `None` when the value does not fit |
 | `TryInto` | `std.convert` | the same conversion called on its source |
@@ -2662,8 +2678,12 @@ finally has. The type must hold it: a literal that rounds to an infinity, or a
 nonzero literal that rounds to zero, is refused at the literal, labelled where
 its type was settled. Inexact rounding of any other value is admitted. A
 literal too large for `Float64` is too large for every float type and is
-refused before its type is known. A float literal is not a constant expression
-under [T-Const]; arithmetic over float literals runs where it is written.
+refused before its type is known. A float literal is a constant expression
+under [T-Const] once its type is settled. Scalar negation preserves its exact
+rounded bits apart from the sign; explicit conversion of a float literal under
+parentheses and signs settles the written literal at the selected float width.
+Other float arithmetic and numeric conversions involving floats run where they
+are written.
 
 The `Float64` math methods are library operations and are not constant
 expressions; their results, including the special values, are defined with the
@@ -3611,16 +3631,17 @@ Trait identity is declaration identity. Two modules may each declare `Measure`;
 implementing one does not implement the other. Bound checking and call dispatch
 use the declaration resolved at the reference's lexical site.
 
-**[T-Template]** `template impl Trait { ... }` declares the sole structural
-template for `Trait`. Every trait position accepts `trait_ref`, whose final
+**[T-Template]** `template impl Trait { ... }` declares a structural template
+for `Trait`. Every trait position accepts `trait_ref`, whose final
 name resolves through any preceding imported module path. A template is not
 itself an implementation. A template must belong to the trait's module, declare
 one parameter per trait parameter, and apply those parameters to the trait
 exactly once in declaration order. Parameter names may differ; their bounds must
 match the trait declaration under positional substitution. A zero-argument trait
 needs no template parameters. Specialized arguments and ordinary trailing
-constraints are not admitted. A second template or a declaration outside this
-form is rejected here.
+constraints are not admitted. A trait may declare one unrestricted template, or
+one template for each explicit `reflect.target` shape. An unrestricted template overlaps every shape; a second
+template for the same shape or a declaration outside this form is rejected here.
 
 An admitted template is either empty for a marker trait or supplies exactly one
 function for every function signature the trait declares, matched by name, and
@@ -3658,9 +3679,9 @@ Every component must implement each listed trait at its written arguments. An
 empty product and an uninhabited enum satisfy the requirement vacuously.
 Repeated requirements retain source order and imply only their named traits.
 
-A template may also state one `reflect.target: struct`, `reflect.target: enum`
-or `reflect.target: type` requirement. It selects the target declaration kind;
-`type` means a newtype. Repeated or malformed shape requirements are
+A template may also state one `reflect.target: struct`, `reflect.target: enum`,
+`reflect.target: type` or `reflect.target: trait` requirement. It selects the
+target declaration kind. `type` means a newtype. Repeated or malformed shape requirements are
 [T-Template]. A target of the wrong kind is [T-Derive] for that entry, before
 its generated bodies are checked. The requirement grants no construction
 privilege.
@@ -3671,7 +3692,7 @@ supertraits must take no type arguments; a generic direct supertrait is rejected
 once here. The predicate checks provenance. It neither requests a new
 implementation nor adds a bound to the generated header.
 
-Declaration attributes form a closed set. `@opaque`, `@linear`, `@copyable`,
+Declaration-policy attributes form a closed set. Site annotations carry separate metadata and do not declare a policy. `@opaque`, `@linear`, `@copyable`,
 `@carrier`, `@unshareable`, `@shareable`, and `@derive(Traits...)` may be written separately or
 as items of one `@(...)` group. Every group precedes the struct, enum, or
 newtype it modifies, before ordinary visibility. An empty group, unknown item,
@@ -3769,6 +3790,29 @@ the rules of ordinary implementations: two that are one implementation are
 request for every application does with a request, or a written
 implementation, for one.
 
+A library can declare variant annotations with `@annotation(variant)`.
+Within a variant's interpolated format the holes designate payload positions.
+The consuming template selects the declaration and supplies the matched
+subject. A payload marker declared with `@annotation(payload, derive: Trait)`
+requests the named trait with the type of the variant's single payload
+as its argument. The marker's module supplies the trait identity.
+
+An enum variant may carry `@display("…")` immediately before its name.
+The enum must derive the standard library's `Display` trait, and each
+variant has at most one annotation. Its format is a quoted string or an
+interpolated literal. Each hole is a zero-based decimal payload ordinal,
+optionally followed by an ordinary interpolation format spec. It names a
+field of that variant, so a missing ordinal or an arbitrary expression is
+[T-Derive] at the hole. A payload-free variant permits a literal message
+with no holes. The existing structural requirement that every component
+implements `Display` applies to annotated variants too; any additional
+format requirement is checked as an ordinary interpolation. An annotation
+without an applicable consuming derive is [T-Reflection] at the annotation.
+The derived member observes the variant's payload through its ordinary
+read pattern, renders the message through the supplied writer and preserves
+the writer's failure. Variants without an annotation retain structural
+formatting. `Debug` continues to show the variant's structure and payload.
+
 `@derive(From[S])` on an enum requests the implementation `From[S]` for it that
 wraps the source in the one variant whose only field has type `S`
 (`std.convert` declares the template with `reflect.wrap`). The entry names the
@@ -3776,7 +3820,15 @@ source, so no variant converts without being named, and each entry names one
 conversion: two entries of one source are refused as two implementations of one
 key are. A struct or newtype target, a source no variant holds, and a source two
 variants hold are [T-Derive] at the entry; a conversion that does more than wrap
-is written as an `impl`. The source is a written type and is held to what any
+is written as an `impl`. A variant may alternatively write `Variant(@from S)`:
+the marker requests the ordinary attached derive for the standard library's
+`From[S]` trait, in the same generic environment as the enum declaration.
+A local trait with that name does not change the marker's meaning. The marked
+variant must have exactly one payload field ([T-Derive]); even if another
+variant holding the same type is unmarked, source selection is still ambiguous.
+The existing implementation coherence rules also reject a duplicate explicit
+derive or overlapping written conversion. An unmarked payload alone introduces
+no implementation. The source is a written type and is held to what any
 written type is held to, whether or not a variant holds it: a source refused as
 a type, such as an array whose length is not a count ([T-ArraySize]), is
 reported as that, once, and not as a missing variant. That holds for every
@@ -3816,6 +3868,93 @@ trait arguments. Inline bounds and
 predicates form the ordinary normalized written constraint environment. A
 missing template, ineligible target or unsupported trait application is
 refused here for the affected trait entry only.
+
+A non-generic trait may request a template explicitly selecting
+`reflect.target: trait` through an inferred attached derive. If `Catalog`
+derives `Inspect`, the expansion declares `CatalogInspect[Implementation]`
+with the source trait's visibility and a phantom parameter constrained by
+`Catalog`. The generated implementation of `Inspect` is for this companion.
+Its name is the concatenation of the two declaration names. A conflicting name
+is [N-Duplicate]. The companion contains no value of the implementation type.
+A trait derive must supply the template trait's own arguments as usual.
+A trait template may state `reflect.implementation: none` once to generate
+the companion without the phantom implementation parameter. In this case
+`CatalogInspect` requires only the signatures of `Catalog` and the template
+cannot use `component.implementation`.
+A trait template can state `reflect.project: Descriptor` to give the
+companion a field for each signature. The named struct belongs to the
+template's module. For a method `fn lookup(id: Id) -> Entry`, its field
+is `lookup: Descriptor[Id, Entry]`. The field type uses the declared
+parameter types in order followed by the return type, or unit for a
+method returning nothing. A module qualifier in a copied signature uses
+the imports of the file declaring the trait. The ordinary checker enforces
+arity, visibility and bounds. The template can construct this companion with
+`reflect.construct(reflect.product, ...)`; the recipe produces each
+projected field in declaration order. A method descriptor can also select
+`method.projected(Other, expression)` from a companion generated for
+`Other` on the same trait. The expression is checked against that companion
+with the same implementation parameter when one is required. A template
+without an implementation parameter can only project a companion that also
+omits it. `reflect.product.projected(Other, expression)` checks and returns
+the whole companion, so a template can bind it once before traversing the
+methods. A written `borrow` supplies a loan of the companion. The selected
+field retains its declared type.
+When a template projects a whole signature-only companion for a trait
+without type arguments, that companion is also derived. The dependency
+is shared across projections and an explicit request for the same companion.
+The consumer may take its own type arguments. Its implicit dependency has
+an independent, empty argument list. Dependencies are followed transitively.
+Diagnostics for an implicit dependency point at the requesting derive.
+With `reflect.parameters: packed`, a signature projection supplies two
+type arguments. The first is unit for no parameters, the written type
+for one parameter or a tuple of parameter types in declaration order
+for several. For more than eight parameters, divide the sequence into
+consecutive groups of size `ceil(count / 8)`, with a possibly shorter
+last group. Pack each group recursively. Nine arguments therefore form
+`((a, b), (c, d), (e, f), (g, h), i)`. The second type is the result
+type. Packing requires
+`reflect.project` and may be stated once.
+
+A trait template may select `reflect.parameters: excluding_leading(inout)`,
+`excluding_leading(read)` or `excluding_leading(sink)`. The selection omits
+the first parameter only if its convention matches. The projection, count,
+indexed types, metadata and traversal use the same remaining parameters,
+in order, with ordinals starting at zero. The implementation callable
+still receives the full signature. A traversal can use this selection
+without declaring a projection. The shorter `reflect.parameters: inputs`
+is equivalent to `reflect.parameters: excluding_leading(inout)`.
+
+Inside a trait product traversal or construction recipe,
+`for parameter in method.parameters`
+walks the method's declared parameters in source order. A method with no
+parameters contributes no iterations. Each parameter supplies `name`,
+zero-based `ordinal`, written `Type` and `convention` (the string `read`,
+`sink` or `inout`). These describe the signature and do not bind a value
+of the parameter's type. The enclosing method remains the diagnostic site
+and may anchor a requirement using the parameter's name.
+
+A method descriptor also supplies `method.Input`, the type of the packed
+parameters. `method.pack(|parameter| expression)` expands the expression
+once per selected parameter in signature order. It produces unit for zero
+parameters, the expression itself for one, or a tuple for several. The
+descriptor has the same scope and metadata as in a parameter traversal.
+Use `method.pack(|parameter| expression, release: true)` when later
+expressions can fail after an earlier one acquires a resource. For two
+or more parameters the expansion evaluates each expression into a local
+of the parameter's type. It uses `defer let` for every local except the
+last, then moves them together into the tuple. An early exit releases
+the earlier values in reverse order. Ordinary Release and defer checks
+apply, including [O-DeferDead] if a scheduled release can never run.
+`parameter.of(input)` selects the corresponding place in a named packed
+value. A template with an implementation can use `method.invoke(input)`
+to call that implementation on the unpacked places. A second argument,
+as in `method.invoke(input, &state)`, supplies a leading argument before
+the unpacked parameters. Expansion leaves ownership, parameter conventions,
+argument types and results to ordinary call checking. Each selected
+`inout` parameter lends its place using `&`. The packed value must have
+exactly the projected input type. Each tuple in a pack obeys the
+component limit [S-Tuple]. The same grouping determines the type,
+the value and each selected place.
 
 For each admitted trait entry the template produces an independent ordinary
 trait implementation in the target's module and copies each template function
@@ -3860,6 +3999,15 @@ argument instead of a field type the reader cannot see. A field whose type is an
 instantiation of a declaration that implements the trait for no arguments at
 all, such as `items: Vec[T, A]` for `Equatable`, would leave an implementation
 that never applies, so the derive is [T-Derive] at that field.
+
+A template for a single-operation trait may additionally name a function
+with `reflect.discardable: function` when its component requirement names the
+same trait without arguments. This selects an alternative for a component
+whose type is discardable and lacks evidence for that trait under the
+derive's constraints. The selected call is checked against the ordinary
+function signature, including its ownership contract. A component with
+declared evidence uses the trait operation. The fallback cannot satisfy
+a requirement for a component that owes settlement.
 
 A derived `Release` settles each component, the last component first. Each
 component is decided once, at the derive, under the derive's own constraints:
@@ -3925,19 +4073,310 @@ may use `reflect.same_case` for one named subject and an optional final
 latter denotes all other cases. An independent `reflect.case` may not appear
 while another reflected case is active.
 
-A component loop must iterate over exactly `reflect.components` or
-`reflect.components.reversed` inside an active reflected case. Component loops
-cannot nest. The binder is one name, never a tuple pattern, and it is a
-descriptor, not a runtime value. Its `of` operation takes exactly one argument
-naming a subject matched by the active case or same-case arm. Subject identity
-follows the resolved binding, not its spelling.
+An observed component loop iterates over exactly `reflect.components` or
+`reflect.components.reversed` inside an active reflected case. Its `of`
+operation takes exactly one argument naming a subject matched by the active
+case or same-case arm. Subject identity follows the resolved binding, not its
+spelling.
+
+A type-only product loop iterates over exactly `reflect.product.components` or
+`reflect.product.components.reversed` in a template declaring
+`reflect.target: struct` or `reflect.target: type`, outside any active reflected
+case or component recipe. It reads the struct's declaration-ordered fields or
+the newtype's single positional base at ordinal zero without a subject value. Its descriptor has no `of` operation. The descriptor's
+`component.Type` denotes the substituted written field type and is valid in
+type positions without arguments, as in a construction recipe. There is no
+active case metadata in a type-only product loop.
+
+In a template declaring `reflect.target: trait` the same product loop visits
+the trait's function signatures in declaration order. It excludes tests,
+associated types and projections. The descriptor's `name`, `ordinal`,
+`documentation` and annotation selectors refer to that method. Its `Type`
+is the written result type. `component.implementation` denotes the selected
+member of the companion's implementing type. A call or a conversion to a
+callable is checked against that signature, including its ownership contract.
+`component.parameter_count` counts the written parameters.
+`component.Parameter[0]` names the first parameter's written type. The
+index is a zero-based decimal literal. An index outside a selected
+signature's parameters is [T-Reflection] at that signature. For a unary
+signature `component.parameter_name` is the declared parameter's name.
+A `require_text` check using `one_span` can supply `span_name` to compare
+the enclosed spelling against a literal, a reflected component name or a
+unary parameter name.
+A schema may select `@annotation(method)` for a trait method or
+`@annotation(component)` for a field or method. An annotation on a method
+must be consumed by an applicable derive as for a field.
+
+A method's `has_parameter_annotation` uses the same selectors as
+`has_annotation` and tests whether at least one selected parameter has
+the marker or argument. It follows the same projection as the parameter
+traversal.
+
+A library can declare `@annotation(parameter)` for a trait method's
+parameters. The method may be a signature or have a default body in the trait.
+Ordinary function declarations and implementation methods have no parameter
+metadata. Write the annotation before the parameter's passing convention and
+name. Inside `for parameter in method.parameters`, the selectors
+`parameter.has_annotation(marker)`, `parameter.annotation(marker, "key")`
+and `parameter.annotation_count(marker, "key")` read the annotation on
+that parameter. The same target, argument and
+consumption checks apply as for method metadata. The parameter keeps its
+declared passing convention and the callable's type is independent of
+the annotation.
+
+A template traversing a trait product may use
+`for marker in method.result_chain(Family, 1)` to read annotations on
+result type arguments. Supply a nominal family and a zero-based literal
+index into its declared arguments. The traversal starts at the method's
+written result and follows the first written type argument at each
+nominal application. It reads aliases with their substitutions. At each
+application of the selected family it visits the nominal declaration of
+the selected written argument, if present. The walk visits the outside
+wrapper first and preserves repeated occurrences. It uses the existing
+answer depth bound.
+
+The descriptor supplies `ordinal`, `has_annotation`, `annotation` and
+`annotation_count`. The ordinal counts visits from zero within the
+method. The annotations belong to the selected type declaration. A
+uniqueness check in the walk is scoped to the method, as in a parameter
+loop. Appending `.cases` visits the variants of each selected enum in
+declaration order. Other arguments contribute no cases. The ordinal counts
+all visits in the method, including repeated occurrences. The same selectors
+then read variant annotations. A requirement anchored to an annotation
+argument points at its original source. A result descriptor also supports
+`matches_literal` on its own annotation values.
+See [ADR 0471](adr/0471-reflect-annotations-on-result-type-arguments.md)
+and [ADR 0472](adr/0472-reflect-cases-of-result-arguments.md).
+
+A type-only sum loop iterates over `reflect.sum.cases` or
+`reflect.sum.cases.reversed` in a template declaring `reflect.target: enum`,
+outside any reflected case, component loop or construction recipe. Its
+descriptor's `name`, `ordinal`, `components_named` and `component_count`
+have the same meaning and types as observed case metadata, and
+`lower_name` is its ASCII lowercase name as a `Str`. Within a static
+case, a component loop over `reflect.components` or its reversed form
+provides type-only component metadata, with no `of` operation or subject.
+The static case descriptor can select its own case as the first argument
+to `reflect.construct`; the usual recipe and finalization rules apply.
+The descriptor's `value` constructs the selected case without a recipe
+and requires every declared case of the target enum to have no components.
+A static case descriptor has no runtime representation and cannot escape
+its lexical traversal. Reflection loops cannot receive a break or continue;
+an ordinary loop inside their bodies can receive its own control transfers.
+
+All reflection loops use an ordinary `for` with one binder name, never a tuple
+pattern or a lending convention. Only a static case may contain a type-only
+component loop. The binder is a descriptor with no runtime representation.
+Expansion writes one ordinary block per case or component, in forward or
+reversed order; an empty product or sum writes an empty block.
+When a member call's brackets use a descriptor, the type projection and value
+metadata are substituted before the ordinary generated call is checked.
 
 Inside an active case, `reflect.case.name`, `reflect.case.ordinal`,
 `reflect.case.components_named` and `reflect.case.component_count` are
 respectively a `Str`, `UInt64`, `Bool` and `UInt64`. Inside a component loop,
-`component.name` and `component.ordinal` are a `Str` and `UInt64`. Struct
+`component.name` and `component.ordinal` are a `Str` and `UInt64`. The
+`component.kebab_name` descriptor is its name with ASCII letters lowercased
+and underscores replaced by hyphens. Inside an
+active case, `reflect.case.has_annotation(marker)` is a `Bool` descriptor that
+says whether the selected enum variant carries the declared annotation.
+`reflect.case.annotation(marker, "key")` selects its typed argument.
+A static case in a loop accepts these same two selectors on the loop binder.
+`reflect.case.interpolate(subject, marker)` expands to the annotation's literal or
+ordinary interpolation using the selected case's bound payload places.
+It takes the active named subject outside a component loop or recipe.
+An unannotated case yields empty text. The operation is an ordinary value
+in the generated body, not a compile-time text descriptor. Struct
 component names are field names; positional enum and newtype components use
-the decimal spelling of their ordinal.
+the decimal spelling of their ordinal. A component descriptor also exposes
+`component.documentation` as a `Str`. A static enum case descriptor exposes
+`variant.documentation` as a `Str`. These denote the text of the consecutive
+`///` comment tokens immediately preceding the name, stripped of their marker
+and one optional separating space, joined with a newline. Whitespace between
+tokens does not change that association. An annotation before an enum variant allows an immediately preceding
+documentation comment to describe the variant as well. Any other token
+interrupts the association. An undocumented name or positional component
+yields the empty string.
+
+Type-only product components and product construction recipes expose
+`component.has_default` as a Bool and `component.default` as the field's
+written expression. The latter requires a declared default. They expose
+`component.optional`, `component.boolean` and `component.payloadless_enum`
+for the corresponding resolved structural shapes. A field can compare its
+nominal type declaration with `component.type_head_is(Type)`, and the sole
+type argument's declaration with `component.argument_head_is(Type)`. These
+predicates follow aliases and apply substitutions before comparing declaration
+identities. The second predicate is false for a field without exactly one
+type argument. Neither predicate compares the arguments of the named
+declaration. A product exposes
+`reflect.product.documentation` as its declaration's documentation.
+
+A site annotation names a schema declaration or a module constant and
+supplies positional or named expression arguments. A library can mark
+a function with `@annotation(field)`, `@annotation(product)` or
+`@annotation(both)` for a field or product, or `@annotation(sum)` for an enum. Its parameters declare the argument names, types and
+defaults. An `Option[T]` parameter admits omission and checks a supplied
+expression against `T`. An omitted optional parameter has no selected value.
+Each site instantiates the annotation signature once. Supplied values,
+including tuple elements and array lengths, settle shared parameters
+together. A later argument can establish the type of an earlier unqualified
+case. The checker verifies their bounds even when a template only queries
+presence. A structural name selected as a field name is not a
+value argument. A parameter depending on the annotated field's type is checked in the
+generated consuming operation, which supplies the context for its values.
+A dependent array or tuple literal must still have its declared shape.
+Check the closed parts of its type even if the template only tests presence.
+The target restriction and argument list are checked at the site. The
+schema function is never called by the annotation. An omitted
+argument with a default can be read by its parameter name. Presence and
+count selectors describe arguments actually written. Qualify the declaration through an import, its alias or
+the declaring module's own name. The resolved declaration is unique on its
+site and named argument keys are unique. A type-only product or component
+selects metadata with `has_annotation(declaration, key?)`,
+`annotation(declaration, key?)` or `annotation_count(declaration, key?)`.
+An enum template uses the same selectors and `require` on `reflect.sum` for its declaration.
+The selector names the same declaration through normal name resolution. The
+optional key is a literal identifier spelling known to expansion.
+For product and component presence checks, a nonempty array of declarations
+or keys selects alternatives. The check visits declarations and then keys
+in written order and stops at the first match. Only visited selectors count
+toward consumption.
+An absent key selects the
+annotation itself for presence and its positional argument for value access.
+Count is zero for no matching argument, one for a scalar expression and the
+element count for an array or tuple literal. Value access to absent metadata
+is refused. `component.annotation_name` instead reads a name or string,
+including a bare name that has no lexical binding. A value selector still
+requires a lexically resolved value. For a typed annotation, checking
+presence alone cannot establish a structural use of an unbound name. Each site and each supplied argument
+must be selected by an applicable derive or construction order selector.
+Only the branches actually expanded count. An unkeyed presence check
+acknowledges the site. A keyed check selects only that argument. Reading
+one field's default does not account for another field's default. The
+observations of every applicable derive on the product are combined.
+
+Within a structural product component loop, `component.require(condition,
+message, label)` evaluates a descriptor condition using the same rules as a
+statically selected branch. The last two arguments are literal strings.
+When the condition is false, the derive fails with [T-Derive] at the field
+name and reports the template's message and label. A satisfied requirement
+expands to unit and has no runtime validation work. An optional fourth
+argument, `at: component.annotation_name(...)`, `at: component.annotation(...)`
+or `at: component.default`, places the diagnostic at the selected argument
+or default. `component.is_constant(value)` asks whether an annotation value
+or field default folds to a value during expansion. It answers false for
+an absent expression, a computation that needs execution or a constant
+expression without a value. The test never runs the initializer.
+`component.matches_literal(value, literal)` compares a selected
+annotation value or field default with a Boolean, unsigned integer or
+variant literal. An integer literal must fit in UInt64. The comparison
+uses the folded truth or integer value, including named constants, and the
+written spelling for a variant. A value that cannot be folded does not
+match a Boolean or integer literal.
+An absent expression does not match. A component name, annotation name or
+active case name, including its lowercase spelling, may be compared with
+another name or a string literal using `==` or `!=`. A sum requirement inside
+a case loop points at the offending case unless it selects a different anchor. In a product component loop,
+`reflect.product.has_field(name)` checks for a field whose declared name
+matches the selected name. The lookup accepts a component name or an
+annotation name and compares the decoded spelling.
+
+A product component may also use `component.require_unique(name, message,
+label)`. The first argument selects the component's name, an annotation name
+or an annotation argument containing constant names. A string literal can
+also supply a fixed key. A value selector uses the folded value, including
+through aliases and module imports. An explicit name selector reads the
+declared spelling. A value that cannot be resolved during expansion is
+refused. A list contributes each
+name separately. The template member shares one set across its selected
+branches and fields. An already selected spelling fails with [T-Derive] at
+the later occurrence. The other arguments supply the diagnostic text. The
+message or label may include `{name}` in a raw literal to identify the repeated spelling.
+An optional `group:` identifier string selects an independent set.
+A literal `prefix:` is prepended to each name, including one selected by
+`component.kebab_name`. An `element:` integer selects a zero-based tuple
+position from each supplied element. The optional pair `delimiters:` removes
+text inside the two literal delimiters for comparison. A literal
+`preserve_suffix:` retains a matching suffix inside each span. The original
+value is still available to the generated implementation. A uniqueness
+check inside a parameter traversal can select `parameter.name` and groups
+names within the enclosing method. With `folded: true`, the comparison folds ASCII letters.
+
+`component.include_schema()` incorporates the selected field's structural
+contributions for the same trait in declaration order. A handwritten group
+continues to use the library's ordinary runtime checks. Nested conflicts
+point to both declarations. A literal `nested:` may supply a different
+message for an inherited collision. A numeric `rank:` permits repeated
+keys in nondecreasing rank order. No runtime name set is constructed.
+
+`reflect.product.has_field(name, without: marker)` admits a field only if
+it lacks that annotation. With `via: marker, key: "name"` it instead tests
+whether the named argument on that field refers back to the current field.
+Each marker or key selector also accepts a nonempty array of alternatives.
+An exclusion rejects any matching marker. A reverse lookup succeeds for
+any matching marker and key. It does not consume the other field's metadata.
+A component can ask `reflect.product.common_source(name, via: marker,
+key: "link")` whether some field reaches both the current field and the
+named field. The selected structural names give directed links among the
+product's fields. Every field reaches itself. A `symmetric:` key makes
+links selected by that key bidirectional. The check follows each link at
+most once per search, including on cycles, and leaves consumption to the
+field that declares each link.
+The product itself may use `reflect.product.require` with a product
+annotation as the diagnostic anchor. Both the product and a component may
+use `require_text(value, message, label)` on an annotation argument.
+An absent value fails this requirement at the field or product name.
+A prefix restriction accepts a nonempty constant string or an array of
+nonempty constant strings. The selected value must start with at least one
+listed prefix. Optional literal restrictions specify minimum or maximum
+scalar count, forbidden bytes, rejected spellings and tuple element projection.
+`forbid` checks the entire value. With a prefix restriction,
+`forbid_after_prefix` checks only the text following the longest matching
+prefix. The two checks may be used together. `alphabet` takes nonempty
+constant text and requires every byte of the value to occur in it.
+`reject_folded` takes a nonempty constant array of nonempty strings and
+rejects any exact match under ASCII case folding.
+`reject_parts` rejects any listed substring. `reject_suffixes` rejects a
+value ending in any listed string. `one_span` takes a pair of
+nonempty literal delimiters and requires exactly one nonempty span without
+stray or nested delimiters. With `separated_by` the span must be a whole
+item in the separated text, and its contents cannot include the separator.
+Alternatively, `unique_spans` takes a delimiter pair and requires
+`separated_by`. Each item may be plain text without delimiters or a
+single nonempty delimited name. Names must be distinct within the value.
+A `final_suffix` is permitted at the end of the last item's name only.
+The suffix is excluded from the name when testing for emptiness and
+duplicates. `span_name` applies only to `one_span`. In a method
+template, `unique_spans` also accepts `span_names: method.parameters`.
+The delimited names must then form a nonempty prefix of the signature's
+parameter names, in declaration order. A leading mutable context is
+excluded when the template selects `reflect.parameters: excluding_leading(inout)` or its shorthand `inputs`.
+With `span_names: method.parameters.excluding([marker, other])`, compare
+the whole sequence to the names of the selected parameters without those
+annotations, including an empty sequence when every parameter is excluded.
+A single marker can be written without the list.
+
+A product template can use `reflect.product.exclude_bounds(marker, key?)`
+to omit its structural component requirements for fields selected by an
+annotation or argument. This applies to the whole template. The generated
+body still has to type-check and settle every owned value.
+
+Copied defaults and annotation expressions retain source bindings through
+expansion and are checked as ordinary generated expressions. The descriptor
+has no runtime representation. Struct-level CLI metadata and field CLI
+metadata require the canonical `std.cli.Arguments` derive. It checks literal
+schema spellings and statically decidable range contradictions, then emits
+ordinary typed registration and decoding calls. For range ordering, integer
+constants compare exactly. A floating literal with an explicit primitive
+type is rounded once at that width before comparing it, even when reached
+through another constant. A literal whose width still depends on the
+generated call cannot establish an order that differs across widths. A bare `@cli.subcommand`
+selects a command enum or optional command enum as the record's one child
+group. It cannot combine option or positional metadata. An optional command
+may default to None. A field's documentation
+may precede its site annotations. Command metadata uses `@cli.command`,
+option fields use `@cli.option` and positional fields use `@cli.positional`.
+These rules extend ADR 0443 and revise it through ADR 0462.
 
 An interpolated literal whose every value is a descriptor written without a
 format spec is the plain `Str` literal it spells: each value is written as
@@ -3967,8 +4406,22 @@ the same branch in a `reflect.components.reversed` loop as in a forward one.
 An integer comparison is decided only when an operand is a descriptor, which
 gives a literal on the other side the descriptor's type `UInt64`; two literals
 compared are `Int64`, as anywhere, so that comparison is ordinary code and a
-condition holding one is not decided. Any other condition is ordinary code over
-the descriptors' values. Case and
+condition holding one is not decided.
+
+A structural `if` or `require` condition may also be a direct call to an
+ordinary scalar predicate, optionally negated. The function must be a
+non-generic top-level function without a where clause. Its read parameters
+are `Bool` or `UInt64` without defaults, and its result is `Bool`. Its body
+contains just a single expression using those parameters, the literals and
+the operators above. In that expression a parameter acts as a descriptor
+of its declared type. The positional arguments must be decidable expressions
+of the corresponding types and together must read at least one descriptor.
+Expansion uses the function's own parameter names and evaluates its arguments
+once, in source order. The ordinary function is still checked as declared.
+An unsupported call is ordinary code in an `if`, and cannot supply a
+`require` condition. See [ADR 0470](adr/0470-scalar-predicates-in-structural-templates.md).
+
+Any other condition is ordinary code over the descriptors' values. Case and
 component ordinals follow declaration order. `reflect.ordinal_of(value)` is
 available only outside reflected cases and component loops and evaluates its
 argument once before selecting that value's case ordinal.
@@ -3995,10 +4448,25 @@ remains ordinary.
 
 `reflect.construct(selector, |component| { ...; local }, { ... })` constructs a
 target from declaration-ordered component recipes. The selector is
-`reflect.product` for a struct or the active `reflect.case` for a struct or enum
-variant. Newtypes are excluded, including active newtype cases, so construction
-cannot bypass a constrained newtype's ordinary constructor. An invalid selector
-or construction shape is [T-Reflection].
+`reflect.product` for a struct, the active `reflect.case` for a struct or enum
+variant, or the lexical descriptor of the enclosing static sum case.
+These selectors exclude newtypes, including active newtype cases. A template
+declaring `reflect.target: type` may select `reflect.checked_newtype` outside
+reflected cases and loops. This selector prepares the newtype's single base
+component and answers the prelude's `Option[Self]` through its ordinary
+constructor. A refined target uses its fallible constructor; an unrefined
+target constructs the nominal value and wraps it in `Option.Some`, using the
+prelude declaration even where a module shadows `Option`. The ordinary
+constructor checks apply, including type argument inference and visibility.
+An invalid selector or construction shape is [T-Reflection].
+
+A template explicitly selecting a struct product may supply a fourth named
+argument, `first_annotation: declaration`, naming the annotation constant.
+The expansion
+materializes fields carrying that annotation first, preserving declaration order
+within both the selected and remaining groups. Each field's original ordinal,
+local binding identity and final constructor position are preserved. An invalid
+selector is [T-Reflection]. This extends [ADR 0450](adr/0450-reflected-construction-can-prioritize-annotated-fields.md).
 
 The recipe has exactly one unannotated descriptor and a block body. It has no
 explicit captures, passing/callable convention, return annotation or contract.
@@ -4019,8 +4487,10 @@ component distinct locals. The finalization
 block runs once after all recipes succeed and before the constructor consumes
 each yielded local exactly once. It must fall through with unit under ordinary
 [T-Mismatch] checking and cannot refer to recipe locals. Empty products skip the
-recipe and still run finalization. Structs use contextual literals; an active
+recipe and still run finalization. Structs use contextual literals; a selected
 enum case uses its exact ordinary variant constructor and payload order.
+Checked newtype construction also runs finalization before the constructor;
+a refinement refusal answers `None`.
 
 A recipe's `?`, `return` or panic leaves the enclosing generated function along
 ordinary paths; it is not a runtime callback. Written defers remain active
@@ -5596,7 +6066,7 @@ fields `value: R` and `code: Int32`, in that order; a declaration of any other
 shape is [T-Extern] at the declaration, and an `extern` answering it is not
 checked further.
 
-The private `std.mem` declarations `slot_stride`, `slot_take`, `slot_put`,
+The private `std.mem` declarations `slot_stride`, `slot_relocate_rows`, `slot_take`, `slot_put`,
 `slot_place`, `address_in`, `owned_address_in`, `slice_address` and
 `number_address` are typed storage primitives, not foreign calls. A recognized primitive must retain its
 compiler-defined private signature, its contract included; violations are
@@ -5605,6 +6075,44 @@ receives no exemption. A slot primitive reads the slots' address and extent
 from the storage it is given, whose address names the element type, so a
 value kept in bytes is always held by a type that names its own
 ([ADR 0255](adr/0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md)).
+
+The ordinary vector's private reserve growth member alone calls the
+private compiler-lowered primitive
+`slot_relocate_rows[T,A]`, with an exclusive destination and exclusive
+source of the same storage type and the source's live count. Its
+`retains(destination: source)` contract transfers the carried element
+dependencies without lending the previous backing allocation. A different
+signature or effect is [T-Extern]. Source calls outside reservation and
+direct source calls of its foreign runtime entry are [T-RawAddress]; naming
+an extern as a function value is refused by [N-NotAValue], and a function
+address that reaches the raw-storage checker is [T-RawAddress].
+Lowering reads both typed storage addresses and their extent fields, supplies
+the settled element representation size and the live count, and interprets the
+registered runtime entry's nonzero result as success. It does not invoke
+a caller-defined body. Verification holds the emitted call to the two
+ordinary typed storage headers and exact paired address and extent fields,
+the owned local destination and exclusive Vec parameter's storage and length
+field projections, the concrete element size and the registered ABI.
+
+The runtime checks overflow against the signed address offset range, both
+complete live extents, eight-byte backing alignment, pointer wrap and
+disjointness before writing. The checking allocator also validates the actual live ranges. Zero-sized elements occupy logical slots but have no representation
+bytes to move. No spare row is copied. Refusal leaves both ranges untouched.
+Reserve settles the old backing allocation only after its live prefix has
+moved; it calls no element release and publishes the original length.
+Refused replacement allocation or relocation leaves the original vector header untouched.
+The public borrow checker continues to prohibit a live observation of
+the old backing across reservation
+([ADR 0459](adr/0459-ordinary-vector-growth-relocates-typed-live-prefixes.md)).
+
+The private `std.mem` primitive `slot_type_identity[T]` takes a phantom
+`SlotType[T]` and answers a UInt64 naming T's canonical settled type in
+the current executable. The compiler checks that exact generic signature
+and lowers the call to a constant. It has no foreign definition, carries
+no observation, names no address and grants no operation on a value of T.
+The internal `mem.type_identity[T]` seals it in opaque `mem.TypeIdentity`,
+whose equality proves canonical nominal type identity. The command schema
+uses this storage witness to prove its decoder agrees with its declaration.
 
 The private `std.mem` primitive `slot_column_extent` takes a row shape and
 a capacity. It answers the padded byte extent of the columns, or `.None`
@@ -6117,7 +6625,7 @@ Aggregate data follows [ADR 0140](adr/0140-aggregate-constants-retain-checked-co
 
 A **constant expression** is:
 
-- an integer literal;
+- an integer or floating-point literal;
 - a truth value, `true` or `false`;
 - a string literal without interpolation, raw or not;
 - an embedded file, `embed(path)` or `embed_bytes(path)`;
@@ -6146,9 +6654,11 @@ A **constant expression** is:
 - a reference to an immutable binding whose initialiser is a constant
   expression.
 
-Arithmetic, negation and conversion with a symbolic numeric operand or result
-type are not constant expressions: their checks execute against the instantiated
-type. Parentheses do not change this classification, and such expressions cannot
+Float arithmetic other than scalar negation is not constant. Numeric conversions
+involving floats are not constant except for the explicit contextual conversion
+of a written float literal under parentheses and signs. Arithmetic, negation and
+conversion with a symbolic numeric operand or result type are not constant
+expressions: their checks execute against the instantiated type. Parentheses do not change this classification, and such expressions cannot
 supply parameter defaults or implementation constants. Range properties selected
 from a symbolic Integer parameter are likewise nonconstant.
 

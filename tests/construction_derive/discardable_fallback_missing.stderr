@@ -1,0 +1,5 @@
+error[T-Template]: name one function in this module
+  --> tests/construction_derive/discardable_fallback_missing.lin:11:77
+   |
+11 | template impl Finish where reflect.components: Finish, reflect.discardable: missing {
+   |                                                                             ^^^^^^^ a discardable fallback must be unique and callable

@@ -7,11 +7,11 @@ import std.testing
 // pattern that is not `[METHOD ]PATH` as a router reads it; `Duplicate` repeats
 // the method and shape of a registered pattern, whatever its names. `?` turns a
 // refused allocation into `RouteError.Allocation`.
-@(copyable, derive(Equatable, Debug, Release, From[mem.Oom]))
+@(copyable, derive(Equatable, Debug, Release))
 pub enum RouteError {
     InvalidPattern,
     Duplicate,
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl RouteError {
@@ -62,29 +62,160 @@ struct Pattern {
     path: Str,
 }
 
+// A route can omit its method. Otherwise the method and the leading slash
+// form one prefix. Check the derived groups' table against the ordinary
+// parser so dynamic registration still needs only one method lookup.
+// Literal routing patterns use ASCII URI path characters. Percent escapes
+// belong to captured request values, never to a literal pattern. The one
+// space allowed by the alphabet separates a method from its absolute path.
+pub let route_alphabet: Str = r"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/{} "
+
+pub let route_prefixes: [Str; 8] = ["/", "GET /", "HEAD /", "POST /", "PUT /", "PATCH /", "DELETE /", "OPTIONS /"]
+
 // Read `[METHOD ]PATH`. The method is one `Method` names other than `Other`.
 // Every segment of the path is a literal holding no brace, `{name}` or
 // `{name...}`, and only the last may be `{name...}`. Only the last segment
 // may be empty, which a path ending in `/` makes. No name is repeated; the
-// names are checked in one pass through a map sized by the pattern.
+// ordinary router checks names in a map. An operation checks each name
+// against the next path binding in the method signature.
 fn parse_pattern[A: Allocator](pattern: Str, allocator: A) -> Result[Pattern, RouteError] where carries(.Ok: pattern) {
-    let parts = match pattern.split_once(" ") {
+    defer var names = RouteNames[A] { index = collections.Map.new_in(allocator) }
+    parse_with_index(pattern, &names)
+}
+
+trait CaptureIndex {
+    fn add(inout self: Self, name: Str) -> Result[(), RouteError] where carries(), retains(self: self, name)
+}
+
+@derive(Release)
+struct RouteNames[A: Allocator] {
+    index: collections.Map[Str, (), A],
+}
+
+impl[A: Allocator] CaptureIndex for RouteNames[A] {
+    fn add(inout self: Self, name: Str) -> Result[(), RouteError] {
+        let replaced = &self.index.insert(copy(name), ()).settled()?
+        if replaced.is_some() {
+            return .Err(.InvalidPattern)
+        }
+        .Ok(())
+    }
+}
+
+@derive(Release)
+struct OperationCaptures {
+    operation: OperationInfo,
+    next: UInt64,
+}
+
+impl CaptureIndex for OperationCaptures {
+    fn add(inout self: Self, name: Str) -> Result[(), RouteError] where carries(), retains(self: self, name) {
+        while self.next < self.operation.count {
+            let index = self.next
+            self.next += 1
+            let binding = self.operation.binding(index).unwrap()
+            if binding.location != .Path {
+                continue
+            }
+            if binding.name.length() == 0 && self.operation.wide.is_none() {
+                self.operation.inputs[index].name = copy(name)
+            } else if binding.name != name {
+                return .Err(.InvalidPattern)
+            }
+            return .Ok(())
+        }
+        .Err(.InvalidPattern)
+    }
+}
+
+fn parse_with_index[C: CaptureIndex](pattern: Str, inout names: C) -> Result[Pattern, RouteError] where carries(.Ok: pattern), retains(names: names, pattern) {
+    let (method, raw) = match pattern.split_once(" ") {
         Some((method_name, path)) => {
             let method = method_of(method_name)
             if method == Method.Other {
                 return .Err(.InvalidPattern)
             }
-            Pattern { method = .Some(method), path }
+            (Option.Some(method), path)
         },
-        None => Pattern { method = .None, path = copy(pattern) },
+        None => (Option.None, copy(pattern)),
     }
-    if !parts.path.starts_with("/") {
+    if !raw.starts_with("/") || raw.find(" ").is_some() {
         return .Err(.InvalidPattern)
     }
-    let path = parts.path.slice(1, parts.path.length()).unwrap()
-    let checked = check_segments(path, allocator)
-    checked?
-    .Ok(.{ method = copy(parts.method), path })
+    for character in raw.scalars() {
+        if character.value > 127 || route_alphabet.find(raw.slice(character.offset, character.offset + 1).unwrap()).is_none() {
+            return .Err(.InvalidPattern)
+        }
+    }
+    let path = raw.slice(1, raw.length()).unwrap()
+    var start: UInt64 = 0
+    loop {
+        let end = segment_end(path, start)
+        let last = end == path.length()
+        if start == end && !last {
+            return .Err(.InvalidPattern)
+        }
+        let part = path.slice(start, end).unwrap()
+        if part == "." || part == ".." {
+            return .Err(.InvalidPattern)
+        }
+        let segment = segment_of(part) else {
+            return .Err(.InvalidPattern)
+        }
+        let capture = match segment {
+            Literal(_) => "",
+            Parameter(name) => name,
+            Remainder(name) => {
+                if !last {
+                    return .Err(.InvalidPattern)
+                }
+                name
+            },
+        }
+        if capture.length() != 0 {
+            &names.add(capture)?
+        }
+        if last {
+            break
+        }
+        start = end + 1
+    }
+    .Ok(.{ method, path })
+}
+
+/// The shape used by the route trie, with capture names removed. The
+/// caller supplies an absolute path and compares methods independently.
+pub fn route_shape(path: Str) -> Result[String[mem.SystemAllocator], RouteError] where carries() {
+    let parsed = parse_pattern(path, mem.system())?
+    if parsed.method.is_some() {
+        return .Err(.InvalidPattern)
+    }
+    defer var identity = String.new()
+    var start: UInt64 = 0
+    loop {
+        let end = segment_end(parsed.path, start)
+        let part = parsed.path.slice(start, end).unwrap()
+        let segment = segment_of(part).unwrap()
+        &identity.append("/")?
+        match segment {
+            Literal(value) => &identity.append(value)?,
+            Parameter(_) => &identity.append(r"{}")?,
+            Remainder(_) => &identity.append(r"{...}")?,
+        }
+        if end == parsed.path.length() {
+            break
+        }
+        start = end + 1
+    }
+    .Ok(identity)
+}
+
+test "each derived route prefix admits the same method in the router" {
+    for prefix in route_prefixes {
+        let pattern = parse_pattern(prefix, mem.system())
+        testing.assert_eq(pattern.is_ok(), true, prefix)?
+    }
+    .Ok(())
 }
 
 test "a pattern splits into its method and path" {
@@ -101,56 +232,21 @@ test "a pattern splits into its method and path" {
     .Ok(())
 }
 
-test "a malformed pattern is refused" {
-    for pattern in ["", "items", "BREW /x", "get /x", "/a//b", "//", r"/{}", r"/{...}", r"/a{b}", r"/{a}}", r"/{rest...}/b", r"/{rest...}/", r"/{a}/{a}", r"/{a}/{a...}"] {
-        testing.assert_eq(parse_pattern(pattern, mem.system()), .Err(.InvalidPattern), pattern)?
+test "operation patterns reject repeated and excess captures" {
+    for pattern in [r"/items/{id}/{key}", r"/{a}/{b}"] {
+        defer let method = bind_get_pair[UInt64, UInt64, UInt64](pattern, "key")
+        testing.assert(method.descriptor().is_ok(), pattern)?
+    }
+    for pattern in [r"/{a}/{a}", r"/{a}/{b}/{c}"] {
+        defer let method = bind_get_pair[UInt64, UInt64, UInt64](pattern, "key")
+        testing.assert(method.descriptor().is_err(), pattern)?
     }
     .Ok(())
 }
 
-// Refuse a path whose segments are not a pattern's: one that is not the last
-// is empty, or one is not a literal, `{name}` or a last `{name...}`.
-fn check_segments[A: Allocator](path: Str, allocator: A) -> Result[(), RouteError] {
-    var names: collections.Map[Str, (), A] = collections.Map.new_in(allocator)
-    var start: UInt64 = 0
-    var outcome: Result[(), RouteError] = .Ok(())
-    while outcome.is_ok() {
-        let end = segment_end(path, start)
-        let last = end == path.length()
-        let text = path.slice(start, end).unwrap()
-        outcome = match segment_of(text) {
-            Some(segment) => if text.length() == 0 && !last {
-                .Err(.InvalidPattern)
-            } else {
-                check_segment(&names, segment, last)
-            },
-            None => .Err(.InvalidPattern),
-        }
-        if last {
-            break
-        }
-        start = end + 1
-    }
-    names.release()
-    outcome
-}
-
-// Refuse a `{name...}` that is not last, and a name used before. `last` says
-// whether the segment ends the path.
-fn check_segment[A: Allocator](inout names: collections.Map[Str, (), A], segment: Segment, last: Bool) -> Result[(), RouteError] where retains(names: segment) {
-    let name = match copy(segment) {
-        Literal(_) => return .Ok(()),
-        Parameter(name) => name,
-        Remainder(name) => {
-            if !last {
-                return .Err(.InvalidPattern)
-            }
-            name
-        },
-    }
-    let replaced = &names.insert(name, ()).settled()?
-    if replaced.is_some() {
-        return .Err(.InvalidPattern)
+test "a malformed pattern is refused" {
+    for pattern in ["", "items", "BREW /x", "get /x", "/items list", "GET /items list", "/a//b", "//", r"/{}", r"/{...}", r"/a{b}", r"/{a}}", r"/{rest...}/b", r"/{rest...}/", r"/{a}/{a}", r"/{a}/{a...}"] {
+        testing.assert_eq(parse_pattern(pattern, mem.system()), .Err(.InvalidPattern), pattern)?
     }
     .Ok(())
 }

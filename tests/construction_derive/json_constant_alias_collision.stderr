@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate JSON field name
+ --> tests/construction_derive/json_constant_alias_collision.lin:9:26
+  |
+9 |     @json.field(aliases: names)
+  |                          ^^^^^ choose a different decoding alias

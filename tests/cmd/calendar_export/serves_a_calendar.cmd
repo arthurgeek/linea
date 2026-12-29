@@ -60,8 +60,10 @@ A port that is not a number is named in the error, before the usage.
   Calendar export server
   
   options:
-    --port <value>        port to listen on
-    --requests <value>    number of requests to serve
+    --port <value>                    port to listen on
+    --requests <value>                number of requests to serve
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
   [64]
 
 Asking for help prints the help to standard output and succeeds.
@@ -72,5 +74,18 @@ Asking for help prints the help to standard output and succeeds.
   Calendar export server
   
   options:
-    --port <value>        port to listen on
-    --requests <value>    number of requests to serve
+    --port <value>                    port to listen on
+    --requests <value>                number of requests to serve
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+
+The same derived record supplies shell completions before server startup and
+rejects completion after a malformed supplied typed field.
+
+  $ ./calendar --generate-completions zsh calendar | tail -1
+  compdef _linea_63616c656e646172_complete 'calendar'
+  $ ./calendar --complete --po | tr '\000' '\n'
+  none
+  --port
+  $ ./calendar --complete --req --port invalid | tr '\000' '\n'
+  none

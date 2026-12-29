@@ -6,17 +6,31 @@ help of the command the error is about and exits with 64.
   $ linea build "$LINEA_ROOT"/examples/tcp_echo.lin -o echo
   $ ./echo serve
   error: missing required argument 'port'
-  usage: tcp_echo serve <port> [clients]
+  usage: tcp_echo serve <port> [clients] [options]
   
   listen for and echo connections
+  
+  arguments:
+    <port>             port to listen on
+    [clients]          number of clients to serve
+  
+  options:
+    -h, --help          show help
   [64]
-
+  $ ./echo
+  error: no command given
+  usage: tcp_echo <command> [options]
+  
   Echo text over TCP
-
+  
   commands:
     serve <port> [clients]      listen for and echo connections
     send <port> <message>...    send messages to an echo server
-
+    help                        display this help message
+  
+  options:
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
   [64]
 
 The echo server sends back everything the client sent.
@@ -61,14 +75,26 @@ Asking for help prints the help of the command reached to standard output
 and succeeds.
 
   $ ./echo --help 2> /dev/null
-  usage: tcp_echo <command>
+  usage: tcp_echo <command> [options]
   
   Echo text over TCP
   
   commands:
     serve <port> [clients]      listen for and echo connections
     send <port> <message>...    send messages to an echo server
+    help                        display this help message
+  
+  options:
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
   $ ./echo send --help 2> /dev/null
-  usage: tcp_echo send <port> <message>...
+  usage: tcp_echo send <port> <message>... [options]
   
   send messages to an echo server
+  
+  arguments:
+    <port>             server port to connect to
+    <message>...       messages to send
+  
+  options:
+    -h, --help          show help

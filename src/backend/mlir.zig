@@ -4433,16 +4433,23 @@ fn writeStatic(w: *std.Io.Writer, module: *const Module, entry: mir_mod.Static, 
         switch (element) {
             .zeros => |count| try w.print("    %e{d} = llvm.mlir.zero : !llvm.array<{d} x i8>\n", .{ n, count }),
             .part => |part| {
-                const t = storageType(module.representationOf(part.ty).storage);
+                const representation = module.representationOf(part.ty).storage;
+                const t = storageType(representation);
                 switch (part.value) {
                     .constant => |value| {
-                        // The part's bits read as a signed integer of its
-                        // width: the one spelling of every bit pattern that
-                        // width accepts.
-                        const shift: u6 = @intCast(64 - module.layoutOf(part.ty).size * 8);
-                        const word: u64 = @truncate(@as(u128, @bitCast(value)));
-                        const signed: i64 = @as(i64, @bitCast(word << shift)) >> shift;
-                        try w.print("    %e{d} = llvm.mlir.constant({d} : {s}) : {s}\n", .{ n, signed, t, t });
+                        if (representation == .float) {
+                            const widened: f64 = @bitCast(@as(u64, @intCast(value)));
+                            const bits = floatConstantBits(widened, representation.float);
+                            try w.print("    %e{d} = llvm.mlir.constant(0x{X} : {s}) : {s}\n", .{ n, bits, t, t });
+                        } else {
+                            // The part's bits read as a signed integer of its
+                            // width: the one spelling of every bit pattern that
+                            // width accepts.
+                            const shift: u6 = @intCast(64 - module.layoutOf(part.ty).size * 8);
+                            const word: u64 = @truncate(@as(u128, @bitCast(value)));
+                            const signed: i64 = @as(i64, @bitCast(word << shift)) >> shift;
+                            try w.print("    %e{d} = llvm.mlir.constant({d} : {s}) : {s}\n", .{ n, signed, t, t });
+                        }
                     },
                     .bytes => |blob| {
                         try w.print("    %a{d} = llvm.mlir.addressof @linea_str{d} : !llvm.ptr\n", .{ n, blob });
@@ -4572,7 +4579,7 @@ fn linkSymbols(gpa: std.mem.Allocator, module: *const Module, foreign_symbols: [
 /// The name a function is emitted under. Read from the module rather than
 /// rebuilt, because a name computed twice is a name that can differ, and every
 /// reference to a declaration must spell it the way its definition does.
-fn writeSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId) std.Io.Writer.Error!void {
+pub fn writeSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId) std.Io.Writer.Error!void {
     const parts = primarySymbol(module, id);
     std.debug.assert(symbol_names.holds(parts.name));
     if (!module.isExternal(id)) std.debug.assert(parts.name.len <= symbol_names.max_len);

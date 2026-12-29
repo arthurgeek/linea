@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.option("--help")
+    mine: Bool = false,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { mine = false }
+    0
+}

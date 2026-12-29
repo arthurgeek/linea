@@ -945,9 +945,7 @@ impl[P: Allocator] Request[P] {
     // `path_value` returns the value the router matched for `{name}`, already
     // percent-decoded.
     pub fn path_value(self: Self, name: Str) -> Option[Str] where carries(.Some: self) {
-        let fields = copy(self.path_values) else {
-            return .None
-        }
+        let fields = copy(self.path_values)?
         for field in fields {
             if stored_part(self.matched, field.name) == name {
                 return .Some(stored_part(self.matched, field.value))
@@ -964,11 +962,13 @@ impl[P: Allocator] Request[P] {
         let id_value = store_part(&matched, "42").unwrap()
         let rest_name = store_part(&matched, "rest").unwrap()
         let rest_value = store_part(&matched, "a b").unwrap()
-        let id = Field { name = id_name, value = id_value }
-        let rest = Field { name = rest_name, value = rest_value }
-        let fields = [id, rest]
+        let id = Field { name = copy(id_name), value = id_value }
+        let rest = Field { name = rest_name, value = copy(rest_value) }
+        let duplicate = Field { name = id_name, value = rest_value }
+        let fields = [id, rest, duplicate]
+        testing.assert_eq(sent.request().path_value("id"), .None, "an unrouted request has no path values")?
         let request = sent.request().routed(matched.view(), fields.as_slice())
-        testing.assert_eq(request.path_value("id"), Option.Some("42"), "the value changed")?
+        testing.assert_eq(request.path_value("id"), Option.Some("42"), "the first matching value changed")?
         testing.assert_eq(request.path_value("rest"), Option.Some("a b"), "the second value changed")?
         testing.assert_eq(request.path_value("ID"), .None, "a path value matched a folded name")?
         testing.assert_eq(request.method_text(), "GET", "routing disturbed the method")?

@@ -1,0 +1,5 @@
+error[T-Reflection]: derive a structural trait that consumes this annotation
+  --> tests/construction_derive/annotation_inactive_branch/main.lin:22:6
+   |
+22 |     @tags.flag(label: "count")
+   |      ^^^^ this annotation has no consumer

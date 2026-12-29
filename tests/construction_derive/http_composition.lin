@@ -1,0 +1,222 @@
+import std.http
+import std.openapi
+import std.json
+import std.fmt
+import std.text as strings
+
+use http.Api
+
+@derive(http.Contract, openapi.Describe)
+trait First {
+    @http.get(path: r"/products/{id}")
+    fn details(id: UInt64) -> UInt64
+}
+
+@derive(openapi.Describe)
+trait Second {
+    @http.post(path: "/inventory")
+    fn inventory(size: UInt64) -> UInt64
+
+    @http.get(path: r"/products/{name}")
+    fn lookup(name: Str) -> UInt64
+}
+
+// A JSON object is a single textual value in a query.
+@(copyable, derive(Release, Equatable, json.Schema))
+struct Code {
+    value: UInt64,
+}
+
+impl openapi.SchemaIdentity for Code {
+    fn schema_name() -> Str {
+        "Catalog.PublicCode"
+    }
+}
+
+impl http.ParamValue for Code {
+    fn from_param(text: Str) -> Result[Code, strings.ParseError] where carries(.Ok: text) {
+        .Ok(.{ value = text.parse[UInt64]()? })
+    }
+
+    fn missing() -> Option[Code] {
+        .None
+    }
+}
+
+impl fmt.CanonicalText for Code {
+    fn write_canonical[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        fmt.CanonicalText.write_canonical(self.value, &w)
+    }
+}
+
+@derive(http.Contract, http.Api, openapi.Describe)
+trait Search {
+    @openapi.bearer
+    @http.query(path: "/search")
+    fn search(code: Option[Code]) -> UInt64
+}
+
+struct Catalog {}
+
+impl Search for Catalog {
+    fn search(code: Option[Code]) -> UInt64 {
+        if code.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+// A custom description may refuse even after it produced valid operations.
+struct Refused {}
+
+impl openapi.Describe for Refused {
+    fn describe(inout document: openapi.Document) -> Result[(), openapi.Error] {
+        defer let document_one = http.bind_empty[UInt64]("/one")
+        &document.empty("one", "", document_one)?
+        defer let document_two = http.bind_empty[UInt64]("/two")
+        &document.empty("two", "", document_two)?
+        .Err(.Allocation(.Exhausted))
+    }
+}
+
+struct Reordered {}
+
+impl openapi.ResponseSchema for Reordered {
+    fn responses() -> Result[openapi.Responses, openapi.Error] {
+        let schema = json.parse(r#"{"allOf":[{},{"required":["value"]}],"properties":{"value":{"maximum":18446744073709551615,"minimum":0,"type":"integer"}},"additionalProperties":false,"type":"object"}"#)?
+        .Ok(.{ success = schema, failure = .None, model = "Catalog.PublicCode", media = "application/json", headers = Vec.new() })
+    }
+}
+
+fn main() -> UInt8 {
+    let client: FirstContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
+    defer let target = client.details.target(UInt64(7)).unwrap()
+    if target.view() != "/products/7" {
+        return 8
+    }
+    defer var document = openapi.generate[FirstDescribe](title: "Products", version: "1").unwrap()
+    defer let document_list = http.bind_empty[UInt64]("/inventory")
+    &document.empty("list", "", document_list).unwrap()
+    &document.annotate("list", "Inventory", ["stock"].as_slice()).unwrap()
+    defer let before = document.json().unwrap()
+    if &document.annotate("list", "Bad replacement", ["bad", ""].as_slice()).is_ok() || &document.annotate("missing", "Missing", ["stock"].as_slice()).is_ok() {
+        return 10
+    }
+    defer let result = &document.add[SecondDescribe]()
+    defer let after = document.json().unwrap()
+    if before.view() != after.view() {
+        return 9
+    }
+    if result.is_ok() || document.operations().length() != 2 {
+        return 1
+    }
+    defer let bad = http.bind_get[UInt64, UInt64](r"/products/item{id}")
+    defer let bad_target = bad.target(UInt64(1))
+    if bad.descriptor().is_ok() || bad_target.is_ok() {
+        return 2
+    }
+    defer let post = http.bind_post[UInt64, UInt64](r"/products/{id}")
+    defer let post_target = post.target(UInt64(1))
+    if post.descriptor().is_ok() || post_target.is_ok() {
+        return 3
+    }
+    defer let document_inventory = http.bind_post[UInt64, UInt64]("/inventory")
+    &document.operation("inventory", "", document_inventory).unwrap()
+    &document.add[SearchDescribe]().unwrap()
+    defer let protected = document.json().unwrap()
+    defer let contract = json.parse(protected.view()).unwrap()
+    let scheme = contract.get("components").unwrap().get("securitySchemes").unwrap().get("bearerAuth").unwrap()
+    let paths = contract.get("paths").unwrap()
+    let security = paths.get("/search").unwrap().get("get").unwrap().get("security").unwrap()
+    if scheme.get("type").unwrap().as_str().unwrap() != "http" || scheme.get("scheme").unwrap().as_str().unwrap() != "bearer" || security.at(0).unwrap().get("bearerAuth").unwrap().elements().unwrap().length() != 0 {
+        return 11
+    }
+    if paths.get("/inventory").unwrap().get("get").unwrap().get("security").is_some() || &document.require_bearer("missing").is_ok() {
+        return 12
+    }
+    &document.require_bearer("search", required: false).unwrap()
+    defer let public = document.json().unwrap()
+    defer let unsecured = json.parse(public.view()).unwrap()
+    if unsecured.get("components").is_some() {
+        return 13
+    }
+    defer let document_primary = http.bind_empty[Code]("/primary")
+    &document.empty("primary", "", document_primary).unwrap()
+    defer let document_backup = http.bind_empty[Code]("/backup")
+    &document.empty("backup", "", document_backup).unwrap()
+    defer let document_reordered = http.bind_empty[Reordered]("/reordered")
+    &document.empty("reordered", "", document_reordered).unwrap()
+    defer let shared = document.json().unwrap()
+    defer let repeated = document.json().unwrap()
+    if shared.view() != repeated.view() {
+        return 14
+    }
+    defer let published = json.parse(shared.view()).unwrap()
+    let schemas = published.get("components").unwrap().get("schemas").unwrap()
+    defer var extended = openapi.Document.new("Extended", "1")
+    defer let extended_other = http.bind_empty[Option[Code]]("/other")
+    &extended.empty("other", "", extended_other).unwrap()
+    defer let extended_more = http.bind_empty[Option[Code]]("/more")
+    &extended.empty("more", "", extended_more).unwrap()
+    &extended.empty("primary", "", document_primary).unwrap()
+    &extended.empty("backup", "", document_backup).unwrap()
+    defer let extra = extended.json().unwrap()
+    defer let expanded = json.parse(extra.view()).unwrap()
+    let primary = expanded.get("paths").unwrap().get("/primary").unwrap().get("get").unwrap().get("responses").unwrap().get("200").unwrap()
+    let path = primary.get("content").unwrap().get("application/json").unwrap().get("schema").unwrap().get("$ref").unwrap().as_str().unwrap()
+    let name = path.slice("#/components/schemas/".length(), path.length()).unwrap()
+    if name != "Catalog.PublicCode.Output" || schemas.get(name).unwrap().get("properties").unwrap().get("value").is_none() {
+        return 15
+    }
+    let entries = published.get("paths").unwrap()
+    for name in ["/primary", "/backup", "/reordered"] {
+        let response = entries.get(name).unwrap().get("get").unwrap().get("responses").unwrap().get("200").unwrap()
+        let reference = response.get("content").unwrap().get("application/json").unwrap().get("schema").unwrap()
+        if reference.get("$ref").unwrap().as_str().unwrap() != path {
+            return 16
+        }
+    }
+    let service: SearchContract = http.Contract.contract()
+    defer http.Contract.release_contract(service)
+    defer let absent = service.search.target(.None).unwrap()
+    defer let supplied = service.search.target(.Some(Code { value = 7 })).unwrap()
+    if absent.view() != "/search" || supplied.view() != "/search?code=7" {
+        return 4
+    }
+    let server: SearchApi[Catalog] = http.Api.contract()
+    defer http.Api.release_contract(server)
+    defer var router = server.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var empty = exchange.request("GET", absent.view()).unwrap()
+    if &empty.send(&router).unwrap().text().unwrap() != "0" {
+        return 6
+    }
+    defer var present = exchange.request("GET", supplied.view()).unwrap()
+    if &present.send(&router).unwrap().text().unwrap() != "1" {
+        return 7
+    }
+    let operations = document.operations()
+    let operation = borrow operations[3]
+    if operation.transport.view().binding(0).unwrap().required || operation.input.get("type").unwrap().as_str().unwrap() != "string" {
+        return 5
+    }
+    let count = document.operations().length()
+    let refused = &document.add[Refused]()
+    if refused.is_ok() || document.operations().length() != count {
+        return 9
+    }
+    defer let document_one = http.bind_empty[UInt64]("/one")
+    defer let document_two = http.bind_empty[UInt64]("/two")
+    &document.empty("one", "", document_one).unwrap()
+    &document.empty("two", "", document_two).unwrap()
+    defer let numeric = http.bind_get[Option[Float32], UInt64]("/numeric", query_name: .Some("value"))
+    &document.parameter("numeric", "Value", numeric).unwrap()
+    let extended = document.operations()
+    if extended[count + 2].transport.view().binding(0).unwrap().required || extended[count + 2].input.get("type").unwrap().as_str().unwrap() != "number" {
+        return 8
+    }
+    0
+}

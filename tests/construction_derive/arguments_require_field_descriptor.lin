@@ -1,0 +1,11 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    count: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { count = 1 }
+    0
+}

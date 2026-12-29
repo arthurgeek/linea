@@ -1,0 +1,5 @@
+error[T-Bound]: a test's linear error must implement `Release`
+  --> tests/decl/a_linear_test_failure_requires_release.lin:11:28
+   |
+11 | test "a linear failure" -> Result[(), Unsettled] {
+   |                            ^^^^^^ the runner releases this error after reporting it

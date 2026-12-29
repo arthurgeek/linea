@@ -1,0 +1,5 @@
+error[T-Reflection]: state `reflect.target: type` and construct outside a reflected case
+ --> tests/construction_derive/checked_newtype_requires_shape.lin:8:13
+  |
+8 |             reflect.checked_newtype,
+  |             ^^^^^^^^^^^^^^^^^^^^^^^ checked construction selects a newtype's single base

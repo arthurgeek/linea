@@ -7,6 +7,7 @@ const test_library = @import("../driver/test_library.zig");
 const Analysis = analysis_mod.Analysis;
 const positions = @import("positions.zig");
 const Node = positions.Node;
+const exports = @import("exports.zig");
 const annotated = @import("../fmt/annotated.zig");
 const Ast = @import("../syntax/ast.zig").Ast;
 const ExprId = @import("../syntax/node.zig").ExprId;
@@ -58,6 +59,24 @@ pub fn forPosition(
     const part = ast.partOfFile(file) orelse return null;
 
     const found = checked.cursors.atPosition(ast, part, position, encoding) orelse return null;
+
+    const res = &checked.semantics.res;
+    const binding = res.writtenAt(found.token);
+    const source_name = checked.uses.sourceNameAt(found.token);
+    const annotation = if (binding != .none and res.kindOf(binding) == .function)
+        res.declaredBy(binding)
+    else if (source_name != .none and source_name != found.token)
+        checked.cursors.declarationAt(ast, ast.fileOf(source_name), ast.tokenSpan(source_name).start)
+    else
+        @import("../syntax/node.zig").DeclId.none;
+    if (annotation != .none and ast.annotationTarget(annotation) != null) {
+        const header = exports.headerSpan(ast, annotation);
+        const text = header.slice(ast.partOf(ast.declName(annotation)).source);
+        return .{
+            .contents = .{ .markup_content = .{ .kind = .plaintext, .value = try gpa.dupe(u8, text) } },
+            .range = positions.rangeOf(part.source, ast.tokenSpan(found.token), encoding),
+        };
+    }
 
     // A written type is a token rather than an expression -- an annotation, a
     // return, a field's type, a type argument -- so no expression's entry says
@@ -703,6 +722,37 @@ test "intrinsic integer properties report concrete and symbolic types" {
     const symbolic = try said(gpa, text, std.mem.indexOf(u8, text, "T.max").? + "T.".len);
     defer gpa.free(symbolic);
     try testing.expectEqualStrings("T", symbolic);
+}
+
+test "annotation hover includes declared types and defaults" {
+    const schema =
+        \\@annotation(field)
+        \\pub fn marker(text: Str, active: Bool = true) {
+        \\    let _ = borrow text
+        \\    let _ = active
+        \\}
+    ;
+    const source =
+        \\import tags
+        \\struct Record {
+        \\    @tags.marker("one", active: false)
+        \\    item: UInt64,
+        \\}
+        \\fn main() -> UInt8 { let _ = Record { item = 1 }; 0 }
+    ;
+    var checked = try analysis_mod.of(testing.allocator, testing.allocator, test_library.get(), &.{
+        .{ .path = "main.lin", .text = source },
+        .{ .path = "tags/tags.lin", .text = schema },
+    }, "main.lin");
+    defer checked.deinit();
+    const offset = std.mem.indexOf(u8, source, "tags.marker").? + "tags.".len;
+    const text = try told(testing.allocator, &checked, source, offset);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "active: Bool = true") != null);
+    const key = std.mem.indexOf(u8, source, "active: false").?;
+    const argument = try told(testing.allocator, &checked, source, key);
+    defer testing.allocator.free(argument);
+    try testing.expectEqualStrings(text, argument);
 }
 
 test "inferred array lengths expose concrete types in hover" {

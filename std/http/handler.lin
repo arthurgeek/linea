@@ -102,8 +102,7 @@ test "a handler is made as itself and a result as what it holds" {
     defer let exchange = TestExchange.open()
 
     defer var sent = exchange.request("GET", "/hello").unwrap()
-    let response = &sent.send(&made).unwrap()
-    testing.assert_ok_eq(response.text(), "hello", "the handler a factory returned was not the one made")?
+    expect_response(&sent.send(&made), .Ok, body: .Some("hello"))?
     let refused = match made_by(refused_router) {
         Ok(router) => {
             router.release()
@@ -127,7 +126,6 @@ test "a route returning a response is registered and answers" {
 
     defer var sent = exchange.request("GET", "/hello").unwrap()
     let answered: Result[Response, Error] = &sent.send(&router)
-    let response = answered.unwrap()
-    testing.assert_ok_eq(response.text(), "hello", "the answer changed")?
+    expect_response(answered, .Ok, body: .Some("hello"))?
     .Ok(())
 }

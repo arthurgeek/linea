@@ -1,0 +1,237 @@
+import std.json
+import std.mem
+
+@(copyable, derive(Release))
+struct Switch { enabled: Bool }
+
+@derive(Release, json.Schema, json.Encode, json.Decode[mem.SystemAllocator])
+type SwitchValue = UInt8 where it in 0..=1
+
+fn as_number(value: Switch) -> SwitchValue {
+    if value.enabled {
+        SwitchValue(1)
+    } else {
+        SwitchValue(0)
+    }
+}
+
+fn as_switch(sink wire: SwitchValue) -> Result[Switch, json.DecodeReason] {
+    let SwitchValue(value) = wire
+    .Ok(Switch { enabled = value == 1 })
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct Settings {
+    @json.field(rename: "enabled", aliases: ["old"], codec: json.codec[Switch, SwitchValue](as_number, as_switch))
+    active: Switch = Switch { enabled = false },
+}
+
+fn to_byte(value: Switch) -> UInt8 {
+    let SwitchValue(number) = as_number(value)
+    number
+}
+
+fn from_byte(sink wire: UInt8) -> Result[Switch, json.DecodeReason] {
+    let value = SwitchValue?(wire) else {
+        return .Err(.InvalidValue)
+    }
+    as_switch(value)
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct Legacy {
+    @json.field(rename: "enabled", aliases: ["old"], codec: json.codec_with_schema[Switch, UInt8, SwitchValue](to_byte, from_byte))
+    active: Switch = Switch { enabled = false },
+}
+
+fn from_legacy_flag(sink value: UInt8) -> Result[Switch, json.DecodeReason] {
+    .Ok(Switch { enabled = value != 0 })
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct Normalized {
+    @json.field(rename: "enabled", aliases: ["old"], codec: json.codec_with_schemas[Switch, UInt8, UInt8, SwitchValue](to_byte, from_legacy_flag))
+    active: Switch = Switch { enabled = false },
+}
+
+fn number(value: Option[UInt64]) -> UInt64 {
+    copy(value).unwrap_or(0)
+}
+
+fn some_number(sink wire: UInt64) -> Result[Option[UInt64], json.DecodeReason] {
+    .Ok(.Some(wire))
+}
+
+fn optional_number(value: Bool) -> Option[UInt64] {
+    if value {
+        .Some(1)
+    } else {
+        .None
+    }
+}
+
+fn flag(sink wire: Option[UInt64]) -> Result[Bool, json.DecodeReason] {
+    .Ok(wire.is_some())
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct RequiredWire {
+    @json.field(codec: json.codec[Option[UInt64], UInt64](number, some_number))
+    value: Option[UInt64],
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct OptionalWire {
+    @json.field(aliases: ["old"], codec: json.codec[Bool, Option[UInt64]](optional_number, flag))
+    value: Bool,
+}
+
+fn present_number(sink wire: Option[UInt64]) -> Result[UInt64, json.DecodeReason] {
+    let value = wire else {
+        return .Err(.WrongKind)
+    }
+    .Ok(value)
+}
+
+fn encode_present_number(value: UInt64) -> Option[UInt64] {
+    .Some(value)
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct PresentWire {
+    @json.field(codec: json.codec_with_schema[UInt64, Option[UInt64], UInt64](encode_present_number, present_number, required: true))
+    value: UInt64,
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct DefaultedWire {
+    @json.field(codec: json.codec_with_schema[UInt64, Option[UInt64], UInt64](encode_present_number, present_number, required: true))
+    value: UInt64 = 42,
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema, json.MemberPresence)
+type Amount = Option[UInt64]
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct Payment {
+    @json.field(aliases: ["old"])
+    value: Amount,
+}
+
+fn main() -> UInt8 {
+    defer let absent_wire = json.decode[PresentWire](r#"{}"#)
+    defer let null_wire = json.decode[PresentWire](r#"{"value":null}"#)
+    defer let present_wire = json.decode[PresentWire](r#"{"value":9}"#).unwrap()
+    defer let defaulted_wire = json.decode[DefaultedWire](r#"{}"#).unwrap()
+    defer let explicit_null = json.decode[DefaultedWire](r#"{"value":null}"#)
+    if absent_wire.is_ok() || null_wire.is_ok() || explicit_null.is_ok() || defaulted_wire.value != 42 || present_wire.value != 9 {
+        return 18
+    }
+    defer var presence = String.new()
+    json.schema[PresentWire, String](&presence, .Input).unwrap()
+    defer let required_wire = json.parse(presence.view()).unwrap()
+    let required_value = required_wire.get("allOf").unwrap().at(1).unwrap().get("required").unwrap().at(0).unwrap().as_str().unwrap()
+    if required_value != "value" || required_wire.get("properties").unwrap().get("value").unwrap().get("type").unwrap().as_str().unwrap() != "integer" {
+        return 19
+    }
+    defer let absent_payment = json.decode[Payment](r#"{}"#).unwrap()
+    defer var input_schema = String.new()
+    json.schema[Payment, String](&input_schema, .Input).unwrap()
+    defer let payment = json.parse(input_schema.view()).unwrap()
+    let payment_rules = payment.get("allOf").unwrap().at(1).unwrap().get("oneOf").unwrap()
+    if payment_rules.at(2).is_none() {
+        return 17
+    }
+
+    defer let missing = json.decode[RequiredWire](r#"{}"#)
+    defer let accepted = json.decode[OptionalWire](r#"{}"#).unwrap()
+    if missing.is_ok() || accepted.value {
+        return 13
+    }
+    for direction in [json.SchemaDirection.Input, json.SchemaDirection.Output] {
+        defer var required = String.new()
+        json.schema[RequiredWire, String](&required, direction).unwrap()
+        defer let document = json.parse(required.view()).unwrap()
+        let rules = document.get("allOf").unwrap()
+        if rules.at(1).is_none() || rules.at(1).unwrap().get("required").unwrap().at(0).unwrap().as_str().unwrap() != "value" {
+            return 14
+        }
+        defer var optional = String.new()
+        json.schema[OptionalWire, String](&optional, direction).unwrap()
+        defer let schema = json.parse(optional.view()).unwrap()
+        let rule = schema.get("allOf").unwrap().at(1).unwrap()
+        if direction == .Input {
+            let alternatives = rule.get("oneOf").unwrap()
+            if alternatives.at(2).is_none() || alternatives.at(2).unwrap().get("not").is_none() {
+                return 15
+            }
+        } else if rule.get("required").unwrap().at(0).unwrap().as_str().unwrap() != "value" {
+            return 16
+        }
+    }
+    defer let original = json.decode[Normalized](r#"{"old":255}"#).unwrap()
+    defer var canonical = String.new()
+    json.encode(&canonical, original).unwrap()
+    if canonical.view() != r#"{"enabled":1}"# {
+        return 10
+    }
+    for direction in [json.SchemaDirection.Input, json.SchemaDirection.Output] {
+        defer var schema = String.new()
+        json.schema[Normalized, String](&schema, direction).unwrap()
+        defer let document = json.parse(schema.view()).unwrap()
+        let properties = document.get("properties").unwrap()
+        let limit = properties.get("enabled").unwrap().get("maximum").unwrap().as_uint64().unwrap()
+        if direction == .Input {
+            if limit != 255 || properties.get("old").unwrap().get("maximum").unwrap().as_uint64().unwrap() != 255 {
+                return 11
+            }
+        } else if limit != 1 || properties.get("old").is_some() {
+            return 12
+        }
+    }
+    defer let legacy = json.decode[Legacy](r#"{"old":1}"#).unwrap()
+    defer var legacy_text = String.new()
+    json.encode(&legacy_text, legacy).unwrap()
+    if legacy_text.view() != r#"{"enabled":1}"# {
+        return 6
+    }
+    defer let refused = json.decode[Legacy](r#"{"enabled":255}"#)
+    if refused.is_ok() {
+        return 7
+    }
+    defer let decoded = json.decode[Settings](r#"{"old":1}"#).unwrap()
+    defer var text = String.new()
+    json.encode(&text, decoded).unwrap()
+    if !decoded.active.enabled || text.view() != r#"{"enabled":1}"# {
+        return 1
+    }
+    defer let absent = json.decode[Settings](r#"{}"#).unwrap()
+    if absent.active.enabled {
+        return 2
+    }
+    for invalid in [r#"{"enabled":2}"#, r#"{"old":null}"#, r#"{"enabled":0,"old":1}"#] {
+        defer let result = json.decode[Settings](invalid)
+        if result.is_ok() {
+            return 3
+        }
+    }
+    for direction in [json.SchemaDirection.Input, json.SchemaDirection.Output] {
+        defer var schema = String.new()
+        json.schema[Settings, String](&schema, direction).unwrap()
+        defer var override = String.new()
+        json.schema[Legacy, String](&override, direction).unwrap()
+        if override.view() != schema.view() {
+            return 8
+        }
+        defer let document = json.parse(schema.view()).unwrap()
+        let properties = document.get("properties").unwrap()
+        let enabled = properties.get("enabled").unwrap()
+        if enabled.get("type").unwrap().as_str().unwrap() != "integer" || enabled.get("minimum").unwrap().as_uint64().unwrap() != 0 || enabled.get("maximum").unwrap().as_uint64().unwrap() != 1 {
+            return 4
+        }
+        if properties.get("old").is_some() != (direction == .Input) {
+            return 5
+        }
+    }
+    0
+}

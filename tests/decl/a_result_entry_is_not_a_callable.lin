@@ -1,0 +1,19 @@
+@derive(Display)
+enum Failure { One }
+
+fn helper() -> Result[UInt8, Failure] {
+    main()
+}
+
+fn via_value() -> Result[UInt8, Failure] {
+    let entry: fn() -> Result[UInt8, Failure] = main
+    entry()
+}
+
+fn main() -> Result[UInt8, Failure] {
+    if false {
+        helper()
+    } else {
+        via_value()
+    }
+}

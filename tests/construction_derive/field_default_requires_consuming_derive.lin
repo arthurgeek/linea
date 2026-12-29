@@ -1,0 +1,8 @@
+struct Options {
+    steps: UInt64 = 150,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { steps = 150 }
+    0
+}

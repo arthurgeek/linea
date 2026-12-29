@@ -136,14 +136,14 @@ test "the grid covers the viewport in screen order" {
 
 test "resizing keeps equal real and imaginary pixel spacing" {
     let view = Viewport.initial()
-    let real_step = view.real(3, 8, 4) - view.real(2, 8, 4)
+    let real_step = view.real(3, width: 8, height: 4) - view.real(2, width: 8, height: 4)
     let imaginary_step = view.imaginary(1, 4) - view.imaginary(2, 4)
     testing.assert(real_step - imaginary_step < 0.000001 && imaginary_step - real_step < 0.000001, "the resized view stretches the fractal")?
 }
 
 test "off-center zoom keeps the same point under the cursor" {
     let view = Viewport.initial()
-    let zoomed = view.zoom(0.75, 0.125, 2.0, true)
+    let zoomed = view.zoom(0.75, 0.125, aspect: 2.0, inward: true)
     let real_error = zoomed.real_at_fraction(0.75, 2.0) - view.real_at_fraction(0.75, 2.0)
     let imaginary_error = zoomed.imaginary_at_fraction(0.125) - view.imaginary_at_fraction(0.125)
     testing.assert(real_error < 0.000001 && real_error > -0.000001, "the real cursor coordinate moved")?
@@ -285,8 +285,8 @@ impl Viewport {
 
 test "Retina coordinates match the expected Float32 bits" {
     let view = Viewport.initial()
-    testing.assert_eq(view.real(959, 1920, 1536).to_bits(), UInt32(3206977946), "center column differs")?
-    testing.assert_eq(view.real(1919, 1920, 1536).to_bits(), UInt32(1062823526), "last column differs")?
+    testing.assert_eq(view.real(959, width: 1920, height: 1536).to_bits(), UInt32(3206977946), "center column differs")?
+    testing.assert_eq(view.real(1919, width: 1920, height: 1536).to_bits(), UInt32(1062823526), "last column differs")?
     testing.assert_eq(view.imaginary(767, 1536).to_bits(), UInt32(978111693), "center row differs")?
     testing.assert_eq(view.imaginary(1535, 1536).to_bits(), UInt32(3214508032), "last row differs")?
 }
@@ -295,7 +295,7 @@ test "interior rejection agrees with the full recurrence across a viewport" {
     let view = Viewport.initial()
     for y in UInt64(0)..47 {
         for x in UInt64(0)..67 {
-            let real = view.real(x, 67, 47)
+            let real = view.real(x, width: 67, height: 47)
             let imaginary = view.imaginary(y, 47)
             testing.assert_eq(visible_escape_rounds(real, imaginary), escape_rounds(real, imaginary), "interior shortcut changed an escape count")?
         }
@@ -317,11 +317,11 @@ test "whole viewport proof covers the cusp and period-3 bulb" {
     let bulb = Viewport { center_real = -0.1225611668766536, center_imaginary = 0.7448617666197442, span = 0.001 }
     let boundary = Viewport { center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.001 }
     let exterior = Viewport { center_real = 2.01, center_imaginary = 0.0, span = 0.001 }
-    testing.assert(cusp.reaches_round_limit(1920, 1536), "every cusp pixel reaches the limit")?
-    testing.assert(bulb.reaches_round_limit(1920, 1536), "every period-3 bulb pixel reaches the limit")?
-    testing.assert(!boundary.reaches_round_limit(1920, 1536), "mixed boundary pixels need individual evaluation")?
-    testing.assert(!exterior.reaches_round_limit(1920, 1536), "exterior pixels escape")?
-    testing.assert(!Viewport.initial().reaches_round_limit(1920, 1536), "the opening view has many escape counts")?
-    testing.assert(!cusp.reaches_round_limit(0, 1536), "an empty viewport has no sample bounds")?
+    testing.assert(cusp.reaches_round_limit(width: 1920, height: 1536), "every cusp pixel reaches the limit")?
+    testing.assert(bulb.reaches_round_limit(width: 1920, height: 1536), "every period-3 bulb pixel reaches the limit")?
+    testing.assert(!boundary.reaches_round_limit(width: 1920, height: 1536), "mixed boundary pixels need individual evaluation")?
+    testing.assert(!exterior.reaches_round_limit(width: 1920, height: 1536), "exterior pixels escape")?
+    testing.assert(!Viewport.initial().reaches_round_limit(width: 1920, height: 1536), "the opening view has many escape counts")?
+    testing.assert(!cusp.reaches_round_limit(width: 0, height: 1536), "an empty viewport has no sample bounds")?
     .Ok(())
 }

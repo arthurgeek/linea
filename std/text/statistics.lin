@@ -1,0 +1,48 @@
+import std.mem
+import std.testing
+
+// Counts of UTF-8 storage. A line ends at each occurrence of the chosen byte;
+// an unterminated last line does not add a line. Words are nonempty runs of
+// bytes outside the separator set, which defaults to space, tab, CR and LF.
+@(copyable, derive(Equatable, Debug))
+pub struct TextStatistics {
+    lines: UInt64,
+    words: UInt64,
+    bytes: UInt64,
+}
+
+impl Str {
+    // Count all three statistics in one traversal, with a byte-indexed
+    // separator set and no allocations. Separators and terminators are
+    // explicitly bytes; for Unicode segmentation use a scalar iterator.
+    pub fn statistics(self: Self, separator_bytes: Str = " \t\r\n", line_ending: UInt8 = 10) -> TextStatistics {
+        var separators: [Bool; 256] = mem.filled(false)
+        for byte in separator_bytes.as_bytes() {
+            separators[UInt64(*byte)] = true
+        }
+        var lines: UInt64 = 0
+        var words: UInt64 = 0
+        var in_word = false
+        for byte in self.as_bytes() {
+            let code = *byte
+            if code == line_ending {
+                lines += 1
+            }
+            if separators[UInt64(code)] {
+                in_word = false
+            } else if !in_word {
+                in_word = true
+                words += 1
+            }
+        }
+        .{ lines, words, bytes = self.length() }
+    }
+}
+
+test "text statistics count byte lengths newlines and runs independently" {
+    testing.assert_eq("one two\nthree\n".statistics(), TextStatistics { lines = 2, words = 3, bytes = 14 }, "word count changed")?
+    testing.assert_eq("  é\t世界\r".statistics(), TextStatistics { lines = 0, words = 2, bytes = 12 }, "UTF-8 byte count changed")?
+    testing.assert_eq("".statistics(), TextStatistics { lines = 0, words = 0, bytes = 0 }, "empty text has counts")?
+    testing.assert_eq("a,b,,c".statistics(separator_bytes: ",", line_ending: 44), TextStatistics { lines = 3, words = 3, bytes = 6 }, "custom separators or terminator changed")?
+    testing.assert_eq("a b\n".statistics(separator_bytes: ""), TextStatistics { lines = 1, words = 1, bytes = 4 }, "empty separator set split a word")
+}

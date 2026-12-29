@@ -1,0 +1,60 @@
+import std.json
+import std.mem
+import std.testing
+
+@derive(Release, json.Decode[A])
+struct Entry[A: Allocator] {
+    title: Option[String[A]] = .None,
+    @json.field(rename: "items", aliases: ["entries"])
+    labels: Vec[String[A], A],
+}
+
+fn main() -> UInt8 {
+    defer let document = json.parse(r#"{"title":"tea","entries":["green","leaf"]}"#).unwrap()
+    defer let baseline = testing.TestAllocator.open(mem.system()).unwrap()
+    {
+        let decoded: Result[Entry[testing.TestHandle[mem.SystemAllocator]], json.DecodeError[testing.TestHandle[mem.SystemAllocator]]] = json.from_value_in(baseline.handle(), document)
+        defer let entry = decoded.unwrap()
+        let matches = match read entry.title {
+            Some(title) => title.view() == "tea",
+            None => false,
+        }
+        if !matches || entry.labels.length() != 2 {
+            return 1
+        }
+    }
+    let attempts = baseline.attempts()
+    if attempts == 0 || !baseline.all_disposed() {
+        return 2
+    }
+    for index in UInt64(1)..(attempts + 1) {
+        defer let log = testing.TestAllocator.open(mem.system(), fail_at: .Some(index)).unwrap()
+        let refused: Result[Entry[testing.TestHandle[mem.SystemAllocator]], json.DecodeError[testing.TestHandle[mem.SystemAllocator]]] = json.from_value_in(log.handle(), document)
+        let failed = match refused {
+            Ok(entry) => {
+                entry.release()
+                false
+            },
+            Err(error) => {
+                defer error.release()
+                match read error { Allocation => true, _ => false }
+            },
+        }
+        if !failed || !log.all_disposed() {
+            return 3
+        }
+    }
+    defer let absent = json.parse(r#"{"entries":[]}"#).unwrap()
+    defer let missing = testing.TestAllocator.open(mem.system()).unwrap()
+    {
+        let decoded: Result[Entry[testing.TestHandle[mem.SystemAllocator]], json.DecodeError[testing.TestHandle[mem.SystemAllocator]]] = json.from_value_in(missing.handle(), absent)
+        defer let entry = decoded.unwrap()
+        if entry.title.is_some() {
+            return 4
+        }
+    }
+    if !missing.all_disposed() {
+        return 5
+    }
+    0
+}

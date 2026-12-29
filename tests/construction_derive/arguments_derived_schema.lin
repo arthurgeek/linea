@@ -1,0 +1,223 @@
+import std.cli
+import std.testing
+import std.text
+
+use cli.ArgumentDefault
+use cli.ArgumentDetails
+use cli.ArgumentInfo
+use cli.OptionalTextOption
+use cli.RequiredTextPositional
+use cli.Arguments
+use cli.ArgumentSchema
+use cli.ArgCursor
+use cli.RequiredOption
+use cli.DefaultOption
+use cli.DefaultTextOption
+use cli.Switch
+use cli.NoArgumentInfo
+use cli.RequiredPositional
+use cli.OptionalPositional
+
+@derive(Release, text.Parse)
+type Count = UInt64 where it in 1..=18446744073709551615
+
+struct DefaultLimit {}
+
+impl ArgumentDefault[UInt64] for DefaultLimit {
+    fn argument_default() -> UInt64 where carries() {
+        8
+    }
+}
+
+struct DefaultPath {}
+
+impl ArgumentDefault[Str] for DefaultPath {
+    fn argument_default() -> Str where carries() {
+        "notes.json"
+    }
+}
+
+struct CountInfo {}
+
+impl ArgumentInfo for CountInfo {
+    fn details() -> ArgumentDetails where carries() {
+        ArgumentDetails.new(about: "number of updates", short: .Some("-n"), long: .Some("--steps"))
+    }
+}
+
+@derive(Release, Arguments)
+struct DemoOptions {
+    count: RequiredOption[Count, CountInfo],
+    limit: DefaultOption[UInt64, DefaultLimit],
+    verbose: Switch[NoArgumentInfo],
+    title: OptionalTextOption[NoArgumentInfo],
+    file: DefaultTextOption[DefaultPath],
+    name: RequiredTextPositional[NoArgumentInfo],
+    index: RequiredPositional[UInt64],
+    suffix: OptionalPositional[UInt64],
+}
+
+fn checked_values() -> Result[(), testing.Failure] {
+    defer let schema: ArgumentSchema[DemoOptions] = ArgumentSchema.new("demo").unwrap()
+    let args = ["--steps", "12", "--verbose", "initial name", "3"]
+    var cursor = ArgCursor.from_slice(args.as_slice())
+    defer let options = match schema.parse(&cursor).unwrap() {
+        Parsed(value) => value,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
+        Help(help) => {
+            help.release()
+            panic("help was not requested")
+        },
+    }
+    let read Count(count) = options.count.value
+    testing.assert(count == 12 && options.limit.value == 8 && !options.limit.supplied && options.verbose.value && options.name.value.view() == "initial name" && options.title.value.is_none() && options.file.value.view() == "notes.json" && !options.file.supplied && options.index.value == 3 && options.suffix.value.is_none(), "the defaulted argument record differed")?
+    let title = "selected title".to_owned().unwrap()
+    let given = ["-n10", "--limit", "8", "--title", title.view(), "--file", "notes.json", "named argument", "3", "4"]
+    var given_cursor = ArgCursor.from_slice(given.as_slice())
+    defer let explicit = match schema.parse(&given_cursor).unwrap() {
+        Parsed(value) => value,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
+        Help(help) => {
+            help.release()
+            panic("help was not requested")
+        },
+    }
+    title.release()
+    testing.assert(explicit.limit.value == 8 && explicit.limit.supplied && explicit.file.supplied && explicit.file.value.view() == "notes.json" && !explicit.verbose.value && explicit.suffix.value == Option.Some(UInt64(4)) && explicit.name.value.view() == "named argument", "a supplied default value or optional positional was lost")?
+    testing.assert(match read explicit.title.value { Some(value) => value.view() == "selected title", None => false }, "owned option text was not copied")?
+    let invalid = ["--steps=0", "unreachable", "3"]
+    var invalid_cursor = ArgCursor.from_slice(invalid.as_slice())
+    let refused = schema.parse(&invalid_cursor) else |error| {
+        return testing.assert(match read error { InvalidOptionValue(_, _) => true, _ => false }, "a refinement was refused with a different error")
+    }
+    refused.release()
+    testing.assert(false, "a refinement violation was accepted")
+}
+
+fn checked_help() -> Result[(), testing.Failure] {
+    defer let schema: ArgumentSchema[DemoOptions] = ArgumentSchema.new("demo").unwrap()
+    let args = ["--help"]
+    var cursor = ArgCursor.from_slice(args.as_slice())
+    defer let result = schema.parse(&cursor).unwrap()
+    testing.assert(match read result { Help(help) => help.view().find("--steps").is_some() && help.view().find("-n").is_some() && help.view().find("number of updates").is_some(), _ => false }, "help was rejected for missing fields")?
+    let missing: [Str; 0] = []
+    var missing_cursor = ArgCursor.from_slice(missing.as_slice())
+    let missing_result = schema.parse(&missing_cursor)
+    defer missing_result.release()
+    testing.assert(missing_result.is_err(), "an omitted required field was accepted")
+}
+
+@derive(Release, Arguments)
+struct InvalidSchema {
+    one: RequiredOption[UInt64, CountInfo],
+    two: RequiredOption[UInt64, CountInfo],
+}
+
+fn checked_metadata() -> Result[(), testing.Failure] {
+    let duplicate: Result[ArgumentSchema[InvalidSchema], cli.CliError] = ArgumentSchema.new("duplicate")
+    defer duplicate.release()
+    testing.assert(duplicate.is_err(), "duplicate long or short override was accepted")
+}
+
+struct BadTextInfo {}
+
+impl ArgumentInfo for BadTextInfo {
+    fn details() -> ArgumentDetails where carries() {
+        ArgumentDetails.new(long: .Some("not-a-switch"))
+    }
+}
+
+@derive(Release, Arguments)
+struct InvalidTextSchema {
+    field: cli.RequiredTextOption[BadTextInfo],
+}
+
+@derive(Release)
+struct RefusingField {}
+
+impl cli.ArgumentField for RefusingField {
+    fn register(inout command: cli.ArgumentCommand, name: Str, _long: Str) -> Result[(), cli.CliError] where retains(command: name, _long), carries() {
+        &command.positional(copy(name))
+        .Ok(())
+    }
+
+    fn decode(_matches: cli.Matches, _name: Str) -> Result[Self, cli.CliError] where carries(.Err: _matches, _name) {
+        .Err(.Allocation(.Exhausted))
+    }
+}
+
+@derive(Release, Arguments)
+struct RefusingRecord {
+    first: RequiredTextPositional[NoArgumentInfo],
+    second: RefusingField,
+}
+
+@derive(Release, Arguments)
+struct ReservedSchema {
+    complete: Switch[NoArgumentInfo],
+}
+
+@derive(Release)
+struct IncompleteRecord {
+    value: String,
+}
+
+impl Arguments for IncompleteRecord {
+    fn register(inout command: cli.ArgumentCommand) -> Result[UInt64, cli.CliError] where carries() {
+        &command.positional("name")
+        .Ok(1)
+    }
+
+    fn decode(inout matches: cli.ArgumentMatches[Self]) -> Result[Self, cli.CliError] where carries(.Err: matches) {
+        let _ = borrow matches
+        .Ok(.{ value = "unread".to_owned()? })
+    }
+
+    fn register_group(inout command: cli.ArgumentCommand) -> Result[UInt64, cli.CliError] where carries() {
+        let _ = borrow command
+        .Err(.InvalidValue("argument record does not support flattening"))
+    }
+
+    fn decode_group[R](inout matches: cli.ArgumentMatches[R], finish: Bool) -> Result[Self, cli.CliError] where carries(.Err: matches) {
+        let _ = borrow matches
+        let _ = finish
+        .Err(.InvalidValue("argument record does not support flattening"))
+    }
+}
+
+fn checked_failure() -> Result[(), testing.Failure] {
+    let reserved: Result[ArgumentSchema[ReservedSchema], cli.CliError] = ArgumentSchema.new("reserved")
+    defer reserved.release()
+    testing.assert(reserved.is_err(), "completion protocol option was silently shadowed")?
+    let invalid: Result[ArgumentSchema[InvalidTextSchema], cli.CliError] = ArgumentSchema.new("invalid")
+    defer invalid.release()
+    testing.assert(invalid.is_err(), "invalid text option spelling was accepted")?
+    defer let incomplete: ArgumentSchema[IncompleteRecord] = ArgumentSchema.new("incomplete").unwrap()
+    let one = ["name"]
+    var one_cursor = ArgCursor.from_slice(one.as_slice())
+    let incomplete_result = incomplete.parse(&one_cursor)
+    defer incomplete_result.release()
+    testing.assert(incomplete_result.is_err(), "incomplete handwritten decoder published a record")?
+    defer let schema: ArgumentSchema[RefusingRecord] = ArgumentSchema.new("refusal").unwrap()
+    let args = ["already owned", "refused"]
+    var cursor = ArgCursor.from_slice(args.as_slice())
+    let result = schema.parse(&cursor) else |error| {
+        return testing.assert(match read error { Allocation(_) => true, _ => false }, "allocation refusal was turned into invalid input")
+    }
+    result.release()
+    testing.assert(false, "a refused field published a record")
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    checked_values()?
+    checked_help()?
+    checked_metadata()?
+    checked_failure()?
+    .Ok(0)
+}

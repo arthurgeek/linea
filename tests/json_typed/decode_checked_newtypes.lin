@@ -1,0 +1,72 @@
+import std.json
+import std.mem
+
+@(copyable, derive(Release, Equatable, json.Encode))
+@derive[A: Allocator](json.Decode[A])
+type Percent = UInt8 where it in 0..=100
+
+@derive(Release, json.Encode)
+@derive[A: Allocator](json.Decode[A] where T: json.Decode[A])
+type Wrapped[T] = T
+
+@derive(Release, json.Decode[A])
+struct Settings[A: Allocator = mem.SystemAllocator] {
+    count: Wrapped[Option[UInt8]],
+    label: Wrapped[String[A]],
+}
+
+fn refused(input: Str, reason: json.DecodeReason) -> Bool {
+    let decoded: Result[Percent, json.DecodeError] = json.decode(input)
+    match decoded {
+        Ok(_) => false,
+        Err(error) => {
+            defer error.release()
+            match read error { Value(failure) => failure.reason() == reason, _ => false }
+        },
+    }
+}
+
+fn malformed(input: Str) -> Bool {
+    let scalar: Result[UInt8, json.DecodeError] = json.decode(input)
+    let wrapped: Result[Percent, json.DecodeError] = json.decode(input)
+    match (scalar, wrapped) {
+        (Err(base_error), Err(domain_error)) => {
+            defer base_error.release()
+            defer domain_error.release()
+            match read base_error {
+                Parse(base) => match read domain_error {
+                    Parse(domain) => base.kind == domain.kind,
+                    _ => false,
+                },
+                _ => false,
+            }
+        },
+        (left, right) => {
+            left.release()
+            right.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    let number: Percent = json.decode(" 100 ").unwrap()
+    if number != Percent(100) || !refused("101", .OutOfRange) || !refused("256", .OutOfRange) || !refused("1.5", .NotInteger) || !refused("null", .WrongKind) {
+        return 1
+    }
+    if !malformed("+1") || !malformed("01") || !malformed("1_0") {
+        return 4
+    }
+    defer var output = String.new()
+    json.encode(&output, number).unwrap()
+    if output.view() != "100" {
+        return 2
+    }
+    defer let settings: Settings = json.decode(r#"{"label":"tea"}"#).unwrap()
+    let read Wrapped(count) = settings.count
+    let read Wrapped(label) = settings.label
+    if !count.is_none() || label.view() != "tea" {
+        return 3
+    }
+    0
+}

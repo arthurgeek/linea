@@ -1,0 +1,25 @@
+@annotation(field)
+pub fn name(value: Str) {
+    let _ = borrow value
+}
+
+pub trait Names {
+    fn count() -> UInt64
+}
+
+template impl Names where reflect.target: struct {
+    fn count() -> UInt64 {
+        var count: UInt64 = 0
+        for field in reflect.product.components {
+            field.require_text(
+                field.annotation(name, "value"),
+                "a label cannot contain a dash",
+                "use only an underscore for separators",
+                prefix: "pre-",
+                forbid: "-",
+            )
+            count += 1
+        }
+        count
+    }
+}

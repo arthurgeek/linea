@@ -1,0 +1,156 @@
+import std.cli
+import std.text
+import std.testing
+
+@(copyable, derive(Release, Equatable, Debug, text.Parse, text.Choice))
+enum Mode {
+    Fast,
+    Slow,
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    defer var command = cli.Command.new("tool")
+    let count = &command.typed_repeated_option[UInt64]("count", "--count", short: .Some("-c")).unwrap()
+    let mode = &command.typed_repeated_option[Mode]("mode", "--mode", required: true).unwrap()
+    &command.repeated_choices(mode).unwrap()
+    let files = &command.typed_variadic_positional[UInt32]("files").unwrap()
+    testing.assert(&command.typed_positional[UInt64]("trailing").is_err(), "variadic positional admitted a trailing field")?
+    let input = ["--count", "3", "-c4", "--mode", "fast", "--mode=slow", "10", "11"]
+    var cursor = cli.ArgCursor.from_slice(input.as_slice())
+    defer let matches = command.parse(&cursor).unwrap()
+    defer let counts = matches.values(count).unwrap()
+    defer let modes = matches.values(mode).unwrap()
+    defer let positionals = matches.values(files).unwrap()
+    testing.assert_eq(counts.as_slice(), [UInt64(3), 4].as_slice(), "repeated options lost their order")?
+    testing.assert_eq(modes.as_slice(), [Mode.Fast, .Slow].as_slice(), "repeated choices lost their order")?
+    testing.assert_eq(positionals.as_slice(), [UInt32(10), 11].as_slice(), "variadic positionals lost their order")?
+    let bad_option = ["--count", "3", "--count", "bad", "--mode", "fast", "10"]
+    var bad_option_cursor = cli.ArgCursor.from_slice(bad_option.as_slice())
+    testing.assert(
+        match command.parse(&bad_option_cursor) {
+            Err(InvalidOptionValue(name, value)) => name == "--count" && value == "bad",
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "invalid second repeated option was accepted",
+    )?
+    let bad_positional = ["--mode=fast", "10", "bad"]
+    var bad_positional_cursor = cli.ArgCursor.from_slice(bad_positional.as_slice())
+    testing.assert(
+        match command.parse(&bad_positional_cursor) {
+            Err(InvalidArgumentValue(name, value)) => name == "files" && value == "bad",
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "invalid second variadic positional was accepted",
+    )?
+    let bad_choice = ["--mode=fast", "--mode=unknown", "10"]
+    var bad_choice_cursor = cli.ArgCursor.from_slice(bad_choice.as_slice())
+    testing.assert(
+        match command.parse(&bad_choice_cursor) {
+            Err(InvalidOptionValue(name, value)) => name == "--mode" && value == "unknown",
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "invalid second repeated choice was accepted",
+    )?
+    let omitted = ["--mode=fast", "10"]
+    var omitted_cursor = cli.ArgCursor.from_slice(omitted.as_slice())
+    defer let omitted_matches = command.parse(&omitted_cursor).unwrap()
+    defer let empty = omitted_matches.values(count).unwrap()
+    testing.assert_eq(empty.length(), UInt64(0), "omitted optional repeat was not empty")?
+    let missing_option = ["10"]
+    var missing_option_cursor = cli.ArgCursor.from_slice(missing_option.as_slice())
+    testing.assert(
+        match command.parse(&missing_option_cursor) {
+            Err(MissingOption(name)) => name == "--mode",
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "required repeated option was omitted",
+    )?
+    let missing_positional = ["--mode=fast"]
+    var missing_cursor = cli.ArgCursor.from_slice(missing_positional.as_slice())
+    testing.assert(
+        match command.parse(&missing_cursor) {
+            Err(MissingArgument(name)) => name == "files",
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "required variadic positional was omitted",
+    )?
+    defer var other = cli.Command.new("other")
+    let foreign = &other.typed_repeated_option[UInt64]("count", "--count").unwrap()
+    testing.assert(
+        match matches.values(foreign) {
+            Err(InvalidValue(_)) => true,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "foreign repeated handle was accepted",
+    )?
+    defer var root = cli.Command.new("root")
+    let global = &root.typed_repeated_option[UInt64]("global", "--global", global: true).unwrap()
+    var child = cli.Command.new("child")
+    let child_value = &child.typed_repeated_option[UInt64]("child", "--child").unwrap()
+    &root.subcommand(child)
+    let nested_input = ["--global=2", "child", "--child=9", "--global", "4"]
+    var nested_cursor = cli.ArgCursor.from_slice(nested_input.as_slice())
+    defer let nested = root.parse(&nested_cursor).unwrap()
+    defer let globals = nested.values(global).unwrap()
+    testing.assert_eq(globals.as_slice(), [UInt64(2), 4].as_slice(), "nested global repeated values lost order")?
+    let selected = nested.subcommand().unwrap()
+    defer let children = selected.matches.values(child_value).unwrap()
+    testing.assert_eq(children.as_slice(), [UInt64(9)].as_slice(), "nested local repeated value not found")?
+    testing.assert(
+        match selected.matches.values(global) {
+            Err(InvalidValue(_)) => true,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "child accepted global repeated handle",
+    )?
+    .Ok(0)
+}

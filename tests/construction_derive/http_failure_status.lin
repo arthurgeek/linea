@@ -1,0 +1,13 @@
+import std.http
+import std.json
+
+@derive(http.FailureMapping)
+@json.tagged
+pub enum Refused {
+    @http.failure_code(399)
+    Bad,
+}
+
+fn main() -> UInt8 {
+    0
+}

@@ -1,0 +1,71 @@
+trait FieldDocs {
+    fn text(index: UInt64) -> Option[Str]
+
+    fn decorated(index: UInt64) -> Option[Str]
+}
+
+template impl FieldDocs where reflect.target: struct {
+    fn text(index: UInt64) -> Option[Str] {
+        for component in reflect.product.components {
+            if index == component.ordinal {
+                return .Some(component.documentation)
+            }
+        }
+        .None
+    }
+
+    fn decorated(index: UInt64) -> Option[Str] {
+        for component in reflect.product.components {
+            if index == component.ordinal {
+                return .Some("{component.name}: {component.documentation}")
+            }
+        }
+        .None
+    }
+}
+
+@derive(FieldDocs)
+struct Example {
+    /// Read "quoted" {braced} \ paths — café.
+    ///  Indentation is part of the text.
+    first: UInt8,
+    /// This is not attached because an ordinary comment follows.
+    // An ordinary comment interrupts a documentation run.
+    second: UInt8,
+    /// The last field.
+    third: UInt8,
+}
+
+trait CaseDocs {
+    fn text(index: UInt64) -> Option[Str]
+}
+
+template impl CaseDocs where reflect.target: enum {
+    fn text(index: UInt64) -> Option[Str] {
+        for variant in reflect.sum.cases.reversed {
+            if index == variant.ordinal {
+                return .Some(variant.documentation)
+            }
+        }
+        .None
+    }
+}
+
+@derive(CaseDocs)
+enum Action {
+    /// Run the "command".
+    Run,
+    Stop,
+}
+
+fn main() -> UInt8 {
+    let raw = "Read \"quoted\" {{braced}} \\ paths — café.\n Indentation is part of the text."
+    let decorated = "first: Read \"quoted\" {{braced}} \\ paths — café.\n Indentation is part of the text."
+    let fields = Example.text(0) == .Some(raw) && Example.decorated(0) == .Some(decorated) && Example.text(1) == .Some("") && Example.text(2) == .Some("The last field.") && Example.text(3).is_none()
+    let cases = Action.text(0) == .Some("Run the \"command\".") && Action.text(1) == .Some("") && Action.text(2).is_none()
+    if fields && cases {
+        0
+    } else {
+        1
+    }
+}

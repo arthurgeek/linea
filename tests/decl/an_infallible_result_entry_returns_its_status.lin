@@ -1,0 +1,11 @@
+fn status() -> Result[UInt8, Never] {
+    .Ok(7)
+}
+
+fn main() -> Result[UInt8, Never] {
+    let code = status()?
+    if code == 7 {
+        return .Ok(0)
+    }
+    .Ok(code)
+}

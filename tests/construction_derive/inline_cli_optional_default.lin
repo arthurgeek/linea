@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.option("--count")
+    count: Option[UInt64] = .Some(1),
+}
+
+fn main() -> UInt8 {
+    let _options: Option[Options] = .None
+    0
+}

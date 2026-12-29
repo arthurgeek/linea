@@ -1,0 +1,78 @@
+import std.json
+import std.mem
+
+@derive(Release, json.Schema, json.Encode, json.Decode[mem.SystemAllocator])
+type Id = UInt64 where it in 1..=18446744073709551615
+
+let initial_count: UInt64 = 8
+
+fn computed() -> UInt64 {
+    42
+}
+
+@derive(Release, json.Schema, json.Encode, json.Decode[mem.SystemAllocator])
+@json.camel_case
+struct Record {
+    @json.field(rename: "key", aliases: ["id"])
+    key_id: Id,
+    display_name: Option[String[mem.SystemAllocator]],
+    page_size: UInt64 = initial_count,
+    enabled: Bool = false,
+    calculated: UInt64 = computed(),
+    @json.skip
+    private: UInt64 = 0,
+}
+
+@derive(Release, json.Schema)
+struct Settings {
+    mode: Str = "new",
+}
+
+@derive(Release, json.Schema, json.Encode, json.Decode[mem.SystemAllocator])
+@json.tagged
+enum Event {
+    Started,
+    Completed(Id),
+}
+
+fn main() -> UInt8 {
+    defer var output = String.new()
+    json.schema[Id, String[mem.SystemAllocator]](&output).unwrap()
+    if output.view() != r#"{"type":"integer","minimum":1,"maximum":18446744073709551615}"# {
+        return 1
+    }
+    defer var input = String.new()
+    json.schema[Record, String[mem.SystemAllocator]](&input, direction: .Input).unwrap()
+    defer let schema = json.parse(input.view()).unwrap()
+    let properties = schema.get("properties").unwrap()
+    if properties.get("id").is_none() || properties.get("key").is_none() || properties.get("displayName").is_none() || properties.get("private").is_some() {
+        return 2
+    }
+    if properties.get("pageSize").unwrap().get("default").unwrap().as_uint64().unwrap() != 8 || properties.get("enabled").unwrap().get("default").unwrap().as_bool().unwrap() {
+        return 5
+    }
+    defer var settings = String.new()
+    json.schema[Settings, String[mem.SystemAllocator]](&settings, direction: .Input).unwrap()
+    defer let settings_schema = json.parse(settings.view()).unwrap()
+    if settings_schema.get("properties").unwrap().get("mode").unwrap().get("default").unwrap().as_str().unwrap() != "new" || properties.get("calculated").unwrap().get("default").is_some() {
+        return 6
+    }
+    defer var encoded = String.new()
+    json.schema[Record, String[mem.SystemAllocator]](&encoded).unwrap()
+    defer let emitted = json.parse(encoded.view()).unwrap()
+    if emitted.get("properties").unwrap().get("id").is_some() || emitted.get("properties").unwrap().get("pageSize").unwrap().get("default").is_some() {
+        return 3
+    }
+    defer var event = String.new()
+    json.schema[Event, String[mem.SystemAllocator]](&event).unwrap()
+    defer let tagged = json.parse(event.view()).unwrap()
+    let tagged_case = tagged.get("oneOf").unwrap().at(1).unwrap()
+    if tagged_case.get("minItems").unwrap().as_uint64().unwrap() != 2 || tagged_case.get("maxItems").unwrap().as_uint64().unwrap() != 2 {
+        return 7
+    }
+    let payload = tagged_case.get("prefixItems").unwrap().at(1).unwrap()
+    if payload.get("minimum").unwrap().as_uint64().unwrap() != 1 {
+        return 4
+    }
+    0
+}

@@ -17,7 +17,7 @@ import std.time
 // than sent, because a `;` or a newline in a name or a path would otherwise
 // end the cookie early or add a header. No value is refused: `set_cookie`
 // writes every value percent-encoded.
-@(copyable, derive(Equatable, Debug, From[mem.Oom]))
+@(copyable, derive(Equatable, Debug))
 pub enum CookieError {
     NotAToken,
     InvalidPath,
@@ -25,7 +25,7 @@ pub enum CookieError {
     InsecureSameSiteNone,
     PrefixRules,
     ExpiresBefore1601,
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl Display for CookieError {

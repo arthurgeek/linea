@@ -1200,7 +1200,7 @@ const Arms = struct {
         if (named == BindingId.none) return null;
         return switch (self.types_of.constantValue(named) orelse return null) {
             .integer => |value| value,
-            .truth, .string, .aggregate => null,
+            .truth, .string, .aggregate, .floating => null,
         };
     }
 

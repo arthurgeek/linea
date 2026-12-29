@@ -215,3 +215,18 @@ fn ran[E: Display](r: Result[(), E]) -> UInt8 {
         Err(e) => report(e),
     }
 }
+
+// Linear failures are consumed by the generated reporting edge. Rendering
+// borrows the value; releasing it afterward discharges the owned obligation.
+fn report_owned[E: Display + Release](sink e: E) -> UInt8 {
+    let status = report(e)
+    e.release()
+    status
+}
+
+fn ran_owned[E: Display + Release](sink r: Result[(), E]) -> UInt8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => report_owned(e),
+    }
+}

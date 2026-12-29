@@ -1,0 +1,10 @@
+import std.http
+
+fn count(input: Str) -> UInt64 where carries() {
+    input.length()
+}
+
+fn main() -> UInt8 {
+    defer let endpoint = http.text_to_json(count)
+    UInt8((endpoint.transform)("text"))
+}

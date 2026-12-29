@@ -44,6 +44,7 @@ module.exports = grammar({
     [$._result_type, $._expression, $.literal_type],
     [$.callable_type],
     [$.contract_clause],
+    [$._attribute_item, $.trait_declaration],
     [$.call_expression, $.instantiation_expression],
     // `f[()]` holds a type argument or an index, as the compiler reads it both
     // ways until resolution says what `f` names.
@@ -100,12 +101,25 @@ module.exports = grammar({
 
     visibility: _ => choice('pub', 'internal'),
 
-    // Attributes precede ordinary visibility and attach only to nominal types.
-    attribute: $ => seq('@', choice($._attribute_item, $.attribute_group)),
+    // Attributes precede ordinary visibility on types and trait declarations.
+    attribute: $ => choice(seq('@', choice($._attribute_item, $.attribute_group)), $.site_annotation),
+
+    site_annotation: $ => prec.right(seq(
+      '@',
+      field('namespace', $.identifier), '.', field('name', $.identifier),
+      optional(seq('(', commaSep($.annotation_argument), ')')),
+    )),
+
+    annotation_argument: $ => choice(
+      prec(1, seq(field('name', $.identifier), choice(':', '='), field('value', $._expression))),
+      field('value', $._expression),
+    ),
 
     attribute_group: $ => seq('(', commaSep1($._attribute_item), ')'),
 
     _attribute_item: $ => choice($.policy_attribute, $.derive_attribute),
+
+    annotation_attribute: $ => seq('annotation', '(', choice('field', 'method', 'parameter', 'component', 'product', 'sum', 'variant', 'both', seq('payload', ',', 'derive', ':', $.identifier)), ')'),
 
     policy_attribute: _ => choice('opaque', 'linear', 'copyable', 'carrier', 'unshareable', 'shareable'),
 
@@ -178,6 +192,7 @@ module.exports = grammar({
     ),
 
     function_declaration: $ => seq(
+      optional(seq('@', $.annotation_attribute)),
       optional($.visibility),
       optional('export'),
       'fn',
@@ -232,6 +247,7 @@ module.exports = grammar({
     ),
 
     parameter_list: $ => seq('(', commaSep($.parameter), ')'),
+    _signature_parameters: $ => seq('(', commaSep(seq(repeat($.site_annotation), $.parameter)), ')'),
 
     // A parameter is a name, or a label followed by a pattern that takes the
     // argument apart where the body begins: `entry (position, name)`. The
@@ -279,9 +295,12 @@ module.exports = grammar({
     variant_list: $ => seq('{', commaSep($.variant), '}'),
 
     variant: $ => seq(
+      repeat(seq('@', $.identifier, optional(seq('.', $.identifier)), optional(seq('(', commaSep($.annotation_argument), ')')))),
       field('name', alias($.identifier, $.type_identifier)),
-      optional(seq('(', commaSep($._type), ')')),
+      optional(seq('(', commaSep($._variant_payload), ')')),
     ),
+
+    _variant_payload: $ => seq(optional(seq('@', $.identifier, optional(seq('.', $.identifier)))), $._type),
 
     struct_declaration: $ => seq(
       repeat($.attribute),
@@ -296,10 +315,12 @@ module.exports = grammar({
     field_list: $ => seq('{', commaSep($.field), '}'),
 
     field: $ => seq(
+      repeat($.site_annotation),
       optional($.visibility),
       field('name', choice($.identifier, $.integer_literal)),
       ':',
       field('type', $._type),
+      optional(seq('=', field('default', $._expression))),
     ),
 
     // `type Name = Base`, `type Name[T] = Base`, and `type Name = Base where
@@ -413,12 +434,40 @@ module.exports = grammar({
         seq(
           field('target', alias('target', $.identifier)),
           ':',
-          field('shape', choice('struct', 'enum', 'type')),
+          field('shape', choice('struct', 'enum', 'type', 'trait')),
         ),
         seq(
           field('components', alias('components', $.identifier)),
           ':',
           sep1($.bound, '+'),
+        ),
+        seq(
+          field('implementation', alias('implementation', $.identifier)),
+          ':',
+          field('mode', alias('none', $.identifier)),
+        ),
+        seq(
+          field('parameters', alias('parameters', $.identifier)),
+          ':',
+          choice(
+            field('mode', choice(alias('packed', $.identifier), alias('inputs', $.identifier))),
+            seq(
+              field('mode', alias('excluding_leading', $.identifier)),
+              '(',
+              field('convention', $.convention),
+              ')',
+            ),
+          ),
+        ),
+        seq(
+          field('project', alias('project', $.identifier)),
+          ':',
+          field('projection', $.identifier),
+        ),
+        seq(
+          field('discardable', alias('discardable', $.identifier)),
+          ':',
+          field('fallback', $.identifier),
         ),
         seq(
           field('supertraits', alias('supertraits', $.identifier)),
@@ -480,6 +529,7 @@ module.exports = grammar({
     // trait provides to every type implementing it. A test sits beside the
     // operation it tests and is a member of nothing.
     trait_declaration: $ => seq(
+      repeat(seq('@', choice($.derive_attribute, seq('(', commaSep1($.derive_attribute), ')')))),
       ...modifiers($),
       'trait',
       field('name', alias($.identifier, $.type_identifier)),
@@ -491,7 +541,7 @@ module.exports = grammar({
       optional(seq(':', sep1($.bound, '+'))),
       optional($.where_clause),
       '{',
-      repeat(choice($.signature, $.provided_operation, $.projection_signature, $.associated_type, $.test_declaration, $.benchmark_declaration)),
+      repeat(choice(seq(repeat($.site_annotation), choice($.signature, $.provided_operation)), $.projection_signature, $.associated_type, $.test_declaration, $.benchmark_declaration)),
       '}',
     ),
 
@@ -568,7 +618,7 @@ module.exports = grammar({
       'fn',
       field('name', $.identifier),
       optional($.type_parameters),
-      $.parameter_list,
+      alias($._signature_parameters, $.parameter_list),
       optional(seq('->', field('return_type', $._result_type))),
       optional($.where_clause),
       optional(';'),
@@ -580,7 +630,7 @@ module.exports = grammar({
       'fn',
       field('name', $.identifier),
       optional($.type_parameters),
-      $.parameter_list,
+      alias($._signature_parameters, $.parameter_list),
       optional(seq('->', field('return_type', $._result_type))),
       optional($.where_clause),
       field('body', $.block),

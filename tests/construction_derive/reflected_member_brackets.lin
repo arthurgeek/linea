@@ -1,0 +1,84 @@
+struct Source {
+    functions: [fn() -> UInt8; 2],
+    indices: [UInt64; 2],
+}
+
+impl Source {
+    fn value[T: Default](self: Self) -> T where carries() {
+        let _ = borrow self
+        T.default()
+    }
+}
+
+trait Build {
+    fn build(source: Source) -> Self where carries()
+}
+
+template impl Build where reflect.target: struct, reflect.components: Default {
+    fn build(source: Source) -> Self where carries() {
+        reflect.construct(
+            reflect.product,
+            |component| {
+                let empty: Option[component.Type] = source.value[Option[component.Type]]()
+                let field: component.Type = empty.unwrap_or(source.value[component.Type]())
+                field
+            },
+            {},
+        )
+    }
+}
+
+trait Indexed {
+    fn indexed(source: Source) -> Self where carries()
+
+    fn nested(source: Source) -> Self where carries()
+}
+
+template impl Indexed where reflect.target: struct {
+    fn indexed(source: Source) -> Self where carries() {
+        reflect.construct(
+            reflect.product,
+            |component| {
+                let field: component.Type = source.functions[component.ordinal]()
+                field
+            },
+            {},
+        )
+    }
+
+    fn nested(source: Source) -> Self where carries() {
+        reflect.construct(
+            reflect.product,
+            |component| {
+                let field: component.Type = source.functions[source.indices[component.ordinal]]()
+                field
+            },
+            {},
+        )
+    }
+}
+
+@derive(Build, Indexed)
+struct Record {
+    first: UInt8,
+    second: UInt8,
+}
+
+fn one() -> UInt8 {
+    1
+}
+
+fn two() -> UInt8 {
+    2
+}
+
+fn main() -> UInt8 {
+    let source: Source = .{ functions = [one, two], indices = [1, 0] }
+    let record: Record = Build.build(source)
+    let indexed: Record = Indexed.indexed(source)
+    let nested: Record = Indexed.nested(source)
+    if record.first == 0 && record.second == 0 && indexed.first == 1 && indexed.second == 2 && nested.first == 2 && nested.second == 1 {
+        return 0
+    }
+    1
+}
