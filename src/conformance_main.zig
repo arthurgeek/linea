@@ -13710,7 +13710,8 @@ test "slow: completion oracle reads imported variants and generated companions a
         \\fn main() -> UInt8 {
         \\    let _method = http.Method.Get
         \\    let _status = http.Status.Ok
-        \\    let _catalog = CatalogContract.contract()
+        \\    let catalog = CatalogContract.contract()
+        \\    defer Contract.release_contract(catalog)
         \\    0
         \\}
         ,
@@ -13723,13 +13724,15 @@ test "slow: completion oracle reads imported variants and generated companions a
     var checked = try prefix.checkProgram(gpa, gpa, &program, &names, &sink, .program);
     defer checked.deinit(gpa);
     try testing.expect(checked.reused_library);
+    for (sink.items()) |issue| std.debug.print("{s}\n", .{issue.message});
     try testing.expect(!sink.hasErrors());
     var failures: std.ArrayList(Failure) = .empty;
     var properties: std.EnumMap(Property, u32) = .{};
     var passed_over: std.EnumMap(Property, u32) = .{};
     var dots: u32 = 0;
     try checkCompletionOffers(gpa, &failures, &properties, &passed_over, "main.lin", &program, &checked.expanded.ast, &checked.res, &checked.typing, &dots);
-    try testing.expectEqual(@as(u32, 5), dots);
+    try testing.expectEqual(@as(u32, 6), dots);
+    for (failures.items) |failure| std.debug.print("{s}: expected {s}, found {s}\n", .{ failure.what, failure.expected, failure.actual });
     try testing.expectEqual(@as(usize, 0), failures.items.len);
 }
 
