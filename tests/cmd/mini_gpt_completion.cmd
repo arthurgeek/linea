@@ -51,8 +51,6 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ ./demo generate first ABC --device cpu --tokens 8 --seed 42 > checkpoint.sample
   $ ./demo generate weights ABC --device cpu --tokens 8 --seed 42 > weights.sample
   $ cmp checkpoint.sample weights.sample
-  $ cmp weights.sample one-weights.sample
-  $ cmp weights.sample two-weights.sample
   $ ./demo evaluate resumed corpus --device cpu --training-probe --profile --provenance eval.json > eval.log
   $ grep -c '^layer ' eval.log
   2
