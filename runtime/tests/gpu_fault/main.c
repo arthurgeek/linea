@@ -5048,7 +5048,11 @@ static void gather_can_follow_a_pending_producer(int retained) {
         const long second = gather((unsigned long)first, (unsigned long)middle, (unsigned long)output,
                                                   (uintptr_t)indices, count, 4, 4, 4);
         REQUIRE(second > 0);
-        REQUIRE((((struct gpu_submission *)(uintptr_t)second)->right_predecessor != NULL) == retained);
+        // An empty gather has no fence to hold its worker here. It may
+        // already have moved the retained producer into its local wait list.
+        // The injected loss below checks that dependency through completion.
+        if (!empty)
+            REQUIRE((((struct gpu_submission *)(uintptr_t)second)->right_predecessor != NULL) == retained);
         linea_gpu_buffer_drop((unsigned long)middle);
 
         lock_state();
