@@ -8,6 +8,7 @@ pub use http.Contract
 pub use http.NoContent
 pub use http.WithHeader
 pub use http.body
+pub use http.entity_parameter
 pub use http.get
 pub use http.post
 pub use http.put
@@ -914,7 +915,7 @@ template impl Describe where reflect.target: trait, reflect.implementation: none
             } else {
                 defer var schemas = BindingSchemas.new(method.parameter_count)?
                 for parameter in method.parameters {
-                    if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                    if entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
                         &schemas.entity[parameter.Type]()?
                     } else {
                         &schemas.parameter[parameter.Type]()?

@@ -1769,7 +1769,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                                 ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true, media = "", refusals = [.None, .None, .None, .None] }
                             } else if parameter.has_annotation(query_param) {
                                 scalar_binding[parameter.Type](.Query, parameter.annotation(query_param, "name"))
-                            } else if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                            } else if entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
                                 entity_binding[parameter.Type]()
                             } else if method.has_annotation(query) {
                                 scalar_binding[parameter.Type](.Query, parameter.name)
@@ -1799,7 +1799,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                         for parameter in method.parameters {
                             if parameter.has_annotation(repeated) {
                                 &target.add_many(info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
-                            } else if !(parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1))) {
+                            } else if !entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
                                 &target.add(info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
                             }
                         }
@@ -1810,7 +1810,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                         let _ = borrow input
                         defer var cookies = String.new()
                         for parameter in method.parameters {
-                            if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                            if entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
                                 write_entity(&request, parameter.of(input), media: .Some(info.binding(parameter.ordinal).unwrap().media))?
                             } else if !parameter.has_annotation(repeated) {
                                 write_field(&request, &cookies, info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
@@ -1854,7 +1854,7 @@ template impl RequestDecoders where reflect.target: trait, reflect.implementatio
                     let _ = borrow body_stream
                     let _ = borrow cookies
                     let input: method.Input = method.pack(
-                        |parameter| if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                        |parameter| if entity_parameter(parameter.has_annotation(body), method.has_annotation([post, put, patch]), method.has_parameter_annotation(body), method.parameter_count, parameter.ordinal) {
                             read_entity[parameter.Type](request, &body_stream, media: .Some(info.binding(parameter.ordinal).unwrap().media))?
                         } else if parameter.has_annotation(repeated) {
                             read_repeated(request, info.binding(parameter.ordinal).unwrap())?

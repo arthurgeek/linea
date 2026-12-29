@@ -28,6 +28,12 @@ pub fn cookie(name: Str) {
     let _ = borrow name
 }
 
+/// Choose the entity parameter for a method. An explicit marker wins.
+/// The unary and path-plus-body spellings retain their original defaults.
+pub fn entity_parameter(explicit: Bool, accepts_body: Bool, marked: Bool, count: UInt64, ordinal: UInt64) -> Bool {
+    explicit || (accepts_body && !marked && (count == 1 || ordinal == 1))
+}
+
 /// A single request entity, independent of the positions of the URL inputs.
 @annotation(parameter)
 pub fn body() {}

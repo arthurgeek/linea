@@ -1149,22 +1149,22 @@ from reflected metadata and uses `require`, `require_text` and
 diagnostic text. Checks that depend on a callable's runtime result, such as a
 handwritten response header name, run when the operation is constructed.
 
-The migration to library-defined predicates starts with ordinary functions
-over closed, typed metadata. Resolve and type-check the predicate in its
-declaring module before using its result to select generated code. Admit
-constant inputs and deterministic operations, enforce a work limit at the
-use site, and report unsupported evaluation at the expression that requested
-it. Preserve the selected annotation argument as the diagnostic location.
-Only the resulting value and its source identity enter expansion.
+The first library predicates are ordinary functions over closed scalar
+metadata. The resolver checks the callable's identity, primitive signature
+and the expression's eligibility in its declaring module. The renderer
+binds the arguments once and uses the same evaluator for `if` and
+`require`. A single expression has a finite tree and can read only
+parameters and literals. It cannot invoke another function or have
+side effects. The normal checker still checks the function declaration.
+The condition plan holds typed declaration and expression IDs. No mutable
+state crosses expansion.
 
-The first useful HTTP case is the choice of a request body. A single library
-function can select a role for each parameter using the method annotation,
-the explicit body marker and the parameter's ordinal. The client, server and
-OpenAPI generator need that role before checking their specialized codec
-calls. A runtime branch would require both sets of codecs. Qualify each
-migration against the existing expansion, diagnostics and checked-library
-reuse, including an independent consumer outside HTTP. Keep the existing
-descriptor operations available to templates that use them.
+HTTP uses one predicate to select an entity parameter. It reads the explicit
+marker, the method annotations, the arity and the ordinal. The client,
+server and OpenAPI generator use the same policy before checking their
+specialized codec calls. Further evaluation facilities need an explicit
+work limit and must preserve annotation argument locations and checked-library
+reuse.
 
 Construction plans expand a product recipe once per field, in declaration
 order, followed by unit-valued finalization and one complete constructor.
