@@ -1,12 +1,37 @@
 import std.openapi
 import std.openapi.exporter
 import std.http
+import std.json
+import std.mem
+
+@derive(Release, json.Encode, json.Decode[mem.Handle[mem.SystemAllocator]], json.Schema)
+struct Product {
+    quantity: UInt64,
+    discount: Option[UInt64],
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema, http.FailureMapping)
+@json.tagged
+enum Conflict {
+    @http.failure_code(409)
+    Stale(UInt64),
+    @http.failure_code(409)
+    Duplicate(UInt64),
+}
 
 @derive(openapi.Describe)
 trait Catalog {
     @openapi.details(summary: "Inventory", tags: ["products"])
     @http.get(path: "/items")
     fn list() -> UInt64
+
+    @http.bearer
+    @http.patch(path: r"/items/{id}")
+    @openapi.details(summary: "Update\u{7f}\u{85}\u{2028}\u{2029}\u{FFFE}\u{FFFF}\n📦")
+    fn update(id: UInt64, @http.body product: Product) -> Result[http.WithHeader[Product, UInt64, http.Location], Conflict]
+
+    @http.delete(path: r"/items/{id}")
+    fn remove(id: UInt64) -> http.NoContent
 }
 
 fn main() -> Result[UInt8, exporter.Error] {

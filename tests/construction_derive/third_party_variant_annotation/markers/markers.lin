@@ -21,7 +21,6 @@ template impl Description where reflect.target: enum {
     }
 }
 
-
 @annotation(variant)
 pub fn score(value: UInt64 = 7) {
     let _ = borrow value
