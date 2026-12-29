@@ -371,7 +371,7 @@ pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
     inout router: StatefulRouter[S],
     method: ClientMethod[I, O],
     sink authorize: Option[BearerCheck],
-    sink decode: fn(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator], cookies: borrow BoundCookies, info: OperationInfo) -> Result[I, Error[mem.SystemAllocator]] where carries(.Ok: request, cookies), carries(.Err: request),
+    sink decode: RequestDecode[I],
     sink invoke: fn(inout state: S, input: I) -> O where carries(input),
 ) -> Result[(), RouteError] where carries(), retains(router: router, decode, invoke, authorize) {
     let info = method.descriptor()?

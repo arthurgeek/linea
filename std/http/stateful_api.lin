@@ -48,6 +48,7 @@ template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: Cl
 
     fn router(self: Self, authorize: Option[BearerCheck]) -> Result[StatefulRouter[S], RouteError] where carries(self, authorize) {
         defer var router: StatefulRouter[S] = Router.new()
+        let decoders = reflect.product.projected(RequestDecoders, RequestDecoders.decoders())
         match read self {
             reflect.case => {
                 for method in reflect.components {
@@ -55,23 +56,7 @@ template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: Cl
                         &router,
                         method.of(self),
                         copy(authorize),
-                        |request, inout body_stream, cookies, info| {
-                            let _ = borrow request
-                            let _ = borrow info
-                            let _ = borrow body_stream
-                            let _ = borrow cookies
-                            let input: method.Input = method.pack(
-                                |parameter| if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
-                                    read_entity[parameter.Type](request, &body_stream, media: .Some(info.binding(parameter.ordinal).unwrap().media))?
-                                } else if parameter.has_annotation(repeated) {
-                                    read_repeated(request, info.binding(parameter.ordinal).unwrap())?
-                                } else {
-                                    read_binding[parameter.Type](request, cookies, info.binding(parameter.ordinal).unwrap())?
-                                },
-                                release: true,
-                            )
-                            .Ok(input)
-                        },
+                        operation_decoder(method.projected(RequestDecoders, borrow decoders)),
                         |inout state, input| {
                             let _ = borrow state
                             method.invoke(input, &state)

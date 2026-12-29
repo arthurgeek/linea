@@ -1790,6 +1790,53 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
     }
 }
 
+// The decoder depends on the contract signature, independently of how
+// the router obtains the service implementation or its mutable state.
+pub alias RequestDecode[I] = fn(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator], cookies: borrow BoundCookies, info: OperationInfo) -> Result[I, Error[mem.SystemAllocator]] where carries(.Ok: request, cookies), carries(.Err: request)
+
+@copyable
+pub struct OperationDecode[I, phantom O] {
+    decode: RequestDecode[I],
+}
+
+pub fn operation_decoder[I, O](operation: OperationDecode[I, O]) -> RequestDecode[I] where carries(operation) {
+    copy(operation.decode)
+}
+
+pub trait RequestDecoders {
+    fn decoders() -> Self
+}
+
+template impl RequestDecoders where reflect.target: trait, reflect.implementation: none, reflect.project: OperationDecode, reflect.parameters: excluding_leading(inout) {
+    fn decoders() -> Self {
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let decode: RequestDecode[method.Input] = |request, inout body_stream, cookies, info| {
+                    let _ = borrow request
+                    let _ = borrow info
+                    let _ = borrow body_stream
+                    let _ = borrow cookies
+                    let input: method.Input = method.pack(
+                        |parameter| if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                            read_entity[parameter.Type](request, &body_stream, media: .Some(info.binding(parameter.ordinal).unwrap().media))?
+                        } else if parameter.has_annotation(repeated) {
+                            read_repeated(request, info.binding(parameter.ordinal).unwrap())?
+                        } else {
+                            read_binding[parameter.Type](request, cookies, info.binding(parameter.ordinal).unwrap())?
+                        },
+                        release: true,
+                    )
+                    .Ok(input)
+                }
+                let operation = OperationDecode[method.Input, method.Type] { decode }
+                operation
+            },
+            {},
+        )
+    }
+}
+
 template impl Api where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
     fn release_contract(sink self: Self) {
         match self {
@@ -1816,6 +1863,7 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod, re
 
     fn router(self: Self, authorize: Option[BearerCheck]) -> Result[ServiceRouter, RouteError] where carries(self, authorize) {
         defer var router = Router.new()
+        let decoders = reflect.product.projected(RequestDecoders, RequestDecoders.decoders())
         match read self {
             reflect.case => {
                 for method in reflect.components {
@@ -1823,23 +1871,7 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod, re
                         &router,
                         method.of(self),
                         copy(authorize),
-                        |request, inout body_stream, cookies, info| {
-                            let _ = borrow request
-                            let _ = borrow info
-                            let _ = borrow body_stream
-                            let _ = borrow cookies
-                            let input: method.Input = method.pack(
-                                |parameter| if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
-                                    read_entity[parameter.Type](request, &body_stream, media: .Some(info.binding(parameter.ordinal).unwrap().media))?
-                                } else if parameter.has_annotation(repeated) {
-                                    read_repeated(request, info.binding(parameter.ordinal).unwrap())?
-                                } else {
-                                    read_binding[parameter.Type](request, cookies, info.binding(parameter.ordinal).unwrap())?
-                                },
-                                release: true,
-                            )
-                            .Ok(input)
-                        },
+                        operation_decoder(method.projected(RequestDecoders, borrow decoders)),
                         |inout state, input| {
                             let _ = borrow state
                             method.invoke(input)
