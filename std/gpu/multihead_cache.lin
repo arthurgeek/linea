@@ -4,44 +4,20 @@ import std.testing
 
 @copyable
 struct MultiHeadGeometry {
-    device: UInt64,
-    capacity: UInt64,
     heads: UInt64,
     width: UInt64,
-    visible: UInt64,
     scale: Float32,
     arithmetic: tensor.MatrixArithmetic,
     softmax: tensor.SoftmaxArithmetic,
 }
 
-@derive(Release)
-enum HeadPublication {
-    Prefix(CachePrefixPublication),
-    Advance(AttentionCachePublication),
-}
-
-impl HeadPublication {
-    fn finish(sink self: Self) -> Result[ResidentAttentionCache, GpuError] {
-        match self {
-            Prefix(prefix) => prefix.finish(),
-            Advance(advance) => advance.finish(),
-        }
-    }
-}
-
-@derive(Release)
-struct MultiHeadStorage {
-    caches: mem.Vec[ResidentAttentionCache],
-    publications: mem.Vec[HeadPublication],
-}
-
-/// A model-independent bank of attention heads. Projected rows are packed
-/// in feature order, with equal-sized contiguous heads. One publication
-/// owns all head updates until the surrounding inference step succeeds.
+/// Keep the cache in projection order so each append stores one contiguous
+/// block of keys and one of values. Only the live rows are rearranged for
+/// the two batched products. A publication owns both writes until retirement.
 @(opaque, linear, derive(Release))
 struct ResidentMultiHeadCache {
     geometry: MultiHeadGeometry,
-    storage: Option[MultiHeadStorage],
+    storage: ResidentAttentionCache,
 }
 
 impl ResidentMultiHeadCache {
@@ -49,130 +25,89 @@ impl ResidentMultiHeadCache {
         if capacity == 0 || heads == 0 || width == 0 || heads > UInt64.max / width {
             return .Err(.Shape)
         }
-        defer var caches: mem.Vec[ResidentAttentionCache] = mem.Vec.new()
-        defer var publications: mem.Vec[HeadPublication] = mem.Vec.new()
-        &caches.reserve(heads).map_err(|sink _| GpuError.Allocation)?
-        &publications.reserve(heads).map_err(|sink _| GpuError.Allocation)?
-        for _ in UInt64(0)..heads {
-            let cache = ResidentAttentionCache.open(device, capacity, width, width)?
-            &caches.push(cache).settled().map_err(|sink _| GpuError.Allocation)?
-        }
+        let columns = heads * width
+        let storage = ResidentAttentionCache.open(device, capacity, columns, columns)?
         .Ok(.{
-            geometry = .{ device = device.instance(), capacity, heads, width, visible = 0, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix).unwrap_or(numerics.matrix()), softmax = numerics.softmax() },
-            storage = .Some(.{ caches, publications }),
+            geometry = .{ heads, width, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix).unwrap_or(numerics.matrix()), softmax = numerics.softmax() },
+            storage,
         })
     }
 
     pub fn valid(self: Self) -> Bool {
-        self.storage.is_some()
+        self.storage.valid()
     }
 
     pub fn length(self: Self) -> UInt64 {
-        self.geometry.visible
+        self.storage.length()
     }
 
     pub fn reset(inout self: Self) -> Result[(), GpuError] {
-        defer var storage = mem.replace(&self.storage, .None) else {
-            return .Err(.Busy)
-        }
-        for head in UInt64(0)..self.geometry.heads {
-            &storage.caches[head].reset()?
-        }
-        self.geometry.visible = 0
-        mem.replace(&self.storage, .Some(storage)).release()
-        .Ok(())
+        &self.storage.reset()
     }
 
-    fn admit(self: Self, device: Device, keys: CachePending, values: CachePending) -> Result[UInt64, GpuError] {
-        if !self.valid() {
-            return .Err(.Busy)
-        }
-        let shape = keys.dimensions()
-        let rows = shape[0]
-        if device.instance() != self.geometry.device || !keys.belongs_to(device) || !values.belongs_to(device) {
-            return .Err(.Runtime(-22))
-        }
-        if rows == 0 || rows > self.geometry.capacity - self.geometry.visible || shape[1] != self.geometry.heads * self.geometry.width || values.dimensions() != shape {
-            return .Err(.Shape)
-        }
-        .Ok(rows)
-    }
-
-    /// Store a recorded full prefix without recomputing attention or
-    /// forcing synchronization between heads.
     pub fn queue_prefill(inout self: Self, device: Device, sink keys: CachePending, sink values: CachePending) -> Result[MultiHeadPublication, GpuError] where carries() {
-        defer let k = keys
-        defer let v = values
-        let rows = self.admit(device, k, v)?
-        var geometry = copy(self.geometry)
-        defer var storage = mem.replace(&self.storage, .None).unwrap()
-        for head in UInt64(0)..geometry.heads {
-            let start = head * geometry.width
-            defer let key = k.retain_output()?.slice([0, start], [rows, geometry.width])?
-            let value = v.retain_output()?.slice([0, start], [rows, geometry.width])?
-            let token = &storage.caches[head].queue_prefill(device, key, value)?
-            &storage.publications.push(.Prefix(token)).settled().map_err(|sink _| GpuError.Allocation)?
-        }
-        geometry.visible += rows
-        .Ok(.{ geometry, storage })
+        let stored = &self.storage.queue_prefill(device, keys, values)?
+        .Ok(.{ geometry = copy(self.geometry), stored, observed = .None })
     }
 
-    /// Queue one projected query against the newly extended prefix.
-    /// The returned logits remain resident and may feed the next segment.
+    /// Queue one query across all heads without per-head slices or joins.
     pub fn queue(inout self: Self, device: Device, sink query: CachePending, sink keys: CachePending, sink values: CachePending) -> Result[(CachePending, MultiHeadPublication), GpuError] where carries() {
         defer let q = query
         defer let k = keys
         defer let v = values
-        let rows = self.admit(device, k, v)?
-        var geometry = copy(self.geometry)
+        let geometry = copy(self.geometry)
+        if !self.valid() {
+            return .Err(.Busy)
+        }
         if !q.belongs_to(device) {
             return .Err(.Runtime(-22))
         }
-        if rows != 1 || q.dimensions() != [UInt64(1), geometry.heads * geometry.width] {
+        let columns = geometry.heads * geometry.width
+        if q.dimensions() != [UInt64(1), columns] || k.dimensions()[0] != 1 {
             return .Err(.Shape)
         }
-        defer var storage = mem.replace(&self.storage, .None).unwrap()
-        defer var output: Option[CachePending] = .None
-        for head in UInt64(0)..geometry.heads {
-            let start = head * geometry.width
-            defer let head_query = q.retain_output()?.slice([0, start], [UInt64(1), geometry.width])?
-            defer let key = k.retain_output()?.slice([0, start], [rows, geometry.width])?
-            let value = v.retain_output()?.slice([0, start], [rows, geometry.width])?
-            let advance = &storage.caches[head].queue(device, head_query, key, value, geometry.scale, geometry.arithmetic, softmax: .Some(geometry.softmax))?
-            let (next, token) = advance.split()?
-            defer let pending = next
-            &storage.publications.push(.Advance(token)).settled().map_err(|sink _| GpuError.Allocation)?
-            let joined = match mem.replace(&output, .None) {
-                Some(previous) => previous.concat(pending, 1)?,
-                None => pending,
-            }
-            mem.replace(&output, .Some(joined)).release()
-        }
-        geometry.visible += rows
-        .Ok((mem.replace(&output, .None).unwrap(), .{ geometry, storage }))
+        let visible = self.length() + 1
+        defer let stored = &self.storage.queue_prefill(device, k, v)?
+        defer let queries = q.reshape_or_release([geometry.heads, UInt64(1), geometry.width])?
+        let key_rows = live_heads(stored.keys, geometry, visible)?
+        let scores = queries.batched_matmul_right_transposed(key_rows, policy: geometry.arithmetic)?
+        let flat = scores.reshape_or_release([geometry.heads, visible])?
+        let scaled = flat.then_map_uniform_pair(scale_cache_score, geometry.scale, 0.0)?
+        let probabilities = scaled.then_softmax_with_policy(1, geometry.softmax)?
+        defer let weights = probabilities.reshape_or_release([geometry.heads, UInt64(1), visible])?
+        let value_rows = live_heads(stored.values, geometry, visible)?
+        let result = weights.batched_matmul(value_rows, policy: geometry.arithmetic)?
+        defer let output = result.reshape_or_release([UInt64(1), columns])?
+        let observed = output.retain_output()?.dependency().into_completion()
+        .Ok((output, .{ geometry, stored, observed = .Some(observed) }))
     }
+}
+
+/// Transpose [visible, heads, width] to [heads, visible, width] in one
+/// dispatch. The retained store may include an uninitialized suffix.
+fn live_heads(source: CacheJob, geometry: MultiHeadGeometry, visible: UInt64) -> Result[Pending[mem.GpuBuffer, Float32, 3], GpuError] where carries() {
+    let job = source.retain_output().map_err(|sink code| runtime_error(code))?
+    let shape = [geometry.heads, visible, geometry.width]
+    let strides = [geometry.width, geometry.heads * geometry.width, UInt64(1)]
+    queue_indexed_copy[mem.GpuBuffer, Float32, 3](job, .{}, shape, strides, visible * geometry.heads * geometry.width, retained: true)
 }
 
 @(opaque, linear, derive(Release))
 struct MultiHeadPublication {
     geometry: MultiHeadGeometry,
-    storage: MultiHeadStorage,
+    stored: CachePrefixPublication,
+    observed: Option[Completion[mem.GpuBuffer]],
 }
 
 impl MultiHeadPublication {
-    /// Retire every head before publishing any new cache to the caller.
-    /// Failure settles all remaining tokens and invalidates the old bank.
     pub fn finish(sink self: Self) -> Result[ResidentMultiHeadCache, GpuError] {
-        let MultiHeadPublication { geometry, storage: initial } = self
-        defer var storage = initial
-        var remaining = geometry.heads
-        while remaining > 0 {
-            remaining -= 1
-            let token = &storage.publications.pop().unwrap()
-            let next = token.finish()?
-            mem.replace(&storage.caches[remaining], next).release()
+        let MultiHeadPublication { geometry, stored, observed } = self
+        defer let writes = stored
+        match observed {
+            Some(completion) => completion.wait()?,
+            None => (),
         }
-        .Ok(.{ geometry, storage = .Some(storage) })
+        .Ok(.{ geometry, storage = writes.finish()? })
     }
 }
 
@@ -204,5 +139,15 @@ test "resident multihead prefill and advance publish each head together" {
     mem.replace(&cache, token.finish().unwrap()).release()
     testing.assert_eq(cache.length(), UInt64(3), "one head did not publish")?
     &cache.reset().unwrap()
-    testing.assert_eq(cache.length(), UInt64(0), "reset cache cursor")
+    testing.assert_eq(cache.length(), UInt64(0), "reset cache cursor")?
+    let (single, next) = &cache.queue(device, ready(query).unwrap(), ready(key).unwrap(), ready(value).unwrap()).unwrap()
+    defer let first = single.wait().unwrap()
+    defer let restored = next.finish().unwrap()
+    testing.assert_eq(restored.length(), UInt64(1), "stale prefix was published")?
+    defer let row = download(first).unwrap()
+    let expected = [Float32(3.0), 4.0, 7.0, 2.0]
+    for column in UInt64(0)..4 {
+        testing.assert_eq(row[column], expected[column], "stale cache suffix affected the first row")?
+    }
+    .Ok(())
 }
