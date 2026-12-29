@@ -83,6 +83,7 @@ struct OperationSnapshot {
     media: Option[Span],
     body: Option[UInt64],
     protected: Bool,
+    has_cookies: Bool,
     bindings: BindingTable,
 }
 
@@ -95,10 +96,13 @@ impl OperationInfo {
             None => Option.None,
         }
         &bindings.reserve(self.count)?
+        var has_cookies = false
         for index in UInt64(0)..self.count {
-            &bindings.append(self.binding(index).unwrap())?
+            let binding = self.binding(index).unwrap()
+            has_cookies = has_cookies || binding.location == .Cookie
+            &bindings.append(binding)?
         }
-        .Ok(.{ verb = self.method, success = copy(self.success), path, media, body = copy(self.body), protected = self.protected, bindings })
+        .Ok(.{ verb = self.method, success = copy(self.success), path, media, body = copy(self.body), protected = self.protected, has_cookies, bindings })
     }
 }
 

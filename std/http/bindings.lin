@@ -387,7 +387,11 @@ pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
             if info.protected {
                 require_bearer(request, copy(authorize).unwrap())?
             }
-            defer let cookies = read_cookies(request, info)?
+            defer let cookies = if transport.has_cookies {
+                read_cookies(request, info)?
+            } else {
+                BoundCookies { values = Vec.new() }
+            }
             defer let input = decode(request, &body, borrow cookies, info)?
             defer let output = invoke(&state, input)
             let success = info.success.as_status()
