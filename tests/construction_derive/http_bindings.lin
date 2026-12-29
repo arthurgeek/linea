@@ -21,6 +21,10 @@ impl http.DomainFailure for Expired {
     }
 }
 
+@derive(http.HeaderName)
+@http.response_header(name: "Location")
+struct CreatedLocation {}
+
 @derive(http.Api, openapi.Describe)
 trait Inventory {
     @http.bearer
@@ -32,7 +36,7 @@ trait Inventory {
     fn private_count() -> UInt64
 
     @http.post(path: "/orders", status: 201)
-    fn create(quantity: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]
+    fn create(quantity: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], CreatedLocation]
 
     @http.get(path: "/tags")
     fn tags(@http.repeated(name: "tag") values: Vec[Str, mem.SystemAllocator]) -> UInt64
@@ -71,7 +75,7 @@ impl Inventory for Store {
         99
     }
 
-    fn create(quantity: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location] {
+    fn create(quantity: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], CreatedLocation] {
         var location = String.new()
         &location.append("/orders/7").unwrap()
         .{ value = quantity, header = location }

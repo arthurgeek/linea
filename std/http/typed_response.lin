@@ -7,6 +7,21 @@ pub trait HeaderName {
     fn name() -> Str where carries()
 }
 
+/// Declare the protocol spelling for a typed response header.
+@annotation(product)
+pub fn response_header(name: Str) {
+    let _ = borrow name
+}
+
+template impl HeaderName where reflect.target: struct {
+    fn name() -> Str {
+        reflect.product.require(reflect.product.has_annotation(response_header), "a typed response header needs a name", "supply @http.response_header")
+        reflect.product.require_text(reflect.product.annotation(response_header, "name"), "invalid HTTP response header name", "use a nonempty ASCII HTTP token", minimum: 1, alphabet: binding_alphabet)
+        reflect.product.require_text(reflect.product.annotation(response_header, "name"), "reserved HTTP response header name", "choose a header the HTTP transport does not manage", reject_folded: reserved_binding_headers)
+        reflect.product.annotation(response_header, "name")
+    }
+}
+
 pub struct Location {}
 
 impl HeaderName for Location {

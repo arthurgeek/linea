@@ -1317,6 +1317,12 @@ returns a JSON number and a `Location` field. The client checks that the
 header occurs once and decodes it before releasing the response. OpenAPI
 publishes the field under the success status.
 
+For a custom header, derive `http.HeaderName` on a marker struct with
+`@http.response_header(name: "X-Edition")`. The compiler checks the
+declared spelling and rejects transport-managed headers. An operation
+validates handwritten header names and checks for duplicates when it is
+constructed.
+
 A trait operation may return `Result[T, E]`. The compiler rejects
 nested failure layers on a derived operation. Implement
 `http.DomainFailure` for a single status. For an error enum, derive

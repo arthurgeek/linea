@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.FailureMapping)
+pub enum Refused {
+    @http.failure_code(400)
+    Bad,
+}
+
+fn main() -> UInt8 {
+    0
+}

@@ -1,0 +1,13 @@
+import std.http
+
+@derive(http.HeaderName)
+@http.response_header(name: "X@Edition")
+pub struct InvalidHeader {}
+
+@derive(http.HeaderName)
+@http.response_header(name: "content-type")
+pub struct ReservedHeader {}
+
+fn main() -> UInt8 {
+    0
+}
