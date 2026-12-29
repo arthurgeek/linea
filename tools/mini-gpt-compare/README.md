@@ -265,7 +265,11 @@ The plan takes the following fields.
   A failed trial can leave partial files. Use a new prefix for a retry.
 
 The recorder verifies the actual accelerated receipts, accepted offsets and
-checkpoint values against the Strict reference. It publishes the evidence
+checkpoint values against the Strict reference. Each process includes the
+original training log as `artifacts.training`. The verifier reopens it and
+checks that its training interval fits within the process wall clock and
+that the receipt matches the measured executable, inputs and checkpoint.
+The recorder publishes the evidence
 only after every process passes. For multiple processes, the aggregate
 clock sums their individual wall times. The same command accepts small
 fixtures for correctness checks. Production still requires V9 geometry,
@@ -491,11 +495,14 @@ on the same inputs.
   including executable startup and output publication. Set `units` to 1,
   `weights_sha256` to the imported archive digest and `inputs_sha256` to the
   accepted offsets digest. The checker verifies the archive pair and the
-  measured executable identity. For the direct `low_level` control, include
+  measured executable identity. For both native implementations, include
+  `artifacts.training` as a file record for the original training log and
   `artifacts.inputs` as a file record naming JSON with the same `corpus`,
   `offsets` and `source` file records as the training proof. The checker
   reopens the source weights and corpus and verifies the accepted offsets
-  against the final cursor. High-level inputs may supply this manifest too.
+  against the final cursor. Older native records without the child logs
+  can be inspected with `--adapt-workload`. To qualify them, rebuild the
+  evidence with `--prove-workload` and the original logs.
   This supports a short trial. For PyTorch, supply the Strict checkpoint
   and a Float32-only result as for training. The measurement wraps the
   contract with `torch` and `model_git_blob`, as for evaluation.
@@ -503,7 +510,7 @@ on the same inputs.
   `--prove-workload` request with `invocations` in place of `artifacts`.
   Give each of two to 64 separate runs its own `measurement` file record
   and `artifacts` object with the Strict reference and a distinct result path.
-  Include the input manifest for each Linea run. Use the same protocol, executable, device,
+  Include the input manifest and training log for each Linea run. Use the same protocol, executable, device,
   worker policy, geometry, batch, corpus, weights and offsets in each
   per-process timing JSON. Each records one unit and its own measured
   wall time. Independent deterministic invocations may produce the same

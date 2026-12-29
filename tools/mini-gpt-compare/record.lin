@@ -118,7 +118,7 @@ fn duplicate_record(file: Observation) -> Option[Observation] {
 
 // The timing receipt is used for provenance and exposure only. Measure
 // launch, execution, checkpoint publication and reaping on the parent clock.
-fn measure_process(plan: EndToEndPlan, config: decoder_archive.TrainingConfig, inputs: TrainingInputs, index: UInt64, result: Str) -> Option[ObservationContract] {
+fn measure_process(plan: EndToEndPlan, config: decoder_archive.TrainingConfig, inputs: TrainingInputs, index: UInt64, result: Str) -> Option[(ObservationContract, Observation)] {
     let (weights, source) = match read inputs.source {
         Some(file) => (file.log.view(), file.log_sha256.view()),
         None => return .None,
@@ -176,18 +176,6 @@ fn measure_process(plan: EndToEndPlan, config: decoder_archive.TrainingConfig, i
     }
     defer let receipt = decoder_archive.decode_timing_log(raw)?
     let identity = receipt.execution_identity.view()
-    let actual = workload(receipt, identity, inputs.corpus.log_sha256.view())?
-    let initial = copy(actual.trajectory.initial_weights)?
-    if actual.starting_archive != .Some(copy(initial)) {
-        return .None
-    }
-    defer let weights_sha256 = checkpoint_digest(initial)?
-    if weights_sha256.view() != source {
-        return .None
-    }
-    if elapsed_ns < receipt.elapsed_ns || actual.from_update != plan.warmup || actual.end_update != plan.steps || actual.trajectory.architecture != config.geometry || actual.trajectory.batch != config.batch {
-        return .None
-    }
     let machine = production_environment(identity, low_level: direct)?
     let backend = if plan.device.view() == "cpu" {
         "CPU"
@@ -207,8 +195,6 @@ fn measure_process(plan: EndToEndPlan, config: decoder_archive.TrainingConfig, i
             return .None
         }
     }
-    // Keep the child's unmodified receipt alongside the process clock.
-    publish_record(record_path(plan.prefix.view(), index, "training.log")?, raw)?.release()
     defer let implementation = plan.implementation.view().to_owned() else |_| {
         return .None
     }
@@ -233,10 +219,20 @@ fn measure_process(plan: EndToEndPlan, config: decoder_archive.TrainingConfig, i
     defer let matrix_arithmetic = receipt.matrix_arithmetic.view().to_owned() else |_| {
         return .None
     }
+    defer let weights_sha256 = source.to_owned() else |_| {
+        return .None
+    }
     let inputs_sha256 = inputs.offsets.log_sha256.view().to_owned() else |_| {
         return .None
     }
-    .Some(.{ implementation, identity = executable, protocol, architecture = copy(config.geometry), batch = copy(config.batch), data_sha256, workload = workload_name, backend = provider, workers, numerics, matrix_arithmetic, weights_sha256, inputs_sha256, units = 1, elapsed_ns })
+    defer let clock: ObservationContract = .{ implementation, identity = executable, protocol, architecture = copy(config.geometry), batch = copy(config.batch), data_sha256, workload = workload_name, backend = provider, workers, numerics, matrix_arithmetic, weights_sha256, inputs_sha256, units = 1, elapsed_ns }
+    let actual = child_workload(receipt, clock)?
+    if actual.from_update != plan.warmup || actual.end_update != plan.steps {
+        return .None
+    }
+    // Keep the child's unmodified receipt alongside the process clock.
+    let training = publish_record(record_path(plan.prefix.view(), index, "training.log")?, raw)?
+    .Some((clock, training))
 }
 
 fn preflight(plan: EndToEndPlan, inputs: TrainingInputs) -> Option[decoder_archive.TrainingConfig] {
@@ -275,13 +271,15 @@ fn preflight(plan: EndToEndPlan, inputs: TrainingInputs) -> Option[decoder_archi
 fn run_process(plan: EndToEndPlan, config: decoder_archive.TrainingConfig, inputs: TrainingInputs, index: UInt64) -> Option[(ObservationContract, Invocation)] {
     let prefix = plan.prefix.view()
     defer let result = record_path(prefix, index, "safetensors")?
-    defer let clock = measure_process(plan, config, inputs, index, result.view())?
+    let (measured, receipt) = measure_process(plan, config, inputs, index, result.view())?
+    defer let clock = measured
+    defer let training = receipt
     defer let bytes = load(result.view(), limit: decoder_archive.archive_limit)?
     defer let log_sha256 = checkpoint_digest(hash.DigestWords.from_digest(hash.sha256(bytes.as_slice())?))?
     defer let reference = duplicate_record(plan.reference)?
     defer let source = duplicate_record(plan.inputs)?
     let measurement = publish_clock(record_path(prefix, index, "timing.json")?, clock)?
-    .Some((clock, .{ measurement, artifacts = .{ reference, result = .{ log = result, log_sha256 }, inputs = .Some(source) } }))
+    .Some((clock, .{ measurement, artifacts = .{ reference, result = .{ log = result, log_sha256 }, inputs = .Some(source), training = .Some(training) } }))
 }
 
 fn complete_record(plan: EndToEndPlan, sink request: ProofInput) -> Option[ReferenceInput] {

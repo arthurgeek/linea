@@ -261,7 +261,7 @@ fn linked_external_artifact(record: Observation) -> Bool {
 // The panel also checks this reference digest against the complete,
 // independently validated Strict checkpoint from the native trial.
 fn torch_checkpoint_values(files: ComparedArtifacts) -> Option[UInt64] {
-    if files.inputs.is_some() || files.reference.log.view() == files.result.log.view() {
+    if files.inputs.is_some() || files.training.is_some() || files.reference.log.view() == files.result.log.view() {
         return .None
     }
     defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
@@ -292,7 +292,7 @@ fn reference_time(raw: Str, evidence: NumericalEvidence, measurement: Str) -> Op
     let units = updates * 16384
     match read evidence.artifacts {
         Some(files) => {
-            if files.inputs.is_some() || files.reference.log.view() == files.result.log.view() || files.reference.log_sha256.view() != evidence.reference_sha256.view() || files.result.log_sha256.view() != evidence.result_sha256.view() {
+            if files.inputs.is_some() || files.training.is_some() || files.reference.log.view() == files.result.log.view() || files.reference.log_sha256.view() != evidence.reference_sha256.view() || files.result.log_sha256.view() != evidence.result_sha256.view() {
                 return .None
             }
             if files.reference.log_sha256.view() == measurement || files.result.log_sha256.view() == measurement {
@@ -491,7 +491,7 @@ test "reference adaptation requires a matching measurement and independent numer
     // them, refusing a missing output must take precedence over its claim.
     let reference: Observation = .{ log = "missing-reference".to_owned().unwrap(), log_sha256 = proof.reference_sha256.view().to_owned().unwrap() }
     let result: Observation = .{ log = "missing-result".to_owned().unwrap(), log_sha256 = proof.result_sha256.view().to_owned().unwrap() }
-    mem.replace(&proof.artifacts, .Some(.{ reference, result, inputs = .None })).release()
+    mem.replace(&proof.artifacts, .Some(.{ reference, result, inputs = .None, training = .None })).release()
     testing.assert(reference_time(csv, proof, digest).is_none(), "missing retained outputs accepted")?
     mem.replace(&proof.artifacts, .None).release()
     proof.compared_values = 0

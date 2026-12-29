@@ -275,13 +275,13 @@ fn compare_checkpoints(files: ComparedArtifacts, identity: Str, corpus: Str, arc
             if start.view() != initial {
                 return .None
             }
-            match read files.inputs {
-                Some(file) => if !end_to_end_inputs(file, corpus, initial, offsets, state) {
-                    return .None
-                },
-                None => (),
-            }
         },
+    }
+    match read files.inputs {
+        Some(file) => if !end_to_end_inputs(file, corpus, initial, offsets, state) {
+            return .None
+        },
+        None => (),
     }
     // Both archived configurations have already checked the update clock,
     // index and label counts, physical and effective batch, clipping and
@@ -306,7 +306,7 @@ fn training_report(encoded: Str) -> Option[String] {
         error.release()
         return .None
     }
-    if input.schema_version != 1 || !is_digest(input.protocol.view()) || input.artifacts.inputs.is_some() {
+    if input.schema_version != 1 || !is_digest(input.protocol.view()) || input.artifacts.inputs.is_some() || input.artifacts.training.is_some() {
         return .None
     }
     defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()

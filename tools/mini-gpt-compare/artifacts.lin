@@ -14,6 +14,8 @@ struct ComparedArtifacts {
     reference: Observation,
     result: Observation,
     inputs: Option[Observation],
+    @json.field(omit_empty: true)
+    training: Option[Observation],
 }
 
 @derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
@@ -309,11 +311,30 @@ fn external_mean(raw: Str) -> Option[Float64] {
     .Some(value)
 }
 
-fn compare_outputs(files: ComparedArtifacts, contract: ObservationContract, measurement: Str) -> Option[UInt64] {
+fn child_workload(receipt: decoder_archive.TimingReceipt, contract: ObservationContract) -> Option[Workload] {
+    let actual = workload(receipt, contract.identity.view(), contract.data_sha256.view())?
+    if receipt.elapsed_ns > contract.elapsed_ns || actual.trajectory.architecture != contract.architecture || actual.trajectory.batch != contract.batch || receipt.numerics.view() != contract.numerics.view() || receipt.matrix_arithmetic.view() != contract.matrix_arithmetic.view() {
+        return .None
+    }
+    let initial = copy(actual.trajectory.initial_weights)?
+    if actual.starting_archive != .Some(copy(initial)) {
+        return .None
+    }
+    defer let digest = checkpoint_digest(initial)?
+    if digest.view() != contract.weights_sha256.view() {
+        return .None
+    }
+    .Some(actual)
+}
+
+fn compare_outputs(files: ComparedArtifacts, contract: ObservationContract, measurement: Str, require_receipt: Bool = true) -> Option[UInt64] {
     if files.reference.log.view() == files.result.log.view() {
         return .None
     }
     let name = contract.workload.view()
+    if files.training.is_some() && name != "end_to_end" {
+        return .None
+    }
     if files.inputs.is_some() && name != "generation_cached" && name != "generation_rolling" && name != "end_to_end" {
         return .None
     }
@@ -331,8 +352,28 @@ fn compare_outputs(files: ComparedArtifacts, contract: ObservationContract, meas
         if role == "low_level" && (files.inputs.is_none() || !contract.identity.view().starts_with("execution-v1/")) {
             return .None
         }
+        let expected: Option[Workload] = match read files.training {
+            Some(file) => {
+                if files.inputs.is_none() {
+                    return .None
+                }
+                defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
+                defer let bytes = checked_log(file, &seen)?
+                let raw = Str.from_bytes(bytes.as_slice()) else |_| {
+                    return .None
+                }
+                defer let receipt = decoder_archive.decode_timing_log(raw)?
+                .Some(child_workload(receipt, contract)?)
+            },
+            None => {
+                if require_receipt {
+                    return .None
+                }
+                .None
+            },
+        }
         defer let independent: Option[Observation] = .None
-        return compare_checkpoints(files, contract.identity.view(), contract.data_sha256.view(), contract.architecture, contract.batch, contract.weights_sha256.view(), independent, offsets: contract.inputs_sha256.view())
+        return compare_checkpoints(files, contract.identity.view(), contract.data_sha256.view(), contract.architecture, contract.batch, contract.weights_sha256.view(), independent, expected: expected, offsets: contract.inputs_sha256.view())
     }
     // Equal result bytes are expected for exact comparisons. The same
     // oracle can also serve multiple trials of one measurement protocol.
@@ -444,7 +485,7 @@ fn invocation_contract(raw: Str, role: Str, version: Option[String], blob: Optio
 
 // Reopen one process at a time. Independent deterministic runs may have
 // identical checkpoint bytes, but each must publish its own result path.
-fn compare_invocations(invocations: mem.Vec[Invocation], aggregate: ObservationContract, measurement: Str, version: Option[String], blob: Option[String]) -> Option[(String, String, UInt64)] {
+fn compare_invocations(invocations: mem.Vec[Invocation], aggregate: ObservationContract, measurement: Str, version: Option[String], blob: Option[String], require_receipt: Bool = true) -> Option[(String, String, UInt64)] {
     let count = invocations.length()
     if aggregate.workload.view() != "end_to_end" || count < 2 || count > 64 || count != aggregate.units {
         return .None
@@ -473,7 +514,7 @@ fn compare_invocations(invocations: mem.Vec[Invocation], aggregate: ObservationC
         if !same_invocation(measured, aggregate) || measured.elapsed_ns > UInt64.max - duration {
             return .None
         }
-        let compared = compare_outputs(*files, measured, raw)?
+        let compared = compare_outputs(*files, measured, raw, require_receipt: require_receipt)?
         if compared > UInt64.max - values || !&results.update(files.result.log_sha256.view().as_bytes()) {
             return .None
         }
@@ -561,6 +602,41 @@ fn prove_workload(encoded: Str) -> UInt8 {
     }
     io.println(output.view()).unwrap()
     0
+}
+
+test "a native process clock encloses its imported training interval" {
+    let raw = r#"{"implementation":"linea","identity":"example","protocol":"plan","architecture":{"vocabulary":65,"context":256,"depth":6,"width":384,"heads":6,"feed":1536,"tied":true},"batch":{"physical":8,"effective":64},"data_sha256":"data","workload":"end_to_end","backend":"CPU","workers":8,"numerics":"accelerated","matrix_arithmetic":"accelerated","weights_sha256":"weights","inputs_sha256":"offsets","units":1,"elapsed_ns":100}"#
+    defer var clock = json.decode[ObservationContract](raw).unwrap()
+    let weights = hash.DigestWords.from_digest(hash.sha256("weights".as_bytes()).unwrap())
+    mem.replace(&clock.weights_sha256, checkpoint_digest(weights).unwrap()).release()
+    var config = decoder_archive.fresh_config()
+    config.initial_weights = .Some(copy(weights))
+    let sampler = nn.WindowSampler.restore(config.sampling_seed, 128, 128).unwrap()
+    defer var receipt: decoder_archive.TimingReceipt = .{
+        schema_version = 2,
+        mode = "training_only".to_owned().unwrap(),
+        execution_identity = "example".to_owned().unwrap(),
+        numerics = "accelerated".to_owned().unwrap(),
+        matrix_arithmetic = "accelerated".to_owned().unwrap(),
+        from_update = 1,
+        end_update = 2,
+        targets = 16384,
+        state = config.state(sampler, 2),
+        contract = decoder_archive.DecoderTimingContract.resolved(config).unwrap(),
+        starting_archive = .Some(weights),
+        data_sha256 = "data".to_owned().unwrap(),
+        elapsed_ns = 100,
+    }
+    testing.assert(child_workload(receipt, clock).is_some(), "matching process and training clocks refused")?
+    clock.elapsed_ns = 99
+    testing.assert(child_workload(receipt, clock).is_none(), "process faster than its training interval accepted")?
+    clock.elapsed_ns = 101
+    testing.assert(child_workload(receipt, clock).is_some(), "process overhead refused")?
+    clock.batch = nn.BatchGeometry.new(32, 64).unwrap()
+    testing.assert(child_workload(receipt, clock).is_none(), "different batch accepted")?
+    clock.batch = copy(config.batch)
+    receipt.starting_archive = .None
+    testing.assert(child_workload(receipt, clock).is_none(), "missing source accepted")
 }
 
 test "end-to-end invocations differ from their aggregate only in clock and count" {
