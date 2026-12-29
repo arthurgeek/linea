@@ -1,0 +1,799 @@
+// Host implementations of checked matrix replay operations.
+import std.mem
+import std.task
+
+// Each output accumulates in original source order. Partition only
+// independent output lanes, preserving signed zeros and cancellation.
+fn host_sum_axis(source: HostMatrix, axis: UInt64, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let shape = source.dimensions()
+    let data = source.values()
+    if axis > 1 || !cpu_reduction.bulk(data.length()) {
+        return source.sum_keep_dims([axis]).map_err(gradient_error)
+    }
+    let rows = shape[0]
+    let width = shape[1]
+    let reduced = shape[axis]
+    let count = shape[1 - axis]
+    var values = mem.Vec.filled(count, Float32(0.0)).map_err(gradient_oom)?
+    var fill = inout [data, axis, rows, width, reduced, workers] |inout output: mem.View[Float32], inout _: mem.View[Float32]| {
+        let work = [data, axis, rows, width] |inout part: mem.View[Float32], first: UInt64| {
+            if axis == 0 {
+                for row in UInt64(0)..rows {
+                    let start = row * width + first
+                    let line = data.subspan(start, part.length()).unwrap()
+                    for column in UInt64(0)..part.length() {
+                        part[column] = add_gradient(part[column], line[column])
+                    }
+                }
+            } else {
+                for row in UInt64(0)..part.length() {
+                    let start = (first + row) * width
+                    let line = data.subspan(start, width).unwrap()
+                    var total = Float32(0.0)
+                    for column in UInt64(0)..width {
+                        total = add_gradient(total, line[column])
+                    }
+                    part[row] = total
+                }
+            }
+        }
+        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_reduction.units(reduced), policy: workers)
+    }
+    &values.split(count, &fill)
+    cpu_matrix_from_vec(
+        values,
+        if axis == 0 {
+            [UInt64(1), width]
+        } else {
+            [rows, UInt64(1)]
+        },
+    ).map_err(gradient_error)
+}
+
+fn host_binary(left: HostMatrix, right: HostMatrix, op: GradientBinary, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    match op {
+        Add => host_zip(left, right, add_gradient[Float32], workers, kind: .Some(op)),
+        Subtract => host_zip(left, right, subtract_gradient[Float32], workers, kind: .Some(op)),
+        Multiply => host_zip(left, right, multiply_host, workers, kind: .Some(op)),
+        Divide => host_zip(left, right, divide_host, workers, kind: .Some(op)),
+    }
+}
+
+fn host_zip_views(left: @simd mem.Slice[Float32], right: @simd mem.Slice[Float32], operation: GradientBinary, inout output: @simd mem.View[Float32]) {
+    if left.length() != output.length() || right.length() != output.length() {
+        panic("internal invariant broken: elementwise views have different lengths")
+    }
+    match operation {
+        Add => for index in UInt64(0)..output.length() {
+            output[index] = left[index] + right[index]
+        },
+        Subtract => for index in UInt64(0)..output.length() {
+            output[index] = left[index] - right[index]
+        },
+        Multiply => for index in UInt64(0)..output.length() {
+            output[index] = left[index] * right[index]
+        },
+        Divide => for index in UInt64(0)..output.length() {
+            output[index] = left[index] / right[index]
+        },
+    }
+}
+
+// Lend each complete row of the result to the same contiguous SIMD
+// operation used by equal-shaped inputs. Never repeat a source row in memory.
+fn host_zip_shared_row(matrix: mem.Slice[Float32], row: mem.Slice[Float32], operation: GradientBinary, reverse: Bool, inout output: mem.View[Float32]) {
+    let width = row.length()
+    if matrix.length() != output.length() || width == 0 || output.length() % width != 0 {
+        panic("internal invariant broken: invalid shared row")
+    }
+    for line in UInt64(0)..output.length() / width {
+        let first = line * width
+        let values = matrix.subspan(first, width).unwrap()
+        var write = inout [values, row, operation, reverse] |inout part: mem.View[Float32]| {
+            if reverse {
+                host_zip_views(row, values, operation, &part)
+            } else {
+                host_zip_views(values, row, operation, &part)
+            }
+        }
+        &output.with_span(first, width, &write)
+    }
+}
+
+// A scalar scale factor is shared by every output element. Each worker
+// reads its contiguous part of the matrix and writes the same range.
+fn host_scale(input: @simd mem.Slice[Float32], factor: Float32, inout output: @simd mem.View[Float32]) {
+    if input.length() != output.length() {
+        panic("internal invariant broken: scale views have different lengths")
+    }
+    for index in UInt64(0)..output.length() {
+        output[index] = input[index] * factor
+    }
+}
+
+// Read both inputs through checked broadcast strides. In particular,
+// a single row shared by the batch need not be copied for every row.
+fn host_zip[F: BinaryBody + Shareable + fn(left: Float32, right: Float32) -> Float32 where carries()](left: HostMatrix, right: HostMatrix, operation: F, workers: task.Policy, kind: Option[GradientBinary] = .None) -> Result[HostMatrix, GradientError] where F.Element == Float32 {
+    if left.dimensions() == right.dimensions() && cpu_binary.bulk(left.values().length()) {
+        let lhs = left.values()
+        let rhs = right.values()
+        let count = lhs.length()
+        defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
+        var fill = inout [lhs, rhs, operation, workers, kind] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+            let work = [lhs, rhs, operation, kind] |inout part: mem.View[Float32], first: UInt64| {
+                let a = lhs.subspan(first, part.length()).unwrap()
+                let b = rhs.subspan(first, part.length()).unwrap()
+                match copy(kind) {
+                    Some(binary) => host_zip_views(a, b, binary, &part),
+                    None => for i in UInt64(0)..part.length() {
+                        part[i] = operation(a[i], b[i])
+                    },
+                }
+            }
+            let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_binary.units(1), policy: workers)
+            .Ok(())
+        }
+        &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
+        return cpu_matrix_from_vec(values, left.dimensions()).map_err(gradient_error)
+    }
+    let shape = broadcast_shape[2, 2, 2](left.dimensions(), right.dimensions()) else {
+        return .Err(.Shape)
+    }
+    let a = broadcast_plan(left.dimensions(), shape) else {
+        return .Err(.Shape)
+    }
+    let b = broadcast_plan(right.dimensions(), shape) else {
+        return .Err(.Shape)
+    }
+    let count = a.length()
+    if !cpu_binary.bulk(count) {
+        return left.zip_broadcast(right, operation).map_err(gradient_error)
+    }
+    let lhs = left.values()
+    let rhs = right.values()
+    let left_strides = a.source_strides()
+    let right_strides = b.source_strides()
+    let width = shape[1]
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
+    var fill = inout [lhs, rhs, left_strides, right_strides, width, operation, workers, kind] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let work = [lhs, rhs, left_strides, right_strides, width, operation, kind] |inout part: mem.View[Float32], first: UInt64| {
+            if kind == .Some(.Multiply) {
+                if rhs.length() == 1 {
+                    let matrix = lhs.subspan(first * width, part.length()).unwrap()
+                    host_scale(matrix, rhs[0], &part)
+                    return
+                }
+                if lhs.length() == 1 {
+                    let matrix = rhs.subspan(first * width, part.length()).unwrap()
+                    host_scale(matrix, lhs[0], &part)
+                    return
+                }
+            }
+            if kind.is_some() && left_strides[1] == 1 && right_strides[1] == 1 {
+                if left_strides[0] == 0 && right_strides[0] == width {
+                    let matrix = rhs.subspan(first * width, part.length()).unwrap()
+                    host_zip_shared_row(matrix, lhs, copy(kind).unwrap(), true, &part)
+                    return
+                }
+                if right_strides[0] == 0 && left_strides[0] == width {
+                    let matrix = lhs.subspan(first * width, part.length()).unwrap()
+                    host_zip_shared_row(matrix, rhs, copy(kind).unwrap(), false, &part)
+                    return
+                }
+            }
+            for row in UInt64(0)..part.length() / width {
+                let left_base = (first + row) * left_strides[0]
+                let right_base = (first + row) * right_strides[0]
+                for column in UInt64(0)..width {
+                    let l = lhs[left_base + column * left_strides[1]]
+                    let r = rhs[right_base + column * right_strides[1]]
+                    part[row * width + column] = operation(l, r)
+                }
+            }
+        }
+        let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_binary.units(width), policy: workers)
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
+    cpu_matrix_from_vec(values, shape).map_err(gradient_error)
+}
+
+fn multiply_host(left: Float32, right: Float32) -> Float32 where carries() {
+    left.cpu_multiply(right)
+}
+
+fn divide_host(left: Float32, right: Float32) -> Float32 where carries() {
+    left.gradient_divide(right)
+}
+
+fn host_copy_row(source: @simd mem.Slice[Float32], inout output: @simd mem.View[Float32]) {
+    if source.length() != output.length() {
+        panic("internal invariant broken: row copy lengths differ")
+    }
+    for column in UInt64(0)..output.length() {
+        output[column] = source[column]
+    }
+}
+
+// Compute an offset once per contiguous row, rather than decoding every
+// scalar index across all logical axes. Callers validate the source geometry.
+fn host_copy_rows[F: Shareable + fn(row: UInt64) -> UInt64 where carries()](input: HostMatrix, shape: [UInt64; 2], offset: F, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let width = shape[1]
+    let count = element_count(shape) else {
+        return .Err(.Shape)
+    }
+    if count == 0 {
+        let empty: [Float32; 0] = []
+        return from_slice(empty.as_slice(), shape).map_err(gradient_error)
+    }
+    let source = input.values()
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
+    var fill = inout [source, width, offset, workers, count] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let work = [source, width, offset] |inout part: mem.View[Float32], first: UInt64| {
+            for row in UInt64(0)..part.length() / width {
+                let values = source.subspan(offset(first + row), width).unwrap()
+                var write = inout [values] |inout line: mem.View[Float32]| {
+                    host_copy_row(values, &line)
+                }
+                &part.with_span(row * width, width, &write)
+            }
+        }
+        let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_copy_rows.units(width), policy: cpu_copy_rows.choose(count, workers))
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
+    cpu_matrix_from_vec(values, shape).map_err(gradient_error)
+}
+
+fn host_slice(input: HostMatrix, origin: [UInt64; 2], shape: [UInt64; 2], workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let plan = slice_plan(input.dimensions(), origin, shape) else {
+        return .Err(.Shape)
+    }
+    let stride = plan.source_strides()[0]
+    let start = plan.source_offset()
+    host_copy_rows(input, shape, [stride, start] |row: UInt64| start + row * stride, workers)
+}
+
+// The checked window's final axis is contiguous. Decode only the three
+// row coordinates and copy the full innermost group with the row kernel.
+fn host_row_group_slice(input: HostMatrix, window: MatrixRowGroupSlice, shape: [UInt64; 2], workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let dimensions = [window.dimensions[0], window.dimensions[1], window.dimensions[2]]
+    let strides = [window.strides[0], window.strides[1], window.strides[2]]
+    let first = window.first
+    host_copy_rows(input, shape, [dimensions, strides, first] |row: UInt64| first + strided_index(dimensions, strides, row), workers)
+}
+
+fn host_swap_rows(input: HostMatrix, outer: UInt64, inner: UInt64, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let shape = input.dimensions()
+    if row_group_shape(shape, outer, inner).is_none() {
+        return .Err(.Shape)
+    }
+    let width = shape[1]
+    let offset = [outer, inner, width] |row: UInt64| {
+        let group = row / outer / inner
+        let original = (group * outer + row % outer) * inner + row / outer % inner
+        original * width
+    }
+    host_copy_rows(input, shape, offset, workers)
+}
+
+fn host_stacked_transpose(source: HostMatrix, planes: UInt64, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let dimensions = source.dimensions()
+    if planes == 0 || dimensions[0] % planes != 0 || dimensions[1] > UInt64.max / planes {
+        return .Err(.Shape)
+    }
+    let rows = dimensions[0] / planes
+    let width = dimensions[1]
+    let result = [planes * width, rows]
+    let data = source.values()
+    let count = data.length()
+    if !cpu_transpose.bulk(count) {
+        let plan = permutation_plan([planes, rows, width], [UInt64(0), 2, 1]).unwrap()
+        let moved: Cpu[mem.SystemAllocator] = source.data.copy_strided(plan.indexing, 0).map_err(gradient_error)?
+        return Tensor.from_storage(moved, result).map_err(gradient_error)
+    }
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
+    var fill = inout [data, rows, width, workers] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let work = [data, rows, width] |inout part: mem.View[Float32], first: UInt64| {
+            for row in UInt64(0)..part.length() / rows {
+                let column = first + row
+                let base = column / width * rows * width + column % width
+                for i in UInt64(0)..rows {
+                    part[row * rows + i] = data[base + i * width]
+                }
+            }
+        }
+        let _ = task.reduce_view(&output, rows, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_transpose.units(rows), policy: workers)
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
+    cpu_matrix_from_vec(values, result).map_err(gradient_error)
+}
+
+fn host_product(left: HostMatrix, right: HostMatrix, planes: UInt64, arithmetic: MatrixArithmetic, workers: task.Policy, shared_source: Bool, transpose_left: Bool, transpose_right: Bool) -> Result[HostMatrix, GradientError] {
+    let plan = stacked_product(left.dimensions(), right.dimensions(), planes, transpose_left: transpose_left, transpose_right: transpose_right) else {
+        return .Err(.Shape)
+    }
+    if transpose_left || transpose_right {
+        let flags = (if transpose_left {
+            UInt64(1)
+        } else {
+            0
+        }) + (if transpose_right {
+            UInt64(2)
+        } else {
+            0
+        })
+        if Float32.cpu_matrix_available(planes, plan.rows, plan.inner, plan.columns) {
+            defer var output: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), plan.count).map_err(gradient_oom)?
+            // A self-product with opposite orientations can select a much slower
+            // native kernel when both input pointers coincide. Keep the layout
+            // and stage one contiguous operand only for that aliasing case.
+            defer let staged: Option[Cpu[mem.SystemAllocator]] = if shared_source && transpose_left != transpose_right {
+                .Some(copy_cpu_slice(mem.system(), right.values()).map_err(gradient_error)?)
+            } else {
+                .None
+            }
+            let rhs = match read staged { Some(value) => value.values.as_slice(), None => right.values() }
+            if Float32.cpu_accelerated_product(&output, left.values(), rhs, planes, plan.rows, plan.inner, plan.columns, flags) {
+                return cpu_matrix_from_vec(output, plan.shape).map_err(gradient_error)
+            }
+        }
+        // Refused operands must retain the ordinary ordered contraction.
+        defer let a: Option[HostMatrix] = if transpose_left {
+            .Some(host_stacked_transpose(left, planes, workers)?)
+        } else {
+            .None
+        }
+        defer let b: Option[HostMatrix] = if transpose_right {
+            .Some(host_stacked_transpose(right, planes, workers)?)
+        } else {
+            .None
+        }
+        let lhs = match read a { Some(value) => value.values(), None => left.values() }
+        let rhs = match read b { Some(value) => value.values(), None => right.values() }
+        let data = matmul_cpu_plain(mem.system(), lhs, rhs, planes, plan.rows, plan.inner, plan.columns, workers, .Strict).map_err(gradient_error)?
+        return Tensor.from_storage(data, plan.shape).map_err(gradient_error)
+    }
+    let data = matmul_cpu_plain(mem.system(), left.values(), right.values(), plan.batches, plan.rows, plan.inner, plan.columns, workers, arithmetic).map_err(gradient_error)?
+    Tensor.from_storage(data, plan.shape).map_err(gradient_error)
+}
+
+@derive(Release)
+struct HostNormState {
+    activation: UInt64,
+    inverses: mem.Vec[Float32],
+}
+
+fn host_layer_norm(input: HostMatrix, epsilon: Float32, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let (output, state) = host_layer_norm_state(input, epsilon, save: false, workers: workers)?
+    state.release()
+    .Ok(output)
+}
+
+// Keep every reduction within its original row and in its original order.
+fn normalize_host_row(source: mem.Slice[Float32], epsilon: Float32, base: UInt64, inout output: mem.View[Float32]) -> Float32 {
+    let (anchor, scale, mean, inverse, deviation) = layer_statistics(source, epsilon)
+    for column in UInt64(0)..source.length() {
+        output[base + column] = normalized_layer_value(source[column], anchor, scale, mean, inverse)
+    }
+    deviation
+}
+
+fn host_layer_norm_state(input: HostMatrix, epsilon: Float32, save: Bool, workers: task.Policy = .Sequential) -> Result[(HostMatrix, Option[mem.Vec[Float32]]), GradientError] {
+    let shape = input.dimensions()
+    let width = shape[1]
+    let input_values = input.values()
+    let count = input_values.length()
+    defer var values: mem.Vec[Float32] = mem.Vec.new()
+    defer var inverses: mem.Vec[Float32] = mem.Vec.new()
+    &values.reserve(count).map_err(gradient_oom)?
+    if save {
+        &inverses.reserve(shape[0]).map_err(gradient_oom)?
+    }
+    var fill = inout [input_values, shape, width, epsilon, save, workers, count, inout inverses] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let parallel = cpu_normalization.parallel(count, workers)
+        if save && parallel {
+            let partition = cpu_normalization.resolve(count, width, workers)
+            var stats = inout [input_values, width, epsilon, partition, inout output] |_: mem.Slice[Float32], inout saved: mem.View[Float32]| -> Result[(), mem.Oom] {
+                let work = [input_values, width, epsilon] |inout rows: mem.View[Float32], inout deviations: mem.View[Float32], first: UInt64| {
+                    for row in UInt64(0)..deviations.length() {
+                        let source = input_values.subspan((first + row) * width, width).unwrap()
+                        deviations[row] = normalize_host_row(source, epsilon, row * width, &rows)
+                    }
+                }
+                task.for_each_view_pair(&output, &saved, width, work, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy, second_width: .Some(1))
+                .Ok(())
+            }
+            &inverses.initialize_reserved_tail(shape[0], &stats)?
+        } else if parallel {
+            let work = [input_values, width, epsilon] |inout part: mem.View[Float32], first: UInt64| {
+                for row in UInt64(0)..part.length() / width {
+                    let source = input_values.subspan((first + row) * width, width).unwrap()
+                    let _ = normalize_host_row(source, epsilon, row * width, &part)
+                }
+            }
+            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_normalization.units(width), policy: workers)
+        } else {
+            for row in UInt64(0)..shape[0] {
+                let base = row * width
+                let source = input_values.subspan(base, width).unwrap()
+                let deviation = normalize_host_row(source, epsilon, base, &output)
+                if save {
+                    &inverses.push(deviation).unwrap()
+                }
+            }
+        }
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
+    let output: HostMatrix = Tensor.from_storage(Cpu { values }, shape).map_err(gradient_error)?
+    let state: Option[mem.Vec[Float32]] = if save {
+        .Some(inverses)
+    } else {
+        inverses.release()
+        .None
+    }
+    .Ok((output, state))
+}
+
+fn host_layer_norm_pullback(incoming: HostMatrix, activation: HostMatrix, deviations: mem.Vec[Float32], workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let shape = incoming.dimensions()
+    let width = shape[1]
+    let count = incoming.values().length()
+    if shape != activation.dimensions() || shape[0] != deviations.length() {
+        return .Err(.Shape)
+    }
+    if count == 0 {
+        return from_slice(incoming.values(), shape).map_err(gradient_error)
+    }
+    let upstream = incoming.values()
+    let normalized = activation.values()
+    let inverses = deviations.as_slice()
+    let partition = cpu_normalization.resolve(count, width, workers)
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
+    var fill = inout [upstream, normalized, inverses, width, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let work = [upstream, normalized, inverses, width] |inout part: mem.View[Float32], first: UInt64| {
+            for row in UInt64(0)..part.length() / width {
+                let base = (first + row) * width
+                let signal = upstream.subspan(base, width).unwrap()
+                let activation = normalized.subspan(base, width).unwrap()
+                let means = layer_gradient_means(signal, activation)
+                let inverse = inverses[first + row]
+                for column in UInt64(0)..width {
+                    part[row * width + column] = layer_input_derivative(signal[column], activation[column], means, inverse)
+                }
+            }
+        }
+        let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
+    cpu_matrix_from_vec(values, shape).map_err(gradient_error)
+}
+
+fn host_softmax_pullback_rows(line: AxisScanPlan, incoming: mem.Slice[Float32], probability: mem.Slice[Float32], mask: Option[mem.Slice[Float32]], first: UInt64, inout output: mem.View[Float32]) {
+    for group in UInt64(0)..(line.length() / line.width()) {
+        let origin = line.line_origin(group)
+        var total = Float32(0.0)
+        var correction = Float32(0.0)
+        for coordinate in UInt64(0)..line.width() {
+            let at = origin + coordinate * line.stride()
+            let source = first + at
+            if mask.is_some() && copy(mask).unwrap()[source] != 0.0 {
+                continue
+            }
+            let term = probability[source].cpu_multiply(incoming[source])
+            let (next, lost) = compensated_add(total, correction, term, add_gradient[Float32], subtract_gradient[Float32])
+            if next.is_finite() && lost.is_finite() {
+                total = next
+                correction = lost
+            } else {
+                total = total.cpu_add(term)
+                correction = 0.0
+            }
+        }
+        for coordinate in UInt64(0)..line.width() {
+            let at = origin + coordinate * line.stride()
+            let source = first + at
+            if mask.is_some() && copy(mask).unwrap()[source] != 0.0 {
+                output[at] = 0.0
+                continue
+            }
+            output[at] = probability[source].cpu_multiply(incoming[source].gradient_subtract(total))
+        }
+    }
+}
+
+fn host_softmax_pullback(incoming: HostMatrix, probability: HostMatrix, axis: UInt64, mask: Option[mem.Slice[Float32]], workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let shape = incoming.dimensions()
+    let line = axis_line_plan(shape, axis).unwrap()
+    if line.width() == 0 {
+        return from_slice(incoming.values(), shape).map_err(gradient_error)
+    }
+    let upstream = incoming.values()
+    let probabilities = probability.values()
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), line.length()).map_err(gradient_oom)?
+    var fill = inout [line, upstream, probabilities, mask, workers] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        if line.stride() != 1 || !cpu_softmax.parallel(line.length(), workers) {
+            host_softmax_pullback_rows(line, upstream, probabilities, mask, 0, &output)
+        } else {
+            let width = line.width()
+            let work = [upstream, probabilities, mask, width] |inout part: mem.View[Float32], first: UInt64| {
+                let rows = AxisScanPlan { count = part.length(), axis_width = width, axis_stride = 1 }
+                host_softmax_pullback_rows(rows, upstream, probabilities, mask, first * width, &part)
+            }
+            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_softmax.units(width), policy: workers)
+        }
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(line.length(), &fill).map_err(gradient_oom)?
+    cpu_matrix_from_vec(values, shape).map_err(gradient_error)
+}
+
+fn host_cross_entropy_derivative(input: HostMatrix, labels: mem.Slice[UInt32]) -> Result[HostMatrix, GradientError] {
+    let shape = input.dimensions()
+    let width = shape[1]
+    var values = mem.Vec.filled(input.values().length(), Float32(0.0)).map_err(gradient_oom)?
+    for row in UInt64(0)..shape[0] {
+        let base = row * width
+        let target = UInt64(labels[row])
+        let scores = input.values().subspan(base, width).unwrap()
+        if !finite_class_row(scores) {
+            for column in UInt64(0)..width {
+                values[base + column] = Float32.from_bits(2143289344)
+            }
+            continue
+        }
+        let maximum = class_maximum(input.values(), base, 1, width, true).unwrap()
+        var derivatives = class_gradient(input.values(), base, 1, width, Float32(maximum))
+        for column in UInt64(0)..width {
+            let probability = competing_probability(&derivatives, input.values()[base + column], column == target)
+            if column != target {
+                values[base + column] = probability
+            }
+        }
+        values[base + target] = 0.0 - derivatives.competitors
+    }
+    Tensor.from_storage(Cpu { values }, shape).map_err(gradient_error)
+}
+
+/// A fixed scalar loss and its selected adjoints. The program owns the same
+/// recorded seed, masks and VJP as resident execution. Each run observes only
+/// the selected slots; refresh weights or inputs between completed updates.
+// Every output is determined by its absolute Philox block and lane. Partition
+// complete blocks and write inverted multipliers directly, including tails.
+fn host_dropout_mask(rule: Dropout, key: RandomKey, shape: [UInt64; 2], workers: task.Policy) -> Result[Option[HostMatrix], GradientError] {
+    if !rule.enabled() {
+        return .Ok(.None)
+    }
+    let count = float_count(shape) else {
+        return .Err(.Shape)
+    }
+    if count % 4 != 0 || !cpu_dropout.parallel(count, workers) {
+        return rule.mask(key, shape).map_err(gradient_error)
+    }
+    let probability = rule.probability
+    let (threshold, multiplier) = rule.mask_parameters()
+    let scale = Float32.from_bits(multiplier)
+    let (_, _, offset) = key.parameters()
+    let aligned = offset % 4 == 0
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
+    var fill = inout [key, aligned, threshold, scale, probability, workers] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let work = [key, aligned, threshold, scale, probability] |inout part: mem.View[Float32], first: UInt64| {
+            for block in UInt64(0)..part.length() / 4 {
+                if aligned {
+                    let words = uniform_words(key, key.position(first + block))
+                    for lane in UInt64(0)..4 {
+                        part[4 * block + lane] = if words[lane] >> 8 < threshold {
+                            0.0
+                        } else {
+                            scale
+                        }
+                    }
+                } else {
+                    let draws = key.uniform_block(first + block)
+                    for lane in UInt64(0)..4 {
+                        part[4 * block + lane] = if draws[lane] < probability {
+                            0.0
+                        } else {
+                            scale
+                        }
+                    }
+                }
+            }
+        }
+        let _ = task.reduce_view(&output, 4, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_dropout.units(4), policy: workers)
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
+    .Ok(.Some(cpu_matrix_from_vec(values, shape).map_err(gradient_error)?))
+}
+
+impl Cpu[mem.SystemAllocator] {
+    fn with_host_view[F: inout fn(inout left: mem.View[Float32], inout right: mem.View[Float32])](inout self: Self, inout body: F) {
+        let count = self.values.length()
+        &self.values.split(count, &body)
+    }
+}
+
+// Limiting lanes still execute before gelu_finish selects their result.
+fn host_gelu_tail_magnitude(value: Float32) -> Float32 where carries() {
+    let magnitude = value.abs()
+    if magnitude >= 16.0 {
+        0.0
+    } else {
+        magnitude
+    }
+}
+
+// Each worker owns two equally sized views. Keep the input, Gaussian
+// factor and exponential in the lane until both results have been written.
+fn host_gelu_part(inout result: @simd mem.View[Float32], inout slopes: @simd mem.View[Float32]) {
+    if result.length() != slopes.length() {
+        panic("internal invariant broken: paired GELU views have different lengths")
+    }
+    for i in UInt64(0)..slopes.length() {
+        let value = slopes[i]
+        let amount = host_gelu_tail_magnitude(value)
+        let factor = gaussian_tail_factor(amount)
+        let exponential = gelu_exponential(amount)
+        result[i] = gelu_finish(value, factor, exponential, derivative: false)
+        slopes[i] = gelu_finish(value, factor, exponential, derivative: true)
+    }
+}
+
+// The planner proves no other consumer sees this preactivation. Mutate
+// its private storage only after allocating the new activation.
+fn host_gelu_pair(inout source: HostMatrix, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let shape = source.dimensions()
+    let count = source.values().length()
+    let partition = cpu_gelu.resolve(count, 1, workers)
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
+    var fill = inout [inout source, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        var replace = inout [inout output, partition] |inout storage: Cpu[mem.SystemAllocator]| -> Result[(), CpuError] {
+            var split = inout [inout output, partition] |inout preactivation: mem.View[Float32], inout _: mem.View[Float32]| {
+                let work = |inout result: mem.View[Float32], inout slopes: mem.View[Float32], _first: UInt64| {
+                    host_gelu_part(&result, &slopes)
+                }
+                task.for_each_view_pair(&output, &preactivation, 1, work, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
+            }
+            &storage.with_host_view(&split)
+            .Ok(())
+        }
+        &source.update_storage(&replace).unwrap()
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
+    cpu_matrix_from_vec(values, shape).map_err(gradient_error)
+}
+
+// The incoming adjoint and saved preactivation must align exactly. Once
+// checked, both operands have independent rows and can share the existing
+// parallel binary evaluator without changing the scalar derivative.
+fn host_gelu_backward(incoming: HostMatrix, input: HostMatrix, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    if incoming.dimensions() != input.dimensions() {
+        return .Err(.Shape)
+    }
+    host_zip(incoming, input, gelu_backward, workers)
+}
+
+fn host_gelu_values(input: @simd mem.Slice[Float32], inout output: @simd mem.View[Float32]) {
+    if input.length() != output.length() {
+        panic("internal invariant broken: GELU input and output have different lengths")
+    }
+    for index in UInt64(0)..input.length() {
+        output[index] = gelu(input[index])
+    }
+}
+
+// Prepared execution has no eager tape to allocate both activation and
+// slope. Partition only the output, retaining the scalar GELU contract.
+fn host_gelu(input: HostMatrix, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+    let source = input.values()
+    if !cpu_gelu.parallel(source.length(), workers) {
+        return input.map(gelu).map_err(gradient_error)
+    }
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), source.length()).map_err(gradient_oom)?
+    var fill = inout [source, workers] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let work = [source] |inout part: mem.View[Float32], first: UInt64| {
+            let input = source.subspan(first, part.length()).unwrap()
+            host_gelu_values(input, &part)
+        }
+        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_gelu.units(1), policy: workers)
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(source.length(), &fill).map_err(gradient_oom)?
+    cpu_matrix_from_vec(values, input.dimensions()).map_err(gradient_error)
+}
+
+// Scan an enabled prefix once, skipping the mask in the remaining passes.
+// The maximum and compensated sum still follow the scalar line order.
+fn host_softmax_prefix(values: mem.Slice[Float32], excluded: mem.Slice[Float32], inout output: mem.View[Float32]) {
+    let width = values.length()
+    var count = UInt64(0)
+    while count < width && excluded[count] == 0.0 {
+        count += 1
+    }
+    for index in count..width {
+        if excluded[index] == 0.0 {
+            let line = AxisScanPlan { count = width, axis_width = width, axis_stride = 1 }
+            normalize_cpu_axis(line, false, [values] |i: UInt64| values[i], [excluded] |i: UInt64| excluded[i] != 0.0, &output)
+            return
+        }
+        output[index] = 0.0
+    }
+    if count == 0 {
+        return
+    }
+    let active = AxisScanPlan { count, axis_width = count, axis_stride = 1 }
+    normalize_cpu_axis(active, false, [values] |i: UInt64| values[i], |_i: UInt64| false, &output)
+}
+
+fn normalize_host_axis(line: AxisScanPlan, source: mem.Slice[Float32], mask: Option[mem.Slice[Float32]], start: UInt64, inout output: mem.View[Float32], prefix: Bool) {
+    let value_at = [source, start] |index: UInt64| source[start + index]
+    match read mask {
+        Some(excluded) => {
+            if prefix && line.stride() == 1 && line.width() != 0 && cpu_softmax.bulk(line.length()) {
+                let width = line.width()
+                for row in UInt64(0)..line.length() / width {
+                    let first = row * width
+                    let values = source.subspan(start + first, width).unwrap()
+                    let mask_row = excluded.subspan(start + first, width).unwrap()
+                    var write = inout [values, mask_row] |inout part: mem.View[Float32]| {
+                        host_softmax_prefix(values, mask_row, &part)
+                    }
+                    &output.with_span(first, width, &write)
+                }
+                return
+            }
+            let excluded_at = [excluded, start] |index: UInt64| excluded[start + index] != 0.0
+            normalize_cpu_axis(line, false, value_at, excluded_at, &output)
+        },
+        None => normalize_cpu_axis(line, false, value_at, |_index: UInt64| false, &output),
+    }
+}
+
+fn host_softmax(input: HostMatrix, axis: UInt64, mask: Option[mem.Slice[Float32]], workers: task.Policy, prefix: Bool = false) -> Result[HostMatrix, GradientError] {
+    let line = axis_line_plan(input.dimensions(), axis).unwrap()
+    let input_values = input.values()
+    defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), line.length()).map_err(gradient_oom)?
+    var fill = inout [line, input_values, mask, workers, prefix] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        if line.stride() != 1 || !cpu_softmax.parallel(line.length(), workers) {
+            normalize_host_axis(line, input_values, mask, 0, &output, prefix)
+        } else {
+            let width = line.width()
+            let work = [input_values, mask, width, prefix] |inout part: mem.View[Float32], first: UInt64| {
+                let rows = AxisScanPlan { count = part.length(), axis_width = width, axis_stride = 1 }
+                normalize_host_axis(rows, input_values, mask, first * width, &part, prefix)
+            }
+            let minimum = cpu_softmax.units(width)
+            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: minimum, policy: workers)
+        }
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(line.length(), &fill).map_err(gradient_oom)?
+    cpu_matrix_from_vec(values, input.dimensions()).map_err(gradient_error)
+}
+
+fn finite_class_row(scores: mem.Slice[Float32]) -> Bool {
+    for index in UInt64(0)..scores.length() {
+        if !scores[index].is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+fn host_cross_entropy(input: HostMatrix, labels: mem.Slice[UInt32], finite_only: Bool = false) -> Result[HostMatrix, GradientError] {
+    let shape = input.dimensions()
+    var losses = ClassLossSum.new()
+    for row in UInt64(0)..shape[0] {
+        if finite_only && !finite_class_row(input.values().subspan(row * shape[1], shape[1]).unwrap()) {
+            return matrix([[Float32.from_bits(2143289344)]]).map_err(gradient_error)
+        }
+        let stats = class_line(input.values(), row * shape[1], 1, shape[1], UInt64(labels[row]), allow_mask: true).unwrap()
+        &losses.include(stats)
+    }
+    matrix([[Float32(losses.mean(shape[0]))]]).map_err(gradient_error)
+}

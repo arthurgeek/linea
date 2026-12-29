@@ -1,0 +1,44 @@
+import std.env
+import std.gpu
+
+fn split_bits(value: Float32) -> [UInt32; 2] where carries() {
+    let bits = value.to_bits()
+    [bits, bits ^ 2147483648]
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    let input = [Float32(-0.0), Float32.from_bits(1), Float32.from_bits(1065353217), Float32.from_bits(2143289344), Float32(3.0)]
+    defer let values = device.upload(input.as_slice(), [UInt64(5)]).unwrap()
+    defer let producer = gpu.ready(values).unwrap()
+    let (first, second) = producer.retain_output().unwrap().map_split(split_bits).unwrap()
+    defer let left = first.wait().unwrap()
+    defer let right = second.wait().unwrap()
+    defer let words = gpu.download(left).unwrap()
+    defer let signs = gpu.download(right).unwrap()
+    for i in UInt64(0)..input.length() {
+        let expected = split_bits(input[i])
+        if words[i] != expected[0] || signs[i] != expected[1] {
+            return 2
+        }
+    }
+    let none: [Float32; 0] = []
+    defer let empty = device.upload(none.as_slice(), [UInt64(0)]).unwrap()
+    defer let ready = gpu.ready(empty).unwrap()
+    let (a, b) = ready.retain_output().unwrap().map_split(split_bits).unwrap()
+    defer let empty_left = a.wait().unwrap()
+    defer let empty_right = b.wait().unwrap()
+    if empty_left.dimensions() != [UInt64(0)] || empty_right.dimensions() != [UInt64(0)] {
+        return 3
+    }
+    0
+}

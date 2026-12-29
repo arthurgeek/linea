@@ -1,0 +1,116 @@
+import std.mem
+import std.task
+import std.testing
+
+/// Evaluate a typed recording callback and differentiate its scalar objective
+/// with respect to one explicitly selected input. The returned tensor owns
+/// its values independently of the inputs and recording.
+pub fn value_and_grad[T: GradientFloat + Owned + Shareable, let rank: UInt64, S: CpuValues[T], let count: UInt64](inputs: [borrow Tensor[T, rank, S]; count], wrt: UInt64, objective: fn(inout tape: GradientTape[T, rank], inputs: [UInt64; count]) -> Result[UInt64, GradientError], workers: task.Policy = .Sequential, arithmetic: Option[MatrixArithmetic] = .None, numerics: Numerics = .Accelerated) -> Result[(T, Tensor[T, rank, Cpu[mem.SystemAllocator, T]]), GradientError] {
+    if wrt >= count || workers.worker_limit() == 0 {
+        return .Err(.Shape)
+    }
+    defer var tape: GradientTape[T, rank] = GradientTape.new_with_policy(workers, arithmetic, numerics: numerics)
+    var nodes: [UInt64; count] = mem.filled(0)
+    for i in UInt64(0)..count {
+        nodes[i] = &tape.input(*inputs[i])?
+    }
+    let root = record_scalar_objective(&tape, nodes, objective)?
+    let value = copy(tape.value_slice(root, [])?[0])
+    defer let gradients = tape.backward(root)?
+    .Ok((value, gradients.value(nodes[wrt])?))
+}
+
+// Shared by the eager and resident function-level entry points.
+internal fn record_scalar_objective[T: GradientFloat + Owned + Shareable, let rank: UInt64, let count: UInt64](inout tape: GradientTape[T, rank], nodes: [UInt64; count], objective: fn(inout tape: GradientTape[T, rank], inputs: [UInt64; count]) -> Result[UInt64, GradientError]) -> Result[UInt64, GradientError] {
+    // The witness retains this recording's unique lease table independently
+    // of the tape. Reset or replacement invalidates it even if node numbers
+    // and allocation addresses are reused by the callback.
+    let scope = mem.LeaseSlots.new(1).map_err(gradient_oom)?
+    defer let witness = scope.claim().unwrap()
+    mem.replace(&tape.objective_scope, .Some(scope)).release()
+    let root = objective(&tape, nodes)?
+    let settled = match read tape.objective_scope {
+        Some(owner) => witness.belongs(owner),
+        None => false,
+    }
+    if !settled {
+        return .Err(.UnknownNode)
+    }
+    let shape = tape.node_shape(root)?
+    if element_count(shape) != .Some(UInt64(1)) {
+        return .Err(.Shape)
+    }
+    mem.replace(&tape.objective_scope, .None).release()
+    .Ok(root)
+}
+
+/// Evaluate the same scalar objective and return only the selected derivative.
+pub fn grad[T: GradientFloat + Owned + Shareable, let rank: UInt64, S: CpuValues[T], let count: UInt64](inputs: [borrow Tensor[T, rank, S]; count], wrt: UInt64, objective: fn(inout tape: GradientTape[T, rank], inputs: [UInt64; count]) -> Result[UInt64, GradientError], workers: task.Policy = .Sequential, arithmetic: Option[MatrixArithmetic] = .None, numerics: Numerics = .Accelerated) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], GradientError] {
+    let (value, derivative) = value_and_grad(inputs, wrt, objective, workers, arithmetic, numerics: numerics)?
+    value.release()
+    .Ok(derivative)
+}
+
+fn recorded_square(inout tape: GradientTape[Float32, 1], inputs: [UInt64; 1]) -> Result[UInt64, GradientError] {
+    let x = inputs[0]
+    &tape.binary(x, x, .Multiply)
+}
+
+fn recorded_linear_objective(inout tape: GradientTape[Float64, 2], inputs: [UInt64; 2]) -> Result[UInt64, GradientError] {
+    let product = &tape.matmul(inputs[1], inputs[0])?
+    &tape.sum(product)
+}
+
+test "function-level recording returns scalar values and selected owned adjoints" {
+    defer let input = from_slice([Float32(3.0)].as_slice(), [UInt64(1)]).unwrap()
+    let (value, derivative) = value_and_grad([borrow input], 0, recorded_square).unwrap()
+    defer derivative.release()
+    testing.assert_eq(value, Float32(9.0), "square value")?
+    testing.assert_eq(derivative.values(), [Float32(6.0)].as_slice(), "square derivative")?
+    defer let weights = from_slice_typed([Float64(2.0), 4.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let data = from_slice_typed([Float64(3.0), 5.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let (loss, weight_gradient) = value_and_grad([borrow weights, borrow data], 0, recorded_linear_objective).unwrap()
+    defer weight_gradient.release()
+    testing.assert_eq(loss, Float64(26.0), "matrix objective")?
+    testing.assert_eq(weight_gradient.values(), [Float64(3.0), 5.0].as_slice(), "explicit weight gradient")?
+    defer let data_gradient = grad([borrow weights, borrow data], 1, recorded_linear_objective).unwrap()
+    testing.assert_eq(data_gradient.values(), [Float64(2.0), 4.0].as_slice(), "explicit data gradient")
+}
+
+test "function-level recording rejects invalid targets and nonscalar objectives" {
+    defer let scalar = from_slice([Float32(3.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer let wrong = value_and_grad([borrow scalar], 1, recorded_square)
+    testing.assert(match read wrong {
+        Err(Shape) => true,
+        _ => false,
+    }, "out of range target")?
+    defer let vector = from_slice([Float32(1.0), 2.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let nonscalar = grad([borrow vector], 0, recorded_square)
+    testing.assert(match read nonscalar {
+        Err(Shape) => true,
+        _ => false,
+    }, "nonscalar objective")
+}
+
+fn reset_objective(inout tape: GradientTape[Float32, 1], _inputs: [UInt64; 1]) -> Result[UInt64, GradientError] {
+    &tape.reset()
+    let replacement = &tape.input_slice([Float32(10.0)].as_slice(), [UInt64(1)])?
+    &tape.binary(replacement, replacement, .Multiply)
+}
+
+fn replace_objective(inout tape: GradientTape[Float32, 1], _inputs: [UInt64; 1]) -> Result[UInt64, GradientError] {
+    let replacement_tape: GradientTape[Float32, 1] = GradientTape.new()
+    mem.replace(&tape, replacement_tape).release()
+    let replacement = &tape.input_slice([Float32(10.0)].as_slice(), [UInt64(1)])?
+    &tape.binary(replacement, replacement, .Multiply)
+}
+
+test "function-level recording refuses reset replacement and invalid worker policy" {
+    defer let input = from_slice([Float32(3.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer let reset = value_and_grad([borrow input], 0, reset_objective)
+    testing.assert(match read reset { Err(UnknownNode) => true, _ => false }, "reset redirected the derivative")?
+    defer let replaced = value_and_grad([borrow input], 0, replace_objective)
+    testing.assert(match read replaced { Err(UnknownNode) => true, _ => false }, "replacement redirected the derivative")?
+    defer let no_workers = value_and_grad([borrow input], 0, recorded_square, workers: .Threads(0))
+    testing.assert(match read no_workers { Err(Shape) => true, _ => false }, "invalid worker count")
+}

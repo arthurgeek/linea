@@ -3,6 +3,15 @@ import std.testing
 
 // Storage owns numerical elements; tensors add checked dimensions. Returned
 // storage is adopted through the same shape check as an explicit constructor.
+/// Numerical contract for matrix contractions. Accelerated permits a
+/// qualified Float32 device algorithm; ordered arithmetic is always a
+/// valid fallback. Other element types retain their existing arithmetic.
+@(copyable, derive(Equatable, Debug))
+pub enum MatrixArithmetic {
+    Strict,
+    Accelerated,
+}
+
 pub trait Storage[T]: Release {
     type Error
 
@@ -16,12 +25,12 @@ pub trait Storage[T]: Release {
 
     fn reduce[B: BinaryBody](self: Self, initial: T, body: B) -> Result[Self, Self.Error] where B.Element == T, carries(.Ok: self, initial, body)
 
-    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] where carries(.Ok: self, right)
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: MatrixArithmetic = .Accelerated) -> Result[Self, Self.Error] where carries(.Ok: self, right)
 }
 
 pub trait BatchedMatmulStorage[T]: Storage[T] {
     // An unrepresentable batch count with entirely empty storage is passed as four zeros.
-    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] where carries(.Ok: self, right)
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: MatrixArithmetic = .Accelerated) -> Result[Self, Self.Error] where carries(.Ok: self, right)
 }
 
 pub trait BroadcastStorage[T]: Storage[T] {
@@ -327,7 +336,7 @@ test "pad plan places the source at the lower edges" {
     testing.assert_eq(plan.length(), UInt64(18), "plan changed the padded length")?
 }
 
-fn pad_plan[let rank: UInt64](input: [UInt64; rank], low: [UInt64; rank], high: [UInt64; rank]) -> Option[PadPlan[rank]] {
+internal fn pad_plan[let rank: UInt64](input: [UInt64; rank], low: [UInt64; rank], high: [UInt64; rank]) -> Option[PadPlan[rank]] {
     var output: [UInt64; rank] = mem.filled(0)
     for axis in UInt64(0)..rank {
         let space = UInt64.max - input[axis]
@@ -351,6 +360,10 @@ struct ConcatPlan[let rank: UInt64] {
 }
 
 impl[let rank: UInt64] ConcatPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.shape)
+    }
+
     pub fn length(self: Self) -> UInt64 {
         self.count
     }
@@ -375,7 +388,7 @@ test "concat plan includes trailing dimensions in both block lengths" {
     testing.assert_eq(plan.length(), UInt64(30), "plan lost a pair of blocks")?
 }
 
-fn concat_plan[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank], axis: UInt64) -> Option[ConcatPlan[rank]] {
+internal fn concat_plan[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank], axis: UInt64) -> Option[ConcatPlan[rank]] {
     if axis >= rank || right[axis] > UInt64.max - left[axis] {
         return .None
     }
@@ -437,13 +450,13 @@ impl[let output_rank: UInt64] ArgmaxPlan[output_rank] {
 }
 
 test "argmax plan counts strided lines across an interior axis" {
-    let plan = argmax_plan[3, 2]([UInt64(2), 3, 4], 1, false).unwrap()
+    let plan = argmax_plan[3, 2]([UInt64(2), 3, 4], 1, keep_dims: false).unwrap()
     testing.assert_eq(plan.input_length(), UInt64(24), "incorrect input length")?
     testing.assert_eq(plan.length(), UInt64(8), "incorrect line count")?
     testing.assert_eq(plan.axis_width(), UInt64(3), "incorrect line width")?
     testing.assert_eq(plan.axis_stride(), UInt64(4), "incorrect stride between candidates")?
-    testing.assert(argmax_plan[2, 1]([UInt64.max, 2], 1, false).is_none(), "overflowing input length was accepted")?
-    testing.assert(argmax_plan[3, 2]([UInt64.max, 0, 2], 1, false).is_none(), "overflowing output length was accepted")?
+    testing.assert(argmax_plan[2, 1]([UInt64.max, 2], 1, keep_dims: false).is_none(), "overflowing input length was accepted")?
+    testing.assert(argmax_plan[3, 2]([UInt64.max, 0, 2], 1, keep_dims: false).is_none(), "overflowing output length was accepted")?
 }
 
 fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank], axis: UInt64, keep_dims: Bool) -> Option[ArgmaxPlan[output_rank]] {
@@ -548,7 +561,7 @@ fn broadcast_shape[let left_rank: UInt64, let right_rank: UInt64, let output_ran
     .Some(shape)
 }
 
-fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt64; input_rank], output: [UInt64; output_rank]) -> Option[BroadcastPlan[output_rank]] {
+internal fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt64; input_rank], output: [UInt64; output_rank]) -> Option[BroadcastPlan[output_rank]] {
     if input_rank > output_rank {
         return .None
     }
@@ -604,7 +617,7 @@ test "permutation plan maps output coordinates to input strides" {
     testing.assert_eq(plan.length(), UInt64(24), "permutation changed the element count")?
 }
 
-fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank]) -> Option[PermutationPlan[rank]] {
+internal fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank]) -> Option[PermutationPlan[rank]] {
     var used: [Bool; rank] = mem.filled(false)
     var shape: [UInt64; rank] = mem.filled(0)
     for axis in UInt64(0)..rank {
@@ -676,7 +689,7 @@ test "axis reduction plan counts groups even when the selected axis is empty" {
     testing.assert_eq(plan.length(), UInt64(6), "plan lost empty groups")?
 }
 
-fn axis_reduction_plan[let rank: UInt64, let axes_count: UInt64](input: [UInt64; rank], axes: [UInt64; axes_count]) -> Option[AxisReductionPlan[rank]] {
+internal fn axis_reduction_plan[let rank: UInt64, let axes_count: UInt64](input: [UInt64; rank], axes: [UInt64; axes_count]) -> Option[AxisReductionPlan[rank]] {
     var selected: [Bool; rank] = mem.filled(false)
     var output = copy(input)
     for index in UInt64(0)..axes_count {
@@ -743,7 +756,7 @@ test "slice plan uses source strides and a flat element offset" {
     testing.assert_eq(plan.length(), UInt64(12), "plan changed the window length")?
 }
 
-fn slice_plan[let rank: UInt64](input: [UInt64; rank], origin: [UInt64; rank], extent: [UInt64; rank]) -> Option[SlicePlan[rank]] {
+internal fn slice_plan[let rank: UInt64](input: [UInt64; rank], origin: [UInt64; rank], extent: [UInt64; rank]) -> Option[SlicePlan[rank]] {
     for axis in UInt64(0)..rank {
         if origin[axis] > input[axis] || extent[axis] > input[axis] - origin[axis] {
             return .None
@@ -814,12 +827,7 @@ test "row gather plan keeps repeated indices and distinguishes source and result
 }
 
 fn row_ids_in_bounds(ids: mem.Slice[UInt32], rows: UInt64) -> Bool {
-    for row in UInt64(0)..ids.length() {
-        if UInt64(ids[row]) >= rows {
-            return false
-        }
-    }
-    true
+    axis_ids_in_bounds(ids, rows)
 }
 
 internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Option[RowGatherPlan] where carries(.Some: ids) {
@@ -943,6 +951,14 @@ fn axis_ids_in_bounds(ids: mem.Slice[UInt32], extent: UInt64) -> Bool {
         }
     }
     true
+}
+
+test "row and axis indices share the same checked bound" {
+    let none: [UInt32; 0] = []
+    let edge = [UInt32.max]
+    testing.assert(row_ids_in_bounds(none.as_slice(), 0), "empty row IDs rejected at zero extent")?
+    testing.assert(!axis_ids_in_bounds(edge.as_slice(), UInt64(UInt32.max)), "index equal to extent accepted")?
+    testing.assert(row_ids_in_bounds(edge.as_slice(), UInt64(UInt32.max) + 1), "valid maximal ID refused")?
 }
 
 struct GatherAxisPlan[let rank: UInt64] {
@@ -1077,13 +1093,13 @@ impl MapBody for fn(value: Bool) -> Bool {
     }
 }
 
-pub trait BinaryBody: DeviceBinaryBody {
+pub trait BinaryBody: DeviceBinaryBody + DeviceZipBody {
     type Element
 
     fn call(self: Self, left: Self.Element, right: Self.Element) -> Self.Element where carries(self, left, right)
 }
 
-default impl[F: fn(left: Float32, right: Float32) -> Float32 + DeviceBinaryBody] BinaryBody for F {
+default impl[F: fn(left: Float32, right: Float32) -> Float32 + DeviceBinaryBody + DeviceZipBody] BinaryBody for F {
     type Element = Float32
 
     fn call(self: Self, left: Float32, right: Float32) -> Float32 {
@@ -1196,6 +1212,41 @@ impl DeviceMapBody for fn(value: Float64) -> Float64 {
     }
 }
 
+impl DeviceMapBody for fn(value: Int32) -> Int32 {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
+        .{ kernel = mem.gpu_unary_typed(self), uniform = 0.0, uses_uniform = false }
+    }
+}
+
+impl DeviceMapBody for fn(value: UInt32) -> UInt32 {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
+        .{ kernel = mem.gpu_unary_typed(self), uniform = 0.0, uses_uniform = false }
+    }
+}
+
+impl DeviceMapBody for fn(value: Int64) -> Int64 {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
+        .{ kernel = mem.gpu_unary_typed(self), uniform = 0.0, uses_uniform = false }
+    }
+}
+
+impl DeviceMapBody for fn(value: UInt64) -> UInt64 {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
+        .{ kernel = mem.gpu_unary_typed(self), uniform = 0.0, uses_uniform = false }
+    }
+}
+
+impl DeviceMapBody for fn(value: Bool) -> Bool {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
+        .{ kernel = mem.gpu_unary_typed(self), uniform = 0.0, uses_uniform = false }
+    }
+}
+
 impl DeviceMapBody for Uniform {
     fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
         let _ = borrow permit
@@ -1229,6 +1280,58 @@ impl DeviceBinaryBody for fn(left: Float64, right: Float64) -> Float64 {
     }
 }
 
+// A typed zip descriptor does not establish a device reduction or scan.
+// Keep those existing admissions independent while sharing the original
+// floating-point reducer images for already qualified zip paths.
+internal trait DeviceZipBody {
+    fn admit_zip(self: Self, permit: DeviceAdmission) -> mem.GpuKernel
+}
+
+default impl[B: DeviceBinaryBody] DeviceZipBody for B {
+    fn admit_zip(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        DeviceBinaryBody.admit_binary(self, permit)
+    }
+}
+
+impl DeviceZipBody for fn(left: Int32, right: Int32) -> Int32 {
+    fn admit_zip(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
+        mem.gpu_binary_typed(self)
+    }
+}
+
+impl DeviceZipBody for fn(left: UInt32, right: UInt32) -> UInt32 {
+    fn admit_zip(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
+        mem.gpu_binary_typed(self)
+    }
+}
+
+impl DeviceZipBody for fn(left: Int64, right: Int64) -> Int64 {
+    fn admit_zip(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
+        mem.gpu_binary_typed(self)
+    }
+}
+
+impl DeviceZipBody for fn(left: UInt64, right: UInt64) -> UInt64 {
+    fn admit_zip(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
+        mem.gpu_binary_typed(self)
+    }
+}
+
+impl DeviceZipBody for fn(left: Bool, right: Bool) -> Bool {
+    fn admit_zip(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
+        mem.gpu_binary_typed(self)
+    }
+}
+
+internal fn device_zip[B: BinaryBody](body: B) -> mem.GpuKernel {
+    DeviceZipBody.admit_zip(body, .{ seal = 0 })
+}
+
 internal fn device_map[B: MapBody](body: B) -> DeviceMap {
     DeviceMapBody.admit_map(body, .{ seal = 0 })
 }
@@ -1249,13 +1352,14 @@ test "uniform binds a runtime value and CPU closures keep their captures" {
     let binary = [factor] |left: Float32, right: Float32| left + right * factor
     testing.assert_eq(binary.call(Float32(2.0), Float32(4.0)), Float32(14.0), "binary CPU closure lost its capture")?
     testing.assert(!device_binary(binary).is_available(), "binary CPU closure acquired a device descriptor")?
+    testing.assert(!device_zip(binary).is_available(), "captured CPU zip closure acquired a device descriptor")?
 }
 
 fn scale_element(value: Float32, factor: Float32) -> Float32 {
     value * factor
 }
 
-fn add_elements(left: Float32, right: Float32) -> Float32 {
+internal fn add_elements(left: Float32, right: Float32) -> Float32 {
     left + right
 }
 
@@ -1280,6 +1384,11 @@ impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
 
     pub fn storage(self: Self) -> borrow S where borrows(self) {
         borrow self.data
+    }
+
+    // Give an internal storage operation the tensor's exclusive loan.
+    internal fn update_storage[F: inout fn(inout storage: S) -> Result[(), S.Error] where carries()](inout self: Self, inout update: F) -> Result[(), S.Error] where carries() {
+        &update(&self.data)
     }
 
     pub fn reshape[let output_rank: UInt64](sink self: Self, shape: [UInt64; output_rank]) -> Result[Tensor[T, output_rank, S], Self] where carries(.Ok: self), carries(.Err: self) {
@@ -1438,6 +1547,62 @@ test "tensor axis reductions drop only selected dimensions and preserve seeded s
     testing.assert_eq(dropped.dimensions(), [UInt64(1), 2], "dropping removed an unselected singleton")?
     testing.assert_eq(kept.values(), expected.as_slice(), "kept result lost a seeded sum")?
     testing.assert_eq(dropped.values(), expected.as_slice(), "dropped result lost a seeded sum")?
+}
+
+// Factoring an axis does not move any elements. The first fold sums the
+// consecutive blocks; the second sums the partials in their original order.
+internal fn blocked_sum_geometry(shape: [UInt64; 2], axis: UInt64, block: UInt64) -> Option[([UInt64; 3], UInt64, UInt64)] {
+    if axis >= 2 || block <= 1 || shape[axis] <= block || shape[axis] % block != 0 {
+        return .None
+    }
+    if axis == 0 {
+        .Some(([shape[0] / block, block, shape[1]], 1, 0))
+    } else {
+        .Some(([shape[0], shape[1] / block, block], 2, 1))
+    }
+}
+
+impl[S: AxisReductionStorage[Float32]] Tensor[Float32, 2, S] {
+    /// Sum consecutive equal-sized blocks and then their partial sums.
+    /// Each fold starts at positive zero and visits its inputs in order.
+    /// Empty and unaligned axes use the ordinary ordered fold.
+    pub fn sum_axis_blocked(self: Self, axis: UInt64, block: UInt64) -> Result[Self, S.Error] where carries(.Ok: self) {
+        if axis >= 2 || block == 0 {
+            return .Err(S.shape_error())
+        }
+        let (grouped, first, second) = blocked_sum_geometry(self.shape, axis, block) else {
+            return self.reduce_axes_keep_dims([axis], 0.0, add_elements)
+        }
+        let first_plan = axis_reduction_plan(grouped, [first]).unwrap()
+        let second_plan = axis_reduction_plan(first_plan.dimensions(), [second]).unwrap()
+        defer let partials = self.data.reduce_axes(first_plan, 0.0, add_elements)?
+        let data = partials.reduce_axes(second_plan, 0.0, add_elements)?
+        var output = copy(self.shape)
+        output[axis] = 1
+        Tensor.from_storage(data, output)
+    }
+}
+
+test "blocked matrix sums specify grouping independently of ordered folds" {
+    defer let input = matrix([[Float32(1e20), 2.0], [1.0, 2.0], [-1e20, 2.0], [1.0, 2.0]]).unwrap()
+    defer let ordered = input.reduce_axes_keep_dims([UInt64(0)], 0.0, add_elements).unwrap()
+    defer let blocked = input.sum_axis_blocked(0, 2).unwrap()
+    testing.assert_eq(ordered.values(), [Float32(1.0), 8.0].as_slice(), "ordered fixture")?
+    testing.assert_eq(blocked.dimensions(), [UInt64(1), 2], "kept matrix shape")?
+    testing.assert_eq(blocked.values(), [Float32(0.0), 8.0].as_slice(), "blocked column grouping")?
+    defer let row = matrix([[Float32(1e20), 1.0, -1e20, 1.0]]).unwrap()
+    defer let horizontal = row.sum_axis_blocked(1, 2).unwrap()
+    testing.assert_eq(horizontal.values(), [Float32(0.0)].as_slice(), "blocked row grouping")?
+    defer let fallback = input.sum_axis_blocked(0, 3).unwrap()
+    testing.assert_eq(fallback.values(), ordered.values(), "unaligned extent uses ordered fold")?
+    let no_values: [Float32; 0] = []
+    defer let empty = from_slice(no_values.as_slice(), [UInt64(0), 2]).unwrap()
+    defer let zeros = empty.sum_axis_blocked(0, 2).unwrap()
+    testing.assert_eq(zeros.values(), [Float32(0.0), 0.0].as_slice(), "empty fold seed")?
+    defer let invalid = input.sum_axis_blocked(2, 2)
+    testing.assert(invalid.is_err(), "invalid axis accepted")?
+    defer let zero = input.sum_axis_blocked(0, 0)
+    testing.assert(zero.is_err(), "zero block accepted")
 }
 
 impl[T, let rank: UInt64, S: SliceStorage[T]] Tensor[T, rank, S] {
@@ -1670,16 +1835,16 @@ test "ordering strided lines keeps earlier coordinates on ties" {
 impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
     /// Return the first maximal coordinate of each line along axis.
     pub fn argmax[let output_rank: UInt64](self: Self, axis: UInt64) -> Result[Tensor[UInt64, output_rank, S.Indices], S.Error] where carries(.Ok: self) {
-        self.argmax_lines[output_rank](axis, false)
+        self.argmax_lines[output_rank](axis, keep_dims: false)
     }
 
     /// Return the same coordinates with the reduced axis at extent one.
     pub fn argmax_keep_dims(self: Self, axis: UInt64) -> Result[Tensor[UInt64, rank, S.Indices], S.Error] where carries(.Ok: self) {
-        self.argmax_lines[rank](axis, true)
+        self.argmax_lines[rank](axis, keep_dims: true)
     }
 
     fn argmax_lines[let output_rank: UInt64](self: Self, axis: UInt64, keep_dims: Bool) -> Result[Tensor[UInt64, output_rank, S.Indices], S.Error] where carries(.Ok: self) {
-        let selected: Option[ArgmaxPlan[output_rank]] = argmax_plan(self.shape, axis, keep_dims)
+        let selected: Option[ArgmaxPlan[output_rank]] = argmax_plan(self.shape, axis, keep_dims: keep_dims)
         let plan = selected else {
             return .Err(S.shape_error())
         }
@@ -1700,16 +1865,25 @@ test "tensor argmax keeps the first maximum and optionally retains the axis" {
     testing.assert_eq(kept.values(), expected.as_slice(), "keeping the axis changed coordinates")?
 }
 
+// Validate an owned storage value independently of its error type. Typed
+// operations can report their input domain's error while sharing the same
+// adoption and settlement contract as every other tensor constructor.
+fn checked_storage[T, let rank: UInt64, S: Storage[T]](sink data: S, shape: [UInt64; rank]) -> Option[Tensor[T, rank, S]] where carries(.Some: data) {
+    let valid = match element_count(shape) { Some(length) => length == data.length(), None => false }
+    if !valid {
+        data.release()
+        return .None
+    }
+    .Some(.{ data, shape = copy(shape) })
+}
+
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
     // Adopt storage only when its length matches the entire checked shape.
     pub fn from_storage(sink data: S, shape: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: data) {
-        let count = element_count(shape)
-        let valid = match count { Some(length) => length == data.length(), None => false }
-        if !valid {
-            data.release()
+        let adopted = checked_storage[T, rank, S](data, shape) else {
             return .Err(S.shape_error())
         }
-        .Ok(.{ data, shape = copy(shape) })
+        .Ok(adopted)
     }
 }
 
@@ -1769,11 +1943,11 @@ test "tensor reshape handles scalar and empty shapes without allocating element 
 }
 
 impl[T, S: Storage[T]] Tensor[T, 2, S] {
-    pub fn matmul(self: Self, right: Self) -> Result[Self, S.Error] where carries(.Ok: self, right) {
+    pub fn matmul(self: Self, right: Self, policy: MatrixArithmetic = .Accelerated) -> Result[Self, S.Error] where carries(.Ok: self, right) {
         let plan = batched_product(self.shape, right.shape) else {
             return .Err(S.shape_error())
         }
-        let data = self.data.matmul(right.data, plan.rows, plan.inner, plan.columns)?
+        let data = self.data.matmul(right.data, plan.rows, plan.inner, plan.columns, policy)?
         Tensor.from_storage(data, plan.shape)
     }
 }
@@ -1785,6 +1959,13 @@ internal struct BatchedProduct[let rank: UInt64] {
     rows: UInt64,
     inner: UInt64,
     columns: UInt64,
+}
+
+internal fn row_group_shape(shape: [UInt64; 2], outer: UInt64, inner: UInt64) -> Option[[UInt64; 4]] {
+    if outer == 0 || inner == 0 || shape[0] % outer != 0 || shape[0] / outer % inner != 0 {
+        return .None
+    }
+    .Some([shape[0] / outer / inner, outer, inner, shape[1]])
 }
 
 internal fn batched_product[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank]) -> Option[BatchedProduct[rank]] {
@@ -1818,12 +1999,38 @@ internal fn batched_product[let rank: UInt64](left: [UInt64; rank], right: [UInt
     .Some(.{ shape, count = output_count, batches, rows = left[rows_axis], inner, columns = right[columns_axis] })
 }
 
+// Consecutive row planes use a rank-two storage view. Resolve the logical
+// orientation without materializing either operand or reshaping the result.
+internal fn stacked_product(left: [UInt64; 2], right: [UInt64; 2], planes: UInt64, transpose_right: Bool = false, transpose_left: Bool = false) -> Option[BatchedProduct[2]] {
+    if planes == 0 || left[0] % planes != 0 || right[0] % planes != 0 {
+        return .None
+    }
+    let left_rows = left[0] / planes
+    let right_rows = right[0] / planes
+    let (rows, inner) = if transpose_left {
+        (left[1], left_rows)
+    } else {
+        (left_rows, left[1])
+    }
+    let (right_inner, columns) = if transpose_right {
+        (right[1], right_rows)
+    } else {
+        (right_rows, right[1])
+    }
+    if inner != right_inner || rows > UInt64.max / planes {
+        return .None
+    }
+    let shape = [planes * rows, columns]
+    let count = element_count(shape)?
+    .Some(.{ shape, count, batches = planes, rows, inner, columns })
+}
+
 impl[T, let rank: UInt64, S: BatchedMatmulStorage[T]] Tensor[T, rank, S] {
-    pub fn batched_matmul(self: Self, right: Self) -> Result[Self, S.Error] where carries(.Ok: self, right) {
+    pub fn batched_matmul(self: Self, right: Self, policy: MatrixArithmetic = .Accelerated) -> Result[Self, S.Error] where carries(.Ok: self, right) {
         let product = batched_product(self.shape, right.shape) else {
             return .Err(S.shape_error())
         }
-        let data = self.data.batched_matmul(right.data, product.batches, product.rows, product.inner, product.columns)?
+        let data = self.data.batched_matmul(right.data, product.batches, product.rows, product.inner, product.columns, policy)?
         Tensor.from_storage(data, product.shape)
     }
 }
@@ -2122,4 +2329,178 @@ test "named scans handle exceptional values and empty shapes" {
             return testing.assert(false, "an out-of-range scan axis was accepted")
         },
     }
+}
+
+pub trait SoftmaxStorage[T]: AxisReductionStorage[T] + BroadcastStorage[T] {
+    fn sum_softmax_weights[let rank: UInt64](self: Self, plan: AxisReductionPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+fn subtract_elements(value: Float32, maximum: Float32) -> Float32 {
+    value - maximum
+}
+
+fn exponential_element(value: Float32) -> Float32 {
+    value.exp()
+}
+
+fn normalize_weight(weight: Float32, total: Float32) -> Float32 {
+    weight / total
+}
+
+impl[let rank: UInt64, S: SoftmaxStorage[Float32]] Tensor[Float32, rank, S] {
+    pub fn softmax(self: Self, axis: UInt64) -> Result[Self, S.Error] where carries(.Ok: self) {
+        if axis >= rank {
+            return .Err(S.shape_error())
+        }
+        if element_count(self.shape) == .Some(0) {
+            return self.broadcast_to(self.shape)
+        }
+        let axes = [axis]
+        let plan = axis_reduction_plan(self.shape, axes) else {
+            return .Err(S.shape_error())
+        }
+        defer let maxima = self.max_keep_dims(axes)?
+        defer let shifted: Self = self.zip_broadcast(maxima, subtract_elements)?
+        defer let weights = shifted.map(exponential_element)?
+        let sums = weights.data.sum_softmax_weights(plan)?
+        defer let totals: Self = Tensor.from_storage(sums, plan.dimensions())?
+        weights.zip_broadcast(totals, normalize_weight)
+    }
+}
+
+test "softmax normalizes a nontrailing axis and refuses an invalid axis" {
+    defer let input = matrix([[Float32(1000.0), -1000.0], [1000.0, -1000.0]]).unwrap()
+    defer let output = input.softmax(axis: 0).unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(2), 2], "softmax changed the matrix shape")?
+    for i in UInt64(0)..4 {
+        testing.assert_eq(output.values()[i], Float32(0.5), "softmax did not normalize across rows")?
+    }
+    match input.softmax(axis: 2) {
+        Err(error) => testing.assert_eq(error, CpuError.Shape, "invalid axis did not return the shape error")?,
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "softmax accepted an out-of-range axis")
+        },
+    }
+}
+
+internal fn softmax_reference_logits() -> [[Float32; 3]; 5] {
+    let negative_infinity = Float32.from_bits(4286578688)
+    let finite_limit = Float32.from_bits(2139095039)
+    [[1000.0, 1001.0, 999.0], [-1000.0, -1000.0, -1002.0], [-0.0, 0.0, 0.0], [0.0, -103.0, negative_infinity], [finite_limit, -finite_limit, finite_limit]]
+}
+
+internal fn check_softmax_reference(values: mem.Slice[Float32]) -> Result[(), testing.Failure] where carries() {
+    // Stable softmax oracle computed with 100-digit Decimal exp and summation.
+    let reference: [Float64; 15] = [0.24472847105479764, 0.66524095577482189, 0.09003057317038046, 0.46831053083348119, 0.46831053083348119, 0.06337893833303762, 0.33333333333333333, 0.33333333333333333, 0.33333333333333333, 1.0, 1.8521167695179754e-45, 0.0, 0.5, 0.0, 0.5]
+    testing.assert_eq(values.length(), UInt64(15), "softmax returned the wrong number of values")?
+    for index in UInt64(0)..15 {
+        testing.assert((Float64(values[index]) - reference[index]).abs() <= 0.0000002, "probability differs from the independent reference")?
+    }
+    for row in UInt64(0)..5 {
+        let start = row * 3
+        let total = Float64(values[start]) + Float64(values[start + 1]) + Float64(values[start + 2])
+        testing.assert((total - 1.0).abs() <= 0.0000002, "softmax row does not normalize")?
+    }
+    testing.assert_eq(values[10].to_bits(), UInt32(1), "softmax flushed the smallest subnormal")?
+    testing.assert_eq(values[11].to_bits(), UInt32(0), "negative infinity should have positive zero weight")?
+    testing.assert_eq(values[12].to_bits(), UInt32(1056964608), "largest finite logits should tie exactly")?
+    testing.assert_eq(values[13].to_bits(), UInt32(0), "a finite gap that overflows should have positive zero weight")?
+    testing.assert_eq(values[14].to_bits(), UInt32(1056964608), "largest finite logits should tie exactly")
+}
+
+internal fn skewed_softmax_logits() -> mem.Vec[Float32] {
+    // Put the maximum at opposite ends of two interleaved normalization groups.
+    var logits = mem.Vec.filled(UInt64(200002), Float32(-17.0)).unwrap()
+    logits[0] = 0.0
+    logits[200001] = 0.0
+    logits
+}
+
+internal fn check_skewed_softmax(values: mem.Slice[Float32]) -> Result[(), testing.Failure] where carries() {
+    testing.assert_eq(values.length(), UInt64(200002), "skewed softmax changed the element count")?
+    var first_mass = Float64(0.0)
+    var second_mass = Float64(0.0)
+    for row in UInt64(0)..100001 {
+        first_mass += Float64(values[row * 2])
+        second_mass += Float64(values[row * 2 + 1])
+    }
+    let peak = Float64(0.9958771307033257)
+    testing.assert((Float64(values[0]) - peak).abs() <= 0.0000002, "softmax lost the small weights after the maximum")?
+    testing.assert((Float64(values[200001]) - peak).abs() <= 0.0000002, "softmax disagreed with the reference for a trailing maximum")?
+    testing.assert((first_mass - 1.0).abs() <= 0.0000002 && (second_mass - 1.0).abs() <= 0.0000002, "skewed softmax groups did not normalize")
+}
+
+test "host row softmax handles extreme logits and normalizes every row" {
+    defer let input = matrix(softmax_reference_logits()).unwrap()
+    defer let output = input.softmax(axis: 1).unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(5), 3], "softmax changed the input shape")?
+    check_softmax_reference(output.values())?
+    defer let skewed = skewed_softmax_logits()
+    defer let skewed_input = from_slice(skewed.as_slice(), [UInt64(100001), 2]).unwrap()
+    defer let normalized = skewed_input.softmax(axis: 0).unwrap()
+    check_skewed_softmax(normalized.values())
+}
+
+fn nonfinite_logits() -> [[Float32; 2]; 3] {
+    let positive_infinity = Float32.from_bits(2139095040)
+    let negative_infinity = Float32.from_bits(4286578688)
+    let nan = Float32.from_bits(4290772993)
+    [[positive_infinity, 1.0], [negative_infinity, negative_infinity], [nan, 1.0]]
+}
+
+fn check_nonfinite(values: mem.Slice[Float32]) -> Result[(), testing.Failure] where carries() {
+    testing.assert_eq(values.length(), UInt64(6), "softmax lost a nonfinite row")?
+    for index in UInt64(0)..6 {
+        testing.assert_eq(values[index].to_bits(), UInt32(2143289344), "undefined normalized row lost its canonical NaN")?
+    }
+    .Ok(())
+}
+
+test "row softmax propagates nonfinite rows and retains empty shape" {
+    defer let input = matrix(nonfinite_logits()).unwrap()
+    defer let output = input.softmax(axis: 1).unwrap()
+    check_nonfinite(output.values())?
+    let empty: [Float32; 0] = []
+    let empty_shape = [UInt64.max, 0, UInt64.max]
+    defer let allocations = mem.TestAllocator.open(mem.system()).unwrap()
+    defer let empty_input = from_slice_in(allocations.handle(), empty.as_slice(), empty_shape).unwrap()
+    defer let empty_output = empty_input.softmax(axis: 1).unwrap()
+    testing.assert_eq(empty_output.dimensions(), empty_shape, "softmax changed an empty axis")?
+    testing.assert_eq(empty_output.values().length(), UInt64(0), "softmax exposed a value in an empty row")?
+    testing.assert_eq(allocations.attempts(), UInt64(0), "empty softmax attempted an element allocation")?
+    match empty_input.softmax(axis: 3) {
+        Err(error) => testing.assert_eq(error, CpuError.Shape, "empty softmax should refuse an invalid axis"),
+        Ok(value) => {
+            value.release()
+            testing.assert(false, "empty softmax accepted an invalid axis")
+        },
+    }
+}
+
+fn softmax_allocation_refused(error: CpuError) -> Bool {
+    match read error {
+        Allocation(cause) => cause.is_refusal(),
+        Shape => false,
+    }
+}
+
+test "softmax settles intermediates on allocation refusal" {
+    let attempts = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), CpuError] {
+            defer let output = {
+                defer let input = matrix_in(allocator, [[Float32(1000.0), 1001.0, 999.0], [3.0, 3.0, 3.0]])?
+                let normalized = input.softmax(axis: 1)
+                testing.assert_eq(input.values()[0], Float32(1000.0), "softmax changed the input").unwrap()
+                normalized?
+            }
+            let values = output.values()
+            testing.assert(values[1] > values[0] && values[0] > values[2], "owned result lost its probabilities after input release").unwrap()
+            .Ok(())
+        },
+        softmax_allocation_refused,
+    )?
+    // Visit construction and every allocation along the normal softmax path.
+    testing.assert(attempts >= 6, "the allocation walk did not reach all softmax stages")
 }

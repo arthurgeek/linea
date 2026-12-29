@@ -256,6 +256,17 @@ pub fn verify(
                 return false;
             }
         }
+        if (module.scalarRecordingSelector(id)) {
+            const signature = module.types.get(function.signature).callable;
+            if (!module.isExternal(id) or !module.types.validScalarRecordingSelector(signature, null)) {
+                try sink.add(.{
+                    .severity = .err,
+                    .message = "compiler defect: scalar recording metadata does not name an external selector of the required shape",
+                    .notes = &.{defect_note},
+                });
+                return false;
+            }
+        }
         const kind = module.typedGpuSelector(id) orelse continue;
         const signature = module.types.get(function.signature).callable;
         const valid = module.types.validTypedSelector(signature, kind, null);
@@ -280,6 +291,52 @@ pub fn verify(
             try sink.add(.{
                 .severity = .err,
                 .message = "compiler defect: GPU selector metadata does not name an external selector of the required shape",
+                .notes = &.{defect_note},
+            });
+            return false;
+        }
+    }
+    if (module.gpu_gelu_pair != .none) {
+        const id = module.gpu_gelu_pair;
+        const valid = valid: {
+            if (id.index() >= module.functions.len or module.isExternal(id)) break :valid false;
+            const function = module.functionOf(id);
+            const signature = module.types.get(function.signature).callable;
+            if (signature.param_count != 1 or module.types.callableParams(signature)[0].ty != .f32) break :valid false;
+            const result = module.types.get(signature.result);
+            if (result != .array or result.array.element != .f32) break :valid false;
+            const length = module.types.get(result.array.length);
+            break :valid length == .length and length.length.value == 2;
+        };
+        if (!valid) {
+            try sink.add(.{
+                .severity = .err,
+                .message = "compiler defect: semantic GPU GELU metadata does not identify a Float32 value and slope body",
+                .notes = &.{defect_note},
+            });
+            return false;
+        }
+    }
+    for ([_]struct { id: FunctionId, parameters: u32, message: []const u8 }{
+        .{ .id = module.gpu_layer_norm_inverse, .parameters = 3, .message = "compiler defect: semantic GPU layer normalization metadata does not identify a Float32 inverse callback" },
+        .{ .id = module.gpu_softmax_adjoint, .parameters = 3, .message = "compiler defect: semantic GPU softmax adjoint metadata does not identify a Float32 element callback" },
+        .{ .id = module.gpu_softmax_forward, .parameters = 3, .message = "compiler defect: semantic GPU softmax forward metadata does not identify a Float32 element callback" },
+        .{ .id = module.gpu_add_elements, .parameters = 2, .message = "compiler defect: semantic GPU sum metadata does not identify a Float32 addition callback" },
+    }) |callback| {
+        const id = callback.id;
+        if (id == .none) continue;
+        const valid = valid: {
+            if (id.index() >= module.functions.len or module.isExternal(id)) break :valid false;
+            const signature = module.types.get(module.functionOf(id).signature).callable;
+            if (signature.param_count != callback.parameters or signature.result != .f32) break :valid false;
+            for (module.types.callableParams(signature)) |parameter|
+                if (parameter.ty != .f32) break :valid false;
+            break :valid true;
+        };
+        if (!valid) {
+            try sink.add(.{
+                .severity = .err,
+                .message = callback.message,
                 .notes = &.{defect_note},
             });
             return false;
@@ -4336,7 +4393,7 @@ fn sameForeignEntry(types: *const types_mod.Typing, target: TypeId, declared: Ty
 
 test "GPU selector metadata names an external selector of the required shape" {
     const gpa = testing.allocator;
-    inline for (.{ "gpu_function", "gpu_reduce_function", "gpu_matmul_function", "gpu_function_f64", "gpu_reduce_function_f64", "gpu_matmul_function_f64" }) |field| {
+    inline for (.{ "gpu_function", "gpu_scan_words", "gpu_reduce_function", "gpu_zip_uniform_function", "gpu_zip_uniform_pair_function", "gpu_zip_uniform_triple_function", "gpu_matmul_function", "gpu_function_f64", "gpu_reduce_function_f64", "gpu_matmul_function_f64" }) |field| {
         for (0..3) |kind| {
             const functions = try gpa.dupe(Mir, &.{try pointerTarget(gpa, Harness.nullary_callable, null)});
             var h = try Harness.init(gpa, functions);

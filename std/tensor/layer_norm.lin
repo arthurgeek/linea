@@ -1,0 +1,361 @@
+// Normalize one row and retain its statistics for the backward pass.
+import std.mem
+import std.testing
+
+pub struct LayerNorm[let width: UInt64] {
+    output: [Float32; width],
+    normalized: [Float32; width],
+    inverse_deviation: Float32,
+}
+
+pub struct LayerNormGradient[let width: UInt64] {
+    input: [Float32; width],
+    gain: [Float32; width],
+    bias: [Float32; width],
+}
+
+internal fn layer_norm_min(left: Float32, right: Float32) -> Float32 {
+    if right != right || right < left {
+        right
+    } else {
+        left
+    }
+}
+
+// Keep the original summation when the range already spans zero.
+// Otherwise shift by an actual feature to remove the common offset.
+internal fn layer_norm_anchor(low: Float32, high: Float32) -> Float32 {
+    let edge = if high > 0.0 - low {
+        high
+    } else {
+        low
+    }
+    if low <= 0.0 && high >= 0.0 && layer_norm_scale(edge) == 1.0 {
+        0.0
+    } else {
+        edge
+    }
+}
+
+internal fn layer_norm_scale(anchor: Float32) -> Float32 {
+    let size = if anchor < 0.0 {
+        0.0 - anchor
+    } else {
+        anchor
+    }
+    if size > 1e12 {
+        size
+    } else {
+        1.0
+    }
+}
+
+internal fn layer_norm_offset(anchor: Float32, value: Float32) -> Float32 {
+    let scale = layer_norm_scale(anchor)
+    if scale == 1.0 {
+        value - anchor
+    } else {
+        (0.5 * value - 0.5 * anchor) / (0.5 * scale)
+    }
+}
+
+internal fn layer_norm_inverse_deviation(variance: Float32, anchor: Float32, epsilon: Float32) -> Float32 {
+    let scale = layer_norm_scale(anchor)
+    if variance == 0.0 && scale > 1.0 {
+        0.0
+    } else {
+        (-0.5 * (variance + epsilon / scale / scale).ln()).exp()
+    }
+}
+
+internal fn layer_norm_unscale(scale: Float32, inverse: Float32, epsilon: Float32) -> Float32 {
+    if inverse == 0.0 {
+        (-0.5 * epsilon.ln()).exp()
+    } else {
+        inverse / scale
+    }
+}
+
+// Both fixed rows and tape nodes use the same statistics and derivative.
+// The scale used during centering is distinct from the inverse deviation
+// in the original units needed by backward.
+internal trait LayerFloat {
+    fn layer_frame(low: Self, high: Self, epsilon: Self) -> (Self, Self) where carries()
+
+    fn layer_offset(self: Self, anchor: Self, scale: Self) -> Self where carries()
+
+    fn layer_inverse(variance: Self, anchor: Self, scale: Self, epsilon: Self) -> (Self, Self) where carries()
+}
+
+impl LayerFloat for Float32 {
+    fn layer_frame(low: Self, high: Self, _epsilon: Self) -> (Self, Self) where carries() {
+        let anchor = layer_norm_anchor(low, high)
+        (anchor, layer_norm_scale(anchor))
+    }
+
+    fn layer_offset(self: Self, anchor: Self, _scale: Self) -> Self where carries() {
+        layer_norm_offset(anchor, self)
+    }
+
+    fn layer_inverse(variance: Self, anchor: Self, scale: Self, epsilon: Self) -> (Self, Self) where carries() {
+        let inverse = layer_norm_inverse_deviation(variance, anchor, epsilon)
+        (inverse, layer_norm_unscale(scale, inverse, epsilon))
+    }
+}
+
+impl LayerFloat for Float64 {
+    fn layer_frame(low: Self, high: Self, epsilon: Self) -> (Self, Self) where carries() {
+        // Opposite signs can overflow a subtraction. Same-sign rows
+        // permit removing the common offset before scaling the spread.
+        let anchor = if low <= 0.0 && high >= 0.0 {
+            Float64(0.0)
+        } else {
+            low
+        }
+        let spread = if high - anchor > anchor - low {
+            high - anchor
+        } else {
+            anchor - low
+        }
+        let floor = epsilon.sqrt()
+        (
+            anchor,
+            if spread > floor {
+                spread
+            } else {
+                floor
+            },
+        )
+    }
+
+    fn layer_offset(self: Self, anchor: Self, scale: Self) -> Self where carries() {
+        (self - anchor) / scale
+    }
+
+    fn layer_inverse(variance: Self, _anchor: Self, scale: Self, epsilon: Self) -> (Self, Self) where carries() {
+        let inverse = 1.0 / (variance + epsilon / scale / scale).sqrt()
+        (inverse, inverse / scale)
+    }
+}
+
+fn layer_statistics[T: GradientFloat + Owned](input: mem.Slice[T], epsilon: T) -> (T, T, T, T, T) {
+    var low = copy(input[0])
+    var high = copy(input[0])
+    for i in UInt64(1)..input.length() {
+        if input[i].gradient_less(low) || input[i] != input[i] {
+            low = copy(input[i])
+        }
+        if high.gradient_less(input[i]) {
+            high = copy(input[i])
+        }
+    }
+    let (anchor, scale) = T.layer_frame(low, high, epsilon)
+    let count = T.gradient_count(input.length())
+    var sum = T.cpu_zero()
+    for i in UInt64(0)..input.length() {
+        sum = sum.cpu_add(input[i].layer_offset(anchor, scale))
+    }
+    let mean = sum.gradient_divide(count)
+    var squared = T.cpu_zero()
+    for i in UInt64(0)..input.length() {
+        let centered = input[i].layer_offset(anchor, scale).gradient_subtract(mean)
+        squared = squared.cpu_add(centered.cpu_multiply(centered))
+    }
+    let (inverse, deviation) = T.layer_inverse(squared.gradient_divide(count), anchor, scale, epsilon)
+    (anchor, scale, mean, inverse, deviation)
+}
+
+struct LayerGradientMeans {
+    mean: Float64,
+    projection: Float64,
+    scale: Float64,
+    wide: Bool,
+}
+
+// Neumaier compensation also recovers a small partial sum when the
+// next term is larger. A later opposite term may cancel that large term.
+fn accumulate_wide(inout total: Float64, inout remainder: Float64, term: Float64) {
+    let next = total + term
+    if total.abs() >= term.abs() {
+        remainder += (total - next) + term
+    } else {
+        remainder += (term - next) + total
+    }
+    total = next
+}
+
+// Keep ordinary rows in their original precision and summation order.
+// Float64 has room for both reductions over any Float32 row, even after
+// multiplying two Float32 values for the affine adjoint. Dividing by the
+// largest value first would erase small lanes when large terms cancel.
+fn layer_gradient_means[T: GradientFloat + Owned](incoming: mem.Slice[T], normalized: mem.Slice[T]) -> LayerGradientMeans where carries() {
+    var maximum = Float64(0.0)
+    for i in UInt64(0)..incoming.length() {
+        let size = incoming[i].cpu_widen().abs()
+        if size > maximum {
+            maximum = size
+        }
+    }
+    if maximum > 1e12 {
+        // Normalized rows have RMS at most one, so their absolute sum
+        // is at most the width. Leave four exponent bits of headroom
+        // for both reductions and scale only by powers of two.
+        let bound = Float64.from_bits(9200854038717923328) / Float64(incoming.length())
+        var scale = Float64(1.0)
+        if maximum.is_finite() {
+            while maximum / scale > bound {
+                scale *= 2.0
+            }
+        }
+        var sum = Float64(0.0)
+        var weighted = Float64(0.0)
+        var remainder = Float64(0.0)
+        var weighted_remainder = Float64(0.0)
+        for i in UInt64(0)..incoming.length() {
+            let value = incoming[i].cpu_widen() / scale
+            accumulate_wide(&sum, &remainder, value)
+            accumulate_wide(&weighted, &weighted_remainder, value * normalized[i].cpu_widen())
+        }
+        let count = Float64(incoming.length())
+        return .{ mean = (sum + remainder) / count, projection = (weighted + weighted_remainder) / count, scale, wide = true }
+    }
+    let count = T.gradient_count(incoming.length())
+    var sum = T.cpu_zero()
+    var weighted = T.cpu_zero()
+    for i in UInt64(0)..incoming.length() {
+        sum = sum.cpu_add(incoming[i])
+        weighted = weighted.cpu_add(incoming[i].cpu_multiply(normalized[i]))
+    }
+    .{ mean = sum.gradient_divide(count).cpu_widen(), projection = weighted.gradient_divide(count).cpu_widen(), scale = 1.0, wide = false }
+}
+
+fn layer_input_derivative[T: GradientFloat](incoming: T, normalized: T, means: LayerGradientMeans, inverse: T) -> T where carries() {
+    if means.wide {
+        if means.mean == 0.0 && means.projection == 0.0 {
+            return T.cpu_narrow(inverse.cpu_widen() * incoming.cpu_widen())
+        }
+        let centered = incoming.cpu_widen() / means.scale - means.mean
+        let corrected = centered - normalized.cpu_widen() * means.projection
+        return T.cpu_narrow(inverse.cpu_widen() * corrected * means.scale)
+    }
+    let centered = incoming.gradient_subtract(T.cpu_narrow(means.mean))
+    inverse.cpu_multiply(centered.gradient_subtract(normalized.cpu_multiply(T.cpu_narrow(means.projection))))
+}
+
+/// Normalize a nonempty Float32 row with population variance, then apply
+/// gain and bias. Return None for a nonpositive or nonfinite epsilon.
+/// Save normalized and inverse_deviation for layer_norm_backward.
+pub fn layer_norm[let width: UInt64](input: [Float32; width], gain: [Float32; width], bias: [Float32; width], epsilon: Float32) -> Option[LayerNorm[width]] where requires(width > 0) {
+    if !(epsilon > 0.0 && epsilon.is_finite()) {
+        return .None
+    }
+    let (anchor, scale, mean, inverse, inverse_deviation) = layer_statistics(input.as_slice(), epsilon)
+    var normalized: [Float32; width] = mem.filled(0.0)
+    var output: [Float32; width] = mem.filled(0.0)
+    for i in UInt64(0)..width {
+        normalized[i] = (input[i].layer_offset(anchor, scale) - mean) * inverse
+        output[i] = normalized[i] * gain[i] + bias[i]
+    }
+    .Some(.{ output, normalized, inverse_deviation })
+}
+
+/// Differentiate a single row using its forward statistics and original
+/// gain. Sum the gain and bias derivatives across rows for shared weights.
+pub fn layer_norm_backward[let width: UInt64](normalized: [Float32; width], inverse_deviation: Float32, gain: [Float32; width], upstream: [Float32; width]) -> LayerNormGradient[width] where requires(width > 0) {
+    var input_gradient: [Float32; width] = mem.filled(0.0)
+    var gain_gradient: [Float32; width] = mem.filled(0.0)
+    var wide = false
+    for i in UInt64(0)..width {
+        input_gradient[i] = upstream[i] * gain[i]
+        wide = wide || !input_gradient[i].is_finite()
+        gain_gradient[i] = upstream[i] * normalized[i]
+    }
+    if wide {
+        // The affine product itself may exceed Float32 before centering.
+        var incoming: [Float64; width] = mem.filled(0.0)
+        var features: [Float64; width] = mem.filled(0.0)
+        for i in UInt64(0)..width {
+            incoming[i] = Float64(upstream[i]) * Float64(gain[i])
+            features[i] = Float64(normalized[i])
+        }
+        let means = layer_gradient_means(incoming.as_slice(), features.as_slice())
+        for i in UInt64(0)..width {
+            input_gradient[i] = Float32(layer_input_derivative(incoming[i], features[i], means, Float64(inverse_deviation)))
+        }
+    } else {
+        let means = layer_gradient_means(input_gradient.as_slice(), normalized.as_slice())
+        for i in UInt64(0)..width {
+            input_gradient[i] = layer_input_derivative(input_gradient[i], normalized[i], means, inverse_deviation)
+        }
+    }
+    .{ input = input_gradient, gain = gain_gradient, bias = copy(upstream) }
+}
+
+test "layer normalization forward and backward agree with a decimal reference" {
+    let gain = [Float32(1.5), -0.5, 2.0]
+    let bias = [Float32(0.25), -0.75, 0.75]
+    let upstream = [Float32(0.25), 0.5, -1.0]
+    let forward = layer_norm([Float32(1.0), 2.0, 3.0], gain, bias, 0.25).unwrap()
+    let gradient = layer_norm_backward(forward.normalized, forward.inverse_deviation, gain, upstream)
+    let expected_output = [Float64(-1.3166989036012806), -0.75, 2.838931871468374]
+    let expected_input = [Float64(0.14242717305466188), 0.39167472590032015, -0.5341018989549821]
+    let expected_gain = [Float64(-0.26111648393354675), 0.0, -1.044465935734187]
+    for i in UInt64(0)..3 {
+        testing.assert((Float64(forward.output[i]) - expected_output[i]).abs() <= 0.000001, "normalized output differs from the decimal reference")?
+        testing.assert((Float64(gradient.input[i]) - expected_input[i]).abs() <= 0.000001, "normalization input gradient differs from the reference")?
+        testing.assert((Float64(gradient.gain[i]) - expected_gain[i]).abs() <= 0.000001, "normalization gain gradient differs from the reference")?
+    }
+    testing.assert_eq(gradient.bias, upstream, "normalization bias gradient must pass through unchanged")?
+}
+
+test "layer normalization constant features produce the bias and a zero gain gradient" {
+    let maximum = Float32.from_bits(2139095039)
+    let ones = [Float32(1.0), 1.0]
+    let zeros = [Float32(0.0), 0.0]
+    let large = layer_norm([maximum, -maximum], ones, zeros, 0.25).unwrap()
+    testing.assert_eq(large.output, [Float32(1.0), -1.0], "opposite finite extremes")?
+    let constant = layer_norm([maximum, maximum], ones, zeros, 0.25).unwrap()
+    testing.assert_eq(constant.output, zeros, "maximum constant features")?
+    let same = layer_norm_backward(zeros, 2.0, ones, [maximum, maximum])
+    testing.assert_eq(same.input, zeros, "constant upstream overflowed")?
+    let amplified = layer_norm_backward(zeros, 2.0, [maximum, maximum], [2.0, 2.0])
+    testing.assert_eq(amplified.input, zeros, "gain product overflowed before centering")?
+    let projected = layer_norm_backward([Float32(1.0), -1.0], 1.0, ones, [maximum, -maximum])
+    testing.assert_eq(projected.input, zeros, "projected sum overflowed")?
+    let opposite = layer_norm_backward(zeros, 0.5, ones, [maximum, -maximum])
+    testing.assert_eq(opposite.input, [maximum * 0.5, -maximum * 0.5], "opposite gradients lost")?
+    let close = layer_norm([Float32(100000000.0), 100000008.0], ones, zeros, 0.25).unwrap()
+    let expected = Float32(Float64(4.0) / Float64(16.25).sqrt())
+    // The Float32 log/exp inverse can differ from the rounded Float64
+    // square root by one unit in the last place at this magnitude.
+    let ulp = Float32.from_bits(864026624)
+    testing.assert((close.output[0] + expected).abs() <= ulp && (close.output[1] - expected).abs() <= ulp, "rounded away the offset")?
+    let gain = [Float32(1.0), 2.0, 3.0]
+    let bias = [Float32(-1.0), 2.0, 4.0]
+    let forward = layer_norm([Float32(4.0), 4.0, 4.0], gain, bias, 0.00001).unwrap()
+    let gradient = layer_norm_backward(forward.normalized, forward.inverse_deviation, gain, [Float32(1.0), 2.0, 3.0])
+    testing.assert_eq(forward.output, bias, "constant features did not produce the bias")?
+    testing.assert_eq(gradient.gain, [Float32(0.0), 0.0, 0.0], "constant features produced a gain gradient")?
+}
+
+test "layer normalization preserves mixed magnitude adjoints on constant rows" {
+    // For a constant row the projection vanishes. Both pairs cancel
+    // exactly in the mean, leaving only the inverse deviation of two.
+    let zeros: [Float32; 4] = mem.filled(0.0)
+    let ones: [Float32; 4] = mem.filled(1.0)
+    let upstream = [Float32(1e30), -1e30, 1e-20, -1e-20]
+    let dx = layer_norm_backward(zeros, 2.0, ones, upstream)
+    testing.assert_eq(dx.input, [Float32(2e30), -2e30, 2e-20, -2e-20], "small components of a zero-mean row")?
+    let maximum = Float32.from_bits(2139095039)
+    let extreme = layer_norm_backward(zeros, 0.5, ones, [maximum, -maximum, 1e-20, -1e-20])
+    testing.assert_eq(extreme.input, [maximum * 0.5, -maximum * 0.5, 5e-21, -5e-21], "extreme pair changed its neighbors")
+}
+
+test "layer normalization refuses invalid epsilon" {
+    let value = [Float32(1.0)]
+    let bias = [Float32(0.0)]
+    testing.assert(layer_norm(value, value, bias, 0.0).is_none(), "zero epsilon would make a constant row singular")?
+    testing.assert(layer_norm(value, value, bias, -1.0).is_none(), "negative epsilon")?
+    testing.assert(layer_norm(value, value, bias, Float32.from_bits(2139095040)).is_none(), "infinite epsilon")?
+    testing.assert(layer_norm(value, value, bias, Float32.from_bits(2143289344)).is_none(), "NaN epsilon")?
+}

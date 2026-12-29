@@ -1,0 +1,64 @@
+import std.hash
+import std.mem
+import std.nn
+import std.num
+import std.testing
+
+test "canonical vocabulary and corpus boundary preserve exact token counts" {
+    let character = DecoderVocabulary.Characters
+    let raw = DecoderVocabulary.Bytes
+    let symbols = shakespeare_alphabet.as_bytes()
+    defer let encoded = character.encode_tokens(symbols).unwrap()
+    testing.assert_eq(encoded.length(), UInt64(65), "alphabet width")?
+    for i in UInt64(0)..encoded.length() {
+        testing.assert_eq(encoded[i], UInt32(i), "sorted alphabet ID")?
+        testing.assert_eq(character.token_byte(UInt32(i)).unwrap(), symbols[i], "character round trip")?
+    }
+    testing.assert(character.token_byte(65).is_none(), "out-of-range character ID")?
+    defer let unknown = character.encode_tokens([UInt8(64)].as_slice())
+    testing.assert(match read unknown { Err(UnknownSymbol(64, 0)) => true, _ => false }, "unknown ASCII admitted")?
+    defer let invalid = character.encode_tokens([UInt8(255)].as_slice())
+    testing.assert(match read invalid { Err(InvalidUtf8) => true, _ => false }, "invalid UTF-8 admitted")?
+    defer let multibyte = character.encode_tokens("é".as_bytes())
+    testing.assert(match read multibyte { Err(UnknownSymbol(_, 0)) => true, _ => false }, "valid but unsupported Unicode admitted")?
+    defer let binary = raw.encode_tokens([UInt8(0), 128, 255].as_slice()).unwrap()
+    testing.assert_eq(binary.as_slice(), [UInt32(0), 128, 255].as_slice(), "byte mode changed binary data")?
+    testing.assert_eq(DatasetSplit.Matched.boundary(1115394), UInt64(1003855), "matched training boundary")?
+    testing.assert_eq(DatasetSplit.Upstream.boundary(1115394), UInt64(1003854), "upstream training boundary")?
+    testing.assert_eq(DatasetSplit.Upstream.boundary(10), UInt64(9), "exact split")?
+    testing.assert_eq(DatasetSplit.Upstream.boundary(UInt64.max), UInt64.max - UInt64.max / 10 - 1, "split overflow")
+}
+
+test "canonical dataset samples its training region and covers validation targets once" {
+    var source: [UInt8; 31] = mem.filled(0)
+    for i in UInt64(0)..source.length() {
+        source[i] = UInt8(i)
+    }
+    defer let dataset = Dataset.new(source.as_slice(), .Bytes, 2).unwrap()
+    testing.assert_eq(dataset.training().length(), UInt64(28), "training length")?
+    testing.assert_eq(dataset.validation(), [UInt32(28), 29, 30].as_slice(), "validation has training context")?
+    testing.assert_eq(dataset.digest, hash.sha256(source.as_slice()).unwrap(), "raw corpus hash")?
+    let cursor = nn.WindowSampler.new(42).unwrap()
+    defer var inputs = mem.Vec.filled(4, UInt32(0)).unwrap()
+    defer var labels = mem.Vec.filled(4, UInt32(0)).unwrap()
+    let proposed = dataset.sample(cursor, 2, &inputs, &labels).unwrap()
+    var independent = num.XorShift64.new(42).unwrap()
+    let starts = (&independent.window_starts[2](dataset.training().length(), 3)).unwrap()
+    for row in UInt64(0)..inputs.length() {
+        testing.assert_eq(inputs[row], UInt32(starts[row / 2] + row % 2), "sampled window order")?
+        testing.assert_eq(labels[row], inputs[row] + 1, "adjacent target")?
+        testing.assert(labels[row] < 28, "validation leaked into training")?
+    }
+    testing.assert_eq(proposed.state_word(), independent.state_word(), "sampler state")?
+    testing.assert_eq(cursor.state_word(), UInt64(42), "caller cursor published early")?
+    defer let full = nn.EvaluationWindows.new(dataset.training(), 2).unwrap()
+    testing.assert_eq(full.targets(), UInt64(27), "exhaustive denominator")?
+    testing.assert_eq(full.at(full.length() - 1).unwrap(), (UInt64(25), UInt64(1)), "tail context")?
+    defer let sampled = nn.EvaluationWindows.new(dataset.validation(), 2, samples: 3).unwrap()
+    testing.assert_eq(sampled.targets(), UInt64(6), "sampled denominator with replacement")?
+    for i in UInt64(0)..sampled.length() {
+        testing.assert_eq(sampled.at(i).unwrap(), (UInt64(0), UInt64(0)), "singleton window sample")?
+    }
+    defer let wrong = Dataset.new(source.as_slice(), .Bytes, 3)
+    testing.assert(wrong.is_err(), "short validation admitted")
+}

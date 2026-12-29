@@ -1,0 +1,11 @@
+import std.nn
+
+pub fn exchange(inout left: nn.ParameterScope, inout right: nn.ParameterScope) {
+    let previous = left
+    left = right
+    right = previous
+}
+
+fn main() -> UInt8 {
+    0
+}

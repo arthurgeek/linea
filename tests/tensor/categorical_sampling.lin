@@ -1,0 +1,30 @@
+import std.tensor
+
+fn main() -> UInt8 {
+    // Ranked mass is proportional to 1, exp(-1), exp(-3). The two
+    // boundaries are 0.7053845127 and 0.9648809730. Midpoint draws make
+    // this a deterministic check of the distribution in source order.
+    let logits = [Float32(-1.0), 2.0, 1.0]
+    var counts: [UInt64; 3] = [0, 0, 0]
+    for i in UInt64(0)..10000 {
+        let draw = (Float32(i) + 0.5) / 10000.0
+        let index = tensor.sample_top_k[3](logits.as_slice(), draw, 1.0, 1.0).unwrap()
+        counts[index] += 1
+    }
+    if counts != [UInt64(351), 7054, 2595] {
+        return 1
+    }
+
+    // Ranking follows top_k even for distinct signed zeros and equal keys.
+    let tied = [Float32.from_bits(2147483648), Float32(0.0), Float32(0.0)]
+    defer let input = tensor.from_slice(tied.as_slice(), [UInt64(3)]).unwrap()
+    let (selected, positions) = input.top_k(0, 2).unwrap()
+    selected.release()
+    defer let indices = positions
+    for i in UInt64(0)..2 {
+        if tensor.sample_top_k[2](tied.as_slice(), Float32(i) * 0.5, 1.0, 1.0).unwrap() != indices.values()[i] {
+            return 2
+        }
+    }
+    0
+}

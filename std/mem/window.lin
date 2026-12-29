@@ -1,0 +1,47 @@
+import std.testing
+
+/// Append to an initialized array's active prefix, dropping its oldest
+/// value when it reaches the logical limit. Return the new prefix length.
+/// Invalid lengths return None before writing to the array.
+pub fn append_window[T: Copyable + Owned, let capacity: UInt64](inout values: [T; capacity], live: UInt64, limit: UInt64, next: T) -> Option[UInt64] {
+    if limit == 0 || limit > capacity || live > limit {
+        return .None
+    }
+    if live < limit {
+        values[live] = copy(next)
+        return .Some(live + 1)
+    }
+    for i in UInt64(1)..limit {
+        values[i - 1] = copy(values[i])
+    }
+    values[limit - 1] = copy(next)
+    .Some(limit)
+}
+
+test "bounded window grows into its final slot before evicting" {
+    var words = [UInt32(0), 0, 0, 99]
+    var live = UInt64(0)
+    for word in [UInt32(10), 20, 30] {
+        live = append_window(&words, live, 3, word).unwrap()
+    }
+    testing.assert_eq(live, UInt64(3), "prefix length")?
+    testing.assert_eq(words, [UInt32(10), 20, 30, 99], "filling shifted the prefix or touched its suffix")?
+    testing.assert_eq(append_window(&words, live, 3, 40), .Some(UInt64(3)), "full length")?
+    testing.assert_eq(words, [UInt32(20), 30, 40, 99], "eviction order")?
+}
+
+test "bounded window with one slot replaces only its oldest value" {
+    var words = [UInt64(1), 2]
+    testing.assert_eq(append_window(&words, 1, 1, 3), .Some(UInt64(1)), "single-slot length")?
+    testing.assert_eq(words, [UInt64(3), 2], "single-slot contents")?
+}
+
+test "invalid windows leave storage unchanged" {
+    var words = [UInt64(1), 2]
+    testing.assert(append_window(&words, 0, 0, 3).is_none(), "zero limit")?
+    testing.assert(append_window(&words, 2, 3, 3).is_none(), "limit exceeds storage")?
+    testing.assert(append_window(&words, 2, 1, 3).is_none(), "live prefix exceeds limit")?
+    testing.assert_eq(words, [UInt64(1), 2], "invalid append changed storage")?
+    var empty: [UInt64; 0] = []
+    testing.assert(append_window(&empty, 0, 1, 3).is_none(), "empty storage accepted a value")?
+}

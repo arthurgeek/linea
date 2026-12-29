@@ -1,0 +1,810 @@
+import std.gpu
+import std.mem
+import std.tensor
+import std.task
+import std.testing
+
+/// Geometry of a decoder with equal-width causal attention heads.
+@(copyable, derive(Release, Equatable))
+pub struct DecoderDimensions {
+    layers: UInt64,
+    width: UInt64,
+    heads: UInt64,
+    vocabulary: UInt64,
+    context: UInt64,
+}
+
+impl DecoderDimensions {
+    fn valid(self: Self) -> Bool {
+        self.layers > 0 && self.layers <= UInt64.max / 2 && self.heads > 0 && self.width > 0 && self.width % self.heads == 0 && self.vocabulary > 0 && self.vocabulary <= UInt64(UInt32.max) + 1 && self.context > 0 && self.context <= UInt64(UInt32.max)
+    }
+}
+
+/// The model defines its graph operations once. The same implementation
+/// supplies ordinary full-prefix execution, selected K/V observations and
+/// the segments of a one-token append. All data-dependent indexing must use
+/// recorded graph gathers, and inference must not record active dropout.
+pub trait DecoderRecording {
+    fn dimensions(self: Self) -> DecoderDimensions
+
+    fn record_prefill(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], tokens: mem.Slice[UInt32], inout projections: mem.Vec[UInt64, mem.SystemAllocator]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)
+
+    fn record_embedding(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], token: UInt32, position: UInt32) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)
+
+    fn record_projections(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], layer: UInt64, hidden: Value) -> Result[(Value, Value, Value), tensor.GradientError] where carries(.Ok: graph)
+
+    fn record_block(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], layer: UInt64, hidden: Value, attended: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)
+
+    fn record_output(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], hidden: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)
+}
+
+alias DecoderPending = gpu.Pending[mem.GpuBuffer, Float32, 2]
+alias DecoderReplay = gpu.SelectedMatrixReplay[mem.GpuBuffer]
+
+/// Logical Float32 payload retained by the currently live decoder stages.
+/// Includes repeated parameter snapshots and the full reserved K/V capacity.
+/// Workspaces, temporary values, allocator overhead and driver memory are
+/// separate. CPU and resident plans use the same accounting.
+@(copyable, derive(Release))
+pub struct DecoderStorage {
+    stages: UInt64,
+    parameter_snapshots: UInt64,
+    parameter_bytes: UInt64,
+    cache_bytes: UInt64,
+    visible_cache_bytes: UInt64,
+}
+
+impl DecoderStorage {
+    fn add(inout self: Self, info: ForwardSnapshot) -> Result[(), TrainingError] {
+        if self.parameter_snapshots > UInt64.max - info.parameters || self.parameter_bytes > UInt64.max - info.bytes {
+            return .Err(.InvalidState)
+        }
+        self.stages += 1
+        self.parameter_snapshots += info.parameters
+        self.parameter_bytes += info.bytes
+        .Ok(())
+    }
+}
+
+trait DecoderStageStorage {
+    fn snapshot(self: Self) -> ForwardSnapshot
+}
+
+impl DecoderStageStorage for CpuDecoderStage {
+    fn snapshot(self: Self) -> ForwardSnapshot {
+        copy(self.plan.snapshot)
+    }
+}
+
+impl DecoderStageStorage for ResidentDecoderStage {
+    fn snapshot(self: Self) -> ForwardSnapshot {
+        copy(self.plan.snapshot)
+    }
+}
+
+@derive(Release)
+struct CpuDecoderStage {
+    plan: CpuIndexedForwardPlan,
+    slots: mem.Vec[UInt64],
+}
+
+impl CpuDecoderStage {
+    fn run(inout self: Self, indices: mem.Slice[UInt32]) -> Result[(), TrainingError] {
+        let labels: [UInt32; 0] = []
+        &self.plan.run_selected(indices, labels.as_slice())
+    }
+
+    fn values(self: Self, selected: UInt64) -> Result[mem.Slice[Float32], TrainingError] where borrows(.Ok: self) {
+        if selected >= self.slots.length() {
+            return .Err(.InvalidState)
+        }
+        let output = self.plan.output_at(self.slots[selected]) else {
+            return .Err(.InvalidState)
+        }
+        .Ok(output.values())
+    }
+}
+
+@derive(Release)
+struct ResidentDecoderStage {
+    plan: IndexedForwardPlan,
+    slots: mem.Vec[UInt64],
+    replay: Option[DecoderReplay],
+}
+
+impl ResidentDecoderStage {
+    fn queue(inout self: Self, device: gpu.Device, indices: mem.Slice[UInt32], sink inputs: mem.Vec[DecoderPending]) -> Result[(), TrainingError] {
+        defer let inputs = inputs
+        if self.replay.is_some() {
+            return .Err(.InvalidState)
+        }
+        let labels: [UInt32; 0] = []
+        let replay = &self.plan.queue_rebound(device, indices, labels.as_slice(), inputs)?
+        mem.replace(&self.replay, .Some(replay)).release()
+        .Ok(())
+    }
+
+    fn take(inout self: Self, selected: UInt64) -> Result[DecoderPending, TrainingError] {
+        if selected >= self.slots.length() {
+            return .Err(.InvalidState)
+        }
+        defer var replay = mem.replace(&self.replay, .None) else {
+            return .Err(.InvalidState)
+        }
+        let result = &replay.take(self.slots[selected]) else {
+            return .Err(.InvalidState)
+        }
+        mem.replace(&self.replay, .Some(replay)).release()
+        .Ok(result)
+    }
+
+    fn finish(inout self: Self) -> Result[(), TrainingError] {
+        let replay = mem.replace(&self.replay, .None) else {
+            return .Err(.InvalidState)
+        }
+        &self.plan.finish_selected(replay)
+    }
+}
+
+@(copyable, derive(Release))
+struct DecoderBuildOptions {
+    dimensions: DecoderDimensions,
+    capacity: UInt64,
+    numerics: Numerics,
+    arithmetic: Option[tensor.MatrixArithmetic],
+    workers: task.Policy,
+}
+
+trait DecoderFactory[S: Owned + Release, C: Owned + Release] {
+    fn stage(self: Self, model: Parameters, graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], root: Value, selected: mem.Slice[Value], changing: mem.Slice[Value], indices: mem.Slice[UInt32], settings: DecoderBuildOptions) -> Result[S, TrainingError] where carries()
+
+    fn cache(self: Self, settings: DecoderBuildOptions) -> Result[C, TrainingError] where carries()
+}
+
+@copyable
+struct CpuDecoderFactory {}
+
+impl DecoderFactory[CpuDecoderStage, tensor.CpuMultiHeadCache] for CpuDecoderFactory {
+    fn stage(_self: Self, model: Parameters, graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], root: Value, selected: mem.Slice[Value], changing: mem.Slice[Value], indices: mem.Slice[UInt32], settings: DecoderBuildOptions) -> Result[CpuDecoderStage, TrainingError] where carries() {
+        let labels: [UInt32; 0] = []
+        let (plan, slots) = CpuIndexedForwardPlan.prepare_rebound_recorded(model, graph, bindings, root, selected, changing, indices, labels.as_slice(), workers: settings.workers)?
+        .Ok(.{ plan, slots })
+    }
+
+    fn cache(_self: Self, settings: DecoderBuildOptions) -> Result[tensor.CpuMultiHeadCache, TrainingError] where carries() {
+        .Ok(tensor.CpuMultiHeadCache.open(settings.capacity, settings.dimensions.heads, settings.dimensions.width / settings.dimensions.heads, numerics: settings.numerics, matrix: settings.arithmetic)?)
+    }
+}
+
+struct ResidentDecoderFactory {
+    device: borrow gpu.Device,
+}
+
+impl DecoderFactory[ResidentDecoderStage, gpu.ResidentMultiHeadCache] for ResidentDecoderFactory {
+    fn stage(self: Self, model: Parameters, graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], root: Value, selected: mem.Slice[Value], changing: mem.Slice[Value], indices: mem.Slice[UInt32], _settings: DecoderBuildOptions) -> Result[ResidentDecoderStage, TrainingError] where carries() {
+        let labels: [UInt32; 0] = []
+        let (plan, slots) = IndexedForwardPlan.prepare_rebound_recorded(*self.device, model, graph, bindings, root, selected, changing, indices, labels.as_slice())?
+        .Ok(.{ plan, slots, replay = .None })
+    }
+
+    fn cache(self: Self, settings: DecoderBuildOptions) -> Result[gpu.ResidentMultiHeadCache, TrainingError] where carries() {
+        .Ok(gpu.ResidentMultiHeadCache.open(*self.device, settings.capacity, settings.dimensions.heads, settings.dimensions.width / settings.dimensions.heads, numerics: settings.numerics, matrix: settings.arithmetic)?)
+    }
+}
+
+@derive(Release)
+struct DecoderBlock[S: Owned + Release, C: Owned + Release] {
+    projections: S,
+    finish: S,
+    cache: C,
+}
+
+@derive(Release)
+struct DecoderStages[S: Owned + Release, C: Owned + Release] {
+    prefill: Option[S],
+    embedding: S,
+    blocks: mem.Vec[DecoderBlock[S, C]],
+    output: S,
+}
+
+impl[S: Owned + Release + DecoderStageStorage, C: Owned + Release] DecoderStages[S, C] {
+    fn account(self: Self, inout storage: DecoderStorage) -> Result[(), TrainingError] {
+        match read self.prefill {
+            Some(stage) => &storage.add(stage.snapshot())?,
+            None => (),
+        }
+        &storage.add(self.embedding.snapshot())?
+        for read block in self.blocks {
+            &storage.add(block.projections.snapshot())?
+            &storage.add(block.finish.snapshot())?
+        }
+        &storage.add(self.output.snapshot())
+    }
+}
+
+// All backend-specific construction uses the same graph recordings and
+// parameter mappings. The factory decides only where to prepare execution.
+fn prepare_decoder_stages[S: Owned + Release, C: Owned + Release, F: DecoderFactory[S, C], D: DecoderRecording](factory: F, model: Parameters, definition: D, prompt: mem.Slice[UInt32], settings: DecoderBuildOptions) -> Result[DecoderStages[S, C], TrainingError] where carries() {
+    let empty: [Value; 0] = []
+    let no_indices: [UInt32; 0] = []
+    let width = settings.dimensions.width
+    defer let zeros = mem.Vec.filled(width, Float32(0.0))?
+    defer let prefix = {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+        defer let bindings = model.bind(&graph, shapes_only: true)?
+        defer var projections: mem.Vec[UInt64] = mem.Vec.new()
+        let root = definition.record_prefill(&graph, bindings, prompt, &projections)?
+        if projections.length() != settings.dimensions.layers * 2 || graph.shape(root)? != [UInt64(1), settings.dimensions.vocabulary] {
+            return .Err(.InvalidState)
+        }
+        defer var selected: mem.Vec[Value] = mem.Vec.new()
+        &selected.reserve(projections.length())?
+        for node in UInt64(0)..projections.length() {
+            let value = graph.value_at(projections[node])?
+            if graph.shape(value)? != [prompt.length(), width] {
+                return .Err(.InvalidState)
+            }
+            &selected.push(value).unwrap()
+        }
+        factory.stage(model, graph, bindings, root, selected.as_slice(), empty.as_slice(), prompt, settings)?
+    }
+    defer let embedding = {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+        defer let bindings = model.bind(&graph, shapes_only: true)?
+        let sample = [prompt[0], UInt32(0)]
+        let root = definition.record_embedding(&graph, bindings, sample[0], sample[1])?
+        if graph.shape(root)? != [UInt64(1), width] {
+            return .Err(.InvalidState)
+        }
+        factory.stage(model, graph, bindings, root, empty.as_slice(), empty.as_slice(), sample.as_slice(), settings)?
+    }
+    defer var blocks: mem.Vec[DecoderBlock[S, C]] = mem.Vec.new()
+    &blocks.reserve(settings.dimensions.layers)?
+    for layer in UInt64(0)..settings.dimensions.layers {
+        defer let projections = {
+            var scope = GraphScope.new()
+            defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+            defer let bindings = model.bind(&graph, shapes_only: true)?
+            let hidden = &graph.input(zeros.as_slice(), [UInt64(1), width])?
+            let (q, k, v) = definition.record_projections(&graph, bindings, layer, hidden)?
+            let shape = [UInt64(1), width]
+            if graph.shape(q)? != shape || graph.shape(k)? != shape || graph.shape(v)? != shape {
+                return .Err(.InvalidState)
+            }
+            factory.stage(model, graph, bindings, q, [k, v].as_slice(), [hidden].as_slice(), no_indices.as_slice(), settings)?
+        }
+        defer let finish = {
+            var scope = GraphScope.new()
+            defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+            defer let bindings = model.bind(&graph, shapes_only: true)?
+            let hidden = &graph.input(zeros.as_slice(), [UInt64(1), width])?
+            let attended = &graph.input(zeros.as_slice(), [UInt64(1), width])?
+            let root = definition.record_block(&graph, bindings, layer, hidden, attended)?
+            if graph.shape(root)? != [UInt64(1), width] {
+                return .Err(.InvalidState)
+            }
+            factory.stage(model, graph, bindings, root, empty.as_slice(), [hidden, attended].as_slice(), no_indices.as_slice(), settings)?
+        }
+        let cache = factory.cache(settings)?
+        &blocks.push(.{ projections, finish, cache }).settled()?
+    }
+    let output = {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+        defer let bindings = model.bind(&graph, shapes_only: true)?
+        let hidden = &graph.input(zeros.as_slice(), [UInt64(1), width])?
+        let root = definition.record_output(&graph, bindings, hidden)?
+        if graph.shape(root)? != [UInt64(1), settings.dimensions.vocabulary] {
+            return .Err(.InvalidState)
+        }
+        factory.stage(model, graph, bindings, root, empty.as_slice(), [hidden].as_slice(), no_indices.as_slice(), settings)?
+    }
+    .Ok(.{ prefill = .Some(prefix), embedding, blocks, output })
+}
+
+@derive(Release)
+struct CpuCachedDecoder {
+    stages: DecoderStages[CpuDecoderStage, tensor.CpuMultiHeadCache],
+    hidden: mem.Vec[Float32],
+}
+
+fn load_hidden(inout hidden: mem.Vec[Float32], source: mem.Slice[Float32]) -> Result[(), TrainingError] {
+    if hidden.length() != source.length() {
+        return .Err(.InvalidState)
+    }
+    for index in UInt64(0)..source.length() {
+        hidden[index] = source[index]
+    }
+    .Ok(())
+}
+
+fn cpu_decoder_block(inout block: DecoderBlock[CpuDecoderStage, tensor.CpuMultiHeadCache], inout hidden: mem.Vec[Float32]) -> Result[(), TrainingError] {
+    let none: [UInt32; 0] = []
+    &block.projections.plan.refresh_input(0, hidden.as_slice())?
+    &block.projections.run(none.as_slice())?
+    let q = block.projections.values(0)?
+    let k = block.projections.values(1)?
+    let v = block.projections.values(2)?
+    &block.cache.advance(q, k, v)?
+    &block.finish.plan.refresh_input(0, hidden.as_slice())?
+    let features = block.cache.output() else {
+        return .Err(.InvalidState)
+    }
+    &block.finish.plan.refresh_input(1, features)?
+    &block.finish.run(none.as_slice())?
+    load_hidden(&hidden, block.finish.values(0)?)
+}
+
+impl CpuCachedDecoder {
+    fn prefill(inout self: Self, tokens: mem.Slice[UInt32], classes: UInt64) -> Result[tensor.HostMatrix, TrainingError] {
+        defer var prefix = mem.replace(&self.stages.prefill, .None) else {
+            return .Err(.InvalidState)
+        }
+        &prefix.run(tokens)?
+        for layer in UInt64(0)..self.stages.blocks.length() {
+            let keys = prefix.values(1 + layer * 2)?
+            let values = prefix.values(2 + layer * 2)?
+            &self.stages.blocks[layer].cache.prefill(keys, values)?
+        }
+        .Ok(tensor.from_slice(prefix.values(0)?, [UInt64(1), classes])?)
+    }
+
+    fn append(inout self: Self, token: UInt32, position: UInt32) -> Result[tensor.HostMatrix, TrainingError] {
+        let none: [UInt32; 0] = []
+        &self.stages.embedding.run([token, position].as_slice())?
+        load_hidden(&self.hidden, self.stages.embedding.values(0)?)?
+        for layer in UInt64(0)..self.stages.blocks.length() {
+            cpu_decoder_block(&self.stages.blocks[layer], &self.hidden)?
+        }
+        &self.stages.output.plan.refresh_input(0, self.hidden.as_slice())?
+        // The output stage retains only the root, whose shape was checked
+        // at preparation. Transfer its owned matrix instead of copying logits.
+        &self.stages.output.plan.run(none.as_slice(), none.as_slice())
+    }
+}
+
+@derive(Release)
+struct ResidentCachedDecoder {
+    stages: DecoderStages[ResidentDecoderStage, gpu.ResidentMultiHeadCache],
+    publications: mem.Vec[gpu.MultiHeadPublication],
+}
+
+fn one_decoder_input(sink pending: DecoderPending) -> Result[mem.Vec[DecoderPending], TrainingError] {
+    defer var values: mem.Vec[DecoderPending] = mem.Vec.new()
+    &values.push(pending).settled()?
+    .Ok(values)
+}
+
+fn resident_decoder_block(inout block: DecoderBlock[ResidentDecoderStage, gpu.ResidentMultiHeadCache], device: gpu.Device, sink hidden: DecoderPending) -> Result[(DecoderPending, gpu.MultiHeadPublication), TrainingError] {
+    let none: [UInt32; 0] = []
+    defer let residual = hidden
+    let input = one_decoder_input(residual.retain_binding()?)?
+    &block.projections.queue(device, none.as_slice(), input)?
+    defer let q = &block.projections.take(0)?
+    defer let k = &block.projections.take(1)?
+    let v = &block.projections.take(2)?
+    let (attended, token) = &block.cache.queue(device, q, k, v)?
+    defer let publication = token
+    defer let features = attended
+    defer var inputs: mem.Vec[DecoderPending] = mem.Vec.new()
+    &inputs.reserve(2)?
+    &inputs.push(residual).unwrap()
+    &inputs.push(features).unwrap()
+    &block.finish.queue(device, none.as_slice(), inputs)?
+    let output = &block.finish.take(0)?
+    .Ok((output, publication))
+}
+
+impl ResidentCachedDecoder {
+    fn publish(inout self: Self) -> Result[(), TrainingError] {
+        var remaining = self.stages.blocks.length()
+        while remaining > 0 {
+            remaining -= 1
+            let publication = &self.publications.pop().unwrap()
+            let next = publication.finish()?
+            mem.replace(&self.stages.blocks[remaining].cache, next).release()
+        }
+        .Ok(())
+    }
+
+    fn prefill(inout self: Self, device: gpu.Device, tokens: mem.Slice[UInt32]) -> Result[tensor.HostMatrix, TrainingError] {
+        defer var prefix = mem.replace(&self.stages.prefill, .None) else {
+            return .Err(.InvalidState)
+        }
+        &prefix.queue(device, tokens, mem.Vec.new())?
+        for layer in UInt64(0)..self.stages.blocks.length() {
+            defer let k = &prefix.take(1 + layer * 2)?
+            let v = &prefix.take(2 + layer * 2)?
+            let publication = &self.stages.blocks[layer].cache.queue_prefill(device, k, v)?
+            &self.publications.push(publication).settled()?
+        }
+        defer let logits = (&prefix.take(0)?).wait()?
+        let shape = logits.dimensions()
+        defer let host = tensor.cpu_matrix_from_vec(gpu.download(logits)?, shape)?
+        &prefix.finish()?
+        &self.publish()?
+        .Ok(host)
+    }
+
+    fn append(inout self: Self, device: gpu.Device, token: UInt32, position: UInt32) -> Result[tensor.HostMatrix, TrainingError] {
+        let none: [UInt32; 0] = []
+        &self.stages.embedding.queue(device, [token, position].as_slice(), mem.Vec.new())?
+        defer var hidden: Option[DecoderPending] = .Some(&self.stages.embedding.take(0)?)
+        for layer in UInt64(0)..self.stages.blocks.length() {
+            let current = mem.replace(&hidden, .None).unwrap()
+            let (output, publication) = resident_decoder_block(&self.stages.blocks[layer], device, current)?
+            defer let next = output
+            &self.publications.push(publication).settled()?
+            mem.replace(&hidden, .Some(next)).release()
+        }
+        let last = one_decoder_input(mem.replace(&hidden, .None).unwrap())?
+        &self.stages.output.queue(device, none.as_slice(), last)?
+        defer let logits = (&self.stages.output.take(0)?).wait()?
+        let shape = logits.dimensions()
+        defer let host = tensor.cpu_matrix_from_vec(gpu.download(logits)?, shape)?
+        // Settle issued dependencies only after the final logits are ready.
+        // Each stage keeps its reusable workspace and all caches publish
+        // only on successful retirement of the complete token.
+        &self.stages.output.finish()?
+        var layer = self.stages.blocks.length()
+        while layer > 0 {
+            layer -= 1
+            &self.stages.blocks[layer].finish.finish()?
+            &self.stages.blocks[layer].projections.finish()?
+        }
+        &self.stages.embedding.finish()?
+        &self.publish()?
+        .Ok(host)
+    }
+}
+
+@derive(Release)
+enum CachedDecoderBackend {
+    Cpu(CpuCachedDecoder),
+    Resident(ResidentCachedDecoder),
+}
+
+/// Prefill a fixed prompt and extend its live prefix one token at a time.
+/// Backend selection is configuration; the same recording, ownership and
+/// numerical policy apply on each device. Learned absolute positions need
+/// a full recomputation after eviction, so append refuses a full cache.
+@(opaque, derive(Release))
+struct CachedDecoder {
+    backend: Option[CachedDecoderBackend],
+    dimensions: DecoderDimensions,
+    capacity: UInt64,
+    prompt_length: UInt64,
+    visible: UInt64,
+}
+
+impl CachedDecoder {
+    pub fn prepare[D: DecoderRecording](device: Option[gpu.Device], model: Parameters, definition: D, prompt: mem.Slice[UInt32], capacity: UInt64, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[Self, TrainingError] {
+        let dimensions = definition.dimensions()
+        if !dimensions.valid() || capacity == 0 || capacity > dimensions.context || prompt.length() == 0 || prompt.length() > capacity {
+            return .Err(.InvalidState)
+        }
+        let settings = DecoderBuildOptions { dimensions = copy(dimensions), capacity, numerics, arithmetic = copy(matrix_arithmetic), workers = copy(workers) }
+        let backend: CachedDecoderBackend = match read device {
+            None => {
+                defer let stages = prepare_decoder_stages[CpuDecoderStage, tensor.CpuMultiHeadCache, CpuDecoderFactory, D](CpuDecoderFactory {}, model, definition, prompt, settings)?
+                let hidden = mem.Vec.filled(dimensions.width, Float32(0.0))?
+                .Cpu(.{ stages, hidden })
+            },
+            Some(gpu_device) => {
+                defer let stages = prepare_decoder_stages[ResidentDecoderStage, gpu.ResidentMultiHeadCache, ResidentDecoderFactory, D](ResidentDecoderFactory { device = borrow gpu_device }, model, definition, prompt, settings)?
+                defer var publications: mem.Vec[gpu.MultiHeadPublication] = mem.Vec.new()
+                &publications.reserve(dimensions.layers)?
+                .Resident(.{ stages, publications })
+            },
+        }
+        .Ok(.{ backend = .Some(backend), dimensions, capacity, prompt_length = prompt.length(), visible = 0 })
+    }
+
+    /// Inspect snapshots and cache storage without submitting GPU work.
+    /// Prefill retires its own plan, so its copies disappear after the first
+    /// successful publication. Appending a token never records another stage.
+    pub fn storage(self: Self) -> Result[DecoderStorage, TrainingError] {
+        let rows = tensor.element_count([self.dimensions.layers, self.dimensions.width, self.capacity]) else {
+            return .Err(.InvalidState)
+        }
+        if rows > UInt64.max / 8 {
+            return .Err(.InvalidState)
+        }
+        let per_token = rows / self.capacity * 8
+        var report = DecoderStorage {
+            stages = 0,
+            parameter_snapshots = 0,
+            parameter_bytes = 0,
+            cache_bytes = rows * 8,
+            visible_cache_bytes = per_token * self.visible,
+        }
+        match read self.backend {
+            Some(Cpu(state)) => state.stages.account(&report)?,
+            Some(Resident(state)) => state.stages.account(&report)?,
+            None => return .Err(.InvalidState),
+        }
+        .Ok(report)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.visible
+    }
+
+    pub fn valid(self: Self) -> Bool {
+        self.backend.is_some()
+    }
+
+    pub fn prefill(inout self: Self, device: Option[gpu.Device], tokens: mem.Slice[UInt32]) -> Result[tensor.HostMatrix, TrainingError] {
+        if self.visible != 0 || tokens.length() != self.prompt_length {
+            return .Err(.InvalidState)
+        }
+        let backend = mem.replace(&self.backend, .None) else {
+            return .Err(.InvalidState)
+        }
+        let classes = self.dimensions.vocabulary
+        let result = match backend {
+            Cpu(cpu) => {
+                defer var state = cpu
+                if device.is_some() {
+                    return .Err(.InvalidState)
+                }
+                let logits = &state.prefill(tokens, classes)?
+                mem.replace(&self.backend, .Some(.Cpu(state))).release()
+                logits
+            },
+            Resident(gpu_state) => {
+                defer var state = gpu_state
+                let logits = match read device {
+                    Some(gpu_device) => &state.prefill(gpu_device, tokens)?,
+                    None => return .Err(.InvalidState),
+                }
+                mem.replace(&self.backend, .Some(.Resident(state))).release()
+                logits
+            },
+        }
+        self.visible = tokens.length()
+        .Ok(result)
+    }
+
+    pub fn append(inout self: Self, device: Option[gpu.Device], token: UInt32) -> Result[tensor.HostMatrix, TrainingError] {
+        if self.visible == 0 || self.visible >= self.capacity || UInt64(token) >= self.dimensions.vocabulary {
+            return .Err(.InvalidState)
+        }
+        let backend = mem.replace(&self.backend, .None) else {
+            return .Err(.InvalidState)
+        }
+        let position = UInt32(self.visible)
+        let result = match backend {
+            Cpu(cpu) => {
+                defer var state = cpu
+                if device.is_some() {
+                    return .Err(.InvalidState)
+                }
+                let logits = &state.append(token, position)?
+                mem.replace(&self.backend, .Some(.Cpu(state))).release()
+                logits
+            },
+            Resident(gpu_state) => {
+                defer var state = gpu_state
+                let logits = match read device {
+                    Some(gpu_device) => &state.append(gpu_device, token, position)?,
+                    None => return .Err(.InvalidState),
+                }
+                mem.replace(&self.backend, .Some(.Resident(state))).release()
+                logits
+            },
+        }
+        self.visible += 1
+        .Ok(result)
+    }
+}
+
+@derive(Release)
+struct TestCachedDefinition {
+    tokens: Embedding,
+    positions: Parameter,
+    attention: CausalSelfAttention[2],
+    vocabulary: Linear,
+}
+
+impl DecoderRecording for TestCachedDefinition {
+    fn dimensions(_self: Self) -> DecoderDimensions {
+        .{ layers = 1, width = 2, heads = 2, vocabulary = 3, context = 3 }
+    }
+
+    fn record_prefill(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], tokens: mem.Slice[UInt32], inout projections: mem.Vec[UInt64, mem.SystemAllocator]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let embedded = self.tokens.forward(&graph, bindings, tokens)?
+        let table = bindings.resolve(self.positions)?
+        let offsets = &graph.slice(table, [UInt64(0), 0], [tokens.length(), UInt64(2)])?
+        let hidden = &graph.add(embedded, offsets)?
+        let scale = &graph.input([Float32(1.0)].as_slice(), [])?
+        let projected = self.attention.project(&graph, bindings, hidden)?
+        let (q, k, v) = projected.split(&graph)?
+        &projections.push(graph.node_id(k)?).settled().map_err(tensor.GradientError.Allocation)?
+        &projections.push(graph.node_id(v)?).settled().map_err(tensor.GradientError.Allocation)?
+        let attended = self.attention.attend(&graph, .Separate(q, k, v), scale, tokens.length(), 1)?
+        let output = self.record_block(&graph, bindings, 0, hidden, attended)?
+        let last = &graph.slice(output, [tokens.length() - 1, UInt64(0)], [UInt64(1), 2])?
+        self.record_output(&graph, bindings, last)
+    }
+
+    fn record_embedding(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], token: UInt32, position: UInt32) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let embedded = self.tokens.forward(&graph, bindings, [token].as_slice())?
+        let table = bindings.resolve(self.positions)?
+        let offset = &graph.gather_rows(table, [position].as_slice())?
+        &graph.add(embedded, offset)
+    }
+
+    fn record_projections(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], layer: UInt64, hidden: Value) -> Result[(Value, Value, Value), tensor.GradientError] where carries(.Ok: graph) {
+        if layer != 0 {
+            return .Err(.Shape)
+        }
+        let projected = self.attention.project(&graph, bindings, hidden)?
+        projected.split(&graph)
+    }
+
+    fn record_block(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], layer: UInt64, hidden: Value, attended: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        if layer != 0 {
+            return .Err(.Shape)
+        }
+        let projected = self.attention.project_output(&graph, bindings, attended)?
+        &graph.add(hidden, projected)
+    }
+
+    fn record_output(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], hidden: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        self.vocabulary.forward(&graph, bindings, hidden)
+    }
+}
+
+fn test_cached_definition(inout parameters: Parameters, packed: Bool = false) -> Result[TestCachedDefinition, TrainingError] {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.1).unwrap()
+    defer let tokens = Embedding.new(&parameters.register_rows("tokens", [[Float32(0.25), 0.5], [0.75, -0.25], [-0.5, 1.0]], group)?)
+    defer let positions = &parameters.register_rows("positions", [[Float32(0.0), 0.0], [0.25, 0.125], [0.5, 0.25]], group)?
+    let identity = [[Float32(1.0), 0.0], [0.0, 1.0]]
+    defer let out = Linear.new(&parameters.register_rows("out", identity, group)?)
+    defer let attention: CausalSelfAttention[2] = if packed {
+        let qkv = Linear.new(&parameters.register_rows("qkv", [[Float32(1.0), 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.0], [0.0, 0.5]], group)?)
+        CausalSelfAttention.new(qkv, out, 1)
+    } else {
+        defer let q = Linear.new(&parameters.register_rows("q", identity, group)?)
+        defer let k = Linear.new(&parameters.register_rows("k", identity, group)?)
+        let v = Linear.new(&parameters.register_rows("v", [[Float32(0.5), 0.0], [0.0, 0.5]], group)?)
+        CausalSelfAttention.separate(q, k, v, out, 1)
+    }
+    let vocabulary = if packed {
+        Linear.new(&parameters.tie_parameter("vocabulary", *tokens.weight())?)
+    } else {
+        Linear.new(&parameters.register_rows("vocabulary", [[Float32(1.0), 0.0], [0.0, 1.0], [-1.0, 1.0]], group)?)
+    }
+    .Ok(.{ tokens, positions, attention, vocabulary })
+}
+
+fn check_test_cached_decoder(device: Option[gpu.Device], packed: Bool = false) -> Result[(), testing.Failure] {
+    defer var model = Parameters.new()
+    defer let definition = test_cached_definition(&model, packed: packed).unwrap()
+    let ids = [UInt32(1), 0, 2]
+    let first = ids.as_slice().subspan(0, 1).unwrap()
+    defer var decoder = CachedDecoder.prepare(device, model, definition, first, 3, numerics: .Strict).unwrap()
+    let prepared = decoder.storage().unwrap()
+    testing.assert_eq(prepared.stages, UInt64(5), "prefix plus four append stages")?
+    testing.assert_eq(prepared.cache_bytes, UInt64(48), "reserved K/V capacity")?
+    testing.assert_eq(prepared.visible_cache_bytes, UInt64(0), "empty cache")?
+    let unique = if packed {
+        UInt64(112)
+    } else {
+        UInt64(136)
+    }
+    testing.assert_eq(prepared.parameter_bytes, unique + 136, "prepared stage parameter snapshots")?
+    for live in UInt64(1)..4 {
+        defer let actual = if live == 1 {
+            &decoder.prefill(device, first).unwrap()
+        } else {
+            &decoder.append(device, ids[live - 1]).unwrap()
+        }
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(numerics: .Strict)
+        defer let bindings = model.bind(&graph).unwrap()
+        defer var projections: mem.Vec[UInt64] = mem.Vec.new()
+        let output = definition.record_prefill(&graph, bindings, ids.as_slice().subspan(0, live).unwrap(), &projections).unwrap()
+        let expected = graph.values(output, [UInt64(1), 3]).unwrap()
+        testing.assert_eq(decoder.length(), live, "decoder cursor changed")?
+        let retained = decoder.storage().unwrap()
+        testing.assert_eq(retained.stages, UInt64(4), "prefill stage retained after publication")?
+        testing.assert_eq(retained.parameter_bytes, UInt64(136), "append parameter snapshots changed")?
+        testing.assert_eq(retained.cache_bytes, prepared.cache_bytes, "cache capacity changed on append")?
+        testing.assert_eq(retained.visible_cache_bytes, live * 16, "visible cached rows")?
+        testing.assert_eq(actual.dimensions(), [UInt64(1), 3], "decoder vocabulary shape")?
+        for i in UInt64(0)..3 {
+            if device.is_none() {
+                testing.assert_eq(actual.values()[i].to_bits(), expected[i].to_bits(), "strict CPU append changed full-prefix logits")?
+            } else {
+                testing.assert((actual.values()[i] - expected[i]).abs() <= 0.000001, "selected two-head decoder differs from full forward")?
+            }
+        }
+    }
+    defer let refused = &decoder.append(device, 0)
+    testing.assert(refused.is_err() && decoder.valid() && decoder.length() == 3, "overflow modified the published cache")?
+    if packed {
+        testing.assert_eq(model.length(), UInt64(4), "tied projection added a parameter")?
+        // Rolling context is a fresh prefill of the retained suffix. Learned
+        // absolute positions must be rebased rather than shifting old K/V.
+        let suffix = ids.as_slice().subspan(1, 2).unwrap()
+        defer var rolled = CachedDecoder.prepare(device, model, definition, suffix, 3, numerics: .Strict).unwrap()
+        defer let prefix = &rolled.prefill(device, suffix).unwrap()
+        testing.assert_eq(prefix.dimensions(), [UInt64(1), 3], "rolling prefix shape")?
+        defer let actual = &rolled.append(device, 1).unwrap()
+        let shifted = [UInt32(0), 2, 1]
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(numerics: .Strict)
+        defer let bindings = model.bind(&graph).unwrap()
+        defer var projections: mem.Vec[UInt64] = mem.Vec.new()
+        let output = definition.record_prefill(&graph, bindings, shifted.as_slice(), &projections).unwrap()
+        let expected = graph.values(output, [UInt64(1), 3]).unwrap()
+        testing.assert_eq(rolled.length(), UInt64(3), "rolling cursor")?
+        for i in UInt64(0)..3 {
+            if device.is_none() {
+                testing.assert_eq(actual.values()[i].to_bits(), expected[i].to_bits(), "strict CPU rolling reset changed full-prefix logits")?
+            } else {
+                testing.assert((actual.values()[i] - expected[i]).abs() <= 0.000001, "rolling packed decoder differs from full forward")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+test "cached CPU decoder composes two heads over an independent model definition" {
+    defer let cpu: Option[gpu.Device] = .None
+    check_test_cached_decoder(cpu)
+}
+
+test "cached CPU append transfers each logits root independently" {
+    defer let cpu: Option[gpu.Device] = .None
+    defer var model = Parameters.new()
+    defer let definition = test_cached_definition(&model, packed: true).unwrap()
+    let ids = [UInt32(1), 0, 2]
+    let prompt = ids.as_slice().subspan(0, 1).unwrap()
+    defer var decoder = CachedDecoder.prepare(cpu, model, definition, prompt, 3, numerics: .Strict).unwrap()
+    (&decoder.prefill(cpu, prompt)).unwrap().release()
+    defer let previous = &decoder.append(cpu, ids[1]).unwrap()
+    let bits = [previous.values()[0].to_bits(), previous.values()[1].to_bits(), previous.values()[2].to_bits()]
+    defer let next = &decoder.append(cpu, ids[2]).unwrap()
+    testing.assert_eq(next.dimensions(), [UInt64(1), 3], "changed logits geometry")?
+    for i in UInt64(0)..3 {
+        testing.assert_eq(previous.values()[i].to_bits(), bits[i], "later append changed an owned result")?
+    }
+    match read decoder.backend {
+        Some(Cpu(state)) => {
+            let stage = borrow state.stages.output
+            testing.assert(stage.plan.output_at(stage.slots[0]).is_none(), "retained a second copy of the output")?
+        },
+        _ => return testing.assert(false, "expected CPU decoder"),
+    }
+    .Ok(())
+}
+
+test "cached resident decoder composes two heads over an independent model definition" {
+    let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer let execution: Option[gpu.Device] = .Some(device)
+    check_test_cached_decoder(execution)
+}
+
+test "packed tied CPU decoder preserves cached append and rolling position reset" {
+    defer let cpu: Option[gpu.Device] = .None
+    check_test_cached_decoder(cpu, packed: true)
+}
+
+test "packed tied resident decoder preserves cached append and rolling position reset" {
+    let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer let execution: Option[gpu.Device] = .Some(device)
+    check_test_cached_decoder(execution, packed: true)
+}

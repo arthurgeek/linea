@@ -1,0 +1,180 @@
+import std.mem
+import std.testing
+
+/// Equal-width heads over contiguous projected features. All per-head
+/// tables and staging scratch are held for the life of the cache.
+@(opaque, derive(Release))
+struct CpuMultiHeadCache {
+    heads: mem.Vec[CpuAttentionCache],
+    keys: mem.Vec[Float32],
+    values: mem.Vec[Float32],
+    result: mem.Vec[Float32],
+    capacity: UInt64,
+    width: UInt64,
+    visible: UInt64,
+    scale: Float32,
+    arithmetic: MatrixArithmetic,
+    ready: Bool,
+    valid: Bool,
+}
+
+impl CpuMultiHeadCache {
+    pub fn open(capacity: UInt64, heads: UInt64, width: UInt64, numerics: Numerics = .Accelerated, matrix: Option[MatrixArithmetic] = .None) -> Result[Self, GradientError] {
+        let packed = element_count([capacity, heads, width]) else {
+            return .Err(.Shape)
+        }
+        if packed == 0 {
+            return .Err(.Shape)
+        }
+        // The nonempty packed extent proves both subset products fit.
+        let staging = capacity * width
+        let features = heads * width
+        defer var caches: mem.Vec[CpuAttentionCache] = mem.Vec.new()
+        &caches.reserve(heads).map_err(gradient_oom)?
+        for _ in UInt64(0)..heads {
+            let cache = CpuAttentionCache.open(capacity, width, width)?
+            &caches.push(cache).settled().map_err(gradient_oom)?
+        }
+        defer let keys = mem.Vec.filled(staging, Float32(0.0)).map_err(gradient_oom)?
+        defer let values = mem.Vec.filled(staging, Float32(0.0)).map_err(gradient_oom)?
+        let result = mem.Vec.filled(features, Float32(0.0)).map_err(gradient_oom)?
+        .Ok(.{ heads = caches, keys, values, result, capacity, width, visible = 0, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix).unwrap_or(numerics.matrix()), ready = false, valid = true })
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.visible
+    }
+
+    pub fn valid(self: Self) -> Bool {
+        self.valid
+    }
+
+    pub fn reset(inout self: Self) {
+        for head in UInt64(0)..self.heads.length() {
+            &self.heads[head].reset()
+        }
+        self.visible = 0
+        self.ready = false
+        self.valid = true
+    }
+
+    fn rows(self: Self, keys: mem.Slice[Float32], values: mem.Slice[Float32]) -> Option[UInt64] {
+        let features = self.width * self.heads.length()
+        if !self.valid || keys.length() == 0 || keys.length() % features != 0 || keys.length() != values.length() {
+            return .None
+        }
+        let rows = keys.length() / features
+        if rows > self.capacity - self.visible {
+            return .None
+        }
+        .Some(rows)
+    }
+
+    /// Extract each head's contiguous row slices into the reusable staging
+    /// buffers and store the full projection prefix without attention work.
+    pub fn prefill(inout self: Self, keys: mem.Slice[Float32], values: mem.Slice[Float32]) -> Result[(), GradientError] {
+        let rows = self.rows(keys, values) else {
+            return .Err(.Shape)
+        }
+        let features = self.width * self.heads.length()
+        let width = self.width
+        self.valid = false
+        self.ready = false
+        for head in UInt64(0)..self.heads.length() {
+            for row in UInt64(0)..rows {
+                let start = row * features + head * width
+                for column in UInt64(0)..width {
+                    self.keys[row * width + column] = keys[start + column]
+                    self.values[row * width + column] = values[start + column]
+                }
+            }
+            let k = self.keys.as_slice().subspan(0, rows * width).unwrap()
+            let v = self.values.as_slice().subspan(0, rows * width).unwrap()
+            &self.heads[head].prefill(k, v)?
+        }
+        self.visible += rows
+        self.valid = true
+        .Ok(())
+    }
+
+    /// The incremental form accepts one query and one new key/value row.
+    /// Every shape is checked before any head is advanced.
+    pub fn advance(inout self: Self, query: mem.Slice[Float32], keys: mem.Slice[Float32], values: mem.Slice[Float32]) -> Result[(), GradientError] {
+        let rows = self.rows(keys, values) else {
+            return .Err(.Shape)
+        }
+        let width = self.width
+        let count = self.heads.length()
+        if rows != 1 || query.length() != width * count {
+            return .Err(.Shape)
+        }
+        self.valid = false
+        self.ready = false
+        for head in UInt64(0)..count {
+            let start = head * width
+            let q = query.subspan(start, width).unwrap()
+            let k = keys.subspan(start, width).unwrap()
+            let v = values.subspan(start, width).unwrap()
+            &self.heads[head].advance(q, k, v, self.scale, arithmetic: self.arithmetic)?
+            let part = self.heads[head].output().unwrap()
+            for column in UInt64(0)..width {
+                self.result[start + column] = part[column]
+            }
+        }
+        self.visible += 1
+        self.valid = true
+        self.ready = true
+        .Ok(())
+    }
+
+    pub fn output(self: Self) -> Option[mem.Slice[Float32]] where borrows(.Some: self) {
+        if !self.valid || !self.ready {
+            return .None
+        }
+        .Some(self.result.as_slice())
+    }
+}
+
+test "CPU multihead attention reuses the same packed projection layout" {
+    defer var cache = CpuMultiHeadCache.open(capacity: 3, heads: 2, width: 2, numerics: .Strict).unwrap()
+    let keys = [[Float32(1.0), 2.0, 3.0, -1.0], [4.0, 1.0, 0.0, 2.0]]
+    let values = [[Float32(2.0), 1.0, 4.0, 5.0], [6.0, -1.0, 2.0, 0.0]]
+    &cache.prefill(keys.as_slice().flatten(), values.as_slice().flatten()).unwrap()
+    testing.assert(cache.output().is_none(), "prefill exposed stale output")?
+    let q = [Float32(2.0), -1.0, 1.0, 3.0]
+    let k = [Float32(0.5), 1.5, 4.0, 1.0]
+    let v = [Float32(3.0), 4.0, 7.0, 2.0]
+    &cache.advance(q.as_slice(), k.as_slice(), v.as_slice()).unwrap()
+    let scale = Float32(1.0 / Float64(2).sqrt())
+    let left = attend_prefix([Float32(2.0), -1.0], [[Float32(1.0), 2.0], [4.0, 1.0], [0.5, 1.5]], [[Float32(2.0), 1.0], [6.0, -1.0], [3.0, 4.0]], 3, scale).unwrap()
+    let right = attend_prefix([Float32(1.0), 3.0], [[Float32(3.0), -1.0], [0.0, 2.0], [4.0, 1.0]], [[Float32(4.0), 5.0], [2.0, 0.0], [7.0, 2.0]], 3, scale).unwrap()
+    let output = cache.output().unwrap()
+    for column in UInt64(0)..2 {
+        testing.assert((output[column] - left.output[column]).abs() < 0.00001, "left head changed")?
+        testing.assert((output[column + 2] - right.output[column]).abs() < 0.00001, "right head changed")?
+    }
+    testing.assert((&cache.advance(q.as_slice(), k.as_slice(), v.as_slice())).is_err(), "overflow accepted")?
+    testing.assert_eq(cache.length(), UInt64(3), "overflow changed cursor")?
+    &cache.reset()
+    testing.assert(cache.output().is_none(), "reset exposed stale output")?
+    &cache.advance(q.as_slice(), k.as_slice(), v.as_slice()).unwrap()
+    testing.assert_eq(cache.output().unwrap(), v.as_slice(), "reset read obsolete suffix")
+}
+
+test "CPU multihead cache refuses empty and overflowing packed layouts" {
+    for (capacity, heads, width) in [(UInt64(0), UInt64.max, UInt64.max), (1, 0, 1), (1, 1, 0), (1, UInt64.max, 2), (UInt64.max, 2, 1)] {
+        let refused = match CpuMultiHeadCache.open(capacity, heads, width) {
+            Err(error) => {
+                let shape = error == .Shape
+                error.release()
+                shape
+            },
+            Ok(cache) => {
+                cache.release()
+                false
+            },
+        }
+        testing.assert(refused, "invalid packed attention shape was not refused before allocation")?
+    }
+    .Ok(())
+}

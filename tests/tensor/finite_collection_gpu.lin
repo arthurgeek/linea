@@ -1,0 +1,55 @@
+import std.env
+import std.gpu
+import std.mem
+
+fn collect(device: gpu.Device, failure: Option[UInt64]) -> Result[Bool, gpu.GpuError] {
+    defer let small = mem.Vec.filled(UInt64(128), Float32(-0.0)).unwrap()
+    defer let large = mem.Vec.filled(UInt64(4097), Float32.from_bits(1)).unwrap()
+    defer var invalid = mem.Vec.filled(UInt64(4097), Float32(0.0)).unwrap()
+    invalid[4096] = Float32.from_bits(4290772997)
+    defer let a = device.upload(small.as_slice(), [UInt64(1), 128]).unwrap()
+    defer let b = device.upload(large.as_slice(), [UInt64(1), 4097]).unwrap()
+    defer let bad = device.upload(invalid.as_slice(), [UInt64(1), 4097]).unwrap()
+    defer let first = gpu.ready(a).unwrap()
+    defer let second = gpu.ready(b).unwrap()
+    defer let exceptional = gpu.ready(bad).unwrap()
+    defer var check = gpu.FiniteCheck.new()
+    for index in UInt64(0)..37 {
+        let prior = mem.replace(&check, gpu.FiniteCheck.new())
+        let next = if failure == .Some(index) {
+            prior.including_pair(second.retain_output().unwrap(), exceptional.retain_output().unwrap())?
+        } else if index % 2 == 0 {
+            prior.including_pair(first.retain_output().unwrap(), first.retain_output().unwrap())?
+        } else {
+            prior.including_pair(second.retain_output().unwrap(), second.retain_output().unwrap())?
+        }
+        mem.replace(&check, next).release()
+    }
+    // A single input is a valid independent contribution to the same check.
+    let prior = mem.replace(&check, gpu.FiniteCheck.new())
+    let next = prior.including(second).unwrap()
+    let valid = next.wait().unwrap()
+    .Ok(valid == failure.is_none())
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Ok(
+            if required {
+                6
+            } else {
+                0
+            },
+        ),
+        Err(error) => return .Err(error),
+    }
+    let failures: [Option[UInt64]; 4] = [.None, .Some(0), .Some(18), .Some(36)]
+    for failure in failures {
+        if !collect(device, failure)? {
+            return .Ok(1)
+        }
+    }
+    .Ok(0)
+}

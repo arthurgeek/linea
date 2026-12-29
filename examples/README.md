@@ -107,12 +107,17 @@ supplies MoltenVK. These examples propagate errors with `?` and keep intermediat
 device results resident. See the [tensor chapter](../docs/learn/15-gpu-tensors.md).
 
 - [tensor_pipeline.lin](tensor_pipeline.lin): runs one generic matrix, map, zip and reduction algorithm on CPU storage, then on a device when available; explicit uploads, downloads, capability recovery and exact-bit comparison.
+- Normalizes rows with one stable softmax function, selected with `-- --device cpu`, `-- --device metal` or `-- --device vulkan`. Its test compares CPU and device probabilities bit for bit. [tensor_softmax.lin](tensor_softmax.lin)
+- [heat_diffusion.lin](heat_diffusion.lin): simulates a rod with fixed-temperature endpoints using one generic tensor stencil and checks its discrete analytic solution. Run on CPU by default, pass `-- --gpu` for resident execution, or `-- --steps 12` for more timesteps. Select an explicit backend using `-- --device metal` or `-- --device vulkan`; `-- --device auto` selects an available GPU or CPU.
 - [gpu_readings.lin](gpu_readings.lin): calibrates readings with an ordinary function and reduces their resident tensor to a total.
 - [gpu_matrix.lin](gpu_matrix.lin): multiplies matrices, maps over the resident product and downloads the final result.
 
 - [benchmark_execution](benchmark_execution/main.lin): compares ordinary CPU arrays, SIMD, parallel tasks using the available processors, and GPU compute for one function.
-- [Mandelbrot](mandelbrot/README.md): an SDL window with CPU, SIMD, and Vulkan modes, plus benchmarks that measure the effect of `@simd` on the same escape-count computation.
-- [mini-gpt](mini-gpt/main.lin) prepares reproducible next-byte training and validation batches.
+- [Mandelbrot](mandelbrot/README.md): an SDL window with CPU, SIMD, and GPU modes, explicit `--device cpu|gpu|metal|vulkan|auto` selection, plus benchmarks that measure the effect of `@simd` on the same escape-count computation.
+- [nn_classifier.lin](nn_classifier.lin) defines a two-layer XOR classifier with persistent named parameters and shared CPU/GPU training plans. Pass `--gpu` or an explicit `--device metal` or `--device vulkan` for resident execution. It prints initial and final loss and the predicted class and scores for every input. Use `linea run examples/nn_classifier.lin -- 0 1` to query a pair, or `linea run examples/nn_classifier.lin -- --gpu 1 0` to train on a GPU and query it.
+- [xor_basic.lin](xor_basic.lin) trains a seeded classifier with statically compatible dense layers and reports accuracy and initial and final loss. Pass `-- --device metal` or `-- --device vulkan` to select resident execution.
+- [MNIST](mnist/main.lin) trains a handwritten-digit classifier with shared CPU/GPU execution, shuffled batches, held-out evaluation and full training checkpoints. Supply a directory containing the four uncompressed official IDX files. The `--help` option lists training, evaluation, device and checkpoint settings.
+- [MiniGPT](mini-gpt/README.md) trains a configurable Transformer on characters or bytes, evaluates held-out text, resumes checkpoints and generates continuations. Use `--device cpu` or select a GPU backend.
 
 ## TCP servers
 

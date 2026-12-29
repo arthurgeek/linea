@@ -1,0 +1,435 @@
+import decoder_archive
+import std.hash
+import std.fmt
+import std.json
+import std.mem
+import std.num
+import std.testing
+
+alias ObservationContract = decoder_archive.InferenceTiming
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+struct WorkloadProof {
+    schema_version: UInt64,
+    measurement_sha256: String,
+    contract: ObservationContract,
+    reference_sha256: String,
+    result_sha256: String,
+    compared_values: UInt64,
+    mismatches: UInt64,
+    artifacts: Option[ComparedArtifacts],
+    invocations: Option[mem.Vec[Invocation]],
+    torch_version: Option[String],
+    model_git_blob: Option[String],
+}
+
+// The external runner binds its build to the original clock. Native
+// receipts and legacy inspection records retain the plain contract.
+@derive(Release, json.Decode[mem.SystemAllocator])
+struct TorchMeasurement {
+    contract: ObservationContract,
+    torch: String,
+    model_git_blob: String,
+}
+
+fn valid_contract(record: ObservationContract) -> Bool {
+    let name = record.workload.view()
+    if !production_workload(name) || name == "training" || record.units == 0 || record.elapsed_ns == 0 {
+        return false
+    }
+    if record.numerics.view() != "accelerated" || record.matrix_arithmetic.view() != "accelerated" || !record.architecture.permits(record.batch) {
+        return false
+    }
+    if record.workers == 0 || record.identity.view().length() == 0 {
+        return false
+    }
+    if name == "evaluation_full" && record.units < record.architecture.context {
+        return false
+    }
+    if name == "evaluation_sampled" && record.units % record.architecture.context != 0 {
+        return false
+    }
+    for digest in [record.protocol.view(), record.data_sha256.view(), record.weights_sha256.view(), record.inputs_sha256.view()] {
+        if !is_digest(digest) {
+            return false
+        }
+    }
+    let backend = record.backend.view()
+    if backend != "CPU" && backend != "Metal" && backend != "Vulkan" {
+        return false
+    }
+    if record.implementation.view() == "torch" {
+        return true
+    }
+    if record.implementation.view() != "low_level" && record.implementation.view() != "linea" {
+        return false
+    }
+    let machine = production_environment(record.identity.view(), low_level: record.implementation.view() == "low_level") else {
+        return false
+    }
+    matches_environment(machine, backend, record.workers)
+}
+
+fn measurement_build(raw: Str, contract: ObservationContract) -> Option[(Option[String], Option[String])] {
+    if !valid_contract(contract) {
+        return .None
+    }
+    if contract.implementation.view() == "low_level" && raw.starts_with("backend,") {
+        if !production_geometry(contract.architecture, contract.batch) || !native_csv(raw, contract) {
+            return .None
+        }
+        return .Some((.None, .None))
+    }
+    if contract.implementation.view() == "torch" {
+        match json.decode[TorchMeasurement](raw) {
+            Ok(record) => {
+                defer let measured = record
+                if measured.contract != contract || !valid_torch_build(measured.torch.view(), measured.model_git_blob.view()) {
+                    return .None
+                }
+                let { contract: original, torch, model_git_blob } = measured
+                defer original.release()
+                return .Some((.Some(torch), .Some(model_git_blob)))
+            },
+            Err(error) => error.release(),
+        }
+    }
+    defer let measurement = json.decode[ObservationContract](raw) else |error| {
+        error.release()
+        return .None
+    }
+    if measurement != contract {
+        return .None
+    }
+    .Some((.None, .None))
+}
+
+// JSON describes a single continuation. A native CSV can combine several
+// prompts, so its complete count must come from the retained trace.
+fn generation_exposure(raw: Str, contract: ObservationContract, compared: UInt64) -> Bool {
+    let rolling = contract.workload.view() == "generation_rolling"
+    if contract.implementation.view() == "low_level" && raw.starts_with("backend,") {
+        let (_, rows) = raw.split_once("\n") else {
+            return false
+        }
+        let backend = if contract.backend.view() == "CPU" {
+            "cpu"
+        } else {
+            "gpu"
+        }
+        let (_units, _duration, draws) = decode_csv(rows, backend, rolling) else {
+            return false
+        }
+        return draws == compared
+    }
+    single_generation_count(rolling, contract.architecture.context, contract.units, compared)
+}
+
+fn single_generation_count(rolling: Bool, context: UInt64, units: UInt64, compared: UInt64) -> Bool {
+    if !rolling {
+        return compared == units && compared >= 2 && compared <= context
+    }
+    if compared <= units {
+        return false
+    }
+    // One to context growing draws plus the first eviction.
+    let prefix = compared - units - 1
+    prefix > 0 && prefix <= context
+}
+
+fn measured_workload(raw: Str, proof: WorkloadProof, digest: Str, production: Bool) -> Bool {
+    if proof.schema_version != 1 || proof.measurement_sha256.view() != digest || proof.compared_values == 0 || proof.mismatches != 0 {
+        return false
+    }
+    if !is_digest(proof.reference_sha256.view()) || !is_digest(proof.result_sha256.view()) || !production_geometry(proof.contract.architecture, proof.contract.batch) {
+        return false
+    }
+    let (version, blob) = measurement_build(raw, proof.contract) else {
+        return false
+    }
+    defer version.release()
+    defer blob.release()
+    if version != proof.torch_version || blob != proof.model_git_blob {
+        return false
+    }
+    match read proof.invocations {
+        Some(runs) => {
+            if proof.artifacts.is_some() {
+                return false
+            }
+            let (reference, result, values) = compare_invocations(runs, proof.contract, digest) else {
+                return false
+            }
+            defer reference.release()
+            defer result.release()
+            return reference.view() == proof.reference_sha256.view() && result.view() == proof.result_sha256.view() && values == proof.compared_values
+        },
+        None => (),
+    }
+    match read proof.artifacts {
+        Some(files) => {
+            if files.reference.log_sha256.view() != proof.reference_sha256.view() || files.result.log_sha256.view() != proof.result_sha256.view() {
+                return false
+            }
+            if files.reference.log.view() == files.result.log.view() || proof.reference_sha256.view() == digest || proof.result_sha256.view() == digest {
+                return false
+            }
+            let name = proof.contract.workload.view()
+            // JSON names a single prompt. Its actual selection binds the
+            // draw count, seed and resolved sampling policy to this clock.
+            if production && name == "generation_cached" && files.inputs.is_none() && !raw.starts_with("backend,") {
+                return false
+            }
+            // A PyTorch checkpoint can use an independent binary format.
+            // Evaluation still rechecks recognized native score records.
+            let external = proof.contract.implementation.view() == "torch"
+            if external && name == "end_to_end" {
+                return files.inputs.is_none() && linked_external_artifact(files.reference) && linked_external_artifact(files.result)
+            }
+            compare_outputs(files, proof.contract, raw, external_score: external) == .Some(proof.compared_values)
+        },
+        None => {
+            let name = proof.contract.workload.view()
+            if name == "generation_cached" || name == "generation_rolling" {
+                return generation_exposure(raw, proof.contract, proof.compared_values)
+            }
+            true
+        },
+    }
+}
+
+fn read_workload(input: ReferenceInput, inout seen: mem.Vec[hash.DigestWords], production: Bool = false) -> Option[WorkloadProof] {
+    if input.schema_version != 2 {
+        return .None
+    }
+    let (measurement, evidence) = reference_files(input, &seen)?
+    defer measurement.release()
+    defer evidence.release()
+    defer let proof = json.decode[WorkloadProof](evidence.view()) else |error| {
+        error.release()
+        return .None
+    }
+    if !measured_workload(measurement.view(), proof, input.measurement.log_sha256.view(), production) {
+        return .None
+    }
+    .Some(proof)
+}
+
+fn normalize_workload(sink origin: ReferenceInput, inout seen: mem.Vec[hash.DigestWords]) -> Option[RecordedTiming] {
+    defer let input = origin
+    defer let proof = read_workload(input, &seen)?
+    let contract = borrow proof.contract
+    let timing: MeasuredInterval = .{ units = contract.units, elapsed_ns = contract.elapsed_ns, native = .None }
+    normalized_record(input, contract.identity.view(), contract.protocol.view(), contract.architecture, contract.batch, contract.data_sha256.view(), contract.workload.view(), timing)
+}
+
+fn native_csv(raw: Str, record: ObservationContract) -> Bool {
+    let (header, rows) = raw.split_once("\n") else {
+        return false
+    }
+    if !rows.ends_with("\n") {
+        return false
+    }
+    let backend = if record.backend.view() == "CPU" {
+        "cpu"
+    } else {
+        "gpu"
+    }
+    let name = record.workload.view()
+    if name == "evaluation_full" || name == "evaluation_sampled" {
+        if header != "backend,protocol,split,seed,context,first_window_ns,remaining_windows,remaining_targets,remaining_ns" {
+            return false
+        }
+        return score_csv(rows, backend, name == "evaluation_sampled", record.units) == .Some(record.elapsed_ns)
+    }
+    if name == "generation_cached" || name == "generation_rolling" {
+        if header != "backend,prompt_index,prompt_tokens,prefix_ns,first_token_ns,growing_tokens,growing_ns,first_eviction_tokens,first_eviction_ns,sustained_tokens,sustained_ns" {
+            return false
+        }
+        let (units, elapsed, _draws) = decode_csv(rows, backend, name == "generation_rolling") else {
+            return false
+        }
+        return units == record.units && elapsed == record.elapsed_ns
+    }
+    false
+}
+
+// A sampled trace includes a training probe after the validation rows.
+// Validate both, but charge only validation to the evaluation workload.
+fn score_csv(rows: Str, backend: Str, sampled: Bool, targets: UInt64) -> Option[UInt64] {
+    let cover = num.WindowCover.new(targets, 256)?
+    if sampled && targets % 256 != 0 {
+        return .None
+    }
+    var lines = rows.lines()
+    var duration = UInt64(0)
+    var split_protocol = ""
+    let count = if sampled {
+        UInt64(2)
+    } else {
+        UInt64(1)
+    }
+    for i in UInt64(0)..count {
+        let row = &lines.next()?
+        var fields = row.split(",").unwrap()
+        let split = if i == 0 {
+            "validation"
+        } else {
+            "train"
+        }
+        let seed = if !sampled {
+            "0"
+        } else if i == 0 {
+            "17"
+        } else {
+            "23"
+        }
+        if &fields.next()? != backend {
+            return .None
+        }
+        let protocol = &fields.next()?
+        if (protocol != "linea" && protocol != "nano") || &fields.next()? != split || &fields.next()? != seed || &fields.next()? != "256" {
+            return .None
+        }
+        if i == 0 {
+            split_protocol = protocol
+        } else if protocol != split_protocol {
+            return .None
+        }
+        let first = (&fields.next())?.parse[UInt64]().unwrap_or(0)
+        let windows = (&fields.next())?.parse[UInt64]().unwrap_or(UInt64.max)
+        let remaining = (&fields.next())?.parse[UInt64]().unwrap_or(UInt64.max)
+        let ns = (&fields.next())?.parse[UInt64]() else |_| {
+            return .None
+        }
+        if &fields.next().is_some() || windows != cover.length() - 1 || remaining != targets - 256 || first == 0 || (ns == 0) != (windows == 0) || ns > UInt64.max - first {
+            return .None
+        }
+        if i == 0 {
+            duration = first + ns
+        }
+    }
+    if &lines.next().is_some() {
+        return .None
+    }
+    .Some(duration)
+}
+
+// First-token time already contains the prefix. Rolling observations count
+// only work after the first eviction and exclude its recomputation latency.
+fn decode_csv(rows: Str, backend: Str, rolling: Bool) -> Option[(UInt64, UInt64, UInt64)] {
+    var draws = UInt64(0)
+    var total = UInt64(0)
+    var duration = UInt64(0)
+    var index = UInt64(0)
+    for row in rows.lines() {
+        var fields = row.split(",").unwrap()
+        if &fields.next()? != backend {
+            return .None
+        }
+        var values: [UInt64; 10] = mem.filled(0)
+        for i in UInt64(0)..10 {
+            let value = (&fields.next())?.parse[UInt64]() else |_| {
+                return .None
+            }
+            values[i] = value
+        }
+        let prompt = values[1]
+        if &fields.next().is_some() || values[0] != index || prompt == 0 || prompt > 256 || values[2] == 0 || values[3] < values[2] {
+            return .None
+        }
+        for i in [UInt64(4), 6, 8] {
+            if (values[i] == 0) != (values[i + 1] == 0) {
+                return .None
+            }
+        }
+        let growing = values[4]
+        let sustained = values[8]
+        if growing > 256 - prompt || sustained > UInt64.max - growing - 2 {
+            return .None
+        }
+        if rolling {
+            if growing != 256 - prompt || values[6] != 1 || sustained == 0 {
+                return .None
+            }
+        } else if values[6] != 0 || sustained != 0 || values[5] > UInt64.max - values[3] {
+            return .None
+        }
+        let count = 1 + growing + values[6] + sustained
+        if index > 0 && count != draws {
+            return .None
+        }
+        draws = count
+        let units = if rolling {
+            sustained
+        } else {
+            count
+        }
+        let ns = if rolling {
+            values[9]
+        } else {
+            values[3] + values[5]
+        }
+        if units > UInt64.max - total || ns > UInt64.max - duration {
+            return .None
+        }
+        total += units
+        duration += ns
+        index += 1
+    }
+    if index == 0 || draws > UInt64.max / index {
+        return .None
+    }
+    .Some((total, duration, draws * index))
+}
+
+test "PyTorch workload clocks bind the independent build and preserve legacy inspection" {
+    let raw = r#"{"implementation":"torch","identity":"external","protocol":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","architecture":{"vocabulary":65,"context":256,"depth":6,"width":384,"heads":6,"feed":1536,"tied":true},"batch":{"physical":8,"effective":64},"data_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","workload":"evaluation_full","backend":"CPU","workers":8,"numerics":"accelerated","matrix_arithmetic":"accelerated","weights_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","inputs_sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","units":300,"elapsed_ns":100}"#
+    defer let contract = json.decode[ObservationContract](raw).unwrap()
+    let (old_version, old_blob) = measurement_build(raw, contract).unwrap()
+    defer old_version.release()
+    defer old_blob.release()
+    testing.assert(old_version.is_none() && old_blob.is_none(), "legacy clock invented provenance")?
+    var panel = PanelEvidence.empty()
+    testing.assert(check_torch_build(&panel, old_version, old_blob).is_none(), "legacy clock qualified")?
+    defer let measured = fmt.render_owned("{{\"contract\":{raw},\"torch\":\"2.15\",\"model_git_blob\":\"0123456789abcdef0123456789abcdef01234567\"}}").unwrap()
+    let (version, blob) = measurement_build(measured.view(), contract).unwrap()
+    defer version.release()
+    defer blob.release()
+    testing.assert(check_torch_build(&panel, version, blob).is_some(), "complete clock refused")?
+    testing.assert(check_torch_build(&panel, version, blob).is_some(), "matching sustained clock refused")?
+    testing.assert(check_torch_build(&panel, old_version, blob).is_none(), "missing version accepted")?
+    testing.assert(check_torch_build(&panel, version, old_blob).is_none(), "missing model accepted")?
+    testing.assert(!valid_torch_build("", "0123456789abcdef0123456789abcdef01234567"), "empty version accepted")?
+    testing.assert(!valid_torch_build("2.15", "abc"), "short model accepted")?
+    testing.assert(!valid_torch_build("2.15", "0123456789abcdef0123456789abcdef0123456z"), "invalid model accepted")
+}
+
+test "evaluation timing counts overlapping labels once and excludes the training probe" {
+    let complete = "cpu,linea,validation,0,256,100,435,111282,350\n"
+    testing.assert(score_csv(complete, "cpu", false, 111538) == .Some(UInt64(450)), "wrong tail duration")?
+    testing.assert(score_csv(complete, "cpu", false, 111539).is_none(), "wrong exposure accepted")?
+    let sampled = "gpu,linea,validation,17,256,20,1,256,30\ngpu,linea,train,23,256,100,1,256,90\n"
+    testing.assert(score_csv(sampled, "gpu", true, 512) == .Some(UInt64(50)), "training probe counted")?
+    testing.assert(score_csv(sampled, "gpu", false, 512).is_none(), "sampled result accepted as full")
+}
+
+test "cached and rolling generation include only their own intervals" {
+    let cached = "cpu,0,1,7,9,3,12,0,0,0,0\n"
+    testing.assert(decode_csv(cached, "cpu", false) == .Some((UInt64(4), UInt64(21), UInt64(4))), "prefix counted twice")?
+    testing.assert(decode_csv(cached, "cpu", true).is_none(), "missing evictions accepted")?
+    let rolling = "cpu,0,1,7,9,255,14,1,5,243,47\n"
+    testing.assert(decode_csv(rolling, "cpu", true) == .Some((UInt64(243), UInt64(47), UInt64(500))), "first eviction counted")?
+    testing.assert(decode_csv(rolling, "cpu", false).is_none(), "rolling trace passed as cached")
+}
+
+test "a generation proof accounts for the entire continuation" {
+    testing.assert(single_generation_count(false, 256, 4, 4), "valid cached count refused")?
+    testing.assert(!single_generation_count(false, 256, 4, 3), "missing cached draw accepted")?
+    testing.assert(!single_generation_count(false, 256, 257, 257), "cached output exceeded context")?
+    testing.assert(single_generation_count(true, 256, 243, 245), "full initial prompt refused")?
+    testing.assert(single_generation_count(true, 256, 243, 500), "one-token prompt refused")?
+    testing.assert(!single_generation_count(true, 256, 243, 244), "missing prefix accepted")?
+    testing.assert(!single_generation_count(true, 256, 243, 501), "padding accepted")?
+    testing.assert(!single_generation_count(true, 256, UInt64.max, 1), "impossible count accepted")
+}

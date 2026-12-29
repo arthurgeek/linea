@@ -26,7 +26,7 @@ fn qualify(device: gpu.Device, inner: UInt64, compiled: Bool) -> Result[Bool, gp
     let product = if compiled {
         gpu.matmul_deferred_compiled(first, second, plan)?
     } else {
-        gpu.matmul_deferred(first, second, shift)?.then_map(encode)?
+        gpu.matmul_deferred(first, second, shift)?.map(encode)?
     }
     defer let pending = product.submit()?
     &right_arena.reset()?

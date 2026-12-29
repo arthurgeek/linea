@@ -1,0 +1,38 @@
+trait Count {
+    fn total(self: Self) -> UInt64
+}
+
+template impl Count where reflect.target: struct {
+    fn total(self: Self) -> UInt64 {
+        match read self {
+            reflect.case => reflect.fold(
+                reflect.components,
+                |field| field.of(self) + 1,
+                |previous, field| {
+                    let prefix = previous
+                    prefix + field.of(self)
+                },
+            ) * 2,
+        }
+    }
+}
+
+@derive(Count)
+struct Single {
+    value: UInt64,
+}
+
+@derive(Count)
+struct Pair {
+    left: UInt64,
+    right: UInt64,
+}
+
+fn main() -> UInt8 {
+    let one = Single { value = 3 }
+    let two = Pair { left = 3, right = 5 }
+    if one.total() != 8 || two.total() != 18 {
+        return 1
+    }
+    0
+}

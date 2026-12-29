@@ -6398,6 +6398,10 @@ const ReflectionContext = struct {
     wraps: std.ArrayList(reflection.WrapPlan) = .empty,
     constructions: std.ArrayList(reflection.ConstructionPlan) = .empty,
     component_types: std.ArrayList(reflection.ComponentTypePlan) = .empty,
+    type_fold: ?reflection.TypeFoldPlan = null,
+    value_folds: std.ArrayList(reflection.ValueFoldPlan) = .empty,
+    fold_previous: ?struct { binding: BindingId, input: ExprId } = null,
+    folding_recipe: bool = false,
     locals: std.ArrayList(reflection.LocalRename) = .empty,
     local_tokens: std.AutoHashMapUnmanaged(TokenId, u32) = .empty,
     shorthand_values: std.AutoHashMapUnmanaged(TokenId, void) = .empty,
@@ -6432,6 +6436,7 @@ const ReflectionContext = struct {
         self.wraps.deinit(gpa);
         self.constructions.deinit(gpa);
         self.component_types.deinit(gpa);
+        self.value_folds.deinit(gpa);
         self.locals.deinit(gpa);
         self.local_tokens.deinit(gpa);
         self.shorthand_values.deinit(gpa);
@@ -6481,6 +6486,8 @@ const ReflectionContext = struct {
         errdefer gpa.free(constructions);
         const component_types = try self.component_types.toOwnedSlice(gpa);
         errdefer gpa.free(component_types);
+        const value_folds = try self.value_folds.toOwnedSlice(gpa);
+        errdefer gpa.free(value_folds);
         const locals = try self.locals.toOwnedSlice(gpa);
         errdefer gpa.free(locals);
         const texts = try self.texts.toOwnedSlice(gpa);
@@ -6502,6 +6509,8 @@ const ReflectionContext = struct {
             .parameters = parameters,
             .constructions = constructions,
             .component_types = component_types,
+            .type_fold = self.type_fold,
+            .value_folds = value_folds,
             .locals = locals,
             .texts = texts,
             .decisions = decisions,
@@ -10701,11 +10710,14 @@ const Resolver = struct {
             var signatures_by_name: std.AutoHashMapUnmanaged(StringId, DeclId) = .empty;
             defer signatures_by_name.deinit(self.gpa);
             var signatures_valid = true;
+            var required_signatures: usize = 0;
             for (signatures) |signature| {
-                if (self.program.ast.declTag(signature) != .function) {
+                const kind = self.program.ast.declTag(signature);
+                if (kind != .function and kind != .associated_type) {
                     signatures_valid = false;
                     continue;
                 }
+                if (!self.program.ast.declIsProvided(signature)) required_signatures += 1;
                 const name = self.program.ast.tokenName(self.program.ast.declName(signature));
                 const slot = try signatures_by_name.getOrPut(self.gpa, name);
                 if (slot.found_existing) {
@@ -10721,8 +10733,10 @@ const Resolver = struct {
             defer matched.deinit(self.gpa);
             var members_valid = true;
             for (members) |template_member| {
-                if (self.program.ast.declTag(template_member) != .function or
-                    self.program.ast.declWherePredicates(template_member).len != 0)
+                const kind = self.program.ast.declTag(template_member);
+                if ((kind != .function and kind != .associated_type) or
+                    self.program.ast.declWherePredicates(template_member).len != 0 or
+                    (kind == .associated_type and !self.program.ast.declReturnRef(template_member).wasWritten()))
                 {
                     members_valid = false;
                     continue;
@@ -10732,6 +10746,14 @@ const Resolver = struct {
                     members_valid = false;
                     continue;
                 };
+                // Like an ordinary implementation, the generated one has
+                // no supplier for an operation whose body the trait provides.
+                if (self.program.ast.declIsProvided(signature) or
+                    self.program.ast.declTag(signature) != kind)
+                {
+                    members_valid = false;
+                    continue;
+                }
                 const match = try matched.getOrPut(self.gpa, name);
                 if (match.found_existing) {
                     members_valid = false;
@@ -10744,9 +10766,9 @@ const Resolver = struct {
                     .signature = signature,
                 });
             }
-            if (!signatures_valid or !members_valid or member_plans.items.len != signatures.len) {
+            if (!signatures_valid or !members_valid or member_plans.items.len != required_signatures) {
                 valid = false;
-                try self.refuseUnsupportedTemplate(template, "the template supplies each function the trait declares exactly once");
+                try self.refuseUnsupportedTemplate(template, "the template supplies each required function and associated type exactly once and leaves provided operations to the trait");
             }
 
             var references_valid = true;
@@ -10782,8 +10804,10 @@ const Resolver = struct {
                 for (self.program.ast.declParams(member_plan.member)) |param| try self.useRef(param.written);
                 try self.useRef(self.program.ast.declReturnRef(member_plan.member));
                 self.generic = .none;
-                try self.function(member_plan.member, module_scope);
-                try self.finishTemplateClosureUses(&reflection_context);
+                if (self.ast.declTag(member_plan.member) == .function) {
+                    try self.function(member_plan.member, module_scope);
+                    try self.finishTemplateClosureUses(&reflection_context);
+                }
                 const validation = self.template_validation.?;
                 self.template_validation = null;
                 self.impl_scope = .none;
@@ -12264,6 +12288,14 @@ const Resolver = struct {
                         if (requirement.kind == .project) projects = true;
                     }
                     for (template_plan.reflection_members) |reflected_member| {
+                        if (reflected_member.type_fold != null or reflected_member.value_folds.len != 0) {
+                            const field_count = if (target_tag == .struct_) self.program.ast.declFields(target).len else 0;
+                            if (field_count == 0 or field_count > node.max_tree_height) {
+                                try self.refuseUnsupportedDeriveEntry(entry.ref.name, if (reflected_member.type_fold != null) "a structural type fold needs a nonempty product within the compiler's type nesting limit" else "a structural value fold needs a nonempty product within the compiler's nesting limit");
+                                shape_matches = false;
+                                break;
+                            }
+                        }
                         for (reflected_member.constructions) |construction| {
                             if (!construction.selector.admits(target_tag) or (target_tag == .trait_ and !projects)) {
                                 try self.sink.addError(.t_reflection, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "construct structs or an active enum case", "this target does not provide the selected product");
@@ -12406,6 +12438,7 @@ const Resolver = struct {
                     for (reflected_member.constructions) |construction| {
                         if (construction.selector == .checked_newtype) checked_newtype = true;
                     }
+                    if (reflected_member.type_fold != null) needs_component_types = true;
                 }
                 const needs_parameters = all_parameters or parameter_indices.count() != 0;
                 if (needs_component_types or needs_parameters or needs_component_shapes) switch (target_tag) {
@@ -13054,6 +13087,7 @@ const Resolver = struct {
                                 .target = target,
                                 .template_member = template_member,
                                 .template_expr = origin.template_expr,
+                                .template_type = origin.template_type,
                                 .case_ordinal = origin.case_ordinal,
                                 .component_ordinal = origin.component_ordinal,
                                 .copied = origin.copied,
@@ -13217,8 +13251,10 @@ const Resolver = struct {
             for (range.start..range.end) |decl_index| {
                 const decl = DeclId.at(@intCast(decl_index));
                 const template_member = switch (view.declTag(decl)) {
-                    .function => blk: {
+                    .function, .associated_type => blk: {
+                        if (member_at >= plan.members.len) return error.InvalidGeneratedDeclarationCount;
                         const template_member = plan.members[member_at].member;
+                        if (view.declTag(decl) != self.program.ast.declTag(template_member)) return error.InvalidGeneratedDeclarationCount;
                         member_at += 1;
                         break :blk template_member;
                     },
@@ -14225,6 +14261,7 @@ const Resolver = struct {
     fn useRefIn(self: *Resolver, ref: node.TypeRef, context: TypeUseContext) std.mem.Allocator.Error!void {
         if (ref.stepped_to != .none) return self.useSteppedOverType(ref);
         if (ref.kind == .length_argument) return self.useTypeExpression(ref.length);
+        if (ref.at != .none and self.ast.tokenTag(ref.at) == .keyword_reflect) return self.planReflectionTypeFold(ref);
         if (try self.reflectionComponentType(ref)) return;
         if (ref.kind == .callable) return self.useCallableTypeIn(self.ast.callableType(ref), context.ofArguments());
         if (ref.kind == .selection) {
@@ -16651,6 +16688,144 @@ const Resolver = struct {
         return if (self.isReflectedComponent(base)) base else null;
     }
 
+    fn reflectionTypePath(self: *const Resolver, ref: node.TypeRef, first: []const u8, second: []const u8) bool {
+        if (ref.kind != .selection or ref.name == .none or !std.mem.eql(u8, self.ast.tokenText(ref.name), second)) return false;
+        const parent = self.ast.selectionBase(ref);
+        if (parent.kind != .selection or parent.name == .none or parent.args.len() != 0 or !std.mem.eql(u8, self.ast.tokenText(parent.name), first)) return false;
+        const root = self.ast.selectionBase(parent);
+        return root.kind == .named and root.name != .none and self.ast.tokenTag(root.name) == .keyword_reflect and root.args.len() == 0;
+    }
+
+    fn refuseReflectionTypeFold(self: *Resolver, ref: node.TypeRef, message: []const u8) !void {
+        if (self.template_validation) |validation| validation.reflection.valid = false;
+        try self.sink.addError(
+            .t_reflection,
+            self.ast.fileOf(ref.at),
+            self.ast.writtenSpan(ref),
+            "write reflect.product.fold[Constructor, reflect.component.Type] or select one associated type of a component",
+            message,
+        );
+    }
+
+    /// A folded associated type is a source recipe, not a type that can be
+    /// read before a derive selects its concrete product components.
+    fn planReflectionTypeFold(self: *Resolver, ref: node.TypeRef) !void {
+        const validation = self.template_validation orelse {
+            // The template-only form is refused here, but its written
+            // constructor still names an ordinary type. Count that use
+            // instead of diagnosing a valid constructor as unused.
+            const arguments = self.ast.typeArgs(ref.args);
+            if (self.reflectionTypePath(ref, "product", "fold") and arguments.len == 2) {
+                const constructor = arguments[0];
+                if (constructor.at != .none and self.ast.tokenTag(constructor.at) != .keyword_reflect) try self.useRef(constructor);
+            }
+            return self.refuseReflectionTypeFold(ref, "a reflection type belongs to an associated type in a structural template");
+        };
+        const context = validation.reflection;
+        const answer = self.ast.declReturnRef(context.member);
+        const arguments = self.ast.typeArgs(ref.args);
+        if (self.ast.declTag(context.member) != .associated_type or answer.at != ref.at or answer.name != ref.name or
+            !self.reflectionTypePath(ref, "product", "fold") or arguments.len != 2)
+        {
+            return self.refuseReflectionTypeFold(ref, "a structural type fold is the complete answer to an associated type");
+        }
+        var struct_target = false;
+        for (self.ast.templateRequirements(context.template)) |requirement| {
+            if (requirement.kind == .target and requirement.target_shape == .struct_) struct_target = true;
+        }
+        if (!struct_target) return self.refuseReflectionTypeFold(ref, "a type fold requires the template's struct target");
+
+        const constructor = arguments[0];
+        const element = arguments[1];
+        if ((constructor.kind != .named and constructor.kind != .selection) or constructor.name == .none or constructor.args.len() != 0) {
+            return self.refuseReflectionTypeFold(ref, "the fold's constructor names a type declaration with two type parameters");
+        }
+        const errors_before = self.sink.error_count;
+        try self.useRef(constructor);
+        const declaration = self.declReachedBy(constructor.name);
+        if (declaration == .none) {
+            if (self.sink.error_count == errors_before)
+                return self.refuseReflectionTypeFold(ref, "the fold's constructor must name a type declaration");
+            context.valid = false;
+            return;
+        }
+        const parameters = self.ast.declTypeParams(declaration);
+        const nominal = switch (self.ast.declTag(declaration)) {
+            .struct_, .enum_, .newtype, .alias => true,
+            else => false,
+        };
+        if (!nominal or parameters.len != 2 or parameters[0].kind != .type or parameters[1].kind != .type) {
+            return self.refuseReflectionTypeFold(ref, "the fold's constructor must accept exactly two type parameters");
+        }
+
+        // An explicit unary alias maps a component through its own generic
+        // bounds. This preserves lexical trait selection when the generated
+        // implementation lives in a different module.
+        const mapper: ?token.TokenRange = if (element.args.len() != 0) blk: {
+            const mapped = self.ast.typeArgs(element.args);
+            if ((element.kind != .named and element.kind != .selection) or element.name == .none or
+                self.ast.tokenTag(element.at) == .keyword_reflect or mapped.len != 1 or
+                !self.reflectionTypePath(mapped[0], "component", "Type") or mapped[0].args.len() != 0)
+            {
+                return self.refuseReflectionTypeFold(ref, "the element mapper must be a unary type alias applied to reflect.component.Type");
+            }
+            var head = element;
+            head.args = node.TypeRefRange.empty;
+            const before = self.sink.error_count;
+            try self.useRef(head);
+            const mapped_decl = self.declReachedBy(head.name);
+            if (mapped_decl == .none) {
+                if (self.sink.error_count == before)
+                    return self.refuseReflectionTypeFold(ref, "the element mapper must name a unary type alias");
+                context.valid = false;
+                return;
+            }
+            const params = self.ast.declTypeParams(mapped_decl);
+            if (self.ast.declTag(mapped_decl) != .alias or params.len != 1 or params[0].kind != .type) {
+                return self.refuseReflectionTypeFold(ref, "the element mapper must name a type alias with one type parameter");
+            }
+            break :blk .{ .start = element.at, .end = TokenId.at(element.name.index() + 1) };
+        } else null;
+        const selected = if (mapper != null or self.reflectionTypePath(element, "component", "Type")) TokenId.none else blk: {
+            if (element.kind != .selection or element.name == .none or element.args.len() != 0) {
+                return self.refuseReflectionTypeFold(ref, "the element recipe reads the component's written type or one of its associated types");
+            }
+            const base = self.ast.selectionBase(element);
+            if (!self.reflectionTypePath(base, "component", "Type") or base.args.len() != 0) {
+                return self.refuseReflectionTypeFold(ref, "the element recipe reads the component's written type or one of its associated types");
+            }
+            break :blk element.name;
+        };
+        // The element ends after its component selection, or after the
+        // mapper's closing bracket. Retain the entire authored element for
+        // generated type diagnostics.
+        const last = if (mapper != null) self.ast.typeArgs(element.args)[0].name else element.name;
+        var end = last.index() + 1;
+        var element_end = end;
+        if (end >= self.ast.tokenCount()) return self.refuseReflectionTypeFold(ref, "the fold's argument list is incomplete");
+        for (0..if (mapper != null) @as(usize, 2) else 1) |level| {
+            while (end < self.ast.tokenCount() and self.ast.tokenTag(TokenId.at(end)).isTrivia()) : (end += 1) {}
+            if (end < self.ast.tokenCount() and self.ast.tokenTag(TokenId.at(end)) == .comma) {
+                end += 1;
+                while (end < self.ast.tokenCount() and self.ast.tokenTag(TokenId.at(end)).isTrivia()) : (end += 1) {}
+            }
+            if (end >= self.ast.tokenCount() or self.ast.tokenTag(TokenId.at(end)) != .r_bracket) {
+                return self.refuseReflectionTypeFold(ref, "the fold's argument list is incomplete");
+            }
+            if (mapper != null and level == 0) {
+                end += 1;
+                element_end = end;
+            }
+        }
+        context.type_fold = .{
+            .tokens = .{ .start = ref.at, .end = TokenId.at(end + 1) },
+            .constructor = .{ .start = constructor.at, .end = TokenId.at(constructor.name.index() + 1) },
+            .element = .{ .start = element.at, .end = TokenId.at(element_end) },
+            .associated = selected,
+            .mapper = mapper,
+        };
+    }
+
     fn reflectionComponentType(self: *Resolver, ref: node.TypeRef) std.mem.Allocator.Error!bool {
         const base = self.reflectedComponentBase(ref) orelse return false;
         const context = self.template_validation.?.reflection;
@@ -16761,6 +16936,50 @@ const Resolver = struct {
         return true;
     }
 
+    fn recordRecipeLocals(self: *Resolver, context: *ReflectionContext, floor: usize, body: ExprId, coverage: reflection.ComponentCoverage) !void {
+        const validation = self.template_validation.?;
+        const recipe_tokens = self.ast.exprTokens(body);
+        for (recipe_tokens.start.index()..recipe_tokens.end.index()) |index| {
+            const binding = validation.references[index - validation.token_start];
+            if (binding == .none or binding.index() < floor) continue;
+            if (!self.recipeRenamesBinding(binding)) continue;
+            const at = TokenId.at(@intCast(index));
+            try self.recordRecipeLocal(context, .{ .at = at, .binding = binding, .kind = if (context.shorthand_values.contains(at)) .field_value else .plain, .coverage = coverage });
+        }
+        for (self.bindings.items[floor..], floor..) |held, index| {
+            if (held.at == .none) continue;
+            var rename: reflection.LocalRename = .{ .at = held.at, .binding = BindingId.at(@intCast(index)), .kind = if (held.names_a_field) .field_binder else .plain, .coverage = coverage };
+            if (held.kind == .capture) {
+                const captured = self.capture_bindings.get(rename.binding).?;
+                const range = self.capture_ranges.items[captured.closure.index()];
+                const capture = self.captures.items[range.start + captured.index];
+                if (self.ast.exprTag(capture.source) == .name_ref and self.ast.exprMain(capture.source) == held.at) {
+                    rename.kind = .capture;
+                    const source = self.targets.items[capture.source.index()];
+                    if (source != .none and source.index() >= floor and self.recipeRenamesBinding(source)) rename.source = source;
+                } else continue;
+            } else if (!self.recipeRenamesBinding(rename.binding)) continue;
+            try self.recordRecipeLocal(context, rename);
+        }
+    }
+
+    /// Construction and folds are structural expression recipes. Their
+    /// expansion has no callable parameter mapping or call convention.
+    fn checkReflectionRecipeCall(self: *Resolver, id: ExprId) !bool {
+        if (self.ast.callMarked(id) or self.ast.callFallible(id)) {
+            try self.reportReflection(id, "write the structural recipe without a call marker", "a structural recipe is an expression, not a lending call or newtype constructor");
+            return false;
+        }
+        const names = self.ast.callNames(id);
+        for (names[0..@min(names.len, 3)]) |name| {
+            if (name != .none) {
+                try self.reportReflection(id, "supply the three structural recipe operands by position", "structural recipes are not named callable arguments");
+                return false;
+            }
+        }
+        return true;
+    }
+
     fn reflectionConstruction(self: *Resolver, id: ExprId) !bool {
         const call = self.ast.call(id);
         if (!self.isReflectionField(call.callee, "construct")) return false;
@@ -16769,6 +16988,7 @@ const Resolver = struct {
             try self.reportReflection(id, "construct a product with a descriptor recipe and finalization block", "`reflect.construct` takes three arguments inside a template member and an optional named `first_annotation` selector");
             return true;
         }
+        if (!try self.checkReflectionRecipeCall(id)) return true;
         const context = validation.?.reflection;
         const selector: ?reflection.ConstructionSelector = if (self.isReflectionField(call.args[0], "product"))
             .product
@@ -16841,19 +17061,7 @@ const Resolver = struct {
         }
         const mark = self.visible.items.len;
         const scope = try self.openScope();
-        const descriptor = BindingId.at(@intCast(self.bindings.items.len));
-        try self.pushLocal(descriptor, self.ast.tokenName(parameter.name));
-        try self.bindings.append(self.gpa, .{
-            .name = self.ast.tokenName(parameter.name),
-            .kind = .binder,
-            .stmt = .none,
-            .decl = .none,
-            .param_index = 0,
-            .at = parameter.name,
-            .used = true,
-            .mutable = false,
-            .exempt = true,
-        });
+        const descriptor = try self.recipeParameter(parameter.name);
         const floor = self.bindings.items.len;
         const previous_loop = context.active_loop;
         context.active_loop = .{ .loop = id, .binder = descriptor, .body = lambda.body, .reversed = false };
@@ -16884,31 +17092,126 @@ const Resolver = struct {
             try self.reportReflection(result, "yield a binding declared directly by this recipe", "the result cannot be the descriptor, an outer binding or a nested-scope local");
             return true;
         }
-        const recipe_tokens = self.ast.exprTokens(lambda.body);
-        for (recipe_tokens.start.index()..recipe_tokens.end.index()) |index| {
-            const binding = validation.?.references[index - validation.?.token_start];
-            if (binding == .none or binding.index() < floor) continue;
-            if (!self.recipeRenamesBinding(binding)) continue;
-            const at = TokenId.at(@intCast(index));
-            try self.recordRecipeLocal(context, .{ .at = at, .binding = binding, .kind = if (context.shorthand_values.contains(at)) .field_value else .plain });
-        }
-        for (self.bindings.items[floor..], floor..) |held, index| {
-            if (held.at == .none) continue;
-            var rename: reflection.LocalRename = .{ .at = held.at, .binding = BindingId.at(@intCast(index)), .kind = if (held.names_a_field) .field_binder else .plain };
-            if (held.kind == .capture) {
-                const captured = self.capture_bindings.get(rename.binding).?;
-                const range = self.capture_ranges.items[captured.closure.index()];
-                const capture = self.captures.items[range.start + captured.index];
-                if (self.ast.exprTag(capture.source) == .name_ref and self.ast.exprMain(capture.source) == held.at) {
-                    rename.kind = .capture;
-                    const source = self.targets.items[capture.source.index()];
-                    if (source != .none and source.index() >= floor and self.recipeRenamesBinding(source)) rename.source = source;
-                } else continue;
-            } else if (!self.recipeRenamesBinding(rename.binding)) continue;
-            try self.recordRecipeLocal(context, rename);
-        }
+        try self.recordRecipeLocals(context, floor, lambda.body, .all);
         try context.constructions.append(self.gpa, .{ .call = id, .recipe = lambda.body, .finalization = call.args[2], .result = result_binding, .selector = selector.?, .first_annotation = first_annotation });
         try self.expr(call.args[2]);
+        return true;
+    }
+
+    /// Resolve an inline fold recipe in the reflected component scope. The
+    /// recipes are copied expressions, not callable values. The accumulator
+    /// placeholder is admitted at exactly one consuming expression position.
+    fn recipeParameter(self: *Resolver, name: TokenId) !BindingId {
+        const binding = BindingId.at(@intCast(self.bindings.items.len));
+        try self.pushLocal(binding, self.ast.tokenName(name));
+        try self.bindings.append(self.gpa, .{
+            .name = self.ast.tokenName(name),
+            .kind = .binder,
+            .stmt = .none,
+            .decl = .none,
+            .param_index = 0,
+            .at = name,
+            .used = true,
+            .mutable = false,
+            .exempt = true,
+        });
+        return binding;
+    }
+
+    fn resolveValueFoldRecipe(self: *Resolver, context: *ReflectionContext, call: ExprId, recipe: ExprId, input: ExprId) !void {
+        const lambda = self.ast.lambda(recipe);
+        const scope = try self.openScope();
+        const mark = self.visible.items.len;
+        defer {
+            self.popLocalsTo(mark);
+            self.closeScope(scope);
+        }
+        const descriptor = try self.recipeParameter(lambda.params[lambda.params.len - 1].name);
+        context.active_loop = .{ .loop = call, .binder = descriptor, .body = lambda.body, .reversed = false };
+        defer context.active_loop = null;
+        const previous = if (input != .none) try self.recipeParameter(lambda.params[0].name) else BindingId.none;
+        const floor = self.bindings.items.len;
+        context.recipe_floor = floor;
+        context.folding_recipe = true;
+        defer {
+            context.recipe_floor = null;
+            context.folding_recipe = false;
+            context.fold_previous = null;
+        }
+        if (previous != .none) context.fold_previous = .{ .binding = previous, .input = input };
+        try self.expr(lambda.body);
+        if (previous != .none and self.targets.items[input.index()] != previous) {
+            try self.reportReflection(input, "initialize the first binding with the previous fold result", "this initializer does not name the fold accumulator");
+        }
+        try self.recordRecipeLocals(context, floor, lambda.body, if (input == .none) .first else .remainder);
+    }
+
+    fn reflectionValueFold(self: *Resolver, id: ExprId) !bool {
+        const call = self.ast.call(id);
+        if (!self.isReflectionField(call.callee, "fold")) return false;
+        const validation = self.template_validation orelse {
+            try self.reportReflection(id, "fold the product components inside a structural template", "a structural value fold is not an ordinary call");
+            return true;
+        };
+        const context = validation.reflection;
+        if (!try self.checkReflectionRecipeCall(id)) return true;
+        var struct_target = false;
+        for (self.ast.templateRequirements(context.template)) |requirement| {
+            if (requirement.kind == .target and requirement.target_shape == .struct_) struct_target = true;
+        }
+        const traversal = if (call.args.len == 3) reflection.componentTraversal(self.ast, call.args[0]) else null;
+        if (!struct_target or context.active_case_depth == 0 or context.active_loop != null or
+            traversal == null or traversal.?.kind != .components or traversal.?.reversed)
+        {
+            try self.reportReflection(id, "write reflect.fold(reflect.components, |field| seed, |previous, field| { ... }) in the active struct case", "a value fold needs a struct subject and its forward component sequence");
+            return true;
+        }
+        for (call.args[1..], 1..) |recipe, count| {
+            if (self.ast.exprTag(recipe) != .lambda) {
+                try self.reportReflection(recipe, "write an inline descriptor recipe", "the fold takes a seed recipe and a step recipe");
+                return true;
+            }
+            const lambda = self.ast.lambda(recipe);
+            if (lambda.params.len != count or lambda.captures.len != 0 or lambda.capture_open != .none or lambda.invocation_token != .none or
+                lambda.result_arrow != .none or lambda.contracts.start != lambda.contracts.end)
+            {
+                try self.reportReflection(recipe, "write |field| or |previous, field| with no annotations or captures", "fold recipe parameters are structural placeholders");
+                return true;
+            }
+            for (lambda.params) |parameter| {
+                if (parameter.written.wasWritten() or parameter.default != .none or parameter.convention != .read or parameter.pattern != .none or
+                    parameter.name == .none or self.ast.tokenTag(parameter.name) != .identifier)
+                {
+                    try self.reportReflection(recipe, "leave each fold recipe parameter unannotated", "structural placeholders are not callable parameters");
+                    return true;
+                }
+            }
+            if (count == 2 and self.ast.tokenName(lambda.params[0].name) == self.ast.tokenName(lambda.params[1].name)) {
+                try self.reportReflection(recipe, "give the previous value and component distinct names", "the fold placeholders must be distinct");
+                return true;
+            }
+        }
+        const seed = self.ast.lambda(call.args[1]);
+        const step = self.ast.lambda(call.args[2]);
+        if (self.ast.exprTag(step.body) != .block) {
+            try self.reportReflection(step.body, "begin a step block by binding the previous fold result", "the fold step requires a block");
+            return true;
+        }
+        const statements = self.ast.blockStmts(self.ast.blockOf(step.body));
+        if (statements.len == 0 or self.ast.stmtTag(statements[0]) != .let_decl) {
+            try self.reportReflection(step.body, "start the step with let or defer let binding the previous result", "the fold input must be bound before any other work");
+            return true;
+        }
+        const init = self.ast.stmtData(statements[0]).init;
+        if (init == .none or self.ast.exprTag(init) != .name_ref or
+            self.ast.tokenName(self.ast.exprMain(init)) != self.ast.tokenName(step.params[0].name))
+        {
+            try self.reportReflection(step.body, "initialize the first binding with the previous fold result", "the first step statement must bind the accumulator directly");
+            return true;
+        }
+        try self.resolveValueFoldRecipe(context, id, call.args[1], .none);
+        try self.resolveValueFoldRecipe(context, id, call.args[2], init);
+        try context.value_folds.append(self.gpa, .{ .call = id, .seed = seed.body, .step = step.body, .input = init });
         return true;
     }
 
@@ -17113,7 +17416,7 @@ const Resolver = struct {
             for (call.args) |arg| try self.expr(arg);
             return true;
         }
-        if (validation.reflection.recipe_floor != null) {
+        if (validation.reflection.recipe_floor != null and !validation.reflection.folding_recipe) {
             try self.reportReflection(id, "use recipe metadata `name`, `ordinal` or written `Type`", "a construction descriptor has no observed subject");
             return true;
         }
@@ -17205,6 +17508,11 @@ const Resolver = struct {
         self.settle(id, b, self.ast.exprMain(id));
         try self.noteTemplateClosureValue(id);
         if (self.template_validation) |validation| {
+            if (validation.reflection.fold_previous) |previous| {
+                if (b == previous.binding and id != previous.input) {
+                    try self.reportReflection(id, "move the previous fold result into the first binding of the step", "the accumulator placeholder may appear only as that binding's initializer");
+                }
+            }
             if (validation.reflection.active_loop) |active_loop| {
                 if ((b == active_loop.binder or b == validation.reflection.enclosing_method) and !validation.reflection.component_receiver) {
                     try self.reportReflection(id, switch (active_loop.kind) {
@@ -18465,6 +18773,7 @@ const Resolver = struct {
                 if (try self.reflectionCaseAnnotation(id)) return;
                 if (try self.reflectionAnnotation(id)) return;
                 if (try self.reflectionConstruction(id)) return;
+                if (try self.reflectionValueFold(id)) return;
                 if (try self.reflectionOrdinal(id)) return;
                 if (try self.reflectionWrap(id)) return;
                 if (try self.reflectionArguments(id)) return;

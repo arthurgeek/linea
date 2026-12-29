@@ -1,0 +1,9 @@
+error[T-Bound]: `Built` requires `Stage`, and `Chain[First, Last]` does not implement it
+  --> tests/construction_derive/a_product_type_fold_rejects_incompatible_stages.lin:35:9
+   |
+32 |     type Built = reflect.product.fold[Chain, reflect.component.Type]
+   |                                       ----- generated from this template code for `InvalidPipeline.last`
+35 | @derive(Compose)
+   |         ^^^^^^^ implement it for that type, or drop the bound
+38 |     last: Last,
+   |     ---- the code was generated for this field

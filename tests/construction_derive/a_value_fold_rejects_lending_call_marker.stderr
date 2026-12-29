@@ -1,0 +1,5 @@
+error[T-Reflection]: write the structural recipe without a call marker
+ --> tests/construction_derive/a_value_fold_rejects_lending_call_marker.lin:8:29
+  |
+8 |             reflect.case => &reflect.fold(
+  |                             ^^^^^^^^^^^^^^ a structural recipe is an expression, not a lending call or newtype constructor

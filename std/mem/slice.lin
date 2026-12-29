@@ -92,10 +92,39 @@ internal fn argument_bytes(i: UInt64) -> Option[Slice[UInt8]] {
     }
 }
 
+// An allocation identity is only comparable. Do not extend the lifetime of
+// the borrowed view or expose a raw host address to consumers.
+@(opaque, copyable, derive(Equatable))
+struct SnapshotBacking {
+    location: UInt64,
+}
+
 impl[T] Slice[T] {
     // Return how many elements the view holds.
     pub fn length(self: Self) -> UInt64 {
         self.len
+    }
+
+    // An opaque, comparable token has no storage access or liveness claim.
+    internal fn snapshot_backing(self: Self) -> SnapshotBacking {
+        .{ location = self.at }
+    }
+
+    /// True when both nonempty views observe exactly the same storage extent.
+    /// Comparing storage identities never reads the elements or exposes an address.
+    pub fn same_storage(self: Self, other: Self) -> Bool {
+        self.len != 0 && self.at != 0 && self.len == other.len && self.at == other.at
+    }
+
+    test "slice storage identity distinguishes equal values and subspans" {
+        let first = [UInt8(7), 7]
+        let second = [UInt8(7), 7]
+        let view = first.as_slice()
+        testing.assert(view.same_storage(first.as_slice()), "same live storage")?
+        testing.assert(!view.same_storage(second.as_slice()), "equal content is not identity")?
+        testing.assert(!view.same_storage(view.subspan(0, 1).unwrap()), "different extent")?
+        let empty = view.subspan(0, 0).unwrap()
+        testing.assert(!empty.same_storage(empty), "empty views have no storage identity")
     }
 
     test "length counts the viewed elements" {

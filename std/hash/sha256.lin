@@ -1,0 +1,281 @@
+import std.mem
+import std.testing
+
+/// The four big-endian words of a SHA-256 digest. This representation
+/// preserves leading zeros and all 256 bits in typed metadata.
+@(copyable, derive(Release, Equatable))
+pub struct DigestWords {
+    first: UInt64,
+    second: UInt64,
+    third: UInt64,
+    fourth: UInt64,
+}
+
+impl DigestWords {
+    pub fn from_digest(bytes: [UInt8; 32]) -> Self {
+        var words: [UInt64; 4] = mem.filled(0)
+        for index in UInt64(0)..32 {
+            let word = index / 8
+            words[word] = (words[word] << 8) | UInt64(bytes[index])
+        }
+        .{ first = words[0], second = words[1], third = words[2], fourth = words[3] }
+    }
+
+    pub fn digest(self: Self) -> [UInt8; 32] {
+        let words = [self.first, self.second, self.third, self.fourth]
+        var bytes: [UInt8; 32] = mem.filled(0)
+        for index in UInt64(0)..32 {
+            bytes[index] = UInt8((words[index / 8] >> ((7 - index % 8) * 8)) & 255)
+        }
+        bytes
+    }
+}
+
+test "SHA-256 words preserve the byte order and the entire digest" {
+    var bytes: [UInt8; 32] = mem.filled(0)
+    for index in UInt64(0)..32 {
+        bytes[index] = UInt8(index)
+    }
+    let words = DigestWords.from_digest(bytes)
+    testing.assert_eq(words.first, UInt64(283686952306183), "the first word is not big-endian")?
+    testing.assert_eq(words.digest(), bytes, "the digest did not round trip")
+}
+
+let round_constants: [UInt32; 64] = [
+    1116352408,
+    1899447441,
+    3049323471,
+    3921009573,
+    961987163,
+    1508970993,
+    2453635748,
+    2870763221,
+    3624381080,
+    310598401,
+    607225278,
+    1426881987,
+    1925078388,
+    2162078206,
+    2614888103,
+    3248222580,
+    3835390401,
+    4022224774,
+    264347078,
+    604807628,
+    770255983,
+    1249150122,
+    1555081692,
+    1996064986,
+    2554220882,
+    2821834349,
+    2952996808,
+    3210313671,
+    3336571891,
+    3584528711,
+    113926993,
+    338241895,
+    666307205,
+    773529912,
+    1294757372,
+    1396182291,
+    1695183700,
+    1986661051,
+    2177026350,
+    2456956037,
+    2730485921,
+    2820302411,
+    3259730800,
+    3345764771,
+    3516065817,
+    3600352804,
+    4094571909,
+    275423344,
+    430227734,
+    506948616,
+    659060556,
+    883997877,
+    958139571,
+    1322822218,
+    1537002063,
+    1747873779,
+    1955562222,
+    2024104815,
+    2227730452,
+    2361852424,
+    2428436474,
+    2756734187,
+    3204031479,
+    3329325298,
+]
+
+fn rotate_right(word: UInt32, count: UInt32) -> UInt32 {
+    (word >> count) | (word << (32 - count))
+}
+
+fn low_word(value: UInt64) -> UInt32 {
+    UInt32(value & UInt64(UInt32.max))
+}
+
+fn compress(inout state: [UInt32; 8], block: mem.Slice[UInt8]) {
+    var words: [UInt32; 64] = mem.filled(0)
+    for index in UInt64(0)..16 {
+        let first = index * 4
+        words[index] = (UInt32(block[first]) << 24) | (UInt32(block[first + 1]) << 16) | (UInt32(block[first + 2]) << 8) | UInt32(block[first + 3])
+    }
+    for index in UInt64(16)..64 {
+        let x = words[index - 15]
+        let y = words[index - 2]
+        let small0 = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3)
+        let small1 = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10)
+        words[index] = low_word(UInt64(words[index - 16]) + UInt64(small0) + UInt64(words[index - 7]) + UInt64(small1))
+    }
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    var e = state[4]
+    var f = state[5]
+    var g = state[6]
+    var h = state[7]
+    for index in UInt64(0)..64 {
+        let big1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25)
+        let choose = (e & f) ^ ((e ^ UInt32.max) & g)
+        let first = low_word(UInt64(h) + UInt64(big1) + UInt64(choose) + UInt64(round_constants[index]) + UInt64(words[index]))
+        let big0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        let second = low_word(UInt64(big0) + UInt64(majority))
+        h = g
+        g = f
+        f = e
+        e = low_word(UInt64(d) + UInt64(first))
+        d = c
+        c = b
+        b = a
+        a = low_word(UInt64(first) + UInt64(second))
+    }
+    let result = [a, b, c, d, e, f, g, h]
+    for index in UInt64(0)..8 {
+        state[index] = low_word(UInt64(state[index]) + UInt64(result[index]))
+    }
+}
+
+/// Incremental SHA-256, retaining at most one partial block.
+@opaque
+struct Sha256 {
+    state: [UInt32; 8],
+    tail: [UInt8; 64],
+    length: UInt64,
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        .{ state = [UInt32(1779033703), 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225], tail = mem.filled(0), length = 0 }
+    }
+
+    /// Refuse an unrepresentable total length before mutating the state.
+    pub fn update(inout self: Self, bytes: mem.Slice[UInt8]) -> Bool {
+        if bytes.length() > UInt64.max / 8 - self.length {
+            return false
+        }
+        var remaining = self.length % 64
+        self.length += bytes.length()
+        var offset = UInt64(0)
+        if remaining != 0 {
+            let available = 64 - remaining
+            let count = if available < bytes.length() {
+                available
+            } else {
+                bytes.length()
+            }
+            for index in UInt64(0)..count {
+                self.tail[remaining + index] = bytes[index]
+            }
+            remaining += count
+            offset = count
+            if remaining != 64 {
+                return true
+            }
+            compress(&self.state, self.tail.as_slice())
+        }
+        while bytes.length() - offset >= 64 {
+            compress(&self.state, bytes.subspan(offset, 64).unwrap())
+            offset += 64
+        }
+        self.tail = mem.filled(0)
+        for index in UInt64(0)..bytes.length() - offset {
+            self.tail[index] = bytes[offset + index]
+        }
+        true
+    }
+
+    pub fn finish(self: Self) -> [UInt8; 32] {
+        var state = copy(self.state)
+        var tail = copy(self.tail)
+        let remaining = self.length % 64
+        tail[remaining] = 128
+        if remaining >= 56 {
+            compress(&state, tail.as_slice())
+            tail = mem.filled(0)
+        }
+        var bits = self.length * 8
+        for index in UInt64(0)..8 {
+            tail[63 - index] = UInt8(bits & 255)
+            bits = bits >> 8
+        }
+        compress(&state, tail.as_slice())
+        var digest: [UInt8; 32] = mem.filled(0)
+        for index in UInt64(0)..8 {
+            let first = index * 4
+            digest[first] = UInt8(state[index] >> 24)
+            digest[first + 1] = UInt8((state[index] >> 16) & 255)
+            digest[first + 2] = UInt8((state[index] >> 8) & 255)
+            digest[first + 3] = UInt8(state[index] & 255)
+        }
+        digest
+    }
+}
+
+/// Hash a complete byte slice using the incremental implementation.
+pub fn sha256(bytes: mem.Slice[UInt8]) -> Option[[UInt8; 32]] {
+    var digest = Sha256.new()
+    if !&digest.update(bytes) {
+        return .None
+    }
+    .Some(digest.finish())
+}
+
+test "SHA-256 stream partitions preserve the complete digest" {
+    var bytes: [UInt8; 257] = mem.filled(0)
+    for index in UInt64(0)..bytes.length() {
+        bytes[index] = UInt8(index % 251)
+    }
+    let expected = sha256(bytes.as_slice()).unwrap()
+    for split in UInt64(0)..258 {
+        var digest = Sha256.new()
+        testing.assert(&digest.update(bytes.as_slice().subspan(0, split).unwrap()), "prefix")?
+        testing.assert(&digest.update(bytes.as_slice().subspan(split, 257 - split).unwrap()), "suffix")?
+        testing.assert_eq(digest.finish(), expected, "partition changed SHA-256")?
+    }
+    .Ok(())
+}
+
+test "SHA-256 empty and abc known answers" {
+    let empty: [UInt8; 0] = []
+    testing.assert_eq(sha256(empty.as_slice()).unwrap(), [UInt8(227), 176, 196, 66, 152, 252, 28, 20, 154, 251, 244, 200, 153, 111, 185, 36, 39, 174, 65, 228, 100, 155, 147, 76, 164, 149, 153, 27, 120, 82, 184, 85], "empty input")?
+    testing.assert_eq(sha256("abc".as_bytes()).unwrap(), [UInt8(186), 120, 22, 191, 143, 1, 207, 234, 65, 65, 64, 222, 93, 174, 34, 35, 176, 3, 97, 163, 150, 23, 122, 156, 180, 16, 255, 97, 242, 0, 21, 173], "abc input")
+}
+
+test "SHA-256 padding and multi-block known answers" {
+    let input55: [UInt8; 55] = mem.filled(165)
+    testing.assert_eq(sha256(input55.as_slice()).unwrap(), [UInt8(38), 238, 1, 22, 119, 135, 64, 166, 111, 226, 186, 16, 234, 6, 55, 72, 178, 115, 6, 172, 201, 145, 136, 236, 129, 39, 70, 212, 232, 215, 0, 131], "55-byte input")?
+    let input56: [UInt8; 56] = mem.filled(165)
+    testing.assert_eq(sha256(input56.as_slice()).unwrap(), [UInt8(76), 247, 30, 43, 10, 160, 252, 192, 194, 113, 246, 131, 83, 2, 106, 119, 184, 229, 1, 83, 99, 42, 142, 74, 115, 131, 60, 214, 64, 128, 233, 46], "56-byte input")?
+    let input63: [UInt8; 63] = mem.filled(165)
+    testing.assert_eq(sha256(input63.as_slice()).unwrap(), [UInt8(161), 148, 38, 99, 165, 184, 185, 61, 255, 201, 196, 255, 95, 98, 199, 26, 28, 2, 29, 31, 204, 30, 71, 13, 212, 97, 114, 171, 172, 225, 188, 165], "63-byte input")?
+    let input64: [UInt8; 64] = mem.filled(165)
+    testing.assert_eq(sha256(input64.as_slice()).unwrap(), [UInt8(187), 98, 110, 85, 119, 2, 29, 249, 94, 161, 126, 182, 51, 158, 117, 144, 72, 85, 184, 0, 135, 228, 6, 96, 147, 28, 74, 137, 179, 2, 247, 74], "64-byte input")?
+    let input65: [UInt8; 65] = mem.filled(165)
+    testing.assert_eq(sha256(input65.as_slice()).unwrap(), [UInt8(102), 127, 132, 2, 13, 152, 31, 206, 220, 226, 129, 110, 78, 153, 105, 160, 45, 92, 49, 122, 10, 239, 86, 166, 197, 136, 23, 88, 32, 248, 42, 129], "65-byte input")?
+    let input1000: [UInt8; 1000] = mem.filled(165)
+    testing.assert_eq(sha256(input1000.as_slice()).unwrap(), [UInt8(48), 198, 35, 234, 107, 236, 105, 232, 65, 174, 227, 252, 65, 220, 182, 202, 187, 231, 76, 17, 177, 64, 75, 207, 187, 2, 103, 6, 206, 96, 137, 6], "1000-byte input")
+}

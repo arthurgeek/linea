@@ -1,0 +1,163 @@
+import std.mem
+import std.testing
+
+internal fn target_sum(total: Float32, mean: Float32, count: Float32) -> Float32 {
+    total + mean * count
+}
+
+internal fn target_count(previous: UInt64, incoming: UInt64) -> Option[UInt64] {
+    if incoming == 0 || incoming > UInt64.max - previous {
+        .None
+    } else {
+        .Some(previous + incoming)
+    }
+}
+
+@(opaque, linear, derive(Release))
+struct GradientBatch[let rank: UInt64, A: Allocator = mem.SystemAllocator] {
+    sum: Tensor[Float32, rank, Cpu[A]],
+    count: UInt64,
+}
+
+impl[let rank: UInt64, A: Allocator] GradientBatch[rank, A] {
+    pub fn start(sink gradient: Tensor[Float32, rank, Cpu[A]], count: UInt64) -> Result[Self, OptimizerError] where carries(.Ok: gradient) {
+        defer var sum = gradient
+        if count == 0 {
+            return .Err(.Configuration)
+        }
+        for i in UInt64(0)..sum.data.values.length() {
+            let weighted = sum.data.values[i] * Float32(count)
+            if !weighted.is_finite() {
+                return .Err(.NonFiniteGradient)
+            }
+            sum.data.values[i] = weighted
+        }
+        .Ok(.{ sum, count })
+    }
+
+    pub fn targets(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn add[S: CpuValues[Float32]](inout self: Self, gradient: Tensor[Float32, rank, S], count: UInt64) -> Result[(), OptimizerError] {
+        &self.add_slice(gradient.values(), gradient.shape, count)
+    }
+
+    /// Accumulate a mean gradient from borrowed, row-major values.
+    /// A refused addition leaves the sum and target count unchanged.
+    pub fn add_slice(inout self: Self, values: mem.Slice[Float32], shape: [UInt64; rank], count: UInt64) -> Result[(), OptimizerError] {
+        let next = target_count(self.count, count) else {
+            return .Err(.Configuration)
+        }
+        if self.sum.shape != shape || self.sum.data.values.length() != values.length() {
+            return .Err(.Shape)
+        }
+        let scale = Float32(count)
+        for i in UInt64(0)..values.length() {
+            if !target_sum(self.sum.data.values[i], values[i], scale).is_finite() {
+                return .Err(.NonFiniteGradient)
+            }
+        }
+        for i in UInt64(0)..values.length() {
+            self.sum.data.values[i] = target_sum(self.sum.data.values[i], values[i], scale)
+        }
+        self.count = next
+        .Ok(())
+    }
+
+    pub fn mean(sink self: Self) -> Tensor[Float32, rank, Cpu[A]] where carries(self) {
+        let GradientBatch { sum, count } = self
+        var result = sum
+        for i in UInt64(0)..result.data.values.length() {
+            result.data.values[i] = result.data.values[i] / Float32(count)
+        }
+        result
+    }
+}
+
+test "target accumulation matches one physical cross entropy bias gradient through clipping" {
+    let a = [Float32(-1.0), 2.0]
+    let b = [Float32(0.0), 0.0]
+    let c = [Float32(0.5), 0.25]
+    let d = [Float32(2.0), -1.0]
+    let full = mean_cross_entropy_with_gradient([copy(a), copy(b), copy(c), copy(d)], [UInt32(0), 0, 0, 1]).unwrap()
+    let first = mean_cross_entropy_with_gradient([a, b, c], [UInt32(0), 0, 0]).unwrap()
+    let last = mean_cross_entropy_with_gradient([d], [UInt32(1)]).unwrap()
+    defer let rows = matrix(full.gradient).unwrap()
+    defer let early = matrix(first.gradient).unwrap()
+    defer let late = matrix(last.gradient).unwrap()
+    defer var reference = rows.sum_keep_dims([UInt64(0)]).unwrap()
+    var batch = GradientBatch.start(early.sum_keep_dims([UInt64(0)]).unwrap(), 3).unwrap()
+    &batch.add(late, 1).unwrap()
+    defer var combined = batch.mean()
+    var physical_norm = GradientNorm.new()
+    var split_norm = GradientNorm.new()
+    &physical_norm.include(reference.values()).unwrap()
+    &split_norm.include(combined.values()).unwrap()
+    for i in UInt64(0)..2 {
+        testing.assert((combined.values()[i] - reference.values()[i]).abs() < 0.000001, "uncorrected microbatch weighting")?
+    }
+    physical_norm.clip(0.1).unwrap().apply_to(&reference)
+    split_norm.clip(0.1).unwrap().apply_to(&combined)
+    for i in UInt64(0)..2 {
+        testing.assert((combined.values()[i] - reference.values()[i]).abs() < 0.000001, "different clipped gradients")?
+    }
+}
+
+test "target accumulation leaves every lane unchanged after weighted overflow" {
+    defer var batch = GradientBatch.start(matrix([[Float32(3.0), -1.0]]).unwrap(), 2).unwrap()
+    defer let bad = matrix([[Float32(4.0), Float32(3e38)]]).unwrap()
+    let rejected = &batch.add(bad, 2)
+    testing.assert(rejected.is_err(), "infinite weighted gradient")?
+    testing.assert_eq(batch.targets(), UInt64(2), "changed count")?
+    defer let result = batch.mean()
+    let expected = [Float32(3.0), -1.0]
+    testing.assert_eq(result.values(), expected.as_slice(), "partial write")
+}
+
+test "target accumulation averages uneven means before a single optimizer step" {
+    let first = matrix([[Float32(6.0), -2.0]]).unwrap()
+    defer let second = matrix([[Float32(-2.0), 2.0]]).unwrap()
+    defer var batch = GradientBatch.start(first, 3).unwrap()
+    &batch.add(second, 1).unwrap()
+    testing.assert_eq(batch.targets(), UInt64(4), "target count")?
+    defer let mean = batch.mean()
+    let physical = [Float32(4.0), -1.0]
+    testing.assert_eq(mean.values(), physical.as_slice(), "uneven physical mean")?
+    defer var weights = matrix([[Float32(2.0), 0.0]]).unwrap()
+    defer var state = OptimizerState.new_in(mem.system(), weights.dimensions(), .Momentum(0.5)).unwrap()
+    &state.step(&weights, mean, 0.25).unwrap()
+    testing.assert_eq(state.steps(), UInt64(1), "microbatch advanced optimizer")?
+    testing.assert_eq(state.first_moment(), physical.as_slice(), "velocity includes each target once")
+}
+
+test "target accumulation borrows gradient values and validates shape and extent" {
+    let shape = [UInt64(1), 2]
+    defer var batch = GradientBatch.start(matrix([[Float32(6.0), -2.0]]).unwrap(), 3).unwrap()
+    let late = [Float32(-2.0), 2.0]
+    let short = [Float32(4.0)]
+    let overflow = [Float32(4.0), Float32(3e38)]
+    testing.assert_eq(&batch.add_slice(late.as_slice(), [UInt64(2), 1], 1), .Err(.Shape), "same extent with a different shape")?
+    testing.assert_eq(&batch.add_slice(short.as_slice(), shape, 1), .Err(.Shape), "truncated gradient")?
+    testing.assert_eq(&batch.add_slice(overflow.as_slice(), shape, 2), .Err(.NonFiniteGradient), "late lane overflow")?
+    testing.assert_eq(batch.targets(), UInt64(3), "failed addition changed the count")?
+    &batch.add_slice(late.as_slice(), shape, 1).unwrap()
+    testing.assert_eq(batch.targets(), UInt64(4), "incorrect target count")?
+    testing.assert_eq(late, [Float32(-2.0), 2.0], "borrowed values were modified")?
+    defer let mean = batch.mean()
+    testing.assert_eq(mean.values(), [Float32(4.0), -1.0].as_slice(), "weighted mean after refused additions")
+}
+
+test "target accumulation rejects empty overflowing and incompatible additions transactionally" {
+    defer let empty = GradientBatch.start(matrix([[Float32(1.0)]]).unwrap(), 0)
+    testing.assert(empty.is_err(), "empty initial batch")?
+    defer var batch = GradientBatch.start(matrix([[Float32(3.0)]]).unwrap(), 1).unwrap()
+    defer let other = matrix([[Float32(2.0)]]).unwrap()
+    defer let bad = matrix([[Float32(2.0), 1.0]]).unwrap()
+    testing.assert(&batch.add(other, 0).is_err(), "empty addition")?
+    testing.assert(&batch.add(other, UInt64.max).is_err(), "target overflow")?
+    testing.assert(&batch.add(bad, 1).is_err(), "mismatched shape")?
+    testing.assert_eq(batch.targets(), UInt64(1), "changed count")?
+    defer let result = batch.mean()
+    testing.assert_eq(result.values()[0], Float32(3.0), "changed sum")
+}

@@ -1,0 +1,12 @@
+import pipeline
+
+@derive(Release, pipeline.StageSpec)
+struct Invalid {
+    first: pipeline.LabelSpec,
+    last: pipeline.ScaleSpec,
+}
+
+fn main() -> UInt8 {
+    defer let invalid = Invalid { first = pipeline.LabelSpec { prefix = "total" }, last = pipeline.ScaleSpec { factor = 3 } }
+    0
+}

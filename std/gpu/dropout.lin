@@ -1,0 +1,172 @@
+import std.mem
+import std.tensor
+import std.testing
+
+test "dropout queued forward and backward share one mask or bypass both" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(2), 3]
+    let key = tensor.RandomKey.from_seed(23).with_offset(7)
+    let xs = [Float32(-1.0), 3.0, 0.0, 5.0, 2.0, 1.0]
+    let dy = [Float32(2.0), 3.0, -5.0, -1.0, 4.0, 3.0]
+    defer let x = device.upload(xs.as_slice(), shape).unwrap()
+    defer let delta = device.upload(dy.as_slice(), shape).unwrap()
+    for rule in [tensor.Dropout.new(0.2).unwrap(), tensor.Dropout.new(0.0).unwrap(), tensor.Dropout.new(0.2, training: false).unwrap()] {
+        let (forward, state) = dropout_pending(device, ready(x).unwrap(), rule, key).unwrap()
+        let backward = state.backward(ready(delta).unwrap()).unwrap()
+        defer let y = forward.wait().unwrap()
+        defer let dx = backward.wait().unwrap()
+        defer let actual = download(y).unwrap()
+        defer let grad = download(dx).unwrap()
+        var expected: [Float32; 6] = mem.filled(1.0)
+        if rule.enabled() {
+            defer let reference = rule.mask(key, shape).unwrap().unwrap()
+            for i in UInt64(0)..6 {
+                expected[i] = reference.values()[i]
+            }
+        }
+        for i in UInt64(0)..6 {
+            let factor = expected[i]
+            testing.assert_eq(actual[i], xs[i] * factor, "forward multiplier")?
+            testing.assert_eq(grad[i], dy[i] * factor, "backward multiplier")?
+        }
+    }
+}
+
+test "dropout queued backward rejects a different shape even on bypass" {
+    defer let device = compiled_test_device()?
+    defer let x = device.matrix([[Float32(1.0), 2.0]]).unwrap()
+    defer let dy = device.matrix([[Float32(1.0)], [2.0]]).unwrap()
+    for p in [Float32(0.0), 0.5] {
+        let (output, state) = dropout_pending(device, ready(x).unwrap(), tensor.Dropout.new(p).unwrap(), tensor.RandomKey.from_seed(42)).unwrap()
+        output.release()
+        match state.backward(ready(dy).unwrap()) {
+            Err(error) => testing.assert_eq(error, GpuError.Shape, "wrong error")?,
+            Ok(unexpected) => {
+                unexpected.release()
+                testing.assert(false, "accepted transposed gradient")?
+            },
+        }
+    }
+}
+
+test "dropout queued attention retains original probabilities for score gradients" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(1), 2, 2]
+    // The zero-key Philox block keeps lane 2 and drops lane 3 at this rate.
+    let key = tensor.RandomKey.from_seed(0)
+    let rule = tensor.Dropout.new(0.625).unwrap()
+    defer let cpu = rule.mask(key, shape).unwrap().unwrap()
+    let logits = [Float32(0.0), 9.0, 0.0, 0.0]
+    let excluded = [Float32(0.0), 1.0, 0.0, 0.0]
+    let incoming = [Float32(3.0), 7.0, 5.0, 1.0]
+    defer let x = device.upload(logits.as_slice(), shape).unwrap()
+    defer let mask = device.upload(excluded.as_slice(), shape).unwrap()
+    defer let dy = device.upload(incoming.as_slice(), shape).unwrap()
+    for arithmetic in [tensor.SoftmaxArithmetic.Strict, .Accelerated] {
+        let (effective, state) = if arithmetic == .Strict {
+            masked_softmax_dropout_pending(device, ready(x).unwrap(), mask, 2, rule, key, arithmetic: .Strict).unwrap()
+        } else {
+            masked_softmax_dropout_pending(device, ready(x).unwrap(), mask, 2, rule, key).unwrap()
+        }
+        let matched = state.arithmetic == arithmetic
+        let backward = state.backward(ready(dy).unwrap()).unwrap()
+        defer let y = effective.wait().unwrap()
+        defer let dx = backward.wait().unwrap()
+        defer let actual = download(y).unwrap()
+        defer let grad = download(dx).unwrap()
+        testing.assert(matched, "dropout adjoint retains forward policy")?
+        let m = cpu.values()
+        testing.assert(m[2] > 1.0 && m[3] == 0.0, "mixed visible multipliers")?
+        let difference = (5.0 * m[2] - m[3]) * 0.25
+        testing.assert_eq(actual[0], m[0], "singleton probability")?
+        testing.assert_eq(actual[1], Float32(0.0), "future weight")?
+        testing.assert_eq(actual[2], 0.5 * m[2], "first weight")?
+        testing.assert_eq(actual[3], 0.5 * m[3], "second weight")?
+        testing.assert_eq(grad[0], Float32(0.0), "singleton gradient")?
+        testing.assert_eq(grad[1], Float32(0.0), "future gradient")?
+        testing.assert_eq(grad[2], difference, "softmax derivative")?
+        testing.assert_eq(grad[3], -difference, "centered derivative")?
+    }
+    .Ok(())
+}
+
+@(opaque, linear)
+struct DropoutState[let rank: UInt64] {
+    shape: [UInt64; rank],
+    mask: Option[PendingInput[mem.GpuBuffer, Float32, rank]],
+}
+
+impl[let rank: UInt64] Release for DropoutState[rank] {
+    fn release(sink self: Self) {
+        let DropoutState { shape: _, mask } = self
+        mask.release()
+    }
+}
+
+impl[let rank: UInt64] DropoutState[rank] {
+    /// Replay the forward mask without drawing new numbers or waiting.
+    pub fn backward(sink self: Self, sink upstream: Pending[mem.GpuBuffer, Float32, rank]) -> Result[Pending[mem.GpuBuffer, Float32, rank], GpuError] where carries(.Ok: self, upstream) {
+        let DropoutState { shape, mask } = self
+        defer let incoming = upstream
+        defer let saved = mask
+        if incoming.dimensions() != shape {
+            return .Err(.Shape)
+        }
+        let dependency = saved else {
+            return .Ok(incoming)
+        }
+        incoming.then_zip_retained(dependency, tensor.apply_dropout)
+    }
+}
+
+/// Retain a dependency on the multipliers only when training with nonzero dropout.
+pub fn dropout_pending[let rank: UInt64](
+    device: Device,
+    sink input: Pending[mem.GpuBuffer, Float32, rank],
+    rule: tensor.Dropout,
+    key: tensor.RandomKey,
+) -> Result[(Pending[mem.GpuBuffer, Float32, rank], DropoutState[rank]), GpuError] where carries(.Ok: input) {
+    defer let values = input
+    let shape = values.dimensions()
+    let drawn = device.dropout_mask_pending(rule, key, shape)? else {
+        return .Ok((values, DropoutState[rank] { shape, mask = .None }))
+    }
+    defer let mask = drawn
+    defer let saved = mask.retain_output()?
+    let output = values.zip(mask, tensor.apply_dropout)?
+    .Ok((output, DropoutState[rank] { shape, mask = .Some(saved) }))
+}
+
+@(opaque, linear, derive(Release))
+struct SoftmaxDropoutState[let rank: UInt64] {
+    axis: UInt64,
+    arithmetic: tensor.SoftmaxArithmetic,
+    probabilities: PendingInput[mem.GpuBuffer, Float32, rank],
+    dropout: DropoutState[rank],
+}
+
+impl[let rank: UInt64] SoftmaxDropoutState[rank] {
+    pub fn backward(sink self: Self, sink upstream: Pending[mem.GpuBuffer, Float32, rank]) -> Result[Pending[mem.GpuBuffer, Float32, rank], GpuError] where carries(.Ok: self, upstream) {
+        let SoftmaxDropoutState { axis, arithmetic, probabilities, dropout } = self
+        defer let original = probabilities
+        let incoming = dropout.backward(upstream)?
+        incoming.then_softmax_backward(original, axis, arithmetic)
+    }
+}
+
+/// Return effective mixing weights and save the original probabilities
+/// for the softmax derivative. Nonzero exclusion entries mask logits.
+pub fn masked_softmax_dropout_pending[let rank: UInt64](
+    device: Device,
+    sink scores: Pending[mem.GpuBuffer, Float32, rank],
+    exclusion: tensor.Tensor[Float32, rank, Resident[mem.GpuBuffer, Float32]],
+    axis: UInt64,
+    rule: tensor.Dropout,
+    key: tensor.RandomKey,
+    arithmetic: tensor.SoftmaxArithmetic = .Accelerated,
+) -> Result[(Pending[mem.GpuBuffer, Float32, rank], SoftmaxDropoutState[rank]), GpuError] where carries(.Ok: scores, exclusion) {
+    defer let normalized = scores.then_masked_softmax(exclusion, axis, arithmetic)?
+    defer let probabilities = normalized.retain_output()?
+    let (effective, dropout) = dropout_pending(device, normalized, rule, key)?
+    .Ok((effective, SoftmaxDropoutState[rank] { axis, arithmetic, probabilities, dropout }))
+}

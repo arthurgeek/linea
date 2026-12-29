@@ -11,6 +11,10 @@ fn preserve_bits(value: Float32) -> Float32 {
     interpret(value.to_bits())
 }
 
+fn transform_bits(value: Float32) -> Float32 {
+    Float32.from_bits(((value.to_bits() & UInt32(2147483647)) | UInt32(1)) ^ UInt32(2))
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     let input_bits: [UInt32; 4] = [2147483648, 1, 2139095041, 4290772994]
     let values = [
@@ -27,6 +31,13 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     for i in UInt64(0)..4 {
         if actual[i].to_bits() != expected[i] {
             return .Ok(1)
+        }
+    }
+    defer let transformed = input.map(transform_bits)?
+    defer let words = gpu.download(transformed)?
+    for i in UInt64(0)..4 {
+        if words[i].to_bits() != transform_bits(values[i]).to_bits() {
+            return .Ok(2)
         }
     }
     .Ok(0)

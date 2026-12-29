@@ -417,7 +417,7 @@ module.exports = grammar({
       field('trait', $.trait_reference),
       optional($.template_requirements),
       '{',
-      repeat(choice($.function_declaration, $.test_declaration, $.benchmark_declaration)),
+      repeat(choice($.function_declaration, $.associated_type, $.test_declaration, $.benchmark_declaration)),
       '}',
     ),
 
@@ -671,7 +671,7 @@ module.exports = grammar({
     // `-> ()`, so it derives nothing here. `()` inside a result (`Result[(),
     // E]`, `((), ())`) is an ordinary argument or element. A projection's
     // result is never omitted and keeps `_type`.
-    _result_type: $ => choice($.simd_type, $.soa_type, $.grouped_type, $.tuple_type, $.borrow_type, $.settled_ref_type, $.self_type, $.generic_type, $.array_type, $.callable_type, alias($.identifier, $.type_identifier)),
+    _result_type: $ => choice($.simd_type, $.soa_type, $.grouped_type, $.tuple_type, $.borrow_type, $.settled_ref_type, $.self_type, $.generic_type, $.array_type, $.callable_type, $.reflection_root, alias($.identifier, $.type_identifier)),
 
     // A selection follows its complete type base, including type arguments.
     // Right-associative so a qualified name takes the type arguments that

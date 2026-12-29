@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+ --> tests/tensor/borrowed_adjoint_blocks_reuse.lin:8:5
+  |
+8 |     tape.backward_into(x, &result).unwrap()
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep this place available until the last use of its observation
+9 |     let _ = dx[0]
+  |             ----- the observation is still used here

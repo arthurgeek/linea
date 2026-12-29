@@ -1,0 +1,97 @@
+import std.testing
+
+// A bounded host-only lease table. Each claim retains the native table
+// independently of its owner, so a ticket may outlive the plan's host object.
+extern fn linea_lease_slots_new(count: UInt64) -> UInt64
+
+extern fn linea_lease_slots_drop(handle: UInt64)
+
+extern fn linea_lease_slots_available(handle: UInt64) -> UInt64
+
+extern fn linea_lease_slots_claim(handle: UInt64, inout generation: UInt64) -> UInt64
+
+extern fn linea_lease_slots_retire(handle: UInt64, index: UInt64, generation: UInt64)
+
+@(opaque, linear)
+struct LeaseSlots {
+    handle: UInt64,
+}
+
+@(opaque, linear)
+struct SlotLease {
+    handle: UInt64,
+    index: UInt64,
+    generation: UInt64,
+}
+
+impl LeaseSlots {
+    internal fn new(count: UInt64) -> Result[Self, Oom] {
+        let handle = linea_lease_slots_new(count)
+        if handle == 0 {
+            return .Err(.Exhausted)
+        }
+        .Ok(.{ handle })
+    }
+
+    internal fn available(self: Self) -> UInt64 {
+        linea_lease_slots_available(self.handle)
+    }
+
+    internal fn claim(self: Self) -> Option[SlotLease] {
+        var generation = UInt64(0)
+        let slot = linea_lease_slots_claim(self.handle, &generation)
+        if slot == 0 {
+            return .None
+        }
+        .Some(.{ handle = self.handle, index = slot - 1, generation })
+    }
+}
+
+impl Release for LeaseSlots {
+    fn release(sink self: Self) {
+        let LeaseSlots { handle } = self
+        linea_lease_slots_drop(handle)
+    }
+}
+
+impl SlotLease {
+    internal fn belongs(self: Self, slots: LeaseSlots) -> Bool {
+        self.handle == slots.handle
+    }
+}
+
+impl Release for SlotLease {
+    fn release(sink self: Self) {
+        let SlotLease { handle, index, generation } = self
+        linea_lease_slots_retire(handle, index, generation)
+    }
+}
+
+test "slot leases are bounded, identify their owner and recover on release" {
+    defer let first = LeaseSlots.new(2).unwrap()
+    defer let foreign = LeaseSlots.new(1).unwrap()
+    for _ in UInt64(0)..3 {
+        defer let one = first.claim().unwrap()
+        defer let two = first.claim().unwrap()
+        defer let excess = first.claim()
+        testing.assert(excess.is_none(), "more leases than slots")?
+        testing.assert_eq(first.available(), UInt64(0), "slot still available")?
+        testing.assert(one.belongs(first) && !one.belongs(foreign), "foreign lease identity")?
+        one.release()
+        testing.assert_eq(first.available(), UInt64(1), "released slot not recovered")?
+        defer let third = first.claim().unwrap()
+        testing.assert(third.belongs(first), "reclaimed lease identity")?
+        third.release()
+        two.release()
+        testing.assert_eq(first.available(), UInt64(2), "capacity lost after settlement")?
+    }
+    .Ok(())
+}
+
+test "slot lease keeps its table alive after owner release" {
+    let slots = LeaseSlots.new(1).unwrap()
+    let lease = slots.claim().unwrap()
+    slots.release()
+    lease.release()
+    .Ok(())
+}

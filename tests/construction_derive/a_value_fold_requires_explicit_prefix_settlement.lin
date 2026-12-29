@@ -1,0 +1,51 @@
+import std.mem
+
+@derive(Release, From[mem.Oom])
+enum BuildError {
+    Allocation(mem.Oom),
+}
+
+trait Build {
+    fn build(self: Self) -> Result[String, BuildError] where carries()
+}
+
+impl Build for Str {
+    fn build(self: Self) -> Result[String, BuildError] where carries() {
+        .Ok(self.to_owned()?)
+    }
+}
+
+template impl Build where reflect.target: struct, reflect.components: Build {
+    fn build(self: Self) -> Result[String, BuildError] where carries() {
+        match read self {
+            reflect.case => {
+                let output = reflect.fold(
+                    reflect.components,
+                    |field| field.of(self).build()?,
+                    |previous, field| {
+                        let prefix = previous
+                        let next = field.of(self).build()?
+                        prefix.release()
+                        next
+                    },
+                )
+                .Ok(output)
+            },
+        }
+    }
+}
+
+@derive(Build)
+struct Pair {
+    first: Str,
+    second: Str,
+}
+
+fn main() -> UInt8 {
+    let values = Pair { first = "one", second = "two" }
+    defer let result = values.build()
+    if !result.is_ok() {
+        return 1
+    }
+    0
+}

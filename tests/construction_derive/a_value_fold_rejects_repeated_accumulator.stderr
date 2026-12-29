@@ -1,0 +1,5 @@
+error[T-Reflection]: move the previous fold result into the first binding of the step
+  --> tests/construction_derive/a_value_fold_rejects_repeated_accumulator.lin:13:30
+   |
+13 |                     prefix + previous + field.of(self)
+   |                              ^^^^^^^^ the accumulator placeholder may appear only as that binding's initializer

@@ -1,0 +1,2411 @@
+import std.collections
+import std.env
+import std.fmt
+import std.fs
+import std.io
+import std.json
+import std.mem
+import std.process
+import std.testing
+
+@(copyable, derive(Release))
+struct Summary {
+    count: UInt64,
+    median_ns: Float64,
+    minimum_ns: UInt64,
+    maximum_ns: UInt64,
+}
+
+@(copyable, derive(Equatable, Release))
+enum TimingField {
+    Elapsed,
+    NativeHost,
+    NativeDevice,
+    NativeEncode,
+}
+
+fn summarize_field(csv: Str, operation: Str, field: TimingField) -> Option[Summary] {
+    var lines = csv.lines()
+    let header = if field == .Elapsed {
+        "operation,sample,elapsed_ns,first,last"
+    } else {
+        "operation,sample,host_elapsed_ns,gpu_elapsed_ns,encode_ns,first,last"
+    }
+    if &lines.next() != .Some(header) {
+        return .None
+    }
+    defer var samples: mem.Vec[UInt64] = mem.Vec.new()
+    for row in lines {
+        var fields = row.split(",").unwrap()
+        if &fields.next() != .Some(copy(operation)) {
+            return .None
+        }
+        let index = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
+        let host = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
+        let elapsed = if field == .Elapsed {
+            host
+        } else {
+            let device = &fields.next().unwrap_or("").parse[UInt64]() else |_| {
+                return .None
+            }
+            let encode = &fields.next().unwrap_or("").parse[UInt64]() else |_| {
+                return .None
+            }
+            match field {
+                NativeDevice => device,
+                NativeEncode => encode,
+                _ => host,
+            }
+        }
+        let first = &fields.next().unwrap_or("").parse[Float64]() else |_| { return .None }
+        let last = &fields.next().unwrap_or("").parse[Float64]() else |_| { return .None }
+        let infinity = Float64.from_bits(9218868437227405312)
+        if index != samples.length() || host == 0 || (elapsed == 0 && field != .NativeEncode) || !(first.abs() < infinity && last.abs() < infinity) || &fields.next().is_some() {
+            return .None
+        }
+        &samples.push(elapsed).unwrap()
+    }
+    let count = samples.length()
+    if count == 0 {
+        return .None
+    }
+    &samples.sort()
+    let middle = count / 2
+    let median = if count % 2 == 0 {
+        Float64(samples[middle - 1]) * 0.5 + Float64(samples[middle]) * 0.5
+    } else {
+        Float64(samples[middle])
+    }
+    .Some(.{ count, median_ns = median, minimum_ns = samples[0], maximum_ns = samples[count - 1] })
+}
+
+fn summarize(csv: Str, operation: Str) -> Option[Summary] {
+    summarize_field(csv, operation, .Elapsed)
+}
+
+test "native timing columns are separate measurements" {
+    let rows = "operation,sample,host_elapsed_ns,gpu_elapsed_ns,encode_ns,first,last\nmap,0,60,20,0,1,1\nmap,1,40,30,10,1,1\n"
+    testing.assert_eq(summarize_field(rows, "map", .NativeHost).unwrap().median_ns, 50.0, "host median")?
+    testing.assert_eq(summarize_field(rows, "map", .NativeDevice).unwrap().median_ns, 25.0, "device median")?
+    testing.assert_eq(summarize_field(rows, "map", .NativeEncode).unwrap().median_ns, 5.0, "encode median")
+}
+
+test "operator timing summary uses the two middle elapsed samples" {
+    let rows = "operation,sample,elapsed_ns,first,last\nadd,0,30,0,0\nadd,1,10,0,0\nadd,2,20,0,0\nadd,3,100,0,0\n"
+    let result = summarize(rows, "add").unwrap()
+    testing.assert_eq(result.count, UInt64(4), "count")?
+    testing.assert_eq(result.median_ns, 25.0, "median")?
+    testing.assert_eq(result.minimum_ns, UInt64(10), "minimum")?
+    testing.assert_eq(result.maximum_ns, UInt64(100), "maximum")?
+    testing.assert(summarize(rows, "sum-1-256").is_none(), "wrong operation accepted")?
+    testing.assert(summarize("operation,sample,elapsed_ns,first,last\nadd,0,30,NaN,0\n", "add").is_none(), "nonfinite observation rejected")
+}
+
+fn median(inout values: mem.Vec[Float64]) -> Float64 {
+    &values.sort_by(Float64.total_less)
+    let middle = values.length() / 2
+    if values.length() % 2 == 0 {
+        values[middle - 1] * 0.5 + values[middle] * 0.5
+    } else {
+        values[middle]
+    }
+}
+
+test "paired median retains signed elapsed differences" {
+    defer var values: mem.Vec[Float64] = mem.Vec.new()
+    for value in [Float64(3.0), -4.0, -1.0, 5.0] {
+        &values.push(value).unwrap()
+    }
+    testing.assert_eq(median(&values), 1.0, "even signed median")?
+    &values.push(-9.0).unwrap()
+    testing.assert_eq(median(&values), -1.0, "odd signed median")
+}
+
+@(copyable, derive(Release))
+struct PairSource {
+    prefix: Str,
+    entry: Str,
+    reference_entry: Str,
+    candidate: Str,
+    reference: Str,
+    field: TimingField,
+}
+
+fn read_pair(directory: Str, source: PairSource, pair: UInt64, side: Str) -> Option[Summary] {
+    defer var path = String.new()
+    "{directory}/{source.prefix}-{pair}-{side}.csv".fmt(&path).unwrap()
+    defer let data = fs.read_text(fs.Path.from_str(path.view()).unwrap(), max_bytes: 1048576) else |_| {
+        return .None
+    }
+    let entry = if side == source.reference { copy(source.reference_entry) } else { copy(source.entry) }
+    summarize_field(data.view(), entry, source.field)
+}
+
+@derive(Release)
+struct QualifiedPairIdentity {
+    workload: String,
+    hardware: String,
+    physical_registry: String,
+    physical_name: String,
+    model: String,
+    os: String,
+    revision: String,
+    input: String,
+    builds: String,
+    executable: String,
+    numerical: String,
+}
+
+fn manifest_text(value: borrow json.Value, key: Str) -> Option[String] {
+    let field = value.get(key)?.as_str()?
+    if field.length() == 0 { return .None }
+    var text = String.new()
+    &text.append(field).unwrap()
+    .Some(text)
+}
+
+fn manifest_value(value: borrow json.Value, key: Str) -> Option[UInt64] {
+    let number = value.get(key)?.as_uint64() else |_| { return .None }
+    .Some(number)
+}
+
+fn numerical_report_valid(csv: Str, expected: UInt64, max_l2: Float64, exact: Bool, max_absolute: Float64, max_relative: Float64) -> Bool {
+    var lines = csv.lines()
+    if &lines.next() != .Some("elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit") { return false }
+    let row = &lines.next().unwrap_or("")
+    var fields = row.split(",").unwrap()
+    let count = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
+    let mismatches = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
+    let finite = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
+    let nonfinite = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
+    if count != expected || count == 0 || finite != count || nonfinite != 0 || mismatches > count { return false }
+    if exact && mismatches != 0 { return false }
+    for index in UInt64(0)..5 {
+        if index == 1 {
+            let worst = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
+            if worst >= count { return false }
+        } else {
+            let value = &fields.next().unwrap_or("").parse[Float64]().unwrap_or(-1.0)
+            if !(value >= 0.0 && value < Float64.from_bits(9218868437227405312)) || (index == 3 && value > max_l2) { return false }
+        }
+    }
+    let failures = &fields.next().unwrap_or("").parse[UInt64]() else |_| { return false }
+    let reported_absolute = &fields.next().unwrap_or("").parse[Float64]() else |_| { return false }
+    let reported_relative = &fields.next().unwrap_or("").parse[Float64]() else |_| { return false }
+    let reported_l2 = &fields.next().unwrap_or("").parse[Float64]() else |_| { return false }
+    failures == 0 && reported_absolute == max_absolute && reported_relative == max_relative && reported_l2 == max_l2 &&
+        &fields.next().is_none() && &lines.next().is_none()
+}
+
+fn sha256_text(value: Str) -> Bool {
+    if value.length() != 64 { return false }
+    for byte in value.as_bytes() {
+        let digit = *byte
+        if !((digit >= 48 && digit <= 57) || (digit >= 97 && digit <= 102)) { return false }
+    }
+    true
+}
+
+fn matches_sha256(path: Str, digest: Str) -> Bool {
+    if !sha256_text(digest) { return false }
+    defer let output = process.Command.new("shasum").arg("-a").arg("256").arg("--").arg(path).output(max_bytes: 65536) else |_| { return false }
+    if !output.status.success() { return false }
+    let text = Str.from_bytes(output.stdout.as_slice()) else |_| { return false }
+    text.length() > 64 && text.slice(0, 64) == .Some(copy(digest)) && text.as_bytes()[64] == 32
+}
+
+test "benchmark digest fields require canonical hexadecimal SHA-256" {
+    testing.assert(sha256_text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "canonical digest")?
+    testing.assert(!sha256_text("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), "non-hexadecimal digest")?
+    testing.assert(!sha256_text("abcd"), "short digest")
+}
+
+// Attention retains the token-major forward output and the packed QKV
+// adjoint, in that order. Planes are not an extra output dimension.
+fn attention_workload_valid(config: borrow json.Value) -> Bool {
+    let physical = manifest_value(config, "physical_windows") else { return false }
+    if physical == 0 || physical > 64 || 64 % physical != 0 { return false }
+    let layout = config.get("attention_layout") else { return false }
+    let softmax = config.get("softmax_policy") else { return false }
+    let causal = config.get("causal_mask") else { return false }
+    let scale = config.get("attention_scale") else { return false }
+    let dropout = config.get("dropout_probability") else { return false }
+    let rng = config.get("dropout_rng") else { return false }
+    if layout.as_str() != .Some("packed") || softmax.as_str() != .Some("accelerated") ||
+        causal.as_bool() != .Some(true) || scale.as_float64().unwrap_or(-1.0) != 0.125 ||
+        dropout.as_float64().unwrap_or(-1.0) != 0.0 || rng.as_str() != .Some("disabled") { return false }
+    let rows = physical * 256
+    if manifest_value(config, "rows") != .Some(rows) ||
+        manifest_value(config, "inner") != .Some(UInt64(64)) ||
+        manifest_value(config, "columns") != .Some(UInt64(1152)) ||
+        manifest_value(config, "batches") != .Some(physical * 6) ||
+        manifest_value(config, "output_elements") != .Some(rows * 1536) { return false }
+    let order = config.get("output_order") else { return false }
+    let entries = order.elements() else { return false }
+    entries.length() == 2 && entries[0].as_str() == .Some("forward") && entries[1].as_str() == .Some("gradient")
+}
+
+test "attention qualification rejects stale physical geometry and gradient-only observations" {
+    defer let valid = json.parse(r#"{"physical_windows":32,"rows":8192,"inner":64,"columns":1152,"batches":192,"output_elements":12582912,"attention_layout":"packed","softmax_policy":"accelerated","causal_mask":true,"attention_scale":0.125,"dropout_probability":0,"dropout_rng":"disabled","output_order":["forward","gradient"]}"#).unwrap()
+    defer let stale = json.parse(r#"{"physical_windows":8,"rows":8192,"inner":64,"columns":1152,"batches":192,"output_elements":12582912,"attention_layout":"packed","softmax_policy":"accelerated","causal_mask":true,"attention_scale":0.125,"dropout_probability":0,"dropout_rng":"disabled","output_order":["forward","gradient"]}"#).unwrap()
+    defer let gradient_only = json.parse(r#"{"physical_windows":32,"rows":8192,"inner":64,"columns":1152,"batches":192,"output_elements":9437184,"attention_layout":"packed","softmax_policy":"accelerated","causal_mask":true,"attention_scale":0.125,"dropout_probability":0,"dropout_rng":"disabled","output_order":["gradient"]}"#).unwrap()
+    defer let packed = json.parse(r#"{"physical_windows":1,"rows":256,"inner":64,"columns":1152,"batches":6,"output_elements":393216,"attention_layout":"packed","softmax_policy":"accelerated","causal_mask":true,"attention_scale":0.125,"dropout_probability":0,"dropout_rng":"disabled","output_order":["forward","gradient"]}"#).unwrap()
+    defer let unknown_layout = json.parse(r#"{"physical_windows":1,"rows":256,"inner":64,"columns":1152,"batches":6,"output_elements":393216,"attention_layout":"unknown","softmax_policy":"accelerated","causal_mask":true,"attention_scale":0.125,"dropout_probability":0,"dropout_rng":"disabled","output_order":["forward","gradient"]}"#).unwrap()
+    defer let historical = json.parse(r#"{"physical_windows":32,"rows":8192,"inner":64,"columns":1152,"batches":192,"output_elements":12582912,"attention_layout":"packed","output_order":["forward","gradient"]}"#).unwrap()
+    defer let incompatible_policy = json.parse(r#"{"physical_windows":32,"rows":8192,"inner":64,"columns":1152,"batches":192,"output_elements":12582912,"attention_layout":"packed","softmax_policy":"strict","causal_mask":true,"attention_scale":0.125,"dropout_probability":0,"dropout_rng":"disabled","output_order":["forward","gradient"]}"#).unwrap()
+    defer let noncausal = json.parse(r#"{"physical_windows":32,"rows":8192,"inner":64,"columns":1152,"batches":192,"output_elements":12582912,"attention_layout":"packed","softmax_policy":"accelerated","causal_mask":false,"attention_scale":0.125,"dropout_probability":0,"dropout_rng":"disabled","output_order":["forward","gradient"]}"#).unwrap()
+    defer let stochastic = json.parse(r#"{"physical_windows":32,"rows":8192,"inner":64,"columns":1152,"batches":192,"output_elements":12582912,"attention_layout":"packed","softmax_policy":"accelerated","causal_mask":true,"attention_scale":0.125,"dropout_probability":0.2,"dropout_rng":"independent_native","output_order":["forward","gradient"]}"#).unwrap()
+    testing.assert(attention_workload_valid(borrow valid), "production accelerated attention")?
+    testing.assert(attention_workload_valid(borrow packed), "packed single-window observation")?
+    testing.assert(!attention_workload_valid(borrow historical), "missing explicit attention semantics")?
+    testing.assert(!attention_workload_valid(borrow incompatible_policy), "incompatible current softmax policy")?
+    testing.assert(!attention_workload_valid(borrow noncausal), "different mask semantics")?
+    testing.assert(!attention_workload_valid(borrow stochastic), "independent dropout is not a deterministic result pair")?
+    testing.assert(!attention_workload_valid(borrow unknown_layout), "unknown execution layout")?
+    testing.assert(!attention_workload_valid(borrow stale), "stale physical geometry")?
+    testing.assert(!attention_workload_valid(borrow gradient_only), "missing forward output")
+}
+
+fn normalization_workload_valid(config: borrow json.Value, operation: Str) -> Bool {
+    let physical = manifest_value(config, "physical_windows") else { return false }
+    if physical == 0 || physical > 64 { return false }
+    let softmax = operation == "softmax" || operation.starts_with("causal-softmax")
+    let rows = physical * 256 * (if softmax { UInt64(6) } else { 1 })
+    let columns = if softmax { UInt64(256) } else { UInt64(384) }
+    let epsilon = if softmax { Float64(0.0) } else { 0.00001 }
+    let requested_epsilon = config.get("normalization_epsilon") else { return false }
+    let causal = config.get("causal_mask") else { return false }
+    manifest_value(config, "rows") == .Some(rows) && manifest_value(config, "columns") == .Some(columns) &&
+        manifest_value(config, "batches") == .Some(UInt64(1)) && manifest_value(config, "inner") == .Some(UInt64(0)) &&
+        manifest_value(config, "output_elements") == .Some(rows * columns) && manifest_value(config, "normalization_axis") == .Some(UInt64(1)) &&
+        requested_epsilon.as_float64().unwrap_or(-1.0) == epsilon && causal.as_bool() == .Some(operation.starts_with("causal-"))
+}
+
+fn reduction_workload_valid(config: borrow json.Value, operation: Str) -> Bool {
+    let column = operation.starts_with("sum-columns-")
+    let prefix = if column { "sum-columns-" } else { "sum-" }
+    let suffix = operation.slice(prefix.length(), operation.length()) else { return false }
+    var fields = suffix.split("-").unwrap()
+    let first = &fields.next() else { return false }
+    let second = &fields.next() else { return false }
+    if &fields.next().is_some() { return false }
+    let rows = first.parse[UInt64]().unwrap_or(0)
+    let columns = second.parse[UInt64]().unwrap_or(0)
+    let block = manifest_value(config, "reduction_block") else { return false }
+    if rows == 0 || columns == 0 || block > rows || (block != 0 && (!column || rows % block != 0)) { return false }
+    manifest_value(config, "rows") == .Some(rows) && manifest_value(config, "columns") == .Some(columns) &&
+        manifest_value(config, "batches") == .Some(UInt64(1)) && manifest_value(config, "inner") == .Some(UInt64(0)) &&
+        manifest_value(config, "output_elements") == .Some(if column { columns } else { rows })
+}
+
+test "normalization qualification binds physical geometry and the causal mask" {
+    defer let valid = json.parse(r#"{"physical_windows":32,"rows":49152,"columns":256,"batches":1,"inner":0,"output_elements":12582912,"normalization_axis":1,"normalization_epsilon":0,"causal_mask":true}"#).unwrap()
+    defer let wrong = json.parse(r#"{"physical_windows":8,"rows":49152,"columns":256,"batches":1,"inner":0,"output_elements":12582912,"normalization_axis":1,"normalization_epsilon":0,"causal_mask":true}"#).unwrap()
+    testing.assert(normalization_workload_valid(borrow valid, "causal-softmax"), "physical 32 causal geometry")?
+    testing.assert(!normalization_workload_valid(borrow valid, "softmax"), "unmasked operation differs")?
+    testing.assert(!normalization_workload_valid(borrow wrong, "causal-softmax"), "physical 8 cannot claim physical 32 work")
+}
+
+// Multi-result evidence follows the logical output order and binds each
+// independently qualified partition to its own report digest.
+fn partition_evidence_valid(binding: borrow json.Value, first: UInt64, total: UInt64) -> Bool {
+    if first == 0 || first >= total { return false }
+    let entry = binding.get("partitions") else { return false }
+    let parts = entry.elements() else { return false }
+    if parts.length() != 2 { return false }
+    let names = ["forward", "gradient"]
+    let offsets = [UInt64(0), first]
+    let sizes = [first, total - first]
+    for i in UInt64(0)..2 {
+        let part = borrow parts[i]
+        let name = part.get("name") else { return false }
+        let digest = part.get("report_sha256") else { return false }
+        if name.as_str() != .Some(copy(names[i])) ||
+            manifest_value(part, "offset") != .Some(offsets[i]) ||
+            manifest_value(part, "elements") != .Some(sizes[i]) ||
+            !sha256_text(digest.as_str().unwrap_or("")) { return false }
+    }
+    true
+}
+
+test "partition evidence rejects missing and swapped logical outputs" {
+    let valid = r#"{"partitions":[{"name":"forward","offset":0,"elements":2,"report_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"name":"gradient","offset":2,"elements":4,"report_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#
+    let swapped = r#"{"partitions":[{"name":"gradient","offset":0,"elements":2,"report_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"name":"forward","offset":2,"elements":4,"report_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#
+    defer let correct = json.parse(valid).unwrap()
+    defer let wrong = json.parse(swapped).unwrap()
+    defer let missing = json.parse(r#"{}"#).unwrap()
+    testing.assert(partition_evidence_valid(borrow correct, 2, 6), "valid independent reports")?
+    testing.assert(!partition_evidence_valid(borrow correct, 3, 6), "mismatched partition sizes")?
+    testing.assert(!partition_evidence_valid(borrow wrong, 2, 6), "swapped output order")?
+    testing.assert(!partition_evidence_valid(borrow missing, 2, 6), "missing per-output evidence")
+}
+
+fn nonzero_hex(value: Str, length: UInt64) -> Bool {
+    if value.length() != length { return false }
+    var nonzero = false
+    for byte in value.as_bytes() {
+        let digit = *byte
+        if !((digit >= 48 && digit <= 57) || (digit >= 97 && digit <= 102)) { return false }
+        if digit != 48 { nonzero = true }
+    }
+    nonzero
+}
+
+fn reference_device_valid(reference: borrow json.Value, registry: Str, name: Str) -> Option[()] {
+    if !(nonzero_hex(registry, 16) && name.length() > 0 &&
+        reference.get("metal_registry_id")?.as_str() == .Some(copy(registry)) &&
+        reference.get("device_name")?.as_str() == .Some(copy(name)) &&
+        manifest_value(reference, "metal_device_count") == .Some(UInt64(1)) &&
+        manifest_value(reference, "mps_device_count") == .Some(UInt64(1))) { return .None }
+    .Some(())
+}
+
+fn physical_device_matches(trace: Str, registry: Str, name: Str, backend: Str) -> Option[()] {
+    let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
+    defer let document = json.parse(trace, limits: limits) else |_| { return .None }
+    physical_device_document_matches(borrow document, registry, name, backend)
+}
+
+fn physical_device_document_matches(document: borrow json.Value, registry: Str, name: Str, backend: Str) -> Option[()] {
+    let footer = document.get("linea") else { return .None }
+    if manifest_value(footer, "schema") != .Some(UInt64(2)) ||
+        footer.get("runtime_gpu_only")?.as_bool() != .Some(true) ||
+        footer.get("gpu_requested")?.as_bool() != .Some(true) ||
+        manifest_value(footer, "dropped_events") != .Some(UInt64(0)) ||
+        manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) ||
+        manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) { return .None }
+    let devices = footer.get("gpu_devices") else { return .None }
+    let entries = devices.elements() else { return .None }
+    if entries.length() != 1 { return .None }
+    let device = borrow entries[0]
+    let storage = device.get("storage")?
+    if storage.get("complete")?.as_bool() != .Some(true) ||
+        storage.get("allocated_bytes")?.as_str() != .Some("0") ||
+        storage.get("live_bytes")?.as_str() != .Some("0") { return .None }
+    let id = manifest_value(device, "device_id").unwrap_or(0)
+    if id == 0 || device.get("backend")?.as_str() != .Some(copy(backend)) { return .None }
+    let metal = device.get("metal_registry_id")?.as_str().unwrap_or("")
+    if backend == "vulkan" {
+        let uuid = device.get("vulkan_uuid")?.as_str().unwrap_or("")
+        if !nonzero_hex(uuid, 32) || manifest_value(device, "vulkan_physical_count") != .Some(UInt64(1)) ||
+            manifest_value(device, "vulkan_vendor_id") != .Some(UInt64(4203)) ||
+            device.get("name")?.as_str() != .Some(copy(name)) { return .None }
+        // With a single Apple GPU visible to both APIs, the Vulkan UUID and
+        // singleton Metal registry establish the same physical device. Interop
+        // must additionally report the actual exported Metal registry ID.
+        if metal != "0000000000000000" && (metal != registry || device.get("metal_name")?.as_str() != .Some(copy(name))) { return .None }
+    } else if backend == "metal" {
+        if metal != registry || device.get("metal_name")?.as_str() != .Some(copy(name)) { return .None }
+    } else { return .None }
+    let raw_events = document.get("traceEvents") else { return .None }
+    let events = raw_events.elements() else { return .None }
+    var dispatches = UInt64(0)
+    for index in UInt64(0)..events.length() {
+        let event = borrow events[index]
+        let category = event.get("cat")?.as_str().unwrap_or("")
+        if category != "gpu.dispatch" && category != "gpu.metal.command" { continue }
+        if backend == "metal" && category != "gpu.metal.command" { return .None }
+        let args = event.get("args") else { return .None }
+        if manifest_value(args, "device_id") != .Some(id) { return .None }
+        if category == "gpu.metal.command" && metal != registry { return .None }
+        dispatches += 1
+    }
+    if dispatches == 0 { return .None }
+    .Some(())
+}
+
+test "physical identity rejects ambiguous or mismatched GPU evidence" {
+    let native = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro"}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(native, "00000001000009c5", "Apple M1 Pro", "metal").is_some(), "native")?
+    let metal_registry_id = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"metal","metal_registry_id":"00000001000009c6","metal_name":"Apple M1 Pro","name":"Apple M1 Pro"}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(metal_registry_id, "00000001000009c5", "Apple M1 Pro", "metal").is_none(), "metal_registry_id")?
+    let metal_name = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M2","name":"Apple M1 Pro"}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(metal_name, "00000001000009c5", "Apple M1 Pro", "metal").is_none(), "metal_name")?
+    let unmapped = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro"}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":2}}]}"#
+    testing.assert(physical_device_matches(unmapped, "00000001000009c5", "Apple M1 Pro", "metal").is_none(), "unmapped")?
+    let duplicate = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro"},{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro"}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(duplicate, "00000001000009c5", "Apple M1 Pro", "metal").is_none(), "duplicate")?
+    let missing = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(missing, "00000001000009c5", "Apple M1 Pro", "metal").is_none(), "missing")?
+    let interop = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"vulkan","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","vulkan_uuid":"0000106b1b0002070000000000000000","vulkan_physical_count":1,"vulkan_vendor_id":4203}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(interop, "00000001000009c5", "Apple M1 Pro", "vulkan").is_some(), "interop")?
+    let ambiguous = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"vulkan","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","vulkan_uuid":"0000106b1b0002070000000000000000","vulkan_physical_count":2,"vulkan_vendor_id":4203}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(ambiguous, "00000001000009c5", "Apple M1 Pro", "vulkan").is_none(), "ambiguous")?
+    let zero_uuid = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"vulkan","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","vulkan_uuid":"00000000000000000000000000000000","vulkan_physical_count":1,"vulkan_vendor_id":4203}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(zero_uuid, "00000001000009c5", "Apple M1 Pro", "vulkan").is_none(), "zero_uuid")?
+    let singleton_vulkan = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"vulkan","metal_registry_id":"0000000000000000","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","vulkan_uuid":"0000106b1b0002070000000000000000","vulkan_physical_count":1,"vulkan_vendor_id":4203}]},"traceEvents":[{"cat":"gpu.dispatch","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(singleton_vulkan, "00000001000009c5", "Apple M1 Pro", "vulkan").is_some(), "singleton_vulkan")?
+    let missing_export = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"backend":"vulkan","metal_registry_id":"0000000000000000","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","vulkan_uuid":"0000106b1b0002070000000000000000","vulkan_physical_count":1,"vulkan_vendor_id":4203}]},"traceEvents":[{"cat":"gpu.metal.command","args":{"device_id":1}}]}"#
+    testing.assert(physical_device_matches(missing_export, "00000001000009c5", "Apple M1 Pro", "vulkan").is_none(), "missing_export")?
+    defer let reference = json.parse(r#"{"metal_registry_id":"00000001000009c5","device_name":"Apple M1 Pro","metal_device_count":1,"mps_device_count":1}"#).unwrap()
+    testing.assert(reference_device_valid(borrow reference, "00000001000009c5", "Apple M1 Pro").is_some(), "reference identity")?
+    testing.assert(reference_device_valid(borrow reference, "00000001000009c6", "Apple M1 Pro").is_none(), "reference registry mismatch")
+}
+
+fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observations: UInt64, actual_report: Option[Str] = .None, expected_purpose: Str = "primary") -> Option[QualifiedPairIdentity] {
+    defer let record = json.parse(manifest) else |_| { return .None }
+    if manifest_value(borrow record, "schema") != .Some(UInt64(3)) ||
+        record.get("implementation")?.as_str() != .Some(copy(side)) ||
+        !record.get("numerical_qualification")?.as_bool().unwrap_or(false) ||
+        record.get("timing_text")?.as_str() != .Some(copy(csv)) { return .None }
+    defer let workload = manifest_text(borrow record, "workload_json")?
+    defer let config = json.parse(workload.view()) else |_| { return .None }
+    if manifest_value(borrow config, "schema") != .Some(UInt64(1)) ||
+        config.get("operation")?.as_str() != .Some(copy(operation)) ||
+        manifest_value(borrow config, "measured") != .Some(observations) ||
+        config.get("precision")?.as_str() != .Some("Float32") ||
+        !config.get("complete_output")?.as_bool().unwrap_or(false) { return .None }
+    let expected = manifest_value(borrow config, "output_elements")?
+    let rows = manifest_value(borrow config, "rows")?
+    let columns = manifest_value(borrow config, "columns")?
+    let batches = manifest_value(borrow config, "batches")?
+    let family = config.get("family")?.as_str()?
+    let softmax = family == "scalable" && (operation == "softmax" || operation == "causal-softmax" || operation == "causal-softmax-backward")
+    let normalization = softmax || (family == "scalable" && (operation == "layernorm" || operation == "layernorm-backward"))
+    let reduction = (family == "fixed" || family == "blocked_sum") && operation.starts_with("sum-")
+    let row_limit = if softmax { UInt64(98304) } else { 16384 }
+    if rows == 0 || columns == 0 || batches == 0 || rows > row_limit || columns > 16384 || batches > 384 {
+        return .None
+    }
+    let elements = rows * columns * batches
+    let gelu = family == "gelu_pair" || (family == "scalable" && (operation == "gelu" || operation == "gelu-backward"))
+    let attention = family == "attention" && operation == "attention"
+    let scalar = gelu || normalization || reduction
+    if gelu {
+        let physical = manifest_value(borrow config, "physical_windows")?
+        if physical == 0 || physical > 64 || rows != physical * 256 || columns != 1536 || batches != 1 || expected != elements * (if family == "gelu_pair" { UInt64(2) } else { 1 }) { return .None }
+    } else if attention {
+        if !attention_workload_valid(borrow config) { return .None }
+    } else if normalization {
+        if !normalization_workload_valid(borrow config, operation) { return .None }
+    } else if reduction {
+        if !reduction_workload_valid(borrow config, operation) { return .None }
+    } else if family == "dense" || family == "batched" {
+        if expected != elements { return .None }
+    } else { return .None }
+    let policy = config.get("matrix_policy")?.as_str()?
+    if policy != "strict" && policy != "accelerated" { return .None }
+    let purpose = config.get("purpose")?.as_str()?
+    let request = config.get("provider_request")?.as_str()?
+    let backend = match config.get("gpu_backend") {
+        Some(field) => field.as_str()?,
+        None => "vulkan",
+    }
+    if backend != "vulkan" && backend != "metal" { return .None }
+    if request == "generated" && backend != "metal" { return .None }
+    if purpose != expected_purpose || (request != "auto" && request != "vulkan" && request != "mps" && request != "generated") { return .None }
+    if purpose == "strict-control" {
+        if policy != "strict" { return .None }
+    } else if policy != "accelerated" { return .None }
+    let exact = reduction || (!scalar && !attention && policy == "strict")
+    let l2_limit = if exact { 0.0 } else if gelu || softmax { 0.000002 } else { 0.00001 }
+    let report = record.get("numerical_report")?.as_str()?
+    if actual_report.is_some() && actual_report != .Some(copy(report)) { return .None }
+    let absolute_limit = if exact { 0.0 } else if gelu || softmax { 0.0000002 } else if attention || normalization { 0.00001 } else { 0.001 }
+    let relative_limit = if exact { 0.0 } else if gelu || softmax { 0.000002 } else { 0.00001 }
+    if !numerical_report_valid(report, expected, max_l2: l2_limit, exact: exact, max_absolute: absolute_limit, max_relative: relative_limit) { return .None }
+    defer let hardware = manifest_text(borrow record, "hardware_id")?
+    defer let physical_registry = manifest_text(borrow record, "physical_registry")?
+    defer let physical_name = manifest_text(borrow record, "physical_device_name")?
+    let device_adapter = record.get("device_adapter_sha256")?.as_str()?
+    if !nonzero_hex(physical_registry.view(), 16) || !sha256_text(device_adapter) || !sha256_text(record.get("reference_device_sha256")?.as_str()?) { return .None }
+    defer let model = manifest_text(borrow record, "device_model")?
+    defer let os = manifest_text(borrow record, "os")?
+    defer let revision = manifest_text(borrow record, "source_revision")?
+    defer let input = manifest_text(borrow record, "input_sha256")?
+    defer let numerical = manifest_text(borrow record, "numerical_evidence_json")?
+    defer let binding = json.parse(numerical.view()) else |_| { return .None }
+    if manifest_value(borrow binding, "schema") != .Some(UInt64(2)) ||
+        binding.get("comparison_algorithm")?.as_str() != .Some("f32-elementwise-or-relative-v1") ||
+        !sha256_text(binding.get("comparator_sha256")?.as_str()?) ||
+        binding.get("absolute_limit")?.as_float64().unwrap_or(-1.0) != absolute_limit ||
+        binding.get("relative_limit")?.as_float64().unwrap_or(-1.0) != relative_limit ||
+        binding.get("l2_limit")?.as_float64().unwrap_or(-1.0) != l2_limit { return .None }
+    if family == "gelu_pair" || attention {
+        let order = config.get("output_order")?.elements()?
+        if order.length() != 2 || order[0].as_str() != .Some("forward") || order[1].as_str() != .Some("gradient") { return .None }
+        let first = if attention { rows * 384 } else { rows * columns }
+        if !partition_evidence_valid(borrow binding, first, expected) { return .None }
+    }
+    let candidate_input = binding.get("candidate_input_sha256")?.as_str()?
+    let reference_input = binding.get("reference_input_sha256")?.as_str()?
+    let candidate_output = binding.get("candidate_output_sha256")?.as_str()?
+    let reference_output = binding.get("reference_output_sha256")?.as_str()?
+    if candidate_input != reference_input || candidate_input != input.view() ||
+        !sha256_text(candidate_output) || !sha256_text(reference_output) ||
+        !sha256_text(binding.get("report_sha256")?.as_str()?) { return .None }
+    let side_output = if side == "linea" { candidate_output } else { reference_output }
+    if record.get("output_sha256")?.as_str() != .Some(side_output) { return .None }
+    let provider = record.get("effective_provider")?.as_str()?
+    let admissions = manifest_value(borrow record, "observed_native_admissions")?
+    let _rejections = manifest_value(borrow record, "observed_native_rejections")?
+    let native_provider = provider == "metal_admitted" || provider == "mps_admitted" || provider == "mixed_metal_mps_admitted"
+    if native_provider && (admissions == 0 || policy != "accelerated") || !native_provider && admissions != 0 { return .None }
+    if side == "linea" && (scalar != (provider == "scalar_contract")) { return .None }
+    if side == "linea" && !scalar {
+        if purpose == "primary" || purpose == "provider-control" {
+            if request == "mps" && (provider != "mps_admitted" || _rejections != 0) { return .None }
+            if request == "generated" && (provider != "metal_admitted" || _rejections != 0) { return .None }
+            if request == "vulkan" && admissions != 0 { return .None }
+            if request == "auto" && (purpose == "provider-control" || admissions == 0) { return .None }
+        } else if purpose == "strict-control" || purpose == "fallback-control" {
+            if admissions != 0 { return .None }
+        } else { return .None }
+    }
+    let compiler = record.get("compiler_sha256")?.as_str()?
+    let adapter = record.get("adapter_sha256")?.as_str()?
+    let source = record.get("benchmark_source_sha256")?.as_str()?
+    let interpreter = record.get("python_interpreter_sha256")?.as_str()?
+    let binary = record.get("executable_sha256")?.as_str()?
+    let version = record.get("implementation_version")?.as_str()?
+    let trace_hash = record.get("provider_trace_sha256")?.as_str()?
+    let provider_binary = record.get("provider_executable_sha256")?.as_str()?
+    if side == "linea" && (!sha256_text(trace_hash) || provider_binary != binary) { return .None }
+    if provider.length() == 0 || provider == "unknown" || !sha256_text(hardware.view()) || !sha256_text(input.view()) ||
+        !sha256_text(record.get("output_sha256")?.as_str()?) || !sha256_text(record.get("timing_sha256")?.as_str()?) ||
+        !sha256_text(binary) || !sha256_text(compiler) || !sha256_text(adapter) || !sha256_text(source) || !sha256_text(interpreter) ||
+        version.length() == 0 || (side == "linea" && version != revision.view()) { return .None }
+    var builds = String.new()
+    "{compiler}/{adapter}/{source}/{interpreter}/{device_adapter}".fmt(&builds).unwrap()
+    var executable = String.new()
+    "{binary}/{version}/{provider}/{admissions}/{_rejections}/{trace_hash}/{provider_binary}".fmt(&executable).unwrap()
+    .Some(.{ workload, hardware, physical_registry, physical_name, model, os, revision, input, builds, executable, numerical })
+}
+
+fn raw_artifact_path(directory: Str, source: PairSource, pair: UInt64, side: Str, suffix: Str) -> Option[String] {
+    defer var path = String.new()
+    "{directory}/{source.prefix}-{pair}-{side}.{suffix}.f32".fmt(&path).unwrap()
+    let exists = process.Command.new("test").arg("-e").arg(path.view()).status() else |_| { return .None }
+    if exists.success() || pair == 1 { return .Some(path) }
+    // Identical later pairs may omit their raw bytes. The selected first
+    // pair's digest is checked by the caller before any numerical comparison.
+    var first = String.new()
+    "{directory}/{source.prefix}-1-{side}.{suffix}.f32".fmt(&first).unwrap()
+    .Some(first)
+}
+
+fn raw_artifact_matches(directory: Str, source: PairSource, pair: UInt64, side: Str, suffix: Str, digest: Str) -> Bool {
+    defer let path = raw_artifact_path(directory, source, pair, side, suffix) else { return false }
+    matches_sha256(path.view(), digest)
+}
+
+fn f32_word(bytes: mem.Slice[UInt8], offset: UInt64) -> UInt32 {
+    UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8) | (UInt32(bytes[offset + 2]) << 16) | (UInt32(bytes[offset + 3]) << 24)
+}
+
+fn report_metric(value: Float64, expected: Float64) -> Bool {
+    // Both calculations use ordered binary64 accumulation. Allow only
+    // round-trip formatting error; the actual tolerance gates are separate.
+    (value - expected).abs() <= 8e-15 * expected.abs()
+}
+
+// Independently recompute the raw output checks. The candidate report is
+// checked against the retained bytes even when its own digest is correct.
+fn verify_raw_report(reference: mem.Slice[UInt8], candidate: mem.Slice[UInt8], count: UInt64, report: Str, absolute: Float64, relative: Float64, l2_limit: Float64) -> Bool {
+    if count == 0 || count > 67108864 || reference.length() != count * 4 || candidate.length() != count * 4 { return false }
+    let strict = absolute == 0.0 && relative == 0.0 && l2_limit == 0.0
+    var mismatches = UInt64(0)
+    var maximum = Float64(0.0)
+    var worst = UInt64(0)
+    var max_relative = Float64(0.0)
+    var squared = Float64(0.0)
+    var norm = Float64(0.0)
+    let exponent = UInt32(2139095040)
+    for index in UInt64(0)..count {
+        let a = f32_word(reference, index * 4)
+        let b = f32_word(candidate, index * 4)
+        if (a & exponent) == exponent || (b & exponent) == exponent { return false }
+        if a != b {
+            if strict { return false }
+            mismatches += 1
+        }
+        let expected = Float64(Float32.from_bits(a))
+        let actual = Float64(Float32.from_bits(b))
+        let error = (actual - expected).abs()
+        let scale = expected.abs()
+        if error > absolute && (scale == 0.0 || error / scale > relative) { return false }
+        if error > maximum {
+            maximum = error
+            worst = index
+        }
+        let relative_error = error / (if scale < 1e-38 { Float64(1e-38) } else { scale })
+        if relative_error > max_relative { max_relative = relative_error }
+        squared += error * error
+        norm += expected * expected
+    }
+    if norm == 0.0 && squared != 0.0 { return false }
+    let l2 = if norm == 0.0 { Float64(0.0) } else { (squared / norm).sqrt() }
+    let rms = (squared / Float64(count)).sqrt()
+    if !(l2 <= l2_limit) || !numerical_report_valid(report, count, l2_limit, strict, absolute, relative) { return false }
+    var lines = report.lines()
+    let _ = &lines.next()
+    var fields = (&lines.next().unwrap()).split(",").unwrap()
+    let _ = &fields.next()
+    let observed_mismatches = &fields.next().unwrap().parse[UInt64]().unwrap()
+    let _ = &fields.next()
+    let _ = &fields.next()
+    let observed_max = &fields.next().unwrap().parse[Float64]().unwrap()
+    let observed_worst = &fields.next().unwrap().parse[UInt64]().unwrap()
+    let observed_relative = &fields.next().unwrap().parse[Float64]().unwrap()
+    let observed_l2 = &fields.next().unwrap().parse[Float64]().unwrap()
+    let observed_rms = &fields.next().unwrap().parse[Float64]().unwrap()
+    observed_mismatches == mismatches && observed_worst == worst &&
+        report_metric(observed_max, maximum) && report_metric(observed_relative, max_relative) &&
+        report_metric(observed_l2, l2) && report_metric(observed_rms, rms)
+}
+
+fn causal_output_valid(candidate: mem.Slice[UInt8], reference: mem.Slice[UInt8], count: UInt64, width: UInt64) -> Bool {
+    if width == 0 || count > 67108864 || candidate.length() != count * 4 || reference.length() != count * 4 { return false }
+    for i in UInt64(0)..count {
+        if i % width > (i / width) % width && (f32_word(candidate, i * 4) != 0 || (f32_word(reference, i * 4) & 2147483647) != 0) { return false }
+    }
+    true
+}
+
+test "causal output qualification refuses nonzero or negative zero masked candidates" {
+    let good = [UInt8(0),0,128,63,0,0,0,0,0,0,0,63,0,0,0,63]
+    let wrong = [UInt8(0),0,128,63,0,0,0,128,0,0,0,63,0,0,0,63]
+    testing.assert(causal_output_valid(good.as_slice(), wrong.as_slice(), 4, 2), "reference signed zero is allowed")?
+    testing.assert(!causal_output_valid(wrong.as_slice(), good.as_slice(), 4, 2), "candidate masked value must be positive zero")
+}
+
+fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: QualifiedPairIdentity) -> Bool {
+    defer let workload = json.parse(identity.workload.view()) else |_| { return false }
+    defer let evidence = json.parse(identity.numerical.view()) else |_| { return false }
+    let count = manifest_value(borrow workload, "output_elements").unwrap_or(0)
+    let rows = manifest_value(borrow workload, "rows").unwrap_or(0)
+    let inner = manifest_value(borrow workload, "inner").unwrap_or(0)
+    let columns = manifest_value(borrow workload, "columns").unwrap_or(0)
+    let batches = manifest_value(borrow workload, "batches").unwrap_or(0)
+    let family = workload.get("family").unwrap().as_str().unwrap()
+    let operation = workload.get("operation").unwrap().as_str().unwrap()
+    let softmax = family == "scalable" && (operation == "softmax" || operation.starts_with("causal-softmax"))
+    let row_limit = if softmax { UInt64(98304) } else { 16384 }
+    if inner > 16384 || rows > row_limit || columns > 16384 || batches > 384 { return false }
+    let inputs = if family == "dense" || family == "batched" {
+        (rows * inner + inner * columns) * batches
+    } else if family == "attention" { rows * 1536 } else { rows * columns * 2 }
+    if inputs == 0 || inputs > 67108864 || count == 0 || count > 67108864 { return false }
+    {
+        defer let path = raw_artifact_path(directory, source, pair, source.candidate, "input") else { return false }
+        defer let bytes = fs.read_file(fs.Path.from_str(path.view()).unwrap(), max_bytes: inputs * 4).settled() else |_| { return false }
+        if bytes.length() != inputs * 4 { return false }
+    }
+    defer let reference_path = raw_artifact_path(directory, source, pair, source.reference, "output") else { return false }
+    defer let candidate_path = raw_artifact_path(directory, source, pair, source.candidate, "output") else { return false }
+    defer let reference = fs.read_file(fs.Path.from_str(reference_path.view()).unwrap(), max_bytes: count * 4).settled() else |_| { return false }
+    defer let candidate = fs.read_file(fs.Path.from_str(candidate_path.view()).unwrap(), max_bytes: count * 4).settled() else |_| { return false }
+    if operation.starts_with("causal-softmax") && !causal_output_valid(candidate.as_slice(), reference.as_slice(), count, columns) { return false }
+    defer var report_path = String.new()
+    "{directory}/{source.prefix}-{pair}-numerical.csv".fmt(&report_path).unwrap()
+    defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| { return false }
+    let absolute = evidence.get("absolute_limit").unwrap().as_float64().unwrap()
+    let relative = evidence.get("relative_limit").unwrap().as_float64().unwrap()
+    let l2_limit = evidence.get("l2_limit").unwrap().as_float64().unwrap()
+    if !verify_raw_report(reference.as_slice(), candidate.as_slice(), count, report.view(), absolute, relative, l2_limit) { return false }
+    if family == "gelu_pair" || family == "attention" {
+        let first = if family == "attention" { rows * 384 } else { rows * columns }
+        if !partition_evidence_valid(borrow evidence, first, count) { return false }
+        let parts = evidence.get("partitions").unwrap().elements().unwrap()
+        let sizes = [first, count - first]
+        let offsets = [UInt64(0), first]
+        let names = ["forward", "gradient"]
+        for i in UInt64(0)..2 {
+            let part = borrow parts[i]
+            defer var part_path = String.new()
+            "{directory}/{source.prefix}-{pair}-numerical-{names[i]}.csv".fmt(&part_path).unwrap()
+            if !matches_sha256(part_path.view(), part.get("report_sha256").unwrap().as_str().unwrap()) { return false }
+            defer let part_report = fs.read_text(fs.Path.from_str(part_path.view()).unwrap(), max_bytes: 1048576) else |_| { return false }
+            let a = reference.as_slice().subspan(offsets[i] * 4, sizes[i] * 4) else { return false }
+            let b = candidate.as_slice().subspan(offsets[i] * 4, sizes[i] * 4) else { return false }
+            if !verify_raw_report(a, b, sizes[i], part_report.view(), absolute, relative, l2_limit) { return false }
+        }
+    }
+    true
+}
+
+test "offline raw comparison rejects forged reports and truncated outputs" {
+    let reference = [UInt8(0), 0, 128, 63, 0, 0, 0, 64]
+    let wrong = [UInt8(0), 0, 128, 63, 0, 0, 64, 64]
+    let report = "elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n"
+    testing.assert(verify_raw_report(reference.as_slice(), reference.as_slice(), 2, report, 0.001, 0.00001, 0.00001), "complete identical bytes")?
+    testing.assert(!verify_raw_report(reference.as_slice(), wrong.as_slice(), 2, report, 0.001, 0.00001, 0.00001), "forged successful comparison")?
+    testing.assert(!verify_raw_report(reference.as_slice(), reference.as_slice(), 3, report, 0.001, 0.00001, 0.00001), "truncated result")
+}
+
+// Derive provider evidence from the retained runtime trace itself. A
+// manifest cannot turn an unexecuted Metal candidate into an admission.
+@(copyable, derive(Release))
+struct ProviderEvidence {
+    admitted: UInt64,
+    rejected: UInt64,
+    mps: UInt64,
+    products: UInt64,
+    native_backend: Bool,
+}
+
+@(copyable, derive(Release))
+struct ProviderStage {
+    outcome: Int64,
+    command: UInt64,
+    scope: UInt64,
+    classifier: Bool,
+    product: Bool,
+    hardware: Bool,
+    accelerated_classifier: Bool,
+    tiled: Bool,
+    metal: Bool,
+    start_ns: UInt64,
+    end_ns: UInt64,
+    push: Option[[UInt64; 4]],
+    layout: UInt64,
+}
+
+fn classified_geometry_matches(first: ProviderStage, second: ProviderStage, third: ProviderStage) -> Bool {
+    let scan = copy(first.push) else { return false }
+    let product = copy(second.push) else { return false }
+    let fallback = copy(third.push) else { return false }
+    if second.layout != third.layout || product != fallback || product[0] == 0 || product[1] == 0 || product[2] == 0 || product[3] == 0 {
+        return false
+    }
+    // All words are checked UInt32 extents. The output plane must divide
+    // the result exactly, and both operand word counts follow its geometry.
+    let plane = product[1] * product[3]
+    if product[0] % plane != 0 { return false }
+    let planes = product[0] / plane
+    scan == [planes * product[1] * product[2], planes * product[2] * product[3], UInt64(0), 0]
+}
+
+fn provider_stage_layout(name: Str, args: borrow json.Value, hardware: Bool) -> Option[UInt64] {
+    if hardware {
+        let left = match args.get("metal_left_transposed") {
+            Some(field) => field.as_bool()?,
+            None => false,
+        }
+        let right = match args.get("metal_right_transposed") {
+            Some(field) => field.as_bool()?,
+            None => false,
+        }
+        return .Some((if left { UInt64(2) } else { 0 }) | (if right { UInt64(1) } else { 0 }))
+    }
+    .Some(if name.ends_with("_both_transposed") { UInt64(3) } else if name.ends_with("_lhs_transposed") { 2 } else if name.ends_with("_rhs_transposed") { 1 } else { 0 })
+}
+
+fn runtime_provider_evidence(trace: Str, runtime_only: Bool = true) -> Option[ProviderEvidence] {
+    // Runtime captures can contain more events than the ordinary JSON
+    // document defaults. Keep an explicit bounded diagnostic input budget.
+    let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
+    defer let document = json.parse(trace, limits: limits) else |_| { return .None }
+    runtime_provider_document_evidence(borrow document, runtime_only)
+}
+
+fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only: Bool = true) -> Option[ProviderEvidence] {
+    let footer = document.get("linea")?
+    if manifest_value(footer, "schema") != .Some(UInt64(2)) ||
+        (runtime_only && footer.get("runtime_gpu_only")?.as_bool() != .Some(true)) ||
+        footer.get("gpu_requested")?.as_bool() != .Some(true) ||
+        manifest_value(footer, "dropped_events") != .Some(UInt64(0)) ||
+        manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) ||
+        manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) { return .None }
+    let events = document.get("traceEvents")?.elements()?
+    defer var stages: collections.Map[(UInt64, UInt64, UInt64), ProviderStage] = collections.Map.new()
+    defer var metal: mem.Vec[(UInt64, UInt64, Int64)] = mem.Vec.new()
+    defer var native_groups: mem.Vec[(UInt64, UInt64, UInt64, UInt64)] = mem.Vec.new()
+    defer var classifiers: mem.Vec[(UInt64, UInt64, UInt64)] = mem.Vec.new()
+    defer var vulkan_stages: mem.Vec[(UInt64, UInt64, UInt64)] = mem.Vec.new()
+    var evidence: ProviderEvidence = .{ admitted = 0, rejected = 0, mps = 0, products = 0, native_backend = false }
+    var dispatches = UInt64(0)
+    var trace_device = UInt64(0)
+    for index in UInt64(0)..events.length() {
+        let event = borrow events[index]
+        let category = event.get("cat")?.as_str()?
+        if category != "gpu.dispatch" && category != "gpu.metal.command" { continue }
+        let args = event.get("args")?
+        let device = manifest_value(args, "device_id")?
+        let submission = manifest_value(args, "submission_id")?
+        let command = manifest_value(args, "command_id")?
+        let stage = manifest_value(args, "stage")?
+        let scope = manifest_value(args, "metal_command_stage_count").unwrap_or(0)
+        if device == 0 || submission == 0 || command == 0 || stage > UInt64(UInt32.max) || scope > 64 { return .None }
+        if trace_device != 0 && trace_device != device { return .None }
+        trace_device = device
+        let outcome = args.get("classifier_outcome")?.as_int64() else |_| { return .None }
+        let key = (device, submission, stage)
+        if stages.get(key).is_some() { return .None }
+        let name = event.get("name")?.as_str()?
+        let classifier = name == "linea_matmul_classify" || name == "linea_matmul_classify_accelerated"
+        let product = name == "linea_matmul" || name == "linea_batched_matmul" || (name == "linea_batched_matmul_rhs_transposed" || name == "linea_batched_matmul_lhs_transposed" || name == "linea_batched_matmul_both_transposed")
+        let hardware = name == "linea_metal_matrix_product" || name == "linea_mps_matrix_product"
+        let tiled = name.starts_with("linea_matmul_tiled")
+        let accelerated_classifier = name == "linea_matmul_classify_accelerated"
+        let native = category == "gpu.metal.command"
+        if outcome < -1 || outcome > 1 { return .None }
+        let start_ns = if scope > 0 { args.get("metal_command_start_ns")?.as_str()?.parse[UInt64]().unwrap_or(0) } else { UInt64(0) }
+        let end_ns = if scope > 0 { args.get("metal_command_end_ns")?.as_str()?.parse[UInt64]().unwrap_or(0) } else { UInt64(0) }
+        if scope > 0 && (!native || start_ns == 0 || end_ns <= start_ns) { return .None }
+        if classifier { &classifiers.push(copy(key)).unwrap() }
+        &stages.insert(key, .{ outcome, command, scope, classifier, product, hardware, accelerated_classifier, tiled, metal = native, start_ns, end_ns, push = fixture_push(args), layout = provider_stage_layout(name, args, hardware)? }).unwrap().release()
+        if category == "gpu.dispatch" {
+            if scope != 0 || hardware { return .None }
+            &vulkan_stages.push((device, submission, stage)).unwrap()
+            dispatches += 1
+            if stage == 0 && (name.starts_with("linea_matmul") || name.starts_with("linea_batched_matmul")) {
+                evidence.products += 1
+            }
+            continue
+        }
+        if scope > 0 {
+            if stage >= scope { return .None }
+            evidence.native_backend = true
+            &native_groups.push((device, submission, command, scope)).unwrap()
+            if classifier {
+                if stage != 0 || scope != 3 || (outcome != 0 && outcome != 1) { return .None }
+                evidence.products += 1
+                continue
+            }
+            if product {
+                if outcome == -1 { evidence.products += 1 }
+                else if stage != 2 || scope != 3 || (outcome != 0 && outcome != 1) { return .None }
+                continue
+            }
+            if outcome == -1 { continue }
+        }
+        if stage != 1 || (name != "linea_metal_matrix_product" && name != "linea_mps_matrix_product") { return .None }
+        if outcome == 1 {
+            evidence.admitted += 1
+            if name == "linea_mps_matrix_product" { evidence.mps += 1 }
+        } else if outcome == 0 {
+            evidence.rejected += 1
+        } else { return .None }
+        &metal.push((device, submission, outcome)).unwrap()
+    }
+    if evidence.native_backend {
+        if dispatches != 0 { return .None }
+        for read entry in native_groups {
+            let (device, submission, command, scope) = copy(entry)
+            for stage in UInt64(0)..scope {
+                let record = stages.get((device, submission, stage))?
+                if (*record).command != command || (*record).scope != scope { return .None }
+            }
+            let first = stages.get((device, submission, UInt64(0)))?
+            for stage in UInt64(0)..scope {
+                let record = stages.get((device, submission, stage))?
+                if !(*record).metal || (*record).start_ns != (*first).start_ns || (*record).end_ns != (*first).end_ns { return .None }
+            }
+            if (*first).classifier {
+                if scope != 3 { return .None }
+                let accelerated = stages.get((device, submission, UInt64(1)))?
+                let fallback = stages.get((device, submission, UInt64(2)))?
+                if !(*accelerated).hardware || !(*fallback).product || (*accelerated).outcome != (*first).outcome || (*fallback).outcome != (*first).outcome { return .None }
+            }
+        }
+    } else if dispatches == 0 { return .None }
+    for read entry in vulkan_stages {
+        let (device, submission, stage) = copy(entry)
+        if stage == 0 { continue }
+        let _ = stages.get((device, submission, stage - 1))?
+        let record = stages.get((device, submission, stage))?
+        if (*record).outcome >= 0 && ((*record).product || (*record).tiled) {
+            let first = stages.get((device, submission, UInt64(0)))?
+            if !(*first).classifier { return .None }
+        }
+    }
+    // Every classifier needs its complete classified composition, even if
+    // no hardware event appears. The Vulkan interop path has a distinct
+    // command for each stage; ordinary tiled Vulkan uses one command.
+    for read entry in classifiers {
+        let (device, submission, stage) = copy(entry)
+        if stage != 0 { return .None }
+        let first = stages.get((device, submission, UInt64(0)))?
+        let second = stages.get((device, submission, UInt64(1)))?
+        let third = stages.get((device, submission, UInt64(2)))?
+        if stages.get((device, submission, UInt64(3))).is_some() || !classified_geometry_matches(*first, *second, *third) { return .None }
+        if !(*third).product || (*first).outcome != (*second).outcome || (*first).outcome != (*third).outcome { return .None }
+        if (*first).metal {
+            if !(*first).accelerated_classifier || (*first).scope != 3 || !(*second).hardware || !(*second).metal || !(*third).metal { return .None }
+        } else if (*first).accelerated_classifier {
+            if (*first).scope != 0 || (*second).scope != 0 || (*third).scope != 0 || !(*second).metal || !(*second).hardware || (*third).metal || (*first).outcome < 0 || (*first).command == (*second).command || (*first).command == (*third).command || (*second).command == (*third).command { return .None }
+        } else {
+            if (*first).scope != 0 || (*second).scope != 0 || (*third).scope != 0 || (*second).metal || (*third).metal || !(*second).tiled || (*first).command != (*second).command || (*first).command != (*third).command { return .None }
+        }
+    }
+    for read entry in metal {
+        let (device, submission, outcome) = copy(entry)
+        let classifier = stages.get((device, submission, UInt64(0)))?
+        let accelerated = stages.get((device, submission, UInt64(1)))?
+        let fallback = stages.get((device, submission, UInt64(2)))?
+        if !(*classifier).accelerated_classifier || !(*accelerated).hardware || !(*accelerated).metal || !(*fallback).product || (*classifier).outcome != outcome || (*fallback).outcome != outcome { return .None }
+        if evidence.native_backend && ((*classifier).scope != 3 || (*accelerated).scope != 3 || (*fallback).scope != 3) { return .None }
+    }
+    .Some(evidence)
+}
+
+@(copyable, derive(Release))
+struct FixtureProduct {
+    submission: UInt64,
+    outcome: Int64,
+    transposed: Bool,
+    left_transposed: Bool,
+    push: [UInt64; 4],
+}
+
+fn fixture_push(args: borrow json.Value) -> Option[[UInt64; 4]] {
+    let values = args.get("push")?.elements()?
+    if values.length() != 4 { return .None }
+    var push: [UInt64; 4] = mem.filled(0)
+    for i in UInt64(0)..4 {
+        push[i] = values[i].as_uint64().unwrap_or(UInt64.max)
+        if push[i] > UInt64(UInt32.max) { return .None }
+    }
+    .Some(push)
+}
+
+// The public matrix fixture has a fixed sequence of ordinary, batched,
+// transposed, rejected, selected adjoint and padded products. Validate its
+// intended geometry only after the general trace reconciler has succeeded.
+fn matrix_provider_fixture(trace: Str, backend: Str, provider: Str, require_packed: Bool) -> Bool {
+    if (backend != "metal" && backend != "vulkan") || (provider != "linea_mps_matrix_product" && provider != "linea_metal_matrix_product") { return false }
+    let native = backend == "metal"
+    let evidence = runtime_provider_evidence(trace, runtime_only: false) else { return false }
+    if evidence.native_backend != native { return false }
+    defer let document = json.parse(trace) else |_| { return false }
+    let events = document.get("traceEvents").unwrap().elements().unwrap()
+    defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
+    var irregular_fallback = UInt64(0)
+    var packed_scans = UInt64(0)
+    for read event in events {
+        if event.get("cat").unwrap().as_str() != .Some("gpu.metal.command") { continue }
+        let args = event.get("args").unwrap()
+        let entry = event.get("name").unwrap().as_str().unwrap()
+        let push = fixture_push(args) else { return false }
+        let outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2)
+        if entry == "linea_metal_matrix_product" || entry == "linea_mps_matrix_product" {
+            if (native || outcome == 1) && entry != provider { return false }
+            let transposed = args.get("metal_right_transposed") else { return false }
+            let right = transposed.as_bool() else { return false }
+            let left_field = args.get("metal_left_transposed") else { return false }
+            let left = left_field.as_bool() else { return false }
+            &products.push(.{ submission = manifest_value(args, "submission_id").unwrap(), outcome, transposed = right, left_transposed = left, push }).unwrap()
+        } else if entry == "linea_batched_matmul_rhs_transposed" && push == [UInt64(3146496), 4097, 65, 384] {
+            if outcome != -1 || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) { return false }
+            irregular_fallback += 1
+        } else if require_packed && entry == "linea_matmul_classify_accelerated" {
+            if args.get("classifier_algorithm").is_none() || args.get("classifier_algorithm").unwrap().as_str() != .Some("packed_uint4") || manifest_value(args, "elements_per_thread") != .Some(UInt64(4)) { return false }
+            let x = manifest_value(args, "groups_x").unwrap_or(0)
+            let y = manifest_value(args, "groups_y").unwrap_or(0)
+            let scan = if push[0] > push[1] { push[0] } else { push[1] }
+            if x == 0 || y == 0 || x > UInt64(UInt32.max) || y > UInt64(UInt32.max) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || x * y != (scan + 255) / 256 { return false }
+            packed_scans += 1
+        }
+    }
+    &products.sort_by(|a, b| a.submission < b.submission)
+    let total = if native { UInt64(13) } else { 10 }
+    if (native && irregular_fallback != 1) || (require_packed && (!native || packed_scans != total)) { return false }
+    matrix_fixture_products_match(products.as_slice(), native)
+}
+
+fn matrix_fixture_products_match(products: mem.Slice[FixtureProduct], native: Bool) -> Bool {
+    let expected: [Int64; 13] = [1,1,1,0,0,0,1,1,1,1,1,0,1]
+    let total = if native { UInt64(13) } else { 10 }
+    if products.length() != total { return false }
+    for i in UInt64(0)..total {
+        let product = copy(products[i])
+        let dimensions = if i < 6 {
+            [UInt64(262144), 256, 512, 512]
+        } else if i < 10 {
+            [UInt64(262144), 512, 512, 512]
+        } else if i < 12 {
+            [UInt64(1048576), 8192, 384, 128]
+        } else {
+            [UInt64(3194880), 4160, 96, 384]
+        }
+        if product.submission == 0 || (i > 0 && product.submission <= products[i - 1].submission) ||
+            product.outcome != expected[i] || product.transposed != (i == 2 || i == 8 || i == 12) ||
+            product.left_transposed != (i == 9) || product.push != dimensions { return false }
+    }
+    true
+}
+
+test "native matrix fixture requires direct adjoint layouts" {
+    let shapes = [[UInt64(262144), 256, 512, 512], [262144, 512, 512, 512], [1048576, 8192, 384, 128], [3194880, 4160, 96, 384]]
+    let outcomes: [Int64; 13] = [1,1,1,0,0,0,1,1,1,1,1,0,1]
+    defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
+    for i in UInt64(0)..13 {
+        let shape = if i < 6 { UInt64(0) } else if i < 10 { 1 } else if i < 12 { 2 } else { 3 }
+        &products.push(.{ submission = i + 1, outcome = outcomes[i], transposed = i == 2 || i == 8 || i == 12, left_transposed = i == 9, push = copy(shapes[shape]) }).unwrap()
+    }
+    testing.assert(matrix_fixture_products_match(products.as_slice(), true), "direct layout fixture")?
+    products[8].transposed = false
+    testing.assert(!matrix_fixture_products_match(products.as_slice(), true), "materialized right adjoint accepted")?
+    products[8].transposed = true
+    products[9].left_transposed = false
+    testing.assert(!matrix_fixture_products_match(products.as_slice(), true), "materialized left adjoint accepted")
+}
+
+// Seven medium geometries, each with both right layouts. Each case submits a
+// dense admitted contraction, an intentional ordered fallback and a normal
+// low-mantissa precision probe. The narrow products must keep their original
+// logical geometry; padding to 64 would conceal a missing direct MPS path.
+fn medium_matrix_products_match(products: mem.Slice[FixtureProduct]) -> Bool {
+    let shapes = [[UInt64(98304), 128, 128, 768], [98304, 768, 128, 128], [16384, 128, 768, 128], [393216, 128, 32, 128], [98304, 128, 128, 32], [98304, 32, 128, 128], [1024, 32, 8192, 32]]
+    if products.length() != 42 { return false }
+    for i in UInt64(0)..products.length() {
+        let product = copy(products[i])
+        let outcome = if i % 3 == 1 { Int64(0) } else { Int64(1) }
+        if product.submission == 0 || (i > 0 && product.submission <= products[i - 1].submission) || product.outcome != outcome || product.transposed != (i / 3 % 2 == 1) || product.left_transposed || product.push != shapes[i / 6] { return false }
+    }
+    true
+}
+
+test "medium matrix fixture refuses a substituted layout or outcome" {
+    let shapes = [[UInt64(98304), 128, 128, 768], [98304, 768, 128, 128], [16384, 128, 768, 128], [393216, 128, 32, 128], [98304, 128, 128, 32], [98304, 32, 128, 128], [1024, 32, 8192, 32]]
+    defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
+    for i in UInt64(0)..42 {
+        &products.push(.{ submission = i + 1, outcome = if i % 3 == 1 { Int64(0) } else { Int64(1) }, transposed = i / 3 % 2 == 1, left_transposed = false, push = copy(shapes[i / 6]) }).unwrap()
+    }
+    testing.assert(medium_matrix_products_match(products.as_slice()), "valid medium fixture rejected")?
+    products[3].transposed = false
+    testing.assert(!medium_matrix_products_match(products.as_slice()), "substituted layout accepted")?
+    products[3].transposed = true
+    products[1].outcome = 1
+    testing.assert(!medium_matrix_products_match(products.as_slice()), "rejected case replaced by admission")?
+    products[1].outcome = 0
+    products[9].push = copy(shapes[0])
+    testing.assert(!medium_matrix_products_match(products.as_slice()), "substituted geometry accepted")?
+    products[9].push = copy(shapes[1])
+    products[24].push = [UInt64(196608), 128, 128, 64]
+    testing.assert(!medium_matrix_products_match(products.as_slice()), "padding concealed the missing narrow MPS path")
+}
+
+fn medium_matrix_provider_fixture(trace: Str) -> Bool {
+    defer let document = json.parse(trace) else |_| { return false }
+    let evidence = runtime_provider_document_evidence(borrow document, runtime_only: true) else { return false }
+    if !evidence.native_backend || evidence.admitted != 28 || evidence.rejected != 14 || evidence.mps != 28 { return false }
+    let events = document.get("traceEvents").unwrap().elements().unwrap()
+    defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
+    for read event in events {
+        if event.get("cat").unwrap().as_str() != .Some("gpu.metal.command") { continue }
+        let entry = event.get("name").unwrap().as_str().unwrap()
+        if entry == "linea_metal_matrix_product" { return false }
+        if entry != "linea_mps_matrix_product" { continue }
+        let args = event.get("args").unwrap()
+        let push = fixture_push(args) else { return false }
+        let transposed = args.get("metal_right_transposed") else { return false }
+        let right = transposed.as_bool() else { return false }
+        let left_field = args.get("metal_left_transposed") else { return false }
+        let left = left_field.as_bool() else { return false }
+        &products.push(.{ submission = manifest_value(args, "submission_id").unwrap(), outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2), transposed = right, left_transposed = left, push }).unwrap()
+    }
+    &products.sort_by(|a, b| a.submission < b.submission)
+    medium_matrix_products_match(products.as_slice())
+}
+
+// Compact provider evidence is useful for checkpoint provenance. It carries
+// aggregate stage outcomes, and does not qualify a complete dispatch timeline.
+fn summary_stage_count(stages: borrow json.Value, name: Str, maximum: UInt64) -> Option[[UInt64; 3]] {
+    let stage = stages.get(name)?
+    var result: [UInt64; 3] = mem.filled(0)
+    let fields = ["unknown", "rejected", "admitted"]
+    for index in UInt64(0)..3 {
+        let count = stage.get(fields[index])?.as_str()?.parse[UInt64]() else |_| { return .None }
+        if count > maximum { return .None }
+        result[index] = count
+    }
+    .Some(result)
+}
+
+fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] = .None) -> Option[ProviderEvidence] {
+    defer let document = json.parse(summary) else |_| { return .None }
+    let footer = document.get("linea")?
+    if manifest_value(footer, "schema") != .Some(UInt64(2)) ||
+        footer.get("runtime_gpu_only")?.as_bool() != .Some(true) ||
+        footer.get("runtime_summary_only")?.as_bool() != .Some(true) ||
+        footer.get("classifier_readback")?.as_bool() != .Some(true) ||
+        footer.get("gpu_requested")?.as_bool() != .Some(true) ||
+        manifest_value(footer, "dropped_events") != .Some(UInt64(0)) ||
+        manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) ||
+        manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) { return .None }
+    let devices = footer.get("gpu_devices")?.elements()?
+    if devices.length() != 1 { return .None }
+    let device = borrow devices[0]
+    let backend = device.get("backend")?.as_str()?
+    if manifest_value(device, "device_id").unwrap_or(0) == 0 { return .None }
+    if backend == "metal" {
+        if !nonzero_hex(device.get("metal_registry_id")?.as_str()?, 16) { return .None }
+    } else if backend == "vulkan" {
+        if !nonzero_hex(device.get("vulkan_uuid")?.as_str()?, 32) { return .None }
+    } else { return .None }
+    let events = document.get("traceEvents")?.elements()?
+    for index in UInt64(0)..events.length() {
+        if events[index].get("cat")?.as_str()?.starts_with("gpu.") { return .None }
+    }
+    let storage = device.get("storage")?
+    if storage.get("complete")?.as_bool() != .Some(true) ||
+        storage.get("allocated_bytes")?.as_str() != .Some("0") ||
+        storage.get("live_bytes")?.as_str() != .Some("0") { return .None }
+    let observed = device.get("observed_events")?.as_str()?.parse[UInt64]() else |_| { return .None }
+    if observed == 0 || observed > UInt64.max / 32 { return .None }
+    let stages = device.get("provider_stages")?
+    let ordered = summary_stage_count(stages, "ordered_classifier", observed)?
+    let accelerated = summary_stage_count(stages, "accelerated_classifier", observed)?
+    let mps = summary_stage_count(stages, "mps_product", observed)?
+    let metal = summary_stage_count(stages, "metal_product", observed)?
+    let tiled = summary_stage_count(stages, "tiled_product", observed)?
+    let portable = summary_stage_count(stages, "portable_product", observed)?
+    if ordered[0] != 0 || accelerated[0] != 0 || mps[0] != 0 || metal[0] != 0 { return .None }
+    var stage_total = UInt64(0)
+    for counts in [copy(ordered), copy(accelerated), copy(mps), copy(metal), copy(tiled), copy(portable)] {
+        stage_total += counts[0] + counts[1] + counts[2]
+    }
+    if stage_total > observed { return .None }
+    for outcome in UInt64(1)..3 {
+        let classified = ordered[outcome] + accelerated[outcome]
+        if mps[outcome] + metal[outcome] != accelerated[outcome] ||
+            tiled[outcome] != ordered[outcome] || portable[outcome] != classified { return .None }
+    }
+    let admitted = mps[2] + metal[2]
+    let rejected = mps[1] + metal[1]
+    let mps_observed = mps[1] + mps[2]
+    let metal_observed = metal[1] + metal[2]
+    // Vulkan interop retires a rejected MPS candidate through its indirect
+    // Metal alternative. Native Metal records the provisional MPS stage.
+    let incompatible_mps_stages = if backend == "metal" { metal_observed } else { metal[2] }
+    let requested = device.get("requested_matrix_provider")?.as_str()?
+    let float_mode = device.get("float32_mode")?.as_str()?
+    if (requested != "auto" && requested != "mps" && requested != "vulkan" && requested != "generated") ||
+        (float_mode != "software" && float_mode != "guarded" && float_mode != "native") { return .None }
+    if requested == "mps" && incompatible_mps_stages != 0 || requested == "generated" && (backend != "metal" || mps_observed != 0) || requested == "vulkan" && (mps_observed != 0 || metal_observed != 0) { return .None }
+    match device.get("resolved_matrix_provider") {
+        Some(resolution) => {
+            let resolved = resolution.as_str()?
+            if requested != "auto" && requested != resolved { return .None }
+            if resolved == "auto" {
+                if backend != "vulkan" || mps_observed != 0 { return .None }
+            } else if resolved == "mps" {
+                if incompatible_mps_stages != 0 { return .None }
+            } else if resolved == "generated" {
+                if backend != "metal" || mps_observed != 0 { return .None }
+            } else if resolved == "vulkan" {
+                if mps_observed != 0 || metal_observed != 0 { return .None }
+            } else { return .None }
+        },
+        None => (),
+    }
+    if policy == "strict" && (admitted != 0 || accelerated[1] != 0 || accelerated[2] != 0) { return .None }
+    let products = ordered[1] + ordered[2] + accelerated[1] + accelerated[2] + tiled[0] + portable[0]
+    if products == 0 || (expected.is_some() && expected != .Some(products)) { return .None }
+    .Some(.{ admitted, rejected, mps = mps[2], products, native_backend = backend == "metal" })
+}
+
+test "compact provider provenance rejects incomplete aggregate outcomes" {
+    let valid = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let evidence = runtime_provider_summary(valid, "accelerated").unwrap()
+    let (before, after) = valid.split_once("\"requested_matrix_provider\":\"mps\"").unwrap()
+    defer let generated = fmt.render_owned("{before}\"requested_matrix_provider\":\"generated\"{after}").unwrap()
+    testing.assert(runtime_provider_summary(generated.view(), "accelerated").is_none(), "generated cannot admit MPS")?
+    defer let auto_mps = fmt.render_owned("{before}\"requested_matrix_provider\":\"auto\",\"resolved_matrix_provider\":\"mps\"{after}").unwrap()
+    testing.assert(runtime_provider_summary(auto_mps.view(), "accelerated").is_some(), "auto can resolve to MPS")?
+    defer let auto_generated = fmt.render_owned("{before}\"requested_matrix_provider\":\"auto\",\"resolved_matrix_provider\":\"generated\"{after}").unwrap()
+    testing.assert(runtime_provider_summary(auto_generated.view(), "accelerated").is_none(), "resolved generated cannot admit MPS")?
+    let rejected_mps = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"generated","resolved_matrix_provider":"generated","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"2000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"0"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"0"}}}]}}"#
+    let (rejected_before, rejected_after) = rejected_mps.split_once("\"requested_matrix_provider\":\"generated\",\"resolved_matrix_provider\":\"generated\"").unwrap()
+    defer let valid_rejected = fmt.render_owned("{rejected_before}\"requested_matrix_provider\":\"mps\",\"resolved_matrix_provider\":\"mps\"{rejected_after}").unwrap()
+    testing.assert(runtime_provider_summary(valid_rejected.view(), "accelerated").is_some(), "MPS rejection evidence is complete")?
+    testing.assert(runtime_provider_summary(rejected_mps, "accelerated").is_none(), "generated cannot execute even rejected MPS work")?
+    let interop = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"vulkan","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"native","vulkan_uuid":"0000000000000000000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"0","admitted":"500"},"metal_product":{"unknown":"0","rejected":"500","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    testing.assert(runtime_provider_summary(interop, "accelerated").is_some(), "interop retires rejected MPS work through its indirect Metal alternative")?
+    testing.assert_eq(evidence.products, UInt64(1000), "logical products")?
+    testing.assert(runtime_provider_summary(valid, "accelerated", expected: .Some(UInt64(1000))).is_some(), "complete selected work")?
+    testing.assert(runtime_provider_summary(valid, "accelerated", expected: .Some(UInt64(1001))).is_none(), "truncated selected work")?
+    testing.assert_eq(evidence.mps, UInt64(500), "actual MPS admissions")?
+    testing.assert_eq(evidence.rejected, UInt64(500), "strict fallback")?
+    testing.assert(runtime_provider_summary(valid, "strict").is_none(), "strict request cannot admit accelerated products")?
+    let wrong_topology = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"500"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    testing.assert(runtime_provider_summary(wrong_topology, "accelerated", expected: .Some(UInt64(1000))).is_none(), "accelerated classifier cannot select a tiled product")?
+    let unknown_classifier = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"1","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    testing.assert(runtime_provider_summary(unknown_classifier, "accelerated").is_none(), "unknown_classifier")?
+    let wrong_outcome = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"499"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    testing.assert(runtime_provider_summary(wrong_outcome, "accelerated").is_none(), "wrong_outcome")?
+    let missing_device = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[]}}"#
+    testing.assert(runtime_provider_summary(missing_device, "accelerated").is_none(), "missing_device")?
+    let dropped = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":1,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    testing.assert(runtime_provider_summary(dropped, "accelerated").is_none(), "dropped")?
+    let no_summary = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":false,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    testing.assert(runtime_provider_summary(no_summary, "accelerated").is_none(), "no_summary")?
+    let empty_registry = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"0000000000000000","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    testing.assert(runtime_provider_summary(empty_registry, "accelerated").is_none(), "empty_registry")
+}
+
+@(copyable, derive(Release))
+struct FixtureOrder {
+    submission: UInt64,
+    stage: UInt64,
+    event: UInt64,
+}
+
+// Paired finiteness must use the exact integer native algorithm for every
+// small and partial-group case. The fixture also submits ordinary reductions
+// and maps, so only the expected pair stages are counted here.
+fn finite_pair_fixture(trace: Str, collection: Bool = false) -> Bool {
+    defer let document = json.parse(trace) else |_| { return false }
+    let evidence = runtime_provider_document_evidence(borrow document) else { return false }
+    if !evidence.native_backend { return false }
+    let footer = document.get("linea") else { return false }
+    let devices = footer.get("gpu_devices") else { return false }
+    let entries = devices.elements() else { return false }
+    if entries.length() != 1 { return false }
+    let device = borrow entries[0]
+    let registry_field = device.get("metal_registry_id") else { return false }
+    let registry = registry_field.as_str() else { return false }
+    let name_field = device.get("metal_name") else { return false }
+    let name = name_field.as_str() else { return false }
+    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() { return false }
+    let raw_events = document.get("traceEvents") else { return false }
+    let events = raw_events.elements() else { return false }
+    let pushes = [[UInt64(128), 1, 1, 0], [128, 1, 0, 0], [128, 1, 0, 0], [4097, 1, 1, 0], [4097, 1, 0, 0], [4097, 1, 0, 0]]
+    var index = UInt64(0)
+    var previous_submission = UInt64(0)
+    var previous_command = UInt64(0)
+    defer var image = String.new()
+    defer var accumulation_image = String.new()
+    var reductions = UInt64(0)
+    defer var ordered: mem.Vec[FixtureOrder] = mem.Vec.new()
+    for i in UInt64(0)..events.length() {
+        let entry = borrow events[i]
+        let kernel = entry.get("name") else { return false }
+        let name = kernel.as_str() else { return false }
+        if collection && name.starts_with("linea_zip") { return false }
+        if name == "linea_axis_reduce_regular" { reductions += 1 }
+        if name != "linea_finite_pair" && name != "linea_finite_accumulate" { continue }
+        let args = entry.get("args") else { return false }
+        let submission = manifest_value(args, "submission_id").unwrap_or(0)
+        &ordered.push(.{ submission, stage = manifest_value(args, "stage").unwrap_or(UInt64.max), event = i }).unwrap()
+    }
+    // Completion workers may publish completed events out of submission order.
+    &ordered.sort_by(|a, b| a.submission < b.submission || (a.submission == b.submission && a.stage < b.stage))
+    for i in UInt64(0)..ordered.length() {
+        let entry = borrow events[ordered[i].event]
+        let kernel = entry.get("name") else { return false }
+        let name = kernel.as_str() else { return false }
+        let accumulate = name == "linea_finite_accumulate"
+        var expected = [UInt64(0), 0, 0, 0]
+        if collection {
+            if index >= 152 { return false }
+            let case_index = index / 38
+            let position = index % 38
+            if accumulate != (position != 0) { return false }
+            let bad = (case_index == 1 && position == 0) || (case_index == 2 && position == 18) || (case_index == 3 && position == 36)
+            let size = if position == 37 { UInt64(1) } else if bad || position % 2 == 1 { UInt64(4097) } else { UInt64(128) }
+            let groups = if position > 0 && size == 4097 { UInt64(64) } else { UInt64(1) }
+            expected = [size, groups, if bad { UInt64(0) } else { UInt64(1) }, 0]
+        } else {
+            if accumulate || index >= pushes.length() { return false }
+            expected = copy(pushes[index])
+        }
+        let args = entry.get("args") else { return false }
+        let submission = manifest_value(args, "submission_id").unwrap_or(0)
+        let command = manifest_value(args, "command_id").unwrap_or(0)
+        let category = entry.get("cat") else { return false }
+        // The first pair initializes the flag. The remaining 37 checks
+        // execute in four eight-stage buffers and one five-stage buffer.
+        let position = index % 38
+        let expected_stage = if collection && position > 0 { (position - 1) % 8 } else { UInt64(0) }
+        let remaining = 38 - position + expected_stage
+        let expected_scope = if collection && position > 0 { if remaining < 8 { remaining } else { UInt64(8) } } else { UInt64(1) }
+        let new_command = expected_stage == 0
+        let valid_identity = if new_command {
+            submission > previous_submission && command > previous_command
+        } else {
+            submission == previous_submission && command == previous_command
+        }
+        if category.as_str() != .Some("gpu.metal.command") || !valid_identity ||
+            manifest_value(args, "stage") != .Some(expected_stage) ||
+            manifest_value(args, "metal_command_stage_count") != .Some(expected_scope) ||
+            manifest_value(args, "workgroup_width") != .Some(UInt64(64)) ||
+            fixture_push(args) != .Some(copy(expected)) ||
+            manifest_value(args, "groups_x") != .Some(expected[1]) ||
+            manifest_value(args, "groups_y") != .Some(UInt64(1)) { return false }
+        let shader = args.get("shader_hash") else { return false }
+        let hash = shader.as_str() else { return false }
+        if !nonzero_hex(hash, 16) { return false }
+        if accumulate {
+            if accumulation_image.view().length() == 0 { &accumulation_image.append(hash).unwrap() }
+            else if accumulation_image.view() != hash { return false }
+            if image.view() == hash { return false }
+        } else {
+            if index == 0 { &image.append(hash).unwrap() }
+            else if image.view() != hash { return false }
+        }
+        previous_submission = submission
+        previous_command = command
+        index += 1
+    }
+    if collection { index == 152 && reductions == 4 } else { index == pushes.length() }
+}
+
+// Every regular axis fold in this fixture is the canonical Float32
+// addition, through eager, retained and advancing entry points. A
+// portable fallback must not establish native ordered-sum execution.
+fn ordered_sum_fixture(trace: Str) -> Bool {
+    defer let document = json.parse(trace) else |_| { return false }
+    let evidence = runtime_provider_document_evidence(borrow document) else { return false }
+    if !evidence.native_backend { return false }
+    let footer = document.get("linea") else { return false }
+    let devices = footer.get("gpu_devices") else { return false }
+    let entries = devices.elements() else { return false }
+    if entries.length() != 1 { return false }
+    let device = borrow entries[0]
+    let registry_field = device.get("metal_registry_id") else { return false }
+    let registry = registry_field.as_str() else { return false }
+    let name_field = device.get("metal_name") else { return false }
+    let name = name_field.as_str() else { return false }
+    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() { return false }
+    let raw_events = document.get("traceEvents") else { return false }
+    let events = raw_events.elements() else { return false }
+    defer var ordered: mem.Vec[FixtureOrder] = mem.Vec.new()
+    for i in UInt64(0)..events.length() {
+        let event = borrow events[i]
+        let category_field = event.get("cat") else { return false }
+        let category = category_field.as_str() else { return false }
+        if !category.starts_with("gpu.") { continue }
+        let kernel = event.get("name") else { return false }
+        if category != "gpu.metal.command" || kernel.as_str() != .Some("linea_ordered_sum") { return false }
+        let args = event.get("args") else { return false }
+        let submission = manifest_value(args, "submission_id").unwrap_or(0)
+        &ordered.push(.{ submission, stage = manifest_value(args, "stage").unwrap_or(UInt64.max), event = i }).unwrap()
+    }
+    if ordered.length() != 16 { return false }
+    &ordered.sort_by(|a, b| a.submission < b.submission)
+    let shapes = [[UInt64(768), 128], [768, 512], [6, 16384], [130, 17]]
+    var previous_submission = UInt64(0)
+    var previous_command = UInt64(0)
+    defer var shader = String.new()
+    for i in UInt64(0)..ordered.length() {
+        let event = borrow events[ordered[i].event]
+        let args = event.get("args") else { return false }
+        let submission = ordered[i].submission
+        let command = manifest_value(args, "command_id").unwrap_or(0)
+        let rows = shapes[i / 4][0]
+        let columns = shapes[i / 4][1]
+        let expected = if i % 4 == 3 { [rows, UInt64(1), columns, 0] } else { [columns, columns, rows, 0] }
+        let groups = (expected[0] + 63) / 64
+        if submission <= previous_submission || command <= previous_command ||
+            manifest_value(args, "stage") != .Some(UInt64(0)) ||
+            manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) ||
+            manifest_value(args, "workgroup_width") != .Some(UInt64(64)) ||
+            fixture_push(args) != .Some(expected) ||
+            manifest_value(args, "groups_x") != .Some(groups) ||
+            manifest_value(args, "groups_y") != .Some(UInt64(1)) { return false }
+        let hash_field = args.get("shader_hash") else { return false }
+        let hash = hash_field.as_str() else { return false }
+        if !nonzero_hex(hash, 16) { return false }
+        if i == 0 { &shader.append(hash).unwrap() }
+        else if shader.view() != hash { return false }
+        previous_submission = submission
+        previous_command = command
+    }
+    true
+}
+
+// The generated masked row fixture executes all 30 geometries through the
+// resident public API. Every geometry must select the same native image.
+fn native_row_softmax_fixture(trace: Str) -> Bool {
+    defer let document = json.parse(trace) else |_| { return false }
+    let evidence = runtime_provider_document_evidence(borrow document) else { return false }
+    if !evidence.native_backend { return false }
+    let footer = document.get("linea") else { return false }
+    let devices = footer.get("gpu_devices") else { return false }
+    let entries = devices.elements() else { return false }
+    if entries.length() != 1 { return false }
+    let device = borrow entries[0]
+    let registry_field = device.get("metal_registry_id") else { return false }
+    let registry = registry_field.as_str() else { return false }
+    let name_field = device.get("metal_name") else { return false }
+    let name = name_field.as_str() else { return false }
+    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() { return false }
+    let raw_events = document.get("traceEvents") else { return false }
+    let events = raw_events.elements() else { return false }
+    defer var ordered: mem.Vec[FixtureOrder] = mem.Vec.new()
+    for i in UInt64(0)..events.length() {
+        let event = borrow events[i]
+        let category_field = event.get("cat") else { return false }
+        let category = category_field.as_str() else { return false }
+        if !category.starts_with("gpu.") { continue }
+        let kernel = event.get("name") else { return false }
+        if category != "gpu.metal.command" || kernel.as_str() != .Some("linea_row_softmax") { return false }
+        let args = event.get("args") else { return false }
+        &ordered.push(.{ submission = manifest_value(args, "submission_id").unwrap_or(0), stage = manifest_value(args, "stage").unwrap_or(UInt64.max), event = i }).unwrap()
+    }
+    let widths = [UInt64(1), 2, 3, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256]
+    if ordered.length() != 2 * widths.length() { return false }
+    &ordered.sort_by(|a, b| a.submission < b.submission)
+    var previous_submission = UInt64(0)
+    var previous_command = UInt64(0)
+    defer var shader = String.new()
+    for i in UInt64(0)..ordered.length() {
+        let event = borrow events[ordered[i].event]
+        let args = event.get("args") else { return false }
+        let submission = ordered[i].submission
+        let command = manifest_value(args, "command_id").unwrap_or(0)
+        let width = widths[i / 2]
+        let rows = 32 * width + 1
+        if submission <= previous_submission || command <= previous_command ||
+            ordered[i].stage != 0 || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) ||
+            manifest_value(args, "workgroup_width") != .Some(UInt64(64)) ||
+            fixture_push(args) != .Some([rows, width, UInt64(0), 0]) ||
+            manifest_value(args, "groups_x") != .Some((rows + 1) / 2) ||
+            manifest_value(args, "groups_y") != .Some(UInt64(1)) { return false }
+        let hash_field = args.get("shader_hash") else { return false }
+        let hash = hash_field.as_str() else { return false }
+        if !nonzero_hex(hash, 16) { return false }
+        if i == 0 { &shader.append(hash).unwrap() }
+        else if shader.view() != hash { return false }
+        previous_submission = submission
+        previous_command = command
+    }
+    true
+}
+
+@(copyable, derive(Release))
+struct AdamwFixtureStage {
+    submission: UInt64,
+    command: UInt64,
+    stage: UInt64,
+    scope: UInt64,
+    operation: UInt64,
+}
+
+// The fixture alternates an owned and retained update at each of three
+// rates. The owned case first maps the weights. Native Metal publishes
+// four dependent stages together; Vulkan submits four separate commands.
+fn adamw_fixture_topology(stages: mem.Slice[AdamwFixtureStage], native: Bool) -> Bool {
+    if stages.length() != 27 { return false }
+    var offset = UInt64(0)
+    var previous_submission = UInt64(0)
+    var previous_command = UInt64(0)
+    for group in UInt64(0)..6 {
+        if group % 2 == 0 {
+            let mapped = copy(stages[offset])
+            if mapped.operation != 6 || mapped.stage != 0 || mapped.scope != (if native { UInt64(1) } else { 0 }) || mapped.submission <= previous_submission || mapped.command == 0 || (native && mapped.command <= previous_command) { return false }
+            previous_submission = mapped.submission
+            previous_command = mapped.command
+            offset += 1
+        }
+        let first = copy(stages[offset])
+        if first.submission <= previous_submission || first.command == 0 || (native && first.command <= previous_command) { return false }
+        for stage in UInt64(0)..4 {
+            let item = copy(stages[offset + stage])
+            let expected_operation = if stage == 3 { 3 + group / 2 } else { stage }
+            if item.operation != expected_operation { return false }
+            if native {
+                if item.submission != first.submission || item.command != first.command || item.stage != stage || item.scope != 4 { return false }
+            } else {
+                if item.submission <= previous_submission || item.command == 0 || item.stage != 0 || item.scope != 0 { return false }
+                previous_submission = item.submission
+            }
+        }
+        if native {
+            previous_submission = first.submission
+            previous_command = first.command
+        }
+        offset += 4
+    }
+    offset == stages.length()
+}
+
+fn adamw_fixture_test_stages(native: Bool) -> mem.Vec[AdamwFixtureStage] {
+    var stages: mem.Vec[AdamwFixtureStage] = mem.Vec.new()
+    var submission = UInt64(1)
+    for group in UInt64(0)..6 {
+        if group % 2 == 0 {
+            &stages.push(.{ submission, command = submission, stage = 0, scope = if native { UInt64(1) } else { 0 }, operation = 6 }).unwrap()
+            submission += 1
+        }
+        for stage in UInt64(0)..4 {
+            &stages.push(.{ submission, command = submission, stage = if native { stage } else { UInt64(0) }, scope = if native { UInt64(4) } else { 0 }, operation = if stage == 3 { 3 + group / 2 } else { stage } }).unwrap()
+            if !native { submission += 1 }
+        }
+        if native { submission += 1 }
+    }
+    stages
+}
+
+test "AdamW fixture requires the native four-stage submission and separate portable commands" {
+    defer var metal = adamw_fixture_test_stages(true)
+    defer var vulkan = adamw_fixture_test_stages(false)
+    testing.assert(adamw_fixture_topology(metal.as_slice(), true), "native four-stage program")?
+    testing.assert(adamw_fixture_topology(vulkan.as_slice(), false), "portable separate commands")?
+    testing.assert(!adamw_fixture_topology(vulkan.as_slice(), true), "native fallback to separate submissions")?
+    testing.assert(!adamw_fixture_topology(metal.as_slice(), false), "portable cannot claim native grouping")?
+    let original = copy(metal[2])
+    metal[2].stage = 2
+    testing.assert(!adamw_fixture_topology(metal.as_slice(), true), "reordered or duplicate stage")?
+    metal[2] = copy(original)
+    metal[2].command += 1
+    testing.assert(!adamw_fixture_topology(metal.as_slice(), true), "wrong command identity")?
+    metal[2] = copy(original)
+    metal[2].operation = 0
+    testing.assert(!adamw_fixture_topology(metal.as_slice(), true), "wrong scalar payload")?
+    metal[2] = copy(original)
+    metal[2].scope = 3
+    testing.assert(!adamw_fixture_topology(metal.as_slice(), true), "inconsistent scope")?
+    metal[2] = original
+    let _ = &metal.pop()
+    testing.assert(!adamw_fixture_topology(metal.as_slice(), true), "missing stage")?
+    // Vulkan may submit the same cached command recording again.
+    vulkan[7].command = vulkan[3].command
+    vulkan[8].command = vulkan[4].command
+    testing.assert(adamw_fixture_topology(vulkan.as_slice(), false), "portable cached command reuse")?
+    vulkan[2].submission = vulkan[1].submission
+    testing.assert(!adamw_fixture_topology(vulkan.as_slice(), false), "duplicate portable submission")
+}
+
+// The fused AdamW fixture runs advancing and retained weights at three
+// rates. Require one classified image for each of the four elementwise
+// expressions with exact per-dispatch scalar words, without hidden maps.
+fn adamw_fusion_fixture(trace: Str, backend: Str) -> Bool {
+    defer let document = json.parse(trace) else |_| { return false }
+    let evidence = runtime_provider_document_evidence(borrow document) else { return false }
+    if (backend != "metal" && backend != "vulkan") || evidence.native_backend != (backend == "metal") { return false }
+    let footer = document.get("linea") else { return false }
+    let devices = footer.get("gpu_devices") else { return false }
+    let entries = devices.elements() else { return false }
+    if entries.length() != 1 { return false }
+    let device = borrow entries[0]
+    let backend_field = device.get("backend") else { return false }
+    if backend_field.as_str() != .Some(copy(backend)) { return false }
+    let raw_events = document.get("traceEvents") else { return false }
+    let events = raw_events.elements() else { return false }
+    let pushes = [[UInt64(4097), 1065336439, 0, 0], [4097, 1063675494, 0, 0], [4097, 1062835047, 1016214809, 841731191], [4097, 1065353216, 0, 0], [4097, 1065351538, 981668463, 0], [4097, 1064933786, 1048576000, 0], [4097, 0, 0, 0]]
+    let expected = [UInt64(6), 6, 6, 2, 2, 2, 3]
+    var counts: [UInt64; 7] = mem.filled(0)
+    var pipelines: [UInt64; 5] = mem.filled(0)
+    var images: [Str; 5] = mem.filled("")
+    defer var topology: mem.Vec[AdamwFixtureStage] = mem.Vec.new()
+    for read event in events {
+        let name = event.get("name") else { return false }
+        let category = event.get("cat") else { return false }
+        let kind = category.as_str() else { return false }
+        if kind != "gpu.metal.command" && kind != "gpu.dispatch" { continue }
+        if kind != (if backend == "metal" { "gpu.metal.command" } else { "gpu.dispatch" }) { return false }
+        let args = event.get("args") else { return false }
+        let outcome_field = args.get("classifier_outcome") else { return false }
+        let outcome = outcome_field.as_int64() else |_| { return false }
+        if outcome != -1 { return false }
+        let push = fixture_push(args) else { return false }
+        var found = false
+        for index in UInt64(0)..pushes.length() {
+            if push != pushes[index] { continue }
+            let expected_name = if index == 6 { "linea_map" } else { "linea_zip" }
+            if name.as_str() != .Some(expected_name) { return false }
+            let pipeline = manifest_value(args, "pipeline_id").unwrap_or(0)
+            let shader = args.get("shader_hash") else { return false }
+            let hash = shader.as_str() else { return false }
+            if pipeline == 0 || !nonzero_hex(hash, 16) { return false }
+            let slot = if index < 3 { index } else if index < 6 { UInt64(3) } else { UInt64(4) }
+            if pipelines[slot] == 0 {
+                pipelines[slot] = pipeline
+                images[slot] = hash
+            } else if pipelines[slot] != pipeline || images[slot] != hash { return false }
+            let submission = manifest_value(args, "submission_id") else { return false }
+            let command = manifest_value(args, "command_id") else { return false }
+            let stage = manifest_value(args, "stage") else { return false }
+            let scope = manifest_value(args, "metal_command_stage_count").unwrap_or(0)
+            &topology.push(.{ submission, command, stage, scope, operation = index }).unwrap()
+            counts[index] += 1
+            found = true
+            break
+        }
+        if !found { return false }
+    }
+    if counts != expected { return false }
+    &topology.sort_by(|a, b| a.submission < b.submission || (a.submission == b.submission && a.stage < b.stage))
+    if !adamw_fixture_topology(topology.as_slice(), backend == "metal") { return false }
+    for i in UInt64(0)..pipelines.length() {
+        for j in UInt64(0)..i {
+            if pipelines[i] == pipelines[j] || images[i] == images[j] { return false }
+        }
+    }
+    true
+}
+
+// The public strided-copy fixture checks every copied word. Its trace must
+// additionally prove both specialized native algorithms and the odd-width
+// portable fallback were actually selected.
+fn strided_copy_fixture(trace: Str) -> Bool {
+    defer let document = json.parse(trace) else |_| { return false }
+    let footer = document.get("linea") else { return false }
+    let devices = footer.get("gpu_devices") else { return false }
+    let entries = devices.elements() else { return false }
+    if entries.length() != 1 { return false }
+    let device = borrow entries[0]
+    let registry_field = device.get("metal_registry_id") else { return false }
+    let registry = registry_field.as_str() else { return false }
+    let name_field = device.get("metal_name") else { return false }
+    let name = name_field.as_str() else { return false }
+    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_matches(trace, registry, name, "metal").is_none() { return false }
+    let raw_events = document.get("traceEvents") else { return false }
+    let events = raw_events.elements() else { return false }
+    let names = ["linea_transpose_tile", "linea_copy_four", "linea_broadcast"]
+    let pushes = [[UInt64(129), 132, 0, 0], [UInt64(6144), 4, 1, 0], [UInt64(17028), 2, 1, 0]]
+    let groups = [[UInt64(5), 5], [UInt64(96), 1], [UInt64(267), 1]]
+    var index = UInt64(0)
+    var previous_submission = UInt64(0)
+    var previous_command = UInt64(0)
+    defer var image = String.new()
+    for i in UInt64(0)..events.length() {
+        let entry = borrow events[i]
+        let category = entry.get("cat") else { return false }
+        if category.as_str() != .Some("gpu.metal.command") { continue }
+        if index >= names.length() { return false }
+        let kernel = entry.get("name") else { return false }
+        if kernel.as_str() != .Some(copy(names[index])) { return false }
+        let args = entry.get("args") else { return false }
+        let submission = manifest_value(args, "submission_id").unwrap_or(0)
+        let command = manifest_value(args, "command_id").unwrap_or(0)
+        if submission <= previous_submission || command <= previous_command ||
+            manifest_value(args, "stage") != .Some(UInt64(0)) ||
+            manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) ||
+            manifest_value(args, "workgroup_width") != .Some(UInt64(64)) ||
+            fixture_push(args) != .Some(copy(pushes[index])) ||
+            manifest_value(args, "groups_x") != .Some(groups[index][0]) ||
+            manifest_value(args, "groups_y") != .Some(groups[index][1]) { return false }
+        let outcome_field = args.get("classifier_outcome") else { return false }
+        let outcome = outcome_field.as_int64() else |_| { return false }
+        let start_field = args.get("metal_command_start_ns") else { return false }
+        let end_field = args.get("metal_command_end_ns") else { return false }
+        let start = start_field.as_str().unwrap_or("").parse[UInt64]().unwrap_or(0)
+        let end = end_field.as_str().unwrap_or("").parse[UInt64]().unwrap_or(0)
+        if outcome != -1 || start == 0 || end <= start { return false }
+        let shader = args.get("shader_hash") else { return false }
+        let hash = shader.as_str() else { return false }
+        if !nonzero_hex(hash, 16) { return false }
+        if index == 0 {
+            &image.append(hash).unwrap()
+        } else if (index == 1) != (image.view() == hash) { return false }
+        previous_submission = submission
+        previous_command = command
+        index += 1
+    }
+    index == names.length()
+}
+
+test "native strided copy qualification rejects fallback or incomplete evidence" {
+    let valid = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"}}]},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_transpose_tile","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[129,132,0,0],"groups_x":5,"groups_y":5,"classifier_outcome":-1,"metal_command_start_ns":"929618977277416","metal_command_end_ns":"929618977311250","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_copy_four","args":{"device_id":1,"submission_id":5,"command_id":6,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[6144,4,1,0],"groups_x":96,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618978210291","metal_command_end_ns":"929618978228625","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":8,"command_id":9,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[17028,2,1,0],"groups_x":267,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618979085916","metal_command_end_ns":"929618979105041","shader_hash":"e1d8809d5a21fee0"}}]}"#
+    testing.assert(strided_copy_fixture(valid), "valid")?
+    let fallback_copy = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"}}]},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_transpose_tile","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[129,132,0,0],"groups_x":5,"groups_y":5,"classifier_outcome":-1,"metal_command_start_ns":"929618977277416","metal_command_end_ns":"929618977311250","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":5,"command_id":6,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[6144,4,1,0],"groups_x":96,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618978210291","metal_command_end_ns":"929618978228625","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":8,"command_id":9,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[17028,2,1,0],"groups_x":267,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618979085916","metal_command_end_ns":"929618979105041","shader_hash":"e1d8809d5a21fee0"}}]}"#
+    testing.assert(!strided_copy_fixture(fallback_copy), "fallback_copy")?
+    let wrong_geometry = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"}}]},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_transpose_tile","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[129,132,0,0],"groups_x":5,"groups_y":5,"classifier_outcome":-1,"metal_command_start_ns":"929618977277416","metal_command_end_ns":"929618977311250","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_copy_four","args":{"device_id":1,"submission_id":5,"command_id":6,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[6144,4,1,0],"groups_x":95,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618978210291","metal_command_end_ns":"929618978228625","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":8,"command_id":9,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[17028,2,1,0],"groups_x":267,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618979085916","metal_command_end_ns":"929618979105041","shader_hash":"e1d8809d5a21fee0"}}]}"#
+    testing.assert(!strided_copy_fixture(wrong_geometry), "wrong_geometry")?
+    let different_shader = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"}}]},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_transpose_tile","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[129,132,0,0],"groups_x":5,"groups_y":5,"classifier_outcome":-1,"metal_command_start_ns":"929618977277416","metal_command_end_ns":"929618977311250","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_copy_four","args":{"device_id":1,"submission_id":5,"command_id":6,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[6144,4,1,0],"groups_x":96,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618978210291","metal_command_end_ns":"929618978228625","shader_hash":"1234567890abcdef"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":8,"command_id":9,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[17028,2,1,0],"groups_x":267,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618979085916","metal_command_end_ns":"929618979105041","shader_hash":"e1d8809d5a21fee0"}}]}"#
+    testing.assert(!strided_copy_fixture(different_shader), "different_shader")?
+    let missing_stage = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"}}]},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_copy_four","args":{"device_id":1,"submission_id":5,"command_id":6,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[6144,4,1,0],"groups_x":96,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618978210291","metal_command_end_ns":"929618978228625","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":8,"command_id":9,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[17028,2,1,0],"groups_x":267,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618979085916","metal_command_end_ns":"929618979105041","shader_hash":"e1d8809d5a21fee0"}}]}"#
+    testing.assert(!strided_copy_fixture(missing_stage), "missing_stage")?
+    let duplicate_command = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"}}]},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_transpose_tile","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[129,132,0,0],"groups_x":5,"groups_y":5,"classifier_outcome":-1,"metal_command_start_ns":"929618977277416","metal_command_end_ns":"929618977311250","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_copy_four","args":{"device_id":1,"submission_id":5,"command_id":3,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[6144,4,1,0],"groups_x":96,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618978210291","metal_command_end_ns":"929618978228625","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":8,"command_id":9,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[17028,2,1,0],"groups_x":267,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618979085916","metal_command_end_ns":"929618979105041","shader_hash":"e1d8809d5a21fee0"}}]}"#
+    testing.assert(!strided_copy_fixture(duplicate_command), "duplicate_command")?
+    let mixed_device = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"}}]},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_transpose_tile","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[129,132,0,0],"groups_x":5,"groups_y":5,"classifier_outcome":-1,"metal_command_start_ns":"929618977277416","metal_command_end_ns":"929618977311250","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_copy_four","args":{"device_id":2,"submission_id":5,"command_id":6,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[6144,4,1,0],"groups_x":96,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618978210291","metal_command_end_ns":"929618978228625","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":8,"command_id":9,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[17028,2,1,0],"groups_x":267,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618979085916","metal_command_end_ns":"929618979105041","shader_hash":"e1d8809d5a21fee0"}}]}"#
+    testing.assert(!strided_copy_fixture(mixed_device), "mixed_device")?
+    let dropped = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":1,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","metal_registry_id":"00000001000009c5","metal_name":"Apple M1 Pro","name":"Apple M1 Pro","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"}}]},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_transpose_tile","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[129,132,0,0],"groups_x":5,"groups_y":5,"classifier_outcome":-1,"metal_command_start_ns":"929618977277416","metal_command_end_ns":"929618977311250","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_copy_four","args":{"device_id":1,"submission_id":5,"command_id":6,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[6144,4,1,0],"groups_x":96,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618978210291","metal_command_end_ns":"929618978228625","shader_hash":"d3513d8862b5e37e"}},{"cat":"gpu.metal.command","name":"linea_broadcast","args":{"device_id":1,"submission_id":8,"command_id":9,"stage":0,"metal_command_stage_count":1,"workgroup_width":64,"push":[17028,2,1,0],"groups_x":267,"groups_y":1,"classifier_outcome":-1,"metal_command_start_ns":"929618979085916","metal_command_end_ns":"929618979105041","shader_hash":"e1d8809d5a21fee0"}}]}"#
+    testing.assert(!strided_copy_fixture(dropped), "dropped")
+}
+
+fn provider_label(evidence: ProviderEvidence, policy: Str) -> Str {
+    if evidence.mps > 0 && evidence.mps == evidence.admitted {
+        "mps_admitted"
+    } else if evidence.mps > 0 {
+        "mixed_metal_mps_admitted"
+    } else if evidence.admitted > 0 {
+        "metal_admitted"
+    } else if policy == "strict" {
+        "explicit_strict"
+    } else {
+        "strict_or_portable_fallback"
+    }
+}
+
+fn provider_claim_matches(trace: Str, record: borrow json.Value, policy: Str, products: UInt64 = 1, backend: Str = "vulkan") -> Bool {
+    if backend != "metal" && backend != "vulkan" { return false }
+    let evidence = runtime_provider_evidence(trace) else { return false }
+    provider_evidence_matches(evidence, record, policy, products, backend)
+}
+
+fn provider_evidence_matches(evidence: ProviderEvidence, record: borrow json.Value, policy: Str, products: UInt64, backend: Str) -> Bool {
+    let claimed = record.get("effective_provider") else { return false }
+    if evidence.native_backend != (backend == "metal") || evidence.products != products || evidence.admitted + evidence.rejected > products { return false }
+    manifest_value(record, "observed_native_admissions") == .Some(evidence.admitted) &&
+        manifest_value(record, "observed_native_rejections") == .Some(evidence.rejected) &&
+        claimed.as_str() == .Some(provider_label(evidence, policy))
+}
+
+test "provider evidence rejects invented admissions and incomplete submissions" {
+    let trace = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":4,"stage":2,"classifier_outcome":1,"push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":5,"stage":1,"classifier_outcome":1,"push":[4,2,2,2]}}]}"#
+    defer let correct = json.parse(r#"{"effective_provider":"mps_admitted","observed_native_admissions":1,"observed_native_rejections":0}"#).unwrap()
+    defer let forged = json.parse(r#"{"effective_provider":"metal_admitted","observed_native_admissions":1,"observed_native_rejections":0}"#).unwrap()
+    testing.assert(provider_claim_matches(trace, borrow correct, "accelerated"), "native provider evidence")?
+    testing.assert(!provider_claim_matches(trace, borrow forged, "accelerated"), "claimed provider differs from captured command")?
+    let incomplete = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":5,"stage":1,"classifier_outcome":1}}]}"#
+    testing.assert(runtime_provider_evidence(incomplete).is_none(), "unreconciled mixed-provider submission")
+}
+
+test "native provider evidence validates command groups and backend identity" {
+    let trace = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_metal_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
+    defer let correct = json.parse(r#"{"effective_provider":"metal_admitted","observed_native_admissions":1,"observed_native_rejections":0}"#).unwrap()
+    testing.assert(provider_claim_matches(trace, borrow correct, "accelerated", backend: "metal"), "standalone native grouped provider")?
+    testing.assert(!provider_claim_matches(trace, borrow correct, "accelerated", backend: "vulkan"), "backend identity must match")
+}
+
+test "classified provider evidence rejects contradictory operand layouts" {
+    let complete = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","metal_left_transposed":true,"metal_right_transposed":true,"push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_batched_matmul_both_transposed","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
+    let forged = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","metal_left_transposed":false,"metal_right_transposed":true,"push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_batched_matmul_both_transposed","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
+    testing.assert(runtime_provider_evidence(complete).is_some(), "matching layout")?
+    testing.assert(runtime_provider_evidence(forged).is_none(), "incompatible hardware and ordered fallback layouts")
+}
+
+test "native provider evidence counts rejected provisional MPS output as fallback" {
+    let trace = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":0,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":0,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":0,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
+    defer let fallback = json.parse(r#"{"effective_provider":"strict_or_portable_fallback","observed_native_admissions":0,"observed_native_rejections":1}"#).unwrap()
+    defer let forged = json.parse(r#"{"effective_provider":"mps_admitted","observed_native_admissions":1,"observed_native_rejections":0}"#).unwrap()
+    testing.assert(provider_claim_matches(trace, borrow fallback, "accelerated", backend: "metal"), "rejected provisional MPS product")?
+    testing.assert(!provider_claim_matches(trace, borrow forged, "accelerated", backend: "metal"), "provisional work cannot establish admission")
+}
+
+test "provider evidence rejects multiple devices even with complete individual submissions" {
+    let vulkan = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":-1}},{"cat":"gpu.dispatch","name":"linea_matmul","args":{"device_id":2,"submission_id":4,"command_id":5,"stage":0,"classifier_outcome":-1}}]}"#
+    let metal = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":-1,"metal_command_stage_count":1}},{"cat":"gpu.metal.command","name":"linea_matmul","args":{"device_id":2,"submission_id":4,"command_id":5,"stage":0,"classifier_outcome":-1,"metal_command_stage_count":1}}]}"#
+    testing.assert(runtime_provider_evidence(vulkan).is_none(), "mixed Vulkan devices")?
+    testing.assert(runtime_provider_evidence(metal).is_none(), "mixed Metal devices")
+}
+
+test "provider evidence rejects missing identities and contradictory classified stages" {
+    let no_vulkan = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":5,"stage":1,"classifier_outcome":1}}]}"#
+    testing.assert(runtime_provider_evidence(no_vulkan).is_none(), "Vulkan group without classifier or fallback")?
+    let missing_submission = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":5,"stage":1,"classifier_outcome":1}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":4,"stage":2,"classifier_outcome":1}}]}"#
+    testing.assert(runtime_provider_evidence(missing_submission).is_none(), "missing classifier submission identity")?
+    let missing_command = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"stage":0,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"stage":1,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"stage":2,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
+    testing.assert(runtime_provider_evidence(missing_command).is_none(), "missing native command identities")?
+    let wrong_scope = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"metal_command_stage_count":2,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
+    testing.assert(runtime_provider_evidence(wrong_scope).is_none(), "contradictory native stage count")?
+    let wrong_clock = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"201","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
+    testing.assert(runtime_provider_evidence(wrong_clock).is_none(), "contradictory native timestamps")?
+    let orphan = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.dispatch","name":"linea_map","args":{"device_id":1,"submission_id":3,"command_id":6,"stage":0,"classifier_outcome":-1}}]}"#
+    testing.assert(runtime_provider_evidence(orphan).is_none(), "orphan accelerated Vulkan classifier")?
+    let wrong_command = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":5,"stage":1,"classifier_outcome":1,"push":[4,2,2,2]}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"push":[4,2,2,2]}}]}"#
+    testing.assert(runtime_provider_evidence(wrong_command).is_none(), "interop classifier and fallback use the same command")
+}
+
+test "classified Vulkan submissions reconcile exactly three stages and their matrix geometry" {
+    let complete = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.dispatch","name":"linea_matmul_tiled32","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"push":[4,2,2,2]}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"push":[4,2,2,2]}}]}"#
+    let extra_stage = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.dispatch","name":"linea_matmul_tiled32","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"push":[4,2,2,2]}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"push":[4,2,2,2]}},{"cat":"gpu.dispatch","name":"linea_map","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":3,"classifier_outcome":-1,"push":[4,0,0,0]}}]}"#
+    let wrong_outcome = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.dispatch","name":"linea_matmul_tiled32","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":0,"push":[4,2,2,2]}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"push":[4,2,2,2]}}]}"#
+    let wrong_product = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.dispatch","name":"linea_matmul_tiled32","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"push":[4,1,2,4]}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"push":[4,2,2,2]}}]}"#
+    let wrong_classifier = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[3,4,0,0]}},{"cat":"gpu.dispatch","name":"linea_matmul_tiled32","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"push":[4,2,2,2]}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"push":[4,2,2,2]}}]}"#
+    let missing_geometry = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"push":[4,4,0,0]}},{"cat":"gpu.dispatch","name":"linea_matmul_tiled32","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"push":[4,2,2,2]}},{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1}}]}"#
+    testing.assert(runtime_provider_evidence(complete).is_some(), "complete classified Vulkan product")?
+    testing.assert(runtime_provider_evidence(extra_stage).is_none(), "extra_stage")?
+    testing.assert(runtime_provider_evidence(wrong_outcome).is_none(), "wrong_outcome")?
+    testing.assert(runtime_provider_evidence(wrong_product).is_none(), "wrong_product")?
+    testing.assert(runtime_provider_evidence(wrong_classifier).is_none(), "wrong_classifier")?
+    testing.assert(runtime_provider_evidence(missing_geometry).is_none(), "missing_geometry")?
+}
+
+fn classifier_algorithms(document: borrow json.Value) -> Option[Str] {
+    let events = document.get("traceEvents")?.elements()?
+    var scalar = false
+    var packed = false
+    for read event in events {
+        let entry = event.get("name")?.as_str()?
+        if entry != "linea_matmul_classify" && entry != "linea_matmul_classify_accelerated" { continue }
+        let args = event.get("args")?
+        let algorithm = args.get("classifier_algorithm")?.as_str()?
+        let lanes = manifest_value(args, "elements_per_thread")?
+        if algorithm == "scalar" && lanes == 1 {
+            scalar = true
+        } else if entry == "linea_matmul_classify_accelerated" && algorithm == "packed_uint4" && lanes == 4 {
+            packed = true
+        } else { return .None }
+    }
+    .Some(if packed && scalar { "packed_uint4,scalar" } else if packed { "packed_uint4" } else if scalar { "scalar" } else { "none" })
+}
+
+fn runtime_configuration_matches(document: borrow json.Value, workload: borrow json.Value) -> Option[Bool] {
+    let devices = document.get("linea")?.get("gpu_devices")?.elements()?
+    if devices.length() != 1 { return .None }
+    let device = borrow devices[0]
+    let request = workload.get("provider_request")?.as_str()?
+    let requested_float = workload.get("requested_float32_mode")?.as_str()?
+    let resolved_float = workload.get("resolved_float32_mode")?.as_str()?
+    let backend = workload.get("gpu_backend")?.as_str()?
+    .Some((request == "auto" || request == "mps" || request == "vulkan" || (request == "generated" && backend == "metal")) &&
+        (requested_float == "auto" || requested_float == "software" || requested_float == "guarded") &&
+        (resolved_float == "software" || resolved_float == "guarded" || resolved_float == "native") &&
+        (backend == "vulkan" || (backend == "metal" && resolved_float != "native" && (requested_float == "auto" || requested_float == resolved_float))) &&
+        device.get("backend")?.as_str() == .Some(backend) &&
+        device.get("requested_matrix_provider")?.as_str() == .Some(request) &&
+        device.get("requested_float32_mode")?.as_str() == .Some(requested_float) &&
+        device.get("float32_mode")?.as_str() == .Some(resolved_float))
+}
+
+test "classifier evidence records the actual algorithm and rejects inference from geometry" {
+    defer let packed = json.parse(r#"{"traceEvents":[{"name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"packed_uint4","elements_per_thread":4}}]}"#).unwrap()
+    defer let scalar = json.parse(r#"{"traceEvents":[{"name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"scalar","elements_per_thread":1}}]}"#).unwrap()
+    defer let false_pack = json.parse(r#"{"traceEvents":[{"name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"packed_uint4","elements_per_thread":1}}]}"#).unwrap()
+    defer let inferred = json.parse(r#"{"traceEvents":[{"name":"linea_matmul_classify_accelerated","args":{"groups_x":1,"groups_y":1}}]}"#).unwrap()
+    testing.assert_eq(classifier_algorithms(borrow packed), .Some("packed_uint4"), "actual packed algorithm")?
+    testing.assert_eq(classifier_algorithms(borrow scalar), .Some("scalar"), "actual scalar algorithm")?
+    testing.assert(classifier_algorithms(borrow false_pack).is_none(), "contradictory algorithm")?
+    testing.assert(classifier_algorithms(borrow inferred).is_none(), "unidentified algorithm")
+}
+
+test "runtime configuration binds requested provider and resolved floating point mode" {
+    defer let trace = json.parse(r#"{"linea":{"gpu_devices":[{"backend":"metal","requested_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded"}]}}"#).unwrap()
+    let configurations = [
+        r#"{"gpu_backend":"metal","provider_request":"mps","requested_float32_mode":"auto","resolved_float32_mode":"guarded"}"#,
+        r#"{"gpu_backend":"metal","provider_request":"mps","requested_float32_mode":"guarded","resolved_float32_mode":"guarded"}"#,
+        r#"{"gpu_backend":"metal","provider_request":"auto","requested_float32_mode":"auto","resolved_float32_mode":"guarded"}"#,
+        r#"{"gpu_backend":"metal","provider_request":"mps","requested_float32_mode":"software","resolved_float32_mode":"guarded"}"#,
+        r#"{"gpu_backend":"metal","provider_request":"mps","requested_float32_mode":"auto","resolved_float32_mode":"software"}"#,
+        r#"{"gpu_backend":"vulkan","provider_request":"mps","requested_float32_mode":"auto","resolved_float32_mode":"guarded"}"#,
+        r#"{"gpu_backend":"metal","provider_request":"mps"}"#,
+    ]
+    for index in UInt64(0)..configurations.length() {
+        defer let workload = json.parse(configurations[index]).unwrap()
+        testing.assert_eq(runtime_configuration_matches(borrow trace, borrow workload).unwrap_or(false), index == 0, "runtime arithmetic configuration")?
+    }
+}
+
+fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, side: Str, observations: UInt64, purpose: Str) -> Option[QualifiedPairIdentity] {
+    defer var path = String.new()
+    "{directory}/{source.prefix}-{pair}-{side}".fmt(&path).unwrap()
+    defer var manifest_path = String.new()
+    "{path.view()}.manifest.json".fmt(&manifest_path).unwrap()
+    defer var csv_path = String.new()
+    "{path.view()}.csv".fmt(&csv_path).unwrap()
+    defer let manifest = fs.read_text(fs.Path.from_str(manifest_path.view()).unwrap(), max_bytes: 4194304) else |_| { return .None }
+    defer let csv = fs.read_text(fs.Path.from_str(csv_path.view()).unwrap(), max_bytes: 1048576) else |_| { return .None }
+    defer var report_path = String.new()
+    "{directory}/{source.prefix}-{pair}-numerical.csv".fmt(&report_path).unwrap()
+    defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| { return .None }
+    defer let record = json.parse(manifest.view()) else |_| { return .None }
+    if !matches_sha256(csv_path.view(), record.get("timing_sha256")?.as_str()?) { return .None }
+    defer let binding = json.parse(record.get("numerical_evidence_json")?.as_str()?) else |_| { return .None }
+    if !matches_sha256(report_path.view(), binding.get("report_sha256")?.as_str()?) ||
+        !raw_artifact_matches(directory, source, pair, side, "input", record.get("input_sha256")?.as_str()?) ||
+        !raw_artifact_matches(directory, source, pair, side, "output", record.get("output_sha256")?.as_str()?) { return .None }
+    defer var device_adapter_path = String.new()
+    "{directory}/device-adapter.py".fmt(&device_adapter_path).unwrap()
+    if !matches_sha256(device_adapter_path.view(), record.get("device_adapter_sha256")?.as_str()?) { return .None }
+    let registry = record.get("physical_registry")?.as_str()?
+    let name = record.get("physical_device_name")?.as_str()?
+    defer var reference_path = String.new()
+    "{directory}/{source.prefix}-{pair}-torch.device.json".fmt(&reference_path).unwrap()
+    if !matches_sha256(reference_path.view(), record.get("reference_device_sha256")?.as_str()?) { return .None }
+    defer let reference_text = fs.read_text(fs.Path.from_str(reference_path.view()).unwrap(), max_bytes: 4096) else |_| { return .None }
+    defer let reference = json.parse(reference_text.view()) else |_| { return .None }
+    reference_device_valid(borrow reference, registry, name)?
+    let trace_hash = record.get("provider_trace_sha256")?.as_str()?
+    // The first candidate verifies the capture and binds its verified digest,
+    // provider claims and workload to the panel identity. Every later pair
+    // must present that same identity before its timing is accepted.
+    if side == "linea" && pair == 1 {
+        defer var trace_path = String.new()
+        "{directory}/{source.prefix}-provider.json".fmt(&trace_path).unwrap()
+        if !matches_sha256(trace_path.view(), trace_hash) { return .None }
+        defer let trace = fs.read_text(fs.Path.from_str(trace_path.view()).unwrap(), max_bytes: 268435456) else |_| { return .None }
+        defer let workload = json.parse(record.get("workload_json")?.as_str()?) else |_| { return .None }
+        let backend = workload.get("gpu_backend")?.as_str()?
+        let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
+        defer let document = json.parse(trace.view(), limits: limits) else |_| { return .None }
+        physical_device_document_matches(borrow document, registry, name, backend)?
+        let algorithms = classifier_algorithms(borrow document)?
+        if !runtime_configuration_matches(borrow document, borrow workload)? ||
+            workload.get("classifier_algorithms")?.as_str() != .Some(algorithms) { return .None }
+        let family = workload.get("family")?.as_str()?
+        if family == "dense" || family == "batched" || family == "attention" {
+            let warmup = manifest_value(borrow workload, "warmup")?
+            let measured = manifest_value(borrow workload, "measured")?
+            let group = manifest_value(borrow workload, "group")?
+            if warmup > 1000 || measured == 0 || measured > 1000 || group == 0 || group > 64 { return .None }
+            let products_per_sample = if workload.get("family")?.as_str() == .Some("attention") {
+                match workload.get("attention_layout") {
+                    Some(layout) => {
+                        if layout.as_str() != .Some("packed") { return .None }
+                        UInt64(6)
+                    },
+                    None => if manifest_value(borrow workload, "physical_windows") == .Some(UInt64(1)) { UInt64(36) } else { UInt64(6) },
+                }
+            } else { UInt64(1) }
+            let products = (warmup + measured) * group * products_per_sample
+            let evidence = runtime_provider_document_evidence(borrow document)?
+            if !provider_evidence_matches(evidence, borrow record, workload.get("matrix_policy")?.as_str()?, products, backend) { return .None }
+            if workload.get("provider_request")?.as_str() == .Some("mps") && (purpose == "primary" || purpose == "provider-control") && manifest_value(borrow record, "observed_native_admissions") != .Some(products) { return .None }
+        }
+    }
+    qualified_identity(manifest.view(), csv.view(), source.prefix, side, observations, actual_report: .Some(report.view()), expected_purpose: purpose)
+}
+
+fn same_qualified_identity(a: QualifiedPairIdentity, b: QualifiedPairIdentity) -> Bool {
+    a.workload.view() == b.workload.view() && a.hardware.view() == b.hardware.view() &&
+        a.model.view() == b.model.view() && a.os.view() == b.os.view() &&
+        a.physical_registry.view() == b.physical_registry.view() && a.physical_name.view() == b.physical_name.view() &&
+        a.revision.view() == b.revision.view() && a.input.view() == b.input.view() && a.builds.view() == b.builds.view()
+}
+
+test "numerical report validation rejects incomplete or nonfinite results" {
+    let valid = "elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n"
+    testing.assert(numerical_report_valid(valid, 2, 0.00001, false, 0.001, 0.00001), "matching complete output")?
+    testing.assert(!numerical_report_valid(valid, 3, 0.00001, false, 0.001, 0.00001), "mismatched expected extent")?
+    testing.assert(!numerical_report_valid("elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,1,1,1,0,0,0,0,0,0,0.001,0.00001,0.00001\n", 2, 0.00001, false, 0.001, 0.00001), "nonfinite result rejected")?
+    let wrong = "elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,1,2,0,1,0,1,1,1,1,0.001,0.00001,0.00001\n"
+    testing.assert(!numerical_report_valid(wrong, 2, 0.00001, false, 0.001, 0.00001), "excess norm rejected")?
+    let isolated = "elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,1,2,0,1,0,1,0.000001,0.001,1,0.001,0.00001,0.00001\n"
+    testing.assert(!numerical_report_valid(isolated, 2, 0.00001, false, 0.001, 0.00001), "small norm cannot conceal an elementwise failure")?
+    testing.assert(!numerical_report_valid(wrong, 2, 2.0, true, 0.0, 0.0), "strict bit mismatch rejected")
+}
+
+test "qualified benchmark manifest refuses altered timing and mismatched measurement geometry" {
+    let manifest = r#"{"schema":3,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","python_interpreter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"metal_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
+    let csv = "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n"
+    defer let valid = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1)
+    testing.assert(valid.is_some(), "valid manifest accepted")?
+    defer let changed = qualified_identity(manifest, "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,1,1,2\n", "mm-1-1-2", "linea", 1)
+    testing.assert(changed.is_none(), "timing corruption refused")?
+    defer let unmatched = qualified_identity(manifest, csv, "mm-1-1-3", "linea", 1)
+    testing.assert(unmatched.is_none(), "incompatible geometry refused")?
+    defer let incomplete = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 2)
+    testing.assert(incomplete.is_none(), "mismatched measurement count refused")?
+    defer let wrong_report = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1, actual_report: .Some("incorrect"))
+    testing.assert(wrong_report.is_none(), "corrupted numerical report refused")
+}
+
+// Aggregation is across alternating pairs. In particular, the median ratio
+// is the median of the individual pair ratios, and the signed excess is the
+// median of individual pair differences. These are isolated estimates.
+fn paired(directory: Str, source: PairSource, pairs: UInt64, budget: Option[(UInt64, Float64)], qualified: Bool = false, purpose: Str = "primary") -> UInt8 {
+    let op = copy(source.prefix)
+    let (calls, gap_ms) = copy(budget).unwrap_or((1, 1.0))
+    if pairs == 0 || pairs > 1000 || calls == 0 || !(gap_ms > 0.0 && gap_ms < Float64.from_bits(9218868437227405312)) {
+        return 2
+    }
+    defer var linea: mem.Vec[Float64] = mem.Vec.new()
+    defer var reference: mem.Vec[Float64] = mem.Vec.new()
+    defer var ratios: mem.Vec[Float64] = mem.Vec.new()
+    defer var differences: mem.Vec[Float64] = mem.Vec.new()
+    defer var rows = String.new()
+    defer var panel: QualifiedPairIdentity = .{
+        workload = String.new(), hardware = String.new(), physical_registry = String.new(), physical_name = String.new(), model = String.new(),
+        os = String.new(), revision = String.new(), input = String.new(),
+        builds = String.new(), executable = String.new(), numerical = String.new(),
+    }
+    defer var reference_binary = String.new()
+    for pair in UInt64(1)..(pairs + 1) {
+        let a = read_pair(directory, source, pair, source.candidate) else {
+            return 1
+        }
+        let b = read_pair(directory, source, pair, source.reference) else {
+            return 1
+        }
+        if a.count != b.count { return 1 }
+        if qualified {
+            defer let left = qualified_pair_identity(directory, source, pair, source.candidate, a.count, purpose) else { return 1 }
+            defer let right = qualified_pair_identity(directory, source, pair, source.reference, b.count, purpose) else { return 1 }
+            if !same_qualified_identity(left, right) || left.numerical.view() != right.numerical.view() || !verify_raw_pair(directory, source, pair, left) { return 1 }
+            if pair == 1 {
+                &panel.workload.append(left.workload.view()).unwrap()
+                &panel.hardware.append(left.hardware.view()).unwrap()
+                &panel.physical_registry.append(left.physical_registry.view()).unwrap()
+                &panel.physical_name.append(left.physical_name.view()).unwrap()
+                &panel.model.append(left.model.view()).unwrap()
+                &panel.os.append(left.os.view()).unwrap()
+                &panel.revision.append(left.revision.view()).unwrap()
+                &panel.input.append(left.input.view()).unwrap()
+                &panel.builds.append(left.builds.view()).unwrap()
+                &panel.executable.append(left.executable.view()).unwrap()
+                &reference_binary.append(right.executable.view()).unwrap()
+            } else if !same_qualified_identity(panel, left) || panel.executable.view() != left.executable.view() || reference_binary.view() != right.executable.view() {
+                return 1
+            }
+        }
+        let ratio = a.median_ns / b.median_ns
+        let excess = (a.median_ns - b.median_ns) * Float64(calls) / 1000000.0
+        &linea.push(a.median_ns).unwrap()
+        &reference.push(b.median_ns).unwrap()
+        &ratios.push(ratio).unwrap()
+        &differences.push(excess).unwrap()
+        "{op},{pair},{a.count},{a.median_ns},{b.median_ns},{ratio}".fmt(&rows).unwrap()
+        if budget.is_some() {
+            ",{calls},{excess},{100.0 * excess / gap_ms},{a.median_ns * Float64(calls) / 1000000.0}".fmt(&rows).unwrap()
+        }
+        &rows.append("\n").unwrap()
+    }
+    let a = median(&linea)
+    let b = median(&reference)
+    let ratio = median(&ratios)
+    let excess = median(&differences)
+    if qualified {
+        io.eprintln("qualification=manifest_and_output_verified,purpose={purpose}")
+    } else {
+        io.eprintln("qualification=exploratory_timing_only")
+    }
+    io.print(rows.view()).unwrap()
+    if budget.is_some() {
+        io.println("{op},median,{pairs},{a},{b},{ratio},{calls},{excess},{100.0 * excess / gap_ms},{a * Float64(calls) / 1000000.0}").unwrap()
+    } else {
+        io.println("{op},median,{pairs},{a},{b},{ratio}").unwrap()
+    }
+    0
+}
+
+@derive(Release)
+struct InteropSummary {
+    device_name: String,
+    device_id: String,
+    os: String,
+    count: UInt64,
+    chain: UInt64,
+    words: UInt64,
+    shared_bytes: UInt64,
+    device_ms: Float64,
+    roundtrip_ms: Float64,
+    submission_ms: Float64,
+}
+
+// Keep dependent-chain measurements separate from individual kernel timings.
+// Every row, including warmup, must attest the expected timeline and result.
+fn summarize_interop(csv: Str, operation: Str, warmup: UInt64) -> Option[InteropSummary] {
+    var lines = csv.lines()
+    let header = &lines.next().unwrap_or("")
+    let identified = header == "device_id,os,device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms"
+    if !identified && header != "device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms" { return .None }
+    defer var device_name = String.new()
+    defer var device_id = String.new()
+    defer var os_id = String.new()
+    defer var device_times: mem.Vec[Float64] = mem.Vec.new()
+    defer var roundtrip_times: mem.Vec[Float64] = mem.Vec.new()
+    defer var submission_times: mem.Vec[Float64] = mem.Vec.new()
+    var trial = UInt64(0)
+    var geometry = [UInt64(0), 0, 0]
+    let infinity = Float64.from_bits(9218868437227405312)
+    for row in lines {
+        var fields = row.split(",").unwrap()
+        if identified {
+            let id = &fields.next().unwrap_or("")
+            let os = &fields.next().unwrap_or("")
+            if id.length() != 64 || os.length() == 0 { return .None }
+            if trial == 0 {
+                &device_id.append(id).unwrap()
+                &os_id.append(os).unwrap()
+            } else if id != device_id.view() || os != os_id.view() { return .None }
+        }
+        let name = &fields.next().unwrap_or("")
+        if name.length() == 0 || &fields.next() != .Some(copy(operation)) {
+            return .None
+        }
+        let index = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
+        let chain = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
+        let words = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
+        let bytes = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
+        let timeline = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
+        let mismatches = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
+        if index != trial || trial > 1000000 || chain == 0 || chain > 1024 || words == 0 || words > bytes / 4 || timeline != (trial + 1) * (chain * 2 + 1) || mismatches != 0 {
+            return .None
+        }
+        let current_geometry = [chain, words, bytes]
+        if trial == 0 {
+            geometry = current_geometry
+            &device_name.append(name).unwrap()
+        } else if geometry != current_geometry || name != device_name.view() {
+            return .None
+        }
+        let device = &fields.next().unwrap_or("").parse[Float64]().unwrap_or(-1.0)
+        let roundtrip = &fields.next().unwrap_or("").parse[Float64]().unwrap_or(-1.0)
+        let submission = &fields.next().unwrap_or("").parse[Float64]().unwrap_or(-1.0)
+        if !(device > 0.0 && device < infinity && roundtrip > 0.0 && roundtrip < infinity && submission >= 0.0 && submission <= roundtrip) || &fields.next().is_some() {
+            return .None
+        }
+        if trial >= warmup {
+            &device_times.push(device).unwrap()
+            &roundtrip_times.push(roundtrip).unwrap()
+            &submission_times.push(submission).unwrap()
+        }
+        trial += 1
+    }
+    if device_times.length() == 0 {
+        return .None
+    }
+    let count = device_times.length()
+    .Some(.{ device_name, device_id, os = os_id, count, chain = geometry[0], words = geometry[1], shared_bytes = geometry[2], device_ms = median(&device_times), roundtrip_ms = median(&roundtrip_times), submission_ms = median(&submission_times) })
+}
+
+test "interop summary excludes warmup and validates every dependent result" {
+    let header = "device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms\n"
+    let rows = "M1,product,0,8,64,256,17,0,100,120,10\nM1,product,1,8,64,256,34,0,8,10,0.2\nM1,product,2,8,64,256,51,0,10,12,0.4\n"
+    defer var csv = String.new()
+    &csv.append(header).unwrap()
+    &csv.append(rows).unwrap()
+    defer let result = summarize_interop(csv.view(), "product", 1).unwrap()
+    testing.assert_eq(result.count, UInt64(2), "warmup exclusion")?
+    testing.assert_eq(result.chain, UInt64(8), "chain length")?
+    testing.assert_eq(result.device_ms, 9.0, "device median")?
+    testing.assert_eq(result.roundtrip_ms, 11.0, "roundtrip median")?
+    testing.assert((result.submission_ms - 0.3).abs() < 0.0000000001, "submission median")?
+    defer let empty = summarize_interop(csv.view(), "product", 3)
+    testing.assert(empty.is_none(), "empty measurement accepted")?
+    defer let incorrect = summarize_interop("device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms\nM1,product,0,8,64,256,17,1,8,10,0.2\n", "product", 0)
+    testing.assert(incorrect.is_none(), "incorrect result accepted")?
+    defer let timeline = summarize_interop("device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms\nM1,product,0,8,64,256,16,0,8,10,0.2\n", "product", 0)
+    testing.assert(timeline.is_none(), "incorrect timeline accepted")
+}
+
+// The individual files are validated before their paired ratios are admitted.
+fn read_interop_pair(directory: Str, side: Str, pair: UInt64, warmup: UInt64) -> Option[InteropSummary] {
+    defer var path = String.new()
+    "{directory}/{side}-{pair}.csv".fmt(&path).unwrap()
+    defer var operation = String.new()
+    "{side}-matrix".fmt(&operation).unwrap()
+    defer let data = fs.read_text(fs.Path.from_str(path.view()).unwrap(), max_bytes: 1048576) else |_| {
+        return .None
+    }
+    summarize_interop(data.view(), operation.view(), warmup)
+}
+
+fn interop_compatible(a: InteropSummary, b: InteropSummary) -> Bool {
+    a.device_name.view() == b.device_name.view() && a.device_id.view() == b.device_id.view() && a.os.view() == b.os.view() && a.count == b.count &&
+        a.chain == b.chain && a.words == b.words && a.shared_bytes == b.shared_bytes
+}
+
+test "interop pair rejects distinct device identities with identical geometry" {
+    let header = "device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms\n"
+    defer let a = String.join([copy(header), "M1,product,0,8,64,256,17,0,8,10,0.2\n"].as_slice(), "").unwrap()
+    defer let b = String.join([header, "M2,product,0,8,64,256,17,0,8,10,0.2\n"].as_slice(), "").unwrap()
+    defer let first = summarize_interop(a.view(), "product", 0).unwrap()
+    defer let second = summarize_interop(b.view(), "product", 0).unwrap()
+    testing.assert(interop_compatible(first, first), "matching identity")?
+    testing.assert(!interop_compatible(first, second), "different device identities refused")
+}
+
+test "interop stable identity rejects matching model on distinct machines" {
+    let header = "device_id,os,device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms\n"
+    defer let a = String.join([copy(header), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,Darwin1,M1,product,0,8,64,256,17,0,8,10,0.2\n"].as_slice(), "").unwrap()
+    defer let b = String.join([header, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,Darwin1,M1,product,0,8,64,256,17,0,8,10,0.2\n"].as_slice(), "").unwrap()
+    defer let first = summarize_interop(a.view(), "product", 0).unwrap()
+    defer let second = summarize_interop(b.view(), "product", 0).unwrap()
+    testing.assert(!interop_compatible(first, second), "different hardware identity rejected")
+}
+
+fn paired_interop(directory: Str, pairs: UInt64, warmup: UInt64, allow_legacy: Bool = false) -> UInt8 {
+    if pairs == 0 || pairs > 1000 {
+        return 2
+    }
+    defer var device_ratios: mem.Vec[Float64] = mem.Vec.new()
+    defer var elapsed_ratios: mem.Vec[Float64] = mem.Vec.new()
+    defer var strict_elapsed: mem.Vec[Float64] = mem.Vec.new()
+    defer var fused_elapsed: mem.Vec[Float64] = mem.Vec.new()
+    defer var savings: mem.Vec[Float64] = mem.Vec.new()
+    defer var panel_device = String.new()
+    defer var panel_id = String.new()
+    defer var panel_os = String.new()
+    var panel_geometry = [UInt64(0), 0, 0, 0]
+    io.println("pair,strict_ms_per_product,fused_ms_per_product,fused_over_strict,device_ratio,ms_saved_per_product").unwrap()
+    for pair in UInt64(1)..(pairs + 1) {
+        defer let strict = read_interop_pair(directory, "strict", pair, warmup) else {
+            return 1
+        }
+        defer let fused = read_interop_pair(directory, "fused", pair, warmup) else {
+            return 1
+        }
+        if !interop_compatible(strict, fused) || (!allow_legacy && strict.device_id.length() == 0) {
+            return 1
+        }
+        let geometry = [strict.count, strict.chain, strict.words, strict.shared_bytes]
+        if pair == 1 {
+            &panel_device.append(strict.device_name.view()).unwrap()
+            &panel_id.append(strict.device_id.view()).unwrap()
+            &panel_os.append(strict.os.view()).unwrap()
+            panel_geometry = geometry
+        } else if panel_device.view() != strict.device_name.view() || panel_id.view() != strict.device_id.view() || panel_os.view() != strict.os.view() || panel_geometry != geometry { return 1 }
+        let a = strict.roundtrip_ms / Float64(strict.chain)
+        let b = fused.roundtrip_ms / Float64(fused.chain)
+        let device_ratio = fused.device_ms / strict.device_ms
+        &strict_elapsed.push(a).unwrap()
+        &fused_elapsed.push(b).unwrap()
+        &elapsed_ratios.push(b / a).unwrap()
+        &device_ratios.push(device_ratio).unwrap()
+        &savings.push(a - b).unwrap()
+        io.println("{pair},{a},{b},{b / a},{device_ratio},{a - b}").unwrap()
+    }
+    io.eprintln("qualification={if allow_legacy { "exploratory" } else { "device_identity_verified" }}")
+    io.println("median,{median(&strict_elapsed)},{median(&fused_elapsed)},{median(&elapsed_ratios)},{median(&device_ratios)},{median(&savings)}").unwrap()
+    0
+}
+
+fn main() -> UInt8 {
+    let args = env.args()
+    if (args.count() == 5 || args.count() == 6) && args.at(1) == .Some("--matrix-provider-fixture") {
+        let backend = args.at(3).unwrap()
+        let packed = args.at(5) == .Some("packed")
+        if args.count() == 6 && !packed { return 2 }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 268435456) else |_| { return 1 }
+        if !matrix_provider_fixture(trace.view(), backend, args.at(4).unwrap(), packed) { return 1 }
+        io.println("true").unwrap()
+        return 0
+    }
+    if args.count() == 3 && args.at(1) == .Some("--matrix-medium-provider-fixture") {
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
+        if !medium_matrix_provider_fixture(trace.view()) { return 1 }
+        io.println("true").unwrap()
+        return 0
+    }
+    if args.count() == 4 && args.at(1) == .Some("--adamw-fusion-fixture") {
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
+        if !adamw_fusion_fixture(trace.view(), args.at(3).unwrap()) { return 1 }
+        io.println("true").unwrap()
+        return 0
+    }
+    if args.count() == 3 && (args.at(1) == .Some("--finite-pair-fixture") || args.at(1) == .Some("--finite-collection-fixture")) {
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
+        if !finite_pair_fixture(trace.view(), collection: args.at(1) == .Some("--finite-collection-fixture")) { return 1 }
+        io.println("true").unwrap()
+        return 0
+    }
+    if args.count() == 3 && args.at(1) == .Some("--native-row-softmax-fixture") {
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
+        if !native_row_softmax_fixture(trace.view()) { return 1 }
+        io.println("true").unwrap()
+        return 0
+    }
+    if args.count() == 3 && args.at(1) == .Some("--ordered-sum-fixture") {
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
+        if !ordered_sum_fixture(trace.view()) { return 1 }
+        io.println("true").unwrap()
+        return 0
+    }
+    if args.count() == 3 && args.at(1) == .Some("--strided-copy-fixture") {
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
+        if !strided_copy_fixture(trace.view()) { return 1 }
+        io.println("true").unwrap()
+        return 0
+    }
+    let qualified_summary = args.count() == 6 && args.at(1) == .Some("--verify-provider-summary-coverage")
+    if qualified_summary || (args.count() == 5 && (args.at(1) == .Some("--provider-evidence") || args.at(1) == .Some("--provider-summary"))) {
+        let backend = args.at(3).unwrap()
+        let policy = args.at(4).unwrap()
+        if (backend != "metal" && backend != "vulkan") || (policy != "strict" && policy != "accelerated") { return 2 }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 268435456) else |_| { return 1 }
+        let resolved = if qualified_summary {
+            let expected = args.at(5).unwrap().parse[UInt64]() else |_| { return 2 }
+            if expected == 0 { return 2 }
+            runtime_provider_summary(trace.view(), policy, expected: .Some(expected))
+        } else if args.at(1) == .Some("--provider-summary") {
+            runtime_provider_summary(trace.view(), policy)
+        } else {
+            runtime_provider_evidence(trace.view())
+        }
+        let evidence = resolved else { return 1 }
+        if evidence.native_backend != (backend == "metal") { return 1 }
+        io.println("{evidence.admitted},{evidence.rejected},{evidence.mps},{evidence.products},{provider_label(evidence, policy)}").unwrap()
+        return 0
+    }
+    if args.count() == 6 && args.at(1) == .Some("--qualified-control") {
+        let purpose = args.at(5).unwrap()
+        if purpose != "strict-control" && purpose != "provider-control" && purpose != "fallback-control" { return 2 }
+        let op = args.at(3).unwrap()
+        let source: PairSource = .{ prefix = copy(op), entry = copy(op), reference_entry = op, candidate = "linea", reference = "torch", field = .Elapsed }
+        return paired(args.at(2).unwrap(), source, args.at(4).unwrap().parse[UInt64]().unwrap_or(0), .None, qualified: true, purpose: purpose)
+    }
+    if args.count() == 5 && args.at(1) == .Some("--qualified-paired") {
+        let op = args.at(3).unwrap()
+        let source: PairSource = .{ prefix = copy(op), entry = copy(op), reference_entry = op, candidate = "linea", reference = "torch", field = .Elapsed }
+        return paired(args.at(2).unwrap(), source, args.at(4).unwrap().parse[UInt64]().unwrap_or(0), .None, qualified: true)
+    }
+    if args.count() == 5 && (args.at(1) == .Some("--interop-paired") || args.at(1) == .Some("--interop-paired-exploratory")) {
+        return paired_interop(args.at(2).unwrap(), args.at(3).unwrap().parse[UInt64]().unwrap_or(0), args.at(4).unwrap().parse[UInt64]().unwrap_or(UInt64.max), allow_legacy: args.at(1) == .Some("--interop-paired-exploratory"))
+    }
+    if args.count() == 5 && args.at(1) == .Some("--interop-summary") {
+        let op = args.at(2).unwrap()
+        let warmup = args.at(4).unwrap().parse[UInt64]().unwrap_or(UInt64.max)
+        defer let data = fs.read_text(fs.Path.from_arg(args, 3).unwrap(), max_bytes: 1048576) else |_| {
+            return 1
+        }
+        defer let summary = summarize_interop(data.view(), op, warmup) else {
+            return 1
+        }
+        io.println("{op},{summary.count},{summary.chain},{summary.device_ms},{summary.roundtrip_ms},{summary.submission_ms}").unwrap()
+        return 0
+    }
+    if args.count() == 4 && args.at(1) == .Some("--native-summary") {
+        let op = args.at(2).unwrap()
+        defer let data = fs.read_text(fs.Path.from_arg(args, 3).unwrap(), max_bytes: 1048576) else |_| {
+            return 1
+        }
+        let host = summarize_field(data.view(), op, .NativeHost) else {
+            return 1
+        }
+        let device = summarize_field(data.view(), op, .NativeDevice) else {
+            return 1
+        }
+        let encode = summarize_field(data.view(), op, .NativeEncode) else {
+            return 1
+        }
+        io.println("{op},{host.count},{host.median_ns},{device.median_ns},{encode.median_ns}").unwrap()
+        return 0
+    }
+    if args.count() == 7 && (args.at(1) == .Some("--paired") || args.at(1) == .Some("--paired-baseline")) {
+        let side = if args.at(1) == .Some("--paired") {
+            "torch"
+        } else {
+            "baseline"
+        }
+        let op = args.at(3).unwrap()
+        let source: PairSource = .{ prefix = copy(op), entry = copy(op), reference_entry = op, candidate = "linea", reference = side, field = .Elapsed }
+        return paired(args.at(2).unwrap(), source, args.at(4).unwrap().parse[UInt64]().unwrap_or(0), .Some((args.at(5).unwrap().parse[UInt64]().unwrap_or(0), args.at(6).unwrap().parse[Float64]().unwrap_or(0.0))))
+    }
+    if (args.count() == 5 || args.count() == 6) && args.at(1) == .Some("--paired-timing") {
+        let op = args.at(3).unwrap()
+        let reference = args.at(5).unwrap_or("baseline")
+        if reference != "baseline" && reference != "torch" { return 2 }
+        let source: PairSource = .{ prefix = copy(op), entry = copy(op), reference_entry = op, candidate = "linea", reference, field = .Elapsed }
+        return paired(args.at(2).unwrap(), source, args.at(4).unwrap().parse[UInt64]().unwrap_or(0), .None)
+    }
+    if args.count() == 9 && args.at(1) == .Some("--native-provider-timing") {
+        let source: PairSource = .{ prefix = args.at(3).unwrap(), entry = args.at(4).unwrap(),
+            reference_entry = args.at(5).unwrap(), candidate = args.at(6).unwrap(),
+            reference = args.at(7).unwrap(), field = .NativeDevice }
+        io.eprintln("qualification=exploratory_timing_only")
+        return paired(args.at(2).unwrap(), source, args.at(8).unwrap().parse[UInt64]().unwrap_or(0), .None)
+    }
+    if args.count() == 10 && args.at(1) == .Some("--native-paired") {
+        let source: PairSource = .{ prefix = args.at(3).unwrap(), entry = args.at(4).unwrap(), reference_entry = args.at(4).unwrap(), candidate = args.at(5).unwrap(), reference = args.at(6).unwrap(), field = .NativeDevice }
+        return paired(args.at(2).unwrap(), source, args.at(7).unwrap().parse[UInt64]().unwrap_or(0), .Some((args.at(8).unwrap().parse[UInt64]().unwrap_or(0), args.at(9).unwrap().parse[Float64]().unwrap_or(0.0))))
+    }
+    if args.count() != 4 && args.count() != 6 {
+        return 2
+    }
+    let op = args.at(1).unwrap()
+    defer let a = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| {
+        return 1
+    }
+    defer let b = fs.read_text(fs.Path.from_arg(args, 3).unwrap(), max_bytes: 1048576) else |_| {
+        return 1
+    }
+    let linea = summarize(a.view(), op) else {
+        return 1
+    }
+    let reference = summarize(b.view(), op) else {
+        return 1
+    }
+    defer var row = String.new()
+    "{op},{linea.count},{reference.count},{linea.median_ns},{reference.median_ns},{linea.median_ns / reference.median_ns},{linea.minimum_ns},{linea.maximum_ns},{reference.minimum_ns},{reference.maximum_ns}".fmt(&row).unwrap()
+    if args.count() == 6 {
+        let calls = args.at(4).unwrap().parse[UInt64]().unwrap_or(0)
+        let gap_ms = args.at(5).unwrap().parse[Float64]().unwrap_or(0.0)
+        if calls == 0 || !(gap_ms > 0.0 && gap_ms < Float64.from_bits(9218868437227405312)) {
+            return 2
+        }
+        let excess_ms = (linea.median_ns - reference.median_ns) * Float64(calls) / 1000000.0
+        let total_ms = linea.median_ns * Float64(calls) / 1000000.0
+        io.println("{row.view()},{calls},{excess_ms},{100.0 * excess_ms / gap_ms},{total_ms}").unwrap()
+    } else {
+        io.println(row.view()).unwrap()
+    }
+    0
+}

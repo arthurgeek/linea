@@ -34,6 +34,14 @@ traits/component_requirements_accept_generic_trait_arguments.lin
 traits/a_template_member_matches_bounds_positionally.lin
 # Materialization across modules, grouped standard derives, and linear release.
 traits/materialized_derives_are_ordinary_source
+# Associated-type folds materialize ordinary heterogeneous type applications.
+construction_derive/a_derived_associated_type_folds_a_heterogeneous_pipeline.lin
+construction_derive/a_product_type_fold_preserves_component_types_and_a_single_field.lin
+construction_derive/a_product_type_fold_mapper_keeps_lexical_bounds
+# Value folds materialize the same ownership and failure paths as ordinary source.
+construction_derive/a_value_fold_builds_a_heterogeneous_pipeline.lin
+construction_derive/a_value_fold_preserves_operand_precedence.lin
+construction_derive/a_value_fold_respects_recipe_local_capture_identity.lin
 # Rejected input retains reached views and editor diagnostics without codegen.
 traits/a_template_member_matches_its_signature.lin
 # Executable source whose canonical formatting changes its written bytes.

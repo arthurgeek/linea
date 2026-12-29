@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "clock.h"
+#include "profile.h"
 #include <sys/wait.h>
 
 /* A saved fiber stays alive until every producer has joined. These tests
@@ -198,11 +199,24 @@ static void continuation_entry(void *argument) {
     r->mapping = f->mapping;
     r->sentinel_address = &sentinel;
     r->observed[0] = current_carrier();
+    errno = ENOTTY;
+    unsigned long outer = linea_profile_begin("fixture.lin", "body", "outer", 1, 1, 1);
+    unsigned long inner = linea_profile_begin("fixture.lin", "outer", "inner", 2, 1, 2);
+    assert(outer && inner && outer != inner && errno == ENOTTY);
+    assert(profile_source_capture().call_id == inner && profile_source_capture().parent_call_id == outer);
+    assert(linea_profile_capture_origin() == inner);
+    assert(linea_profile_link_origin(outer) == 0);
     sentinel += 27;
     assert(linea_clock_sleep(0) == 0);
     assert(r->sequence++ == 1 && current_fiber() == f);
     assert(f->mapping == r->mapping && &sentinel == r->sentinel_address && sentinel == 0x175bf0b5UL);
     r->observed[1] = current_carrier();
+    assert(profile_source_capture().call_id == inner && profile_source_capture().parent_call_id == outer);
+    assert(profile_source_capture().origin_call_id == outer);
+    linea_profile_end(inner, "fixture.lin", "outer", "inner", 2, 1, 2);
+    assert(profile_source_capture().call_id == outer && profile_source_capture().parent_call_id == 0);
+    assert(linea_profile_link_origin(0) == outer);
+    assert(profile_source_capture().origin_call_id == 0);
     if (r->bind_after_first == 3) {
         struct linea_op operation = { .kind = LINEA_OP_READ };
         assert(linea_fiber_perform(&operation, unknown_attempt) == 17);
@@ -223,6 +237,9 @@ static void continuation_entry(void *argument) {
     assert(r->sequence++ == 2 && current_fiber() == f);
     assert(f->mapping == r->mapping && &sentinel == r->sentinel_address && sentinel == (0x175bf0b5UL ^ 0x3434UL));
     r->observed[2] = current_carrier();
+    assert(profile_source_capture().call_id == outer);
+    linea_profile_end(outer, "fixture.lin", "body", "outer", 1, 1, 1);
+    assert(profile_source_capture().call_id == 0);
 }
 
 static void continuation_finished(void *argument) {
@@ -529,7 +546,111 @@ static void check_affinity(void) {
     assert(pthread_setspecific(carrier_key, NULL) == 0);
 }
 
+static void check_profile_scope_growth(void) {
+    unsigned long scopes[40];
+    unsigned long lane = 0;
+    for (unsigned i = 0; i < 40; ++i) {
+        errno = ENOTTY;
+        scopes[i] = linea_profile_begin("fixture.lin", "caller", "callee", 1, 1, i);
+        struct profile_source source = profile_source_capture();
+        assert(scopes[i] != 0 && source.call_id == scopes[i] && errno == ENOTTY);
+        assert(source.parent_call_id == (i ? scopes[i - 1] : 0));
+        if (!i) lane = source.lane;
+        assert(lane > 1 && source.lane == lane && source.start_carrier != 0);
+    }
+    for (unsigned i = 40; i > 0; --i) {
+        linea_profile_end(scopes[i - 1], "fixture.lin", "caller", "callee", 1, 1, i - 1);
+        assert(profile_source_capture().call_id == (i > 1 ? scopes[i - 2] : 0));
+    }
+    /* A recording can outlive its call scope. A root-level replay must
+     * carry its origin into the next call, without keeping a stack frame. */
+    errno = ENOTTY;
+    assert(linea_profile_link_origin(scopes[0]) == 0 && errno == ENOTTY);
+    assert(profile_source_capture().origin_call_id == scopes[0]);
+    unsigned long replay = linea_profile_begin("fixture.lin", "main", "replay", 2, 1, 1);
+    assert(profile_source_capture().origin_call_id == scopes[0]);
+    assert(profile_source_capture().lane == lane);
+    linea_profile_end(replay, "fixture.lin", "main", "replay", 2, 1, 1);
+    assert(linea_profile_link_origin(0) == scopes[0] && errno == ENOTTY);
+    assert(profile_source_capture().origin_call_id == 0);
+}
+
+static void check_profile_lanes(void) {
+    struct linea_fiber first = {0}, second = {0};
+    struct carrier alternate = {0};
+    assert(pthread_once(&carrier_once, make_carrier_key) == 0);
+    assert(pthread_setspecific(carrier_key, &carrier) == 0);
+    carrier.executing = &first;
+    unsigned long a = linea_profile_begin("fixture.lin", "first", "work", 1, 1, 1);
+    const struct profile_source first_source = profile_source_capture();
+    carrier.executing = &second;
+    unsigned long b = linea_profile_begin("fixture.lin", "second", "work", 1, 1, 1);
+    const struct profile_source second_source = profile_source_capture();
+    assert(first_source.lane > 1 && second_source.lane > 1 && first_source.lane != second_source.lane);
+    assert(first_source.parent_call_id == 0 && second_source.parent_call_id == 0);
+    linea_profile_end(b, "fixture.lin", "second", "work", 1, 1, 1);
+    carrier.executing = NULL;
+    alternate.executing = &first;
+    assert(pthread_setspecific(carrier_key, &alternate) == 0);
+    assert(profile_source_capture().call_id == a && profile_source_capture().lane == first_source.lane);
+    linea_profile_end(a, "fixture.lin", "first", "work", 1, 1, 1);
+    a = linea_profile_begin("fixture.lin", "first", "again", 2, 1, 1);
+    assert(profile_source_capture().lane == first_source.lane);
+    linea_profile_end(a, "fixture.lin", "first", "again", 2, 1, 1);
+    alternate.executing = NULL;
+    assert(pthread_setspecific(carrier_key, NULL) == 0);
+}
+
+static void check_runtime_gpu_profile(void) {
+    char path[] = "/tmp/linea-runtime-profile.XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0 && unlink(path) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(setenv("LINEA_PROFILE_RUNTIME_TRACE", path, 1) == 0);
+        assert(setenv("LINEA_PROFILE_CAPACITY", "4", 1) == 0);
+        assert(setenv("LINEA_PROFILE_TIMESTAMPS", "0", 1) == 0);
+        assert(profile_runtime_gpu_open() == 0);
+        assert(profile_runtime_gpu_open() == 0);
+        assert(profile_gpu_enabled() && !profile_timestamps_enabled());
+        struct profile_gpu_event event = {
+            .entry = "linea_mps_matrix_product", .native_metal = 1,
+            .classifier_outcome = 1, .submission = 1, .command = 1,
+            .metal = { .generated_prepare_ns = 17, .mps_prepare_ns = 23,
+                .classifier_ready_at = 101, .commit_at = 105, .mps_cache_hit = 1 },
+        };
+        profile_gpu_record(&event);
+        exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    FILE *file = fopen(path, "r");
+    assert(file);
+    char trace[16384];
+    const size_t bytes = fread(trace, 1, sizeof(trace) - 1, file);
+    assert(!ferror(file) && feof(file));
+    trace[bytes] = 0;
+    assert(fclose(file) == 0);
+    assert(strstr(trace, "\"runtime_gpu_only\":true"));
+    assert(strstr(trace, "\"name\":\"linea_mps_matrix_product\""));
+    assert(strstr(trace, "\"dropped_events\":0"));
+    assert(strstr(trace, "\"metal_host\":{"));
+    assert(strstr(trace, "\"generated_prepare_ns\":\"17\""));
+    assert(strstr(trace, "\"mps_prepare_ns\":\"23\""));
+    assert(strstr(trace, "\"classifier_ready_ns\":\"101\""));
+    assert(strstr(trace, "\"mps_cache_hit\":1"));
+    assert(strstr(trace, "\"event_storage_bytes\":"));
+    assert(strstr(trace, "\"populated_event_bytes\":"));
+    assert(unlink(path) == 0);
+}
+
 int main(void) {
+    check_runtime_gpu_profile();
+    check_profile_scope_growth();
+    check_profile_lanes();
     (void)alarm(30);
     assert(pthread_mutex_init(&loop.metadata, NULL) == 0);
     carrier.loop = &loop;

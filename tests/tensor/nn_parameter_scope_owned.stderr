@@ -1,0 +1,10 @@
+error[T-Bound]: `T` requires `Owned`, and `nn.ParameterScope` can carry a borrow: it holds an observation of another value
+ --> tests/tensor/nn_parameter_scope_owned.lin:5:9
+  |
+5 |     mem.replace(&scope, replacement)
+  |         ^^^^^^^ `nn.ParameterScope` is not `Owned`; pass a value whose type owns everything it holds
+error[T-Bound]: `T` requires `Owned`, and `nn.ParameterBuilderScope[nn.ZeroParameterSource]` can carry a borrow: it holds an observation of another value
+ --> tests/tensor/nn_parameter_scope_owned.lin:9:9
+  |
+9 |     mem.replace(&scope, replacement)
+  |         ^^^^^^^ `nn.ParameterBuilderScope[nn.ZeroParameterSource]` is not `Owned`; pass a value whose type owns everything it holds

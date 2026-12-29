@@ -2,6 +2,13 @@
 //! and transferring validated image ownership to the host emitter's caller.
 const std = @import("std");
 const backend = @import("../backend/gpu.zig");
+const metal_image = @import("../backend/gpu/metal_image.zig");
+const matmul = @import("../backend/gpu/matmul.zig");
+const gelu_pair = @import("../backend/gpu/gelu_pair.zig");
+const layer_norm = @import("../backend/gpu/layer_norm.zig");
+const softmax_adjoint = @import("../backend/gpu/softmax_adjoint.zig");
+const softmax_forward = @import("../backend/gpu/softmax_forward.zig");
+const compensated_sum = @import("../backend/gpu/compensated_sum.zig");
 const spirv_fma = @import("../backend/gpu/spirv_fma.zig");
 const mir = @import("../mir/mir.zig");
 const Sink = @import("../diagnostics/sink.zig").Sink;
@@ -42,13 +49,39 @@ const Intermediates = struct {
         if (self.fma_image) |path| gpa.free(path);
     }
 
-    fn finish(self: Intermediates, io: std.Io, succeeded: bool, keep: bool, retain_failure: bool) void {
-        if ((succeeded and !keep) or (!succeeded and !retain_failure)) self.remove(io);
+    fn finish(self: Intermediates, gpa: std.mem.Allocator, io: std.Io, succeeded: bool, keep: bool, retain_failure: bool) void {
+        if ((succeeded and !keep) or (!succeeded and !retain_failure)) self.remove(gpa, io);
     }
 
-    fn remove(self: Intermediates, io: std.Io) void {
+    fn remove(self: Intermediates, gpa: std.mem.Allocator, io: std.Io) void {
         for ([_]?[]const u8{ self.source, self.checked, self.image, self.fma_image }) |maybe_path| {
             if (maybe_path) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        }
+        if (self.fma_image == null) {
+            for (metal_image.names) |entry| removeMetal(gpa, io, self.image, entry);
+            removeMetal(gpa, io, self.image, gelu_pair.entry);
+            for (layer_norm.entries) |entry| removeMetal(gpa, io, self.image, entry);
+            removeMetal(gpa, io, self.image, softmax_adjoint.entry);
+        } else {
+            removeMetal(gpa, io, self.image, metal_image.matrix_classifier);
+            removeMetal(gpa, io, self.image, "packed-" ++ metal_image.matrix_classifier);
+            removeMetal(gpa, io, self.image, softmax_forward.entry);
+            removeMetal(gpa, io, self.fma_image.?, softmax_forward.entry);
+            for (compensated_sum.entries) |entry| {
+                removeMetal(gpa, io, self.image, entry);
+                removeMetal(gpa, io, self.fma_image.?, entry);
+            }
+            for (metal_image.names) |entry| {
+                removeMetal(gpa, io, self.image, entry);
+                removeMetal(gpa, io, self.fma_image.?, entry);
+            }
+        }
+    }
+    fn removeMetal(gpa: std.mem.Allocator, io: std.Io, image: []const u8, entry: []const u8) void {
+        for ([_][]const u8{ "spv", "metal" }) |extension| {
+            const path = std.fmt.allocPrint(gpa, "{s}.{s}.{s}", .{ image, entry, extension }) catch continue;
+            defer gpa.free(path);
+            std.Io.Dir.cwd().deleteFile(io, path) catch {};
         }
     }
 };
@@ -66,6 +99,7 @@ fn freeImage(gpa: std.mem.Allocator, image: backend.Image) void {
     if (image.preserve) |bytes| gpa.free(bytes);
     if (image.guarded_fma) |bytes| gpa.free(bytes);
     if (image.preserve_fma) |bytes| gpa.free(bytes);
+    if (image.metal_entries) |bytes| gpa.free(bytes);
 }
 
 /// Removes the inputs belonging to these images after the complete host
@@ -93,7 +127,7 @@ fn removeInput(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, input: In
     for (std.enums.values(backend.Profile)) |profile| {
         const path = Intermediates.init(gpa, prefix, input.function, mode, profile) catch continue;
         defer path.deinit(gpa);
-        path.remove(io);
+        path.remove(gpa, io);
     }
 }
 
@@ -108,6 +142,7 @@ pub fn prepare(
     prefix: []const u8,
     keep: bool,
     retain_failure: bool,
+    native_metal: bool,
 ) !Result {
     if (!@import("build_options").gpu) return .{ .images = try gpa.alloc(backend.Image, 0) };
     const sources = (try backend.emitAll(gpa, module, sink)) orelse return .defect;
@@ -134,7 +169,7 @@ pub fn prepare(
     defer for (paths[0..path_count]) |path| {
         // Builds retain failed inputs. Tests settle temporary inputs even
         // when preparation exits before it can return owned images.
-        path.finish(io, succeeded, keep, retain_failure);
+        path.finish(gpa, io, succeeded, keep, retain_failure);
         path.deinit(gpa);
     };
 
@@ -163,6 +198,18 @@ pub fn prepare(
                     .int64_storage = source.int64_storage,
                 };
                 image_count += 1;
+                if (native_metal and toolchain.Tool.metal_shader_converter.enabled() and
+                    !source.strict_f64 and !source.int64_storage and !source.mixed_conversion)
+                {
+                    var native: std.ArrayList(u8) = .empty;
+                    defer native.deinit(gpa);
+                    for (metal_image.names) |entry| {
+                        const semantic: NativeSpecialization = if (source.kind == .map_split_typed and source.function == module.gpu_gelu_pair and std.mem.eql(u8, entry, "linea_map_split")) .gelu else if (source.kind == .zip_uniform and source.function == module.gpu_layer_norm_inverse and std.mem.eql(u8, entry, "linea_zip")) .{ .layer_norm = source.function } else if (source.kind == .zip_uniform and source.function == module.gpu_softmax_adjoint and std.mem.eql(u8, entry, "linea_zip")) .{ .softmax_adjoint = source.function } else .none;
+                        if (try appendNativeEntry(gpa, io, bytes, path.image, entry, entry, &native, semantic)) |refusal|
+                            return .{ .failure = refusal };
+                    }
+                    if (native.items.len != 0) images[image_count - 1].metal_entries = try native.toOwnedSlice(gpa);
+                }
             },
             .guarded, .preserve => {
                 const image = &images[image_count - 1];
@@ -174,11 +221,105 @@ pub fn prepare(
                     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fma_path, .data = fma_bytes });
                     if (try toolchain.validateGpuImage(gpa, io, fma_path)) |refusal| return .{ .failure = refusal };
                 } else std.Io.Dir.cwd().deleteFile(io, fma_path) catch {};
+                // Matrix admission remains integer-only. Other eligible
+                // callbacks also carry the existing strict guarded profile
+                // for devices that qualify the native rounding mode.
+                if (native_metal and toolchain.Tool.metal_shader_converter.enabled() and
+                    source.profile == .guarded and !source.strict_f64 and !source.int64_storage and !source.mixed_conversion)
+                {
+                    var native: std.ArrayList(u8) = .empty;
+                    defer native.deinit(gpa);
+                    if (image.metal_entries) |previous| try native.appendSlice(gpa, previous);
+                    if (source.kind == .matmul) {
+                        if (try appendNativeEntry(gpa, io, bytes, path.image, metal_image.matrix_classifier, metal_image.matrix_classifier, &native, .none)) |refusal|
+                            return .{ .failure = refusal };
+                    } else {
+                        const guarded = image.guarded_fma orelse bytes;
+                        const guarded_path = if (image.guarded_fma != null) fma_path else path.image;
+                        for (metal_image.names) |entry| {
+                            const name = try std.fmt.allocPrint(gpa, "guarded:{s}", .{entry});
+                            defer gpa.free(name);
+                            const semantic: NativeSpecialization = if (source.kind == .reduce and source.function == module.gpu_add_elements and std.mem.eql(u8, entry, "linea_axis_reduce_regular")) .{ .compensated_sum = source.function } else if (source.kind == .zip_uniform and source.function == module.gpu_softmax_forward and std.mem.eql(u8, entry, "linea_zip")) .{ .softmax_forward = source.function } else .none;
+                            if (try appendNativeEntry(gpa, io, guarded, guarded_path, entry, name, &native, semantic)) |refusal|
+                                return .{ .failure = refusal };
+                        }
+                    }
+                    if (native.items.len != 0) {
+                        const combined = try native.toOwnedSlice(gpa);
+                        if (image.metal_entries) |previous| gpa.free(previous);
+                        image.metal_entries = combined;
+                    }
+                }
             },
         }
     }
     succeeded = true;
     return .{ .images = images };
+}
+
+const NativeSpecialization = union(enum) { none, gelu, layer_norm: mir.FunctionId, softmax_adjoint: mir.FunctionId, softmax_forward: mir.FunctionId, compensated_sum: mir.FunctionId };
+
+fn appendNativeEntry(gpa: std.mem.Allocator, io: std.Io, bytes: []const u8, path: []const u8, entry: []const u8, name: []const u8, out: *std.ArrayList(u8), semantic: NativeSpecialization) !?toolchain.Failure {
+    const selected = try std.fmt.allocPrint(gpa, "{s}.{s}.spv", .{ path, entry });
+    defer gpa.free(selected);
+    const msl = try std.fmt.allocPrint(gpa, "{s}.{s}.metal", .{ path, entry });
+    defer gpa.free(msl);
+    const refusal = toolchain.metalShader(gpa, io, bytes, entry, selected, msl) catch |err| switch (err) {
+        error.EntryNotFound => return null,
+        else => return err,
+    };
+    if (refusal) |failure| return failure;
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, msl, gpa, .unlimited);
+    defer gpa.free(source);
+    if (try metal_image.bindingLayout(bytes, source, entry)) |layout| {
+        try (metal_image.Entry{ .name = name, .source = source, .bindings = layout }).append(gpa, out);
+        if (std.mem.eql(u8, entry, metal_image.matrix_classifier)) {
+            const packed_source = matmul.native_packed_classifier;
+            if ((try metal_image.bindingLayout(bytes, packed_source, entry)) == layout) {
+                try (metal_image.Entry{ .name = "packed:" ++ metal_image.matrix_classifier, .source = packed_source, .bindings = layout }).append(gpa, out);
+                const packed_path = try std.fmt.allocPrint(gpa, "{s}.packed-{s}.metal", .{ path, entry });
+                defer gpa.free(packed_path);
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = packed_path, .data = packed_source });
+            }
+        }
+        switch (semantic) {
+            .none => {},
+            .gelu => if (try gelu_pair.source(gpa, source)) |specialized| {
+                defer gpa.free(specialized);
+                try appendSpecializedEntry(gpa, io, bytes, path, gelu_pair.entry, specialized, layout, out);
+            },
+            .compensated_sum => |function| for (compensated_sum.entries) |specialized_entry| {
+                if (try compensated_sum.source(gpa, source, @intCast(function.index()), specialized_entry)) |specialized| {
+                    defer gpa.free(specialized);
+                    try appendSpecializedEntry(gpa, io, bytes, path, specialized_entry, specialized, layout, out);
+                }
+            },
+            .softmax_forward => |function| if (try softmax_forward.source(gpa, source, @intCast(function.index()))) |specialized| {
+                defer gpa.free(specialized);
+                try appendSpecializedEntry(gpa, io, bytes, path, softmax_forward.entry, specialized, layout, out);
+            },
+            .softmax_adjoint => |function| if (try softmax_adjoint.source(gpa, source, @intCast(function.index()))) |specialized| {
+                defer gpa.free(specialized);
+                try appendSpecializedEntry(gpa, io, bytes, path, softmax_adjoint.entry, specialized, layout, out);
+            },
+            .layer_norm => |function| for (layer_norm.entries) |specialized_entry| {
+                if (try layer_norm.source(gpa, source, @intCast(function.index()), specialized_entry)) |specialized| {
+                    defer gpa.free(specialized);
+                    try appendSpecializedEntry(gpa, io, bytes, path, specialized_entry, specialized, layout, out);
+                }
+            },
+        }
+    }
+    return null;
+}
+
+fn appendSpecializedEntry(gpa: std.mem.Allocator, io: std.Io, bytes: []const u8, path: []const u8, entry: []const u8, specialized: []const u8, layout: u32, out: *std.ArrayList(u8)) !void {
+    const native_layout = (try metal_image.bindingLayout(bytes, specialized, entry)) orelse return;
+    if (layout != native_layout) return;
+    try (metal_image.Entry{ .name = entry, .source = specialized, .bindings = layout }).append(gpa, out);
+    const specialized_path = try std.fmt.allocPrint(gpa, "{s}.{s}.metal", .{ path, entry });
+    defer gpa.free(specialized_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = specialized_path, .data = specialized });
 }
 
 test "driver compilation GPU preparation failures settle test inputs only" {
@@ -196,7 +337,7 @@ test "driver compilation GPU preparation failures settle test inputs only" {
         for ([_]bool{ true, false }) |retain_failure| {
             for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path|
                 try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "prepared" });
-            paths.finish(io, false, true, retain_failure);
+            paths.finish(t.allocator, io, false, true, retain_failure);
             for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path| {
                 if (retain_failure) {
                     try std.Io.Dir.cwd().access(io, path, .{});
@@ -242,7 +383,7 @@ test "CPU-only preparation bypasses device admission independently of tool argum
         .entry = .none,
     };
     var sink = Sink.init(gpa);
-    switch (try prepare(gpa, t.io, &module, &sink, "cpu-only-preparation", false, false)) {
+    switch (try prepare(gpa, t.io, &module, &sink, "cpu-only-preparation", false, false, false)) {
         .images => |images| try t.expectEqual(@as(usize, 0), images.len),
         else => return error.UnexpectedDevicePreparation,
     }

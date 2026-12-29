@@ -491,3 +491,248 @@ count relation is a compiler error; a dynamic count is checked at function entry
 Source and destination span bounds remain separate checks before element access.
 These requirements also work on ordinary user functions; they are independent
 of the array's `@simd` lowering request. See [Requiring valid inputs](01-linea-in-an-hour.md#requiring-valid-inputs).
+
+## Validate finite observations and measure their variance
+
+Both floating-point types provide `is_finite()`. It accepts both signed
+zeros, subnormals and the largest finite value, and rejects either infinity
+and all NaN representations. A Float32 predicate can run on a supported
+device as part of an admitted numerical function.
+
+`num.Moments` accumulates a stream in Float64 using Welford's recurrence.
+The population variance divides by the number of observations. The sample
+variance divides by one less. An empty population has no variance, and the
+sample variance is also absent for a single observation. A population with
+one finite observation has zero variance.
+
+```linea
+import std.io
+import std.num
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println(Float32.from_bits(1).is_finite())?
+    io.println((Float32(1.0) / 0.0).is_finite())?
+
+    var moments = num.Moments.new()
+    for value in [Float64(1.0), 2.0, 3.0] {
+        &moments.add(value)
+    }
+    io.println("{moments.population_variance().unwrap():.4}")?
+    io.println("{moments.sample_variance().unwrap():.4}")?
+    .Ok(0)
+}
+```
+
+```text
+true
+false
+0.6667
+1.0000
+```
+
+## Compare numerical results
+
+`num.compare_f32` and `num.compare_f64` return the original typed bit words,
+absolute and relative scalar errors, and numerical ULP distance. `exact_bits()`
+compares the original representations. Positive and negative zero have the
+same ULP position and distinct bits. `within_ulps(maximum:)` refuses nonfinite
+operands, while `ulp_distance` and `ulp_valid` retain the diagnostic information.
+`num.absolute_close_f32` uses Float32 subtraction at the specified tolerance;
+`num.absolute_close_f64` uses Float64 arithmetic. An invalid tolerance or
+nonfinite pair fails either absolute predicate.
+
+For a collection, `num.compare_f32_slices` requires equal lengths and accumulates
+promoted Float64 differences in traversal order. `num.Difference.new` provides
+the same checked accumulator for streaming observations and Float64 inputs.
+It retains the maximum absolute error, first worst index, count of nonfinite
+pairs, count beyond the absolute tolerance and the two unscaled squared sums.
+`relative_l2()` is infinite for a nonfinite pair, a nonzero error against a zero
+reference or an overflowing sum. `finite_sums_within_relative_l2_squared`
+compares those sums directly against the supplied squared tolerance. A caller
+requiring an entirely finite match also checks `nonfinite == 0`; absolute
+failure counts include every nonfinite pair. These operations allow separate
+tolerances for weights, optimizer moments and parameter updates.
+
+## Walk checked archive elements
+
+An archive exposes a checked flat row-major sequence of its tensor values.
+Each element is decoded as an owned scalar, even when its little-endian
+payload is unaligned. The sequence borrows the archive's original bytes.
+
+```linea
+import std.io
+import std.safetensors
+
+fn main() -> UInt8 {
+    var builder = safetensors.Builder.new()
+    &builder.add_matrix("weights", [[Float32(1.0), -2.0]]).unwrap()
+    defer let bytes = builder.finish().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    let weights = archive.elements[Float32, 2]("weights", [UInt64(1), 2]).unwrap()
+    for value in weights {
+        io.println(value).unwrap()
+    }
+    0
+}
+```
+
+```text
+1.0
+-2.0
+```
+
+Use `at(index)` for checked random access. A sequence adapter or `for` loop
+consumes the view and walks its values in order without allocating a decoded
+tensor. Keep the original payload owner alive through the final use.
+
+## Differentiate a recorded scalar objective
+
+Use `tensor.value_and_grad` for a function that records a scalar objective
+on the existing CPU gradient tape. Each input position identifies one
+borrowed tensor and the target index chooses its derivative. The returned
+adjoint owns its values independently of the recording and the input.
+
+```linea
+import std.io
+import std.tensor
+
+fn square(inout tape: tensor.GradientTape[Float32, 1], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    &tape.binary(inputs[0], inputs[0], .Multiply)
+}
+
+fn main() -> UInt8 {
+    defer let input = tensor.from_slice([Float32(3.0)].as_slice(), [UInt64(1)]).unwrap()
+    let (value, gradient) = tensor.value_and_grad([borrow input], wrt: 0, objective: square).unwrap()
+    defer gradient.release()
+    io.println("{value}, {gradient.values()[0]}").unwrap()
+    0
+}
+```
+
+```text
+9.0, 6.0
+```
+
+The callback appends existing supported tape operations. Resetting or
+replacing the tape during the callback invalidates the recording and returns
+UnknownNode. `tensor.grad`
+returns only the chosen gradient. A non-scalar result, invalid input index
+or unsupported derivative produces a checked error. Compiler-generated ordinary-function differentiation requires further
+support. The rank-two Float32 recording callback also runs through
+`execution.Context.value_and_grad` or `Context.grad` on an admitted GPU.
+Both results remain in the selected domain until an explicit snapshot.
+
+The same scalar objective can use resident execution. The context takes
+rank-two Float32 inputs and uses the existing matrix-program reverse pass
+on the GPU, without downloading those inputs. The result and its derivative
+remain in that execution domain until the caller requests a snapshot.
+
+```linea
+import std.io
+import std.tensor
+import std.tensor.execution
+
+fn square(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    &tape.binary(inputs[0], inputs[0], .Multiply)
+}
+
+fn main() -> UInt8 {
+    defer let context = execution.Context.open(.Cpu).unwrap()
+    defer let x = context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let (value, derivative) = context.value_and_grad([borrow x], wrt: 0, objective: square).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let y = value.snapshot().unwrap()
+    defer let dy = derivative.snapshot().unwrap()
+    io.println("square(3): {y[0]}, derivative: {dy[0]}").unwrap()
+    0
+}
+```
+
+```text
+square(3): 9.0, derivative: 6.0
+```
+
+Select `.Metal` or `.Vulkan` to run the same recorded objective on its
+physical provider. The derivative-only `context.grad` leaves the result
+resident too. At present each function-level call records its objective;
+repeated prepared training uses the reusable plans in `std.nn`.
+
+## Differentiate an ordinary scalar function
+
+The compiler can record a supported unary Float32 or Float64 arithmetic
+function from its checked operations. The scalar objective and derivative
+come from the existing gradient tape.
+
+```linea
+import std.io
+import std.tensor
+
+fn square(value: Float32) -> Float32 {
+    value * value
+}
+
+fn main() -> UInt8 {
+    let (value, derivative) = tensor.scalar_value_and_grad(square, Float32(3.0)).unwrap()
+    io.println("square(3): {value}, derivative: {derivative}").unwrap()
+    0
+}
+```
+
+```text
+square(3): 9.0, derivative: 6.0
+```
+
+Local scalar bindings, constants and arithmetic along one acyclic return
+chain are supported. A callable containing unsupported control flow or
+effects reports `UnsupportedDerivative` before executing the callable.
+The explicit recording callback remains available for tensor objectives.
+
+## Infer fixed and variable-row matrix dimensions
+
+The execution context can retain the two dimensions of a fixed matrix in
+its type. For a slice of fixed-width rows, the row count stays dynamic and
+the feature width is static. The same selected context performs the product
+and reports unavailable explicit devices.
+
+```linea
+import std.io
+import std.tensor.execution
+
+fn main() -> UInt8 {
+    defer let context = execution.Context.open(.Cpu).unwrap()
+    let inputs = [[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]]
+    defer let weights = context.matrix([[Float32(1.0)], [2.0]]).unwrap()
+    defer let fixed = context.matrix(inputs).unwrap()
+    defer let result = fixed.matmul(weights, on: context).unwrap()
+    let values = result.to_array().unwrap()
+    io.println("{values[0][0]}, {values[2][0]}").unwrap()
+
+    defer let batch = context.matrix_batch(inputs.as_slice().subspan(0, 2).unwrap()).unwrap()
+    defer let projected = batch.matmul(weights, on: context).unwrap()
+    defer let scores = projected.snapshot().unwrap()
+    io.println("{scores[0]}, {scores[1]}").unwrap()
+    0
+}
+```
+
+```text
+5.0, 17.0
+5.0, 11.0
+```
+
+The inner dimensions of a typed product must agree at compile time.
+`from_array` checks a dynamic owner at a boundary and returns the original
+owner on refusal. The fixed and mixed wrappers use the existing CPU and
+GPU array storage, and readback remains explicit.
+
+A decoder's indexed forward graph can also retain the key and value rows
+needed for future tokens. The `nn.CachedDecoder` API prepares these
+observations and the single-row segments from a `DecoderRecording`
+definition. It chooses CPU or resident GPU execution at preparation, reuses
+the existing matrix and normalization operations, and publishes an appended
+token only when its computation has succeeded. The MiniGPT example uses
+the same model definition for its full-context and growing-prefix paths.
+For learned absolute positions, the next forward computation after an
+eviction must replay the shifted context. See
+[the MiniGPT example](../../examples/mini-gpt/README.md).

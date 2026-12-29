@@ -1,0 +1,57 @@
+import std.mem
+import std.hash
+import std.testing
+
+@derive(Display, Release)
+pub enum ExecutableIdentityError {
+    Open(Int64),
+    Read(Int64),
+    Changed(Int64),
+    Close(Int64),
+    Allocation(mem.Oom),
+    TooLarge,
+}
+
+fn digest_executable(fd: Int32, inout bytes: mem.Buffer[mem.SystemAllocator]) -> Result[[UInt8; 32], ExecutableIdentityError] {
+    var digest = hash.Sha256.new()
+    let capacity = bytes.length()
+    loop {
+        let count = mem.read_fd(&bytes, fd, 0, capacity)
+        if count < 0 {
+            return .Err(.Read(-count))
+        }
+        if count == 0 {
+            return .Ok(digest.finish())
+        }
+        if !&digest.update(bytes.as_slice().subspan(0, UInt64(count)).unwrap()) {
+            return .Err(.TooLarge)
+        }
+    }
+}
+
+/// SHA-256 of the running executable's file image. The operating system
+/// must establish the original image identity; a replaced or unavailable
+/// file is reported as an error. Memory use is independent of image size.
+pub fn executable_identity() -> Result[[UInt8; 32], ExecutableIdentityError] {
+    defer var bytes = mem.system().acquire(65536).map_err(|sink error| ExecutableIdentityError.Allocation(error))?
+    let fd = mem.open_executable_fd()
+    if fd < 0 {
+        return .Err(.Open(-fd))
+    }
+    let digest = digest_executable(Int32(fd), &bytes)
+    let validated = mem.validate_executable_fd(Int32(fd))
+    let closed = mem.close_fd(Int32(fd))
+    let value = digest?
+    if validated < 0 {
+        return .Err(.Changed(-validated))
+    }
+    if closed < 0 {
+        return .Err(.Close(-closed))
+    }
+    .Ok(value)
+}
+
+test "running executable identity is stable across independent reads" {
+    let first = executable_identity().unwrap()
+    testing.assert_eq(executable_identity().unwrap(), first, "executable identity changed")
+}

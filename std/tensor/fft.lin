@@ -132,7 +132,7 @@ fn prepare_chirp[A: Allocator](inout chirp: mem.Vec[FftPair, A], inout kernel: m
         }
         residue = (residue + 2 * index + 1) % period
     }
-    radix_two_fft(&kernel, roots, false)
+    radix_two_fft(&kernel, roots, inverse: false)
 }
 
 impl[T: CpuFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
@@ -148,12 +148,12 @@ impl[T: CpuFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
 
     /// Apply forward transforms along distinct axes in the given order.
     pub fn fft_axes[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count]) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
-        self.transform_fourier(imaginary, axes, false)
+        self.transform_fourier(imaginary, axes, inverse: false)
     }
 
     /// Apply inverse transforms along distinct axes in the given order.
     pub fn ifft_axes[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count]) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
-        self.transform_fourier(imaginary, axes, true)
+        self.transform_fourier(imaginary, axes, inverse: true)
     }
 
     fn transform_fourier[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count], inverse: Bool) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
@@ -180,7 +180,7 @@ impl[T: CpuFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
             let axis = axes[index]
             let plan = copy(plans[axis]).unwrap()
             if plan.work > 1 {
-                fourier_lines(allocator, &real_data.values, &imag_data.values, shape[axis], plan, inverse)?
+                fourier_lines(allocator, &real_data.values, &imag_data.values, shape[axis], plan, inverse: inverse)?
             }
         }
         defer let real_result: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(real_data, shape)?
@@ -351,12 +351,12 @@ impl[A: Allocator] FourierBuffers[A] {
         for index in width..work {
             self.line[index] = (0.0, 0.0)
         }
-        radix_two_fft(&self.line, self.roots.as_slice(), false)
+        radix_two_fft(&self.line, self.roots.as_slice(), inverse: false)
         if self.chirp.length() != 0 {
             for index in UInt64(0)..work {
                 self.line[index] = complex_product(self.line[index], self.kernel[index])
             }
-            radix_two_fft(&self.line, self.roots.as_slice(), true)
+            radix_two_fft(&self.line, self.roots.as_slice(), inverse: true)
         }
     }
 

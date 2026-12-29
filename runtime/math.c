@@ -4,9 +4,22 @@
 #include <fenv.h>
 #include <float.h>
 #include <math.h>
+#include <limits.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <emmintrin.h>
+#endif
+
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
 
 #pragma STDC FENV_ACCESS ON
 
@@ -88,6 +101,195 @@ static void leave(const struct math_environment *saved) {
     errno = saved->error;
 }
 
+/* Ordered compensated squares in binary64. The caller owns the typed
+ * input slice and two disjoint state words. Publish only after the entire
+ * slice has passed. A nonfinite intermediate retains the scalar fallback's
+ * canonical NaN semantics by declining the native result. */
+int linea_cpu_squared_sum_f32(unsigned long at, unsigned long count,
+        unsigned long *total_bits, unsigned long *correction_bits) {
+    _Static_assert(sizeof(float) == sizeof(uint32_t) && FLT_MANT_DIG == 24 &&
+        FLT_MAX_EXP == 128 && FLT_MIN_EXP == -125, "binary32 storage required");
+    if (count == 0) return 1;
+    if (!at || count > (UINTPTR_MAX - at) / sizeof(float)) return -1;
+    if ((*total_bits & MAGNITUDE) >= INFINITY_BITS ||
+        (*correction_bits & MAGNITUDE) >= INFINITY_BITS) return -1;
+    double total = number(*total_bits), correction = number(*correction_bits);
+    const float *values = (const float *)(uintptr_t)at;
+    const struct math_environment saved = enter();
+    for (unsigned long i = 0; i < count; ++i) {
+        uint32_t bits;
+        memcpy(&bits, values + i, sizeof bits);
+        if ((bits & UINT32_C(0x7f800000)) == UINT32_C(0x7f800000)) {
+            leave(&saved);
+            return 0;
+        }
+        const double x = values[i];
+        const double adjusted = x * x - correction;
+        const double next = total + adjusted;
+        correction = (next - total) - adjusted;
+        total = next;
+    }
+    const int completed = isfinite(total) && isfinite(correction);
+    leave(&saved);
+    if (!completed) return -1;
+    *total_bits = encoding(total);
+    *correction_bits = encoding(correction);
+    return 1;
+}
+
+static _Atomic unsigned long cpu_matrix_admitted;
+
+unsigned long linea_cpu_matrix_admissions(void) {
+    return atomic_load_explicit(&cpu_matrix_admitted, memory_order_relaxed);
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+/* The Apple LP64 CBLAS ABI accepts signed 32-bit dimensions and full
+ * binary32 operands. The optional system framework is loaded once, with
+ * no SDK dependency on other targets. The retained loader reference keeps
+ * the resolved entry valid for the lifetime of the process. */
+enum cpu_blas_layout { cpu_blas_row_major = 101 };
+enum cpu_blas_transpose { cpu_blas_no_transpose = 111, cpu_blas_transposed = 112 };
+typedef void (*cpu_sgemm_fn)(enum cpu_blas_layout, enum cpu_blas_transpose,
+    enum cpu_blas_transpose, int, int, int, float, const float *, int,
+    const float *, int, float, float *, int);
+static pthread_once_t cpu_matrix_once = PTHREAD_ONCE_INIT;
+static cpu_sgemm_fn cpu_sgemm;
+
+static void load_cpu_matrix(void) {
+    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
+        RTLD_NOW | RTLD_LOCAL);
+    if (!library) return;
+    void *symbol = dlsym(library, "cblas_sgemm");
+    if (symbol && sizeof(symbol) == sizeof(cpu_sgemm)) {
+        memcpy(&cpu_sgemm, &symbol, sizeof(symbol));
+    } else {
+        dlclose(library);
+    }
+}
+
+struct cpu_matrix_words {
+    unsigned long left, right, output;
+};
+
+static int cpu_matrix_geometry(unsigned long batches, unsigned long rows,
+        unsigned long inner, unsigned long columns, struct cpu_matrix_words *words) {
+    if (!batches || !rows || !inner || !columns || rows > INT_MAX ||
+        inner > (1ul << 20) || columns > INT_MAX) return 0;
+    const unsigned long limit = SIZE_MAX / sizeof(float);
+    if (rows > limit / inner || inner > limit / columns || rows > limit / columns)
+        return 0;
+    const unsigned long left = rows * inner, right = inner * columns, output = rows * columns;
+    if (batches > limit / left || batches > limit / right || batches > limit / output)
+        return 0;
+    /* Do not pay library entry and operand admission costs for tiny
+     * contractions. The work count comparison is evaluated without overflow. */
+    if (output < ((1ul << 18) + inner - 1) / inner ||
+        batches * output < ((1ul << 24) + inner - 1) / inner) return 0;
+    *words = (struct cpu_matrix_words){ batches * left, batches * right, batches * output };
+    return 1;
+}
+
+/* Classify loaded words with integer vector instructions. Subtracting
+ * one in a modular lane makes zero pass while rejecting every positive
+ * subnormal magnitude below the smallest normal. */
+static inline uint32x4_t cpu_invalid_lanes(float32x4_t values) {
+    const uint32x4_t magnitude = vandq_u32(vreinterpretq_u32_f32(values),
+        vdupq_n_u32(UINT32_C(0x7fffffff)));
+    return vorrq_u32(
+        vcltq_u32(vsubq_u32(magnitude, vdupq_n_u32(1)), vdupq_n_u32(UINT32_C(0x007fffff))),
+        vcgtq_u32(magnitude, vdupq_n_u32(UINT32_C(0x53800000))));
+}
+
+static int cpu_operand_admitted(const float *values, unsigned long count) {
+    uint32x4_t invalid_lanes = vdupq_n_u32(0);
+    unsigned long i = 0;
+    for (; count - i >= 16; i += 16) {
+        const float32x4x4_t packet = vld1q_f32_x4(values + i);
+        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(packet.val[0]));
+        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(packet.val[1]));
+        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(packet.val[2]));
+        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(packet.val[3]));
+    }
+    for (; count - i >= 4; i += 4)
+        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(vld1q_f32(values + i)));
+    uint32_t invalid = vmaxvq_u32(invalid_lanes);
+    for (; i < count; ++i) {
+        uint32_t word;
+        memcpy(&word, values + i, sizeof(word));
+        const uint32_t magnitude = word & UINT32_C(0x7fffffff);
+        invalid |= magnitude != 0 && (magnitude < UINT32_C(0x00800000) || magnitude > UINT32_C(0x53800000));
+    }
+    return !invalid;
+}
+
+static int checked_cpu_range(unsigned long at, unsigned long words) {
+    return at && at % sizeof(float) == 0 && at <= UINTPTR_MAX - words * sizeof(float);
+}
+
+static int cpu_ranges_overlap(unsigned long a, unsigned long a_words,
+        unsigned long b, unsigned long b_words) {
+    return a < b + b_words * sizeof(float) && b < a + a_words * sizeof(float);
+}
+#endif
+
+int linea_cpu_matrix_available(unsigned long batches, unsigned long rows,
+        unsigned long inner, unsigned long columns) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    struct cpu_matrix_words words;
+    if (!cpu_matrix_geometry(batches, rows, inner, columns, &words)) return 0;
+    const int saved_errno = errno;
+    const int initialized = pthread_once(&cpu_matrix_once, load_cpu_matrix) == 0;
+    errno = saved_errno;
+    return initialized && cpu_sgemm != NULL;
+#else
+    (void)batches;
+    (void)rows;
+    (void)inner;
+    (void)columns;
+    return 0;
+#endif
+}
+
+int linea_cpu_matmul_f32(unsigned long left_at, unsigned long left_count,
+        unsigned long right_at, unsigned long right_count, unsigned long output_at,
+        unsigned long output_count, unsigned long batches, unsigned long rows,
+        unsigned long inner, unsigned long columns, unsigned long flags) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    _Static_assert(sizeof(float) == sizeof(uint32_t) && FLT_MANT_DIG == 24 &&
+        FLT_MAX_EXP == 128 && FLT_MIN_EXP == -125, "binary32 storage required");
+    struct cpu_matrix_words words;
+    if (flags > 3 || !cpu_matrix_geometry(batches, rows, inner, columns, &words) ||
+        left_count != words.left || right_count != words.right || output_count != words.output ||
+        !checked_cpu_range(left_at, left_count) || !checked_cpu_range(right_at, right_count) ||
+        !checked_cpu_range(output_at, output_count) ||
+        cpu_ranges_overlap(left_at, left_count, output_at, output_count) ||
+        cpu_ranges_overlap(right_at, right_count, output_at, output_count) ||
+        !linea_cpu_matrix_available(batches, rows, inner, columns)) return 0;
+    const float *a = (const float *)(uintptr_t)left_at, *b = (const float *)(uintptr_t)right_at;
+    float *c = (float *)(uintptr_t)output_at;
+    /* Classify every operand before writing any plane. A refused operation
+     * can therefore use the existing strict algorithm without partial state. */
+    if (!cpu_operand_admitted(a, left_count) || !cpu_operand_admitted(b, right_count))
+        return 0;
+    const struct math_environment saved = enter();
+    const enum cpu_blas_transpose ta = flags & 1 ? cpu_blas_transposed : cpu_blas_no_transpose;
+    const enum cpu_blas_transpose tb = flags & 2 ? cpu_blas_transposed : cpu_blas_no_transpose;
+    for (unsigned long batch = 0; batch < batches; ++batch)
+        cpu_sgemm(cpu_blas_row_major, ta, tb, (int)rows, (int)columns, (int)inner,
+            1.0f, a + batch * rows * inner, (int)(flags & 1 ? rows : inner),
+            b + batch * inner * columns, (int)(flags & 2 ? inner : columns),
+            0.0f, c + batch * rows * columns, (int)columns);
+    leave(&saved);
+    atomic_fetch_add_explicit(&cpu_matrix_admitted, 1, memory_order_relaxed);
+    return 1;
+#else
+    (void)left_at; (void)left_count; (void)right_at; (void)right_count; (void)output_at;
+    (void)output_count; (void)batches; (void)rows; (void)inner; (void)columns; (void)flags;
+    return 0;
+#endif
+}
+
 static double nearest(double (*operation)(double), double input) {
     const struct math_environment saved = enter();
     const double result = operation(input);
@@ -139,7 +341,60 @@ double linea_math_sqrt(double value) {
     if (magnitude > INFINITY_BITS || ((bits & SIGN) != 0 && magnitude != 0))
         return number(NAN_BITS);
     if (magnitude == 0 || magnitude == INFINITY_BITS) return value;
+#if defined(__aarch64__)
+    /* FPCR zero selects the required IEEE rounding, gradual underflow and
+       masked traps. FSQRT can change FPSR, so save and restore that register
+       with the instruction in one ordered block. The ordinary positive
+       finite path does not call libc or change errno. A nondefault control
+       word still uses the complete environment boundary below. */
+    if (control() == 0) {
+        uint64_t status;
+        double result;
+        __asm__ volatile("mrs %0, fpsr\n\tfsqrt %d1, %d2\n\tmsr fpsr, %0"
+                         : "=&r"(status), "=w"(result)
+                         : "w"(value) : "memory");
+        return result;
+    }
+#endif
     return nearest(square_root, value);
+}
+
+/* The compiler lends one complete, naturally aligned packet as doubles.
+   Source and destination are disjoint or the same range.
+   Every lane has defined scalar square-root semantics, including inactive
+   helper lanes. Exception flags from any lane remain private to this call. */
+static void square_root_packet(const double *source, double *destination, unsigned long count) {
+    unsigned long i = 0;
+#if defined(__aarch64__)
+    const float64x2_t nan = vdupq_n_f64(number(NAN_BITS));
+    for (; count - i >= 2; i += 2) {
+        const float64x2_t roots = vsqrtq_f64(vld1q_f64(source + i));
+        vst1q_f64(destination + i, vbslq_f64(vceqq_f64(roots, roots), roots, nan));
+    }
+#elif defined(__x86_64__)
+    const __m128d nan = _mm_set1_pd(number(NAN_BITS));
+    for (; count - i >= 2; i += 2) {
+        const __m128d roots = _mm_sqrt_pd(_mm_loadu_pd(source + i));
+        const __m128d mask = _mm_cmpunord_pd(roots, roots);
+        _mm_storeu_pd(destination + i, _mm_or_pd(_mm_and_pd(mask, nan), _mm_andnot_pd(mask, roots)));
+    }
+#endif
+    if (i < count) destination[i] = linea_math_sqrt(source[i]);
+}
+
+void linea_math_sqrt_packet(const void *source, void *destination, unsigned long count) {
+#if defined(__aarch64__)
+    if (control() == 0) {
+        uint64_t status;
+        __asm__ volatile("mrs %0, fpsr" : "=r"(status) : : "memory");
+        square_root_packet(source, destination, count);
+        __asm__ volatile("msr fpsr, %0" : : "r"(status) : "memory");
+        return;
+    }
+#endif
+    const struct math_environment saved = enter();
+    square_root_packet(source, destination, count);
+    leave(&saved);
 }
 
 double linea_math_sin(double value) {

@@ -1,0 +1,92 @@
+import std.task
+import std.testing
+
+// Worker decisions belong to host replay, independently of operation
+// semantics and portable matrix lifetimes. Keep operation boundaries
+// separate even when the current measured defaults coincide.
+@copyable
+struct CpuPartition {
+    minimum_elements: UInt64,
+    elements_per_worker: UInt64,
+}
+
+@copyable
+struct CpuPartitionSelection {
+    policy: task.Policy,
+    minimum_units_per_worker: UInt64,
+}
+
+impl CpuPartition {
+    // A kernel may still use its bulk traversal with one worker.
+    fn bulk(self: Self, length: UInt64) -> Bool {
+        length >= self.minimum_elements
+    }
+
+    fn parallel(self: Self, length: UInt64, workers: task.Policy) -> Bool {
+        self.bulk(length) && workers.worker_limit() > 1
+    }
+
+    fn choose(self: Self, length: UInt64, workers: task.Policy) -> task.Policy {
+        if !self.bulk(length) {
+            .Sequential
+        } else {
+            copy(workers)
+        }
+    }
+
+    fn units(self: Self, width: UInt64) -> UInt64 {
+        1 + (self.elements_per_worker - 1) / width
+    }
+
+    fn resolve(self: Self, length: UInt64, width: UInt64, workers: task.Policy) -> CpuPartitionSelection {
+        .{ policy = self.choose(length, workers), minimum_units_per_worker = self.units(width) }
+    }
+}
+
+// Preserve the current grain sizes. A measured change to one operation
+// must not implicitly change the thresholds of other kernels.
+let cpu_reduction = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+let cpu_binary = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+let cpu_copy_rows = CpuPartition { minimum_elements = 0, elements_per_worker = 4096 }
+
+let cpu_transpose = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+let cpu_normalization = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+let cpu_softmax = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+let cpu_class_losses = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+let cpu_dropout = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+let cpu_gelu = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+fn product_minimum_rows(policy: task.Policy, inner: UInt64, columns: UInt64) -> UInt64 {
+    if policy == .Automatic {
+        // About one million multiply-adds per worker; allocations and task
+        // creation otherwise dominate small row ranges.
+        1000000 / (inner * columns) + 1
+    } else {
+        1
+    }
+}
+
+test "CPU replay partitions complete rows with independent grain sizes" {
+    let policy = CpuPartition { minimum_elements = 12, elements_per_worker = 5 }
+    let below = policy.resolve(11, 3, .Threads(3))
+    let at = policy.resolve(12, 3, .Threads(3))
+    let wide = policy.resolve(12, 8, .Threads(3))
+    testing.assert(below.policy == .Sequential && at.policy == .Threads(3) && wide.policy == .Threads(3), "threshold did not select the worker policy")?
+    testing.assert(below.minimum_units_per_worker == 2 && at.minimum_units_per_worker == 2 && wide.minimum_units_per_worker == 1, "worker grain did not follow row width independently")?
+    testing.assert(!cpu_binary.bulk(8191) && cpu_binary.bulk(8192), "pointwise threshold changed")?
+    testing.assert(cpu_binary.bulk(8192) && !cpu_binary.parallel(8192, .Sequential), "single-worker traversal became parallel")?
+    testing.assert(!cpu_gelu.parallel(8191, .Threads(2)) && cpu_gelu.parallel(8192, .Threads(2)), "GELU threshold changed")?
+    testing.assert_eq(cpu_transpose.units(4097), UInt64(1), "one full output row")?
+    testing.assert_eq(cpu_normalization.units(127), UInt64(33), "rounded up worker grain")?
+    testing.assert_eq(cpu_dropout.units(4), UInt64(1024), "Philox blocks")?
+    testing.assert_eq(cpu_binary.units(1), UInt64(4096), "pointwise grain")?
+    testing.assert(cpu_copy_rows.choose(1, .Threads(3)) == .Threads(3), "copy worker policy changed")?
+    testing.assert_eq(product_minimum_rows(.Automatic, 100, 100), UInt64(101), "automatic contraction grain")
+}

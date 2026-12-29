@@ -1,0 +1,82 @@
+import std.bench
+import std.mem
+
+fn roots(input: [Float64; 17]) -> [Float64; 17] {
+    var output: [Float64; 17] = mem.filled(0.0)
+    for i in UInt64(0)..17 {
+        output[i] = input[i].sqrt()
+    }
+    output
+}
+
+fn choose_root(value: Float64) -> Float64 {
+    if value >= 0.0 {
+        value.sqrt()
+    } else {
+        Float64(4.0).sqrt() + value
+    }
+}
+
+fn chosen(input: [Float64; 17]) -> [Float64; 17] {
+    var output: [Float64; 17] = mem.filled(0.0)
+    for i in UInt64(0)..17 {
+        output[i] = choose_root(input[i])
+    }
+    output
+}
+
+fn partial(input: [Float64; 17]) -> [Float64; 17] {
+    var output: [Float64; 17] = mem.filled(-7.0)
+    for i in UInt64(3)..15 {
+        output[i] = input[i + 1].sqrt()
+    }
+    output
+}
+
+fn into(input: [Float64; 17], inout output: [Float64; 17]) {
+    for i in UInt64(3)..15 {
+        output[i] = input[i + 1].sqrt()
+    }
+}
+
+fn into_requested(input: @simd [Float64; 17], inout output: [Float64; 17]) {
+    into(input, &output)
+}
+
+fn scale(input: [Float64; 17], inout output: [Float64; 17]) {
+    for i in UInt64(3)..15 {
+        output[i] = input[i + 1] * 2.0
+    }
+}
+
+fn scale_requested(input: @simd [Float64; 17], inout output: [Float64; 17]) {
+    scale(input, &output)
+}
+
+fn main() -> UInt8 {
+    let ordinary: [Float64; 17] = bench.black_box([Float64(0.0), -0.0, 2.0, 4.0, -1.0, Float64.from_bits(1), Float64.from_bits(9218868437227405312), Float64.from_bits(18442240474082181120), Float64.from_bits(9218868437227405313), Float64.from_bits(9221120237041090567), 9.0, 0.25, 1.0, Float64.from_bits(9218868437227405311), 16.0, 3.0, -0.25])
+    let requested: @simd [Float64; 17] = copy(ordinary)
+    let scalar = roots(ordinary)
+    let vector = roots(requested)
+    let scalar_chosen = chosen(ordinary)
+    let vector_chosen = chosen(requested)
+    let scalar_partial = partial(ordinary)
+    let vector_partial = partial(requested)
+    var destination: [Float64; 17] = mem.filled(-7.0)
+    into_requested(ordinary, &destination)
+    for i in UInt64(0)..17 {
+        if scalar[i].to_bits() != vector[i].to_bits() || scalar_chosen[i].to_bits() != vector_chosen[i].to_bits() || scalar_partial[i].to_bits() != vector_partial[i].to_bits() || scalar_partial[i].to_bits() != destination[i].to_bits() {
+            return 1
+        }
+    }
+    var scalar_scale: [Float64; 17] = mem.filled(-7.0)
+    var vector_scale: [Float64; 17] = mem.filled(-7.0)
+    scale(ordinary, &scalar_scale)
+    scale_requested(ordinary, &vector_scale)
+    for i in UInt64(0)..17 {
+        if scalar_scale[i].to_bits() != vector_scale[i].to_bits() {
+            return 2
+        }
+    }
+    0
+}

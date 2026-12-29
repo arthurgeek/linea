@@ -1,0 +1,323 @@
+import std.fmt
+import std.mem
+import std.safetensors
+import std.tensor
+import std.testing
+
+/// Named leaves are relative to the model. The block index is appended to
+/// its prefix before resolving the six relative block paths.
+@(copyable, derive(Release))
+pub struct DecoderNames {
+    tokens: Str,
+    positions: Str,
+    blocks: Str,
+    attention_norm: Str,
+    qkv: Str,
+    projection: Str,
+    feed_norm: Str,
+    expansion: Str,
+    contraction: Str,
+    final_norm: Str,
+    output: Str,
+}
+
+/// One owner of both the authoritative parameters and its layer handles.
+/// The model may be moved into training or borrowed for inference.
+@derive(Release)
+pub struct DecoderModel {
+    parameters: Parameters,
+    layers: CausalDecoder,
+}
+
+@(copyable, derive(Release))
+pub struct DecoderArchitecture {
+    dimensions: DecoderDimensions,
+    feed: UInt64,
+    tied: Bool,
+    activation: TransformerActivation,
+    epsilon: Float32,
+}
+
+impl DecoderDimensions {
+    /// Unique parameter slots and Float32 elements for this decoder's
+    /// embeddings, gain-only norms, packed QKV and two feed projections.
+    /// A tied output contributes an alias but no second weight or moments.
+    pub fn parameter_counts(self: Self, feed: UInt64, tied: Bool) -> Option[(UInt64, UInt64)] {
+        if self.physical_window_limit(feed) == 0 {
+            return .None
+        }
+        // The per-matrix byte limit bounds every term below UInt32.max.
+        let width = self.width
+        let block = 2 * width + 4 * width * width + 2 * width * feed
+        let table = self.vocabulary * width
+        var elements = table + self.context * width + width
+        var slots = UInt64(3)
+        if !tied {
+            elements += table
+            slots += 1
+        }
+        if self.layers > (UInt64.max - elements) / block || self.layers > (UInt64.max - slots) / 6 {
+            return .None
+        }
+        .Some((slots + 6 * self.layers, elements + block * self.layers))
+    }
+
+    /// Bound every dense projection and the attention scores by the
+    /// portable Float32 shader byte range. Return zero on invalid
+    /// geometry or when even one full window exceeds that range.
+    pub fn physical_window_limit(self: Self, feed: UInt64) -> UInt64 {
+        let limit = UInt64(UInt32.max) / 4
+        if !self.valid() || feed == 0 || self.width > limit / 3 {
+            return 0
+        }
+        var columns = 3 * self.width
+        // The packed projection is a parameter tensor in its own right,
+        // even when the activation geometry fits a single window.
+        if columns > limit / self.width {
+            return 0
+        }
+        for extent in [feed, self.vocabulary, self.context] {
+            if extent > limit / self.width {
+                return 0
+            }
+        }
+        for extent in [feed, self.vocabulary] {
+            if extent > columns {
+                columns = extent
+            }
+        }
+        let rows = limit / self.context
+        let dense = rows / columns
+        let scores = rows / self.context / self.heads
+        if dense < scores {
+            dense
+        } else {
+            scores
+        }
+    }
+}
+
+test "decoder window admission bounds the packed projection independently of activations" {
+    let maximum = DecoderDimensions { layers = 1, width = 18918, heads = 1, vocabulary = 256, context = 128 }
+    let oversized = DecoderDimensions { layers = 1, width = 18919, heads = 1, vocabulary = 256, context = 128 }
+    let square = DecoderDimensions { layers = 1, width = 32768, heads = 32, vocabulary = 256, context = 128 }
+    testing.assert(maximum.physical_window_limit(4096) > 0, "largest valid packed width was refused")?
+    testing.assert_eq(oversized.physical_window_limit(4096), UInt64(0), "packed projection exceeded the shader range")?
+    testing.assert_eq(square.physical_window_limit(4096), UInt64(0), "oversized square projection was admitted")
+}
+
+/// Select the actual record layout for a decoder archive.
+@(copyable, derive(Release, Equatable))
+pub enum DecoderArchive {
+    Indexed,
+    Weights,
+}
+
+// Construction and admission share the same dimensions for every leaf.
+// These are plain shape descriptors and hold no tensor storage.
+@copyable
+struct DecoderShapes {
+    tokens: [UInt64; 2],
+    positions: [UInt64; 2],
+    gain: [UInt64; 2],
+    qkv: [UInt64; 2],
+    projection: [UInt64; 2],
+    expansion: [UInt64; 2],
+    contraction: [UInt64; 2],
+}
+
+impl DecoderArchitecture {
+    fn shapes(self: Self) -> DecoderShapes {
+        let width = self.dimensions.width
+        .{
+            tokens = [self.dimensions.vocabulary, width],
+            positions = [self.dimensions.context, width],
+            gain = [UInt64(1), width],
+            qkv = [3 * width, width],
+            projection = [width, width],
+            expansion = [self.feed, width],
+            contraction = [width, self.feed],
+        }
+    }
+
+    /// Admit the complete named layout before allocating a single model
+    /// parameter. The reader has already validated non-overlapping extents.
+    /// Only the legacy indexed layout used by offline converters has seven
+    /// progress words. Model restoration still requires the current format.
+    /// Values, optimizer rules and the clock are still checked by restoration.
+    pub fn check_archive(self: Self, archive: safetensors.Archive, names: DecoderNames, kind: DecoderArchive, limit: UInt64) -> Result[(), CheckpointError] {
+        self.check_slots(archive, names, kind, limit, .None)
+    }
+
+    /// Validate an offline archive without allocating a model or optimizer.
+    /// The application must also validate its own versioned metadata.
+    pub fn validate_payload(self: Self, archive: safetensors.Archive, names: DecoderNames, kind: DecoderArchive, limit: UInt64, matrix_group: tensor.ParameterGroup, gain_group: tensor.ParameterGroup) -> Result[(), CheckpointError] {
+        self.check_slots(archive, names, kind, limit, .Some((copy(matrix_group), copy(gain_group))))
+    }
+
+    fn check_slots(self: Self, archive: safetensors.Archive, names: DecoderNames, kind: DecoderArchive, limit: UInt64, groups: Option[(tensor.ParameterGroup, tensor.ParameterGroup)]) -> Result[(), CheckpointError] {
+        let (slots, elements) = self.dimensions.parameter_counts(self.feed, self.tied) else {
+            return .Err(.Contract)
+        }
+        if archive.length() > limit {
+            return .Err(.Contract)
+        }
+        let indexed = kind == .Indexed
+        if indexed {
+            let words = if archive.metadata("nn.training_checkpoint.version") == .Some("2-indexed") {
+                UInt64(7)
+            } else {
+                UInt64(8)
+            }
+            // The planning bound reserves the largest admissible header.
+            // An existing archive has a known, fully validated extent.
+            if !indexed_checkpoint_fits(slots, elements, UInt64.max) || archive.tensor_count() != slots * 4 + 2 || archive.payload_bytes() != 32 + words * 8 + slots * 72 + elements * 12 {
+                return .Err(.Contract)
+            }
+            let _ = archive.bytes("training.progress", "U64", [words])?
+            let _ = archive.bytes("training.data_sha256", "U8", [UInt64(32)])?
+        } else if elements > limit / 4 || archive.tensor_count() != slots || archive.payload_bytes() != elements * 4 {
+            return .Err(.Contract)
+        }
+        let aliases = checkpoint_alias_count(
+            archive,
+            if indexed {
+                UInt64(7)
+            } else {
+                UInt64(4)
+            },
+        )?
+        if self.tied {
+            defer let key = state_dict_alias_key(names.output)?
+            if aliases != 1 || archive.metadata(key.view()) != .Some(copy(names.tokens)) {
+                return .Err(.Contract)
+            }
+        } else if aliases != 0 {
+            return .Err(.Contract)
+        }
+        let shapes = self.shapes()
+        let check: (Option[tensor.ParameterGroup], Option[tensor.ParameterGroup]) = match copy(groups) {
+            Some((weights, norms)) => (.Some(weights), .Some(norms)),
+            None => (.None, .None),
+        }
+        let (matrix, gain) = check
+        check_decoder_slot(archive, names.tokens, shapes.tokens, indexed, matrix)?
+        check_decoder_slot(archive, names.positions, shapes.positions, indexed, matrix)?
+        let blocks = copy(names.blocks)
+        for layer in UInt64(0)..self.dimensions.layers {
+            for (local, shape, group) in [
+                (copy(names.attention_norm), copy(shapes.gain), copy(gain)),
+                (copy(names.qkv), copy(shapes.qkv), copy(matrix)),
+                (copy(names.projection), copy(shapes.projection), copy(matrix)),
+                (copy(names.feed_norm), copy(shapes.gain), copy(gain)),
+                (copy(names.expansion), copy(shapes.expansion), copy(matrix)),
+                (copy(names.contraction), copy(shapes.contraction), copy(matrix)),
+            ] {
+                defer let name = fmt.render_owned("{blocks}.{layer}.{local}")?
+                check_decoder_slot(archive, name.view(), shape, indexed, group)?
+            }
+        }
+        check_decoder_slot(archive, names.final_norm, shapes.gain, indexed, gain)?
+        if !self.tied {
+            check_decoder_slot(archive, names.output, shapes.tokens, indexed, matrix)?
+        }
+        .Ok(())
+    }
+
+    /// Register packed QKV, gain-only normalization and bias-free
+    /// projections in canonical order. A source supplies each independent
+    /// parameter once. The output alias requires no extra initialization.
+    pub fn build[S: ParameterSource](self: Self, sink source: S, matrix_group: tensor.ParameterGroup, gain_group: tensor.ParameterGroup, names: DecoderNames, deviation: Float64) -> Result[DecoderModel, TrainingError] where carries() {
+        defer var builder = ParameterBuilder.new(source)
+        let shape = copy(self.dimensions)
+        if shape.physical_window_limit(self.feed) == 0 || !self.epsilon.is_finite() || self.epsilon <= 0.0 {
+            return .Err(.InvalidState)
+        }
+        let ordinary = tensor.Initializer.normal(Float32(deviation)) else {
+            return .Err(.InvalidState)
+        }
+        let scaled = Float32(deviation / (2.0 * Float64(shape.layers)).sqrt())
+        let matrix = ParameterInitializer.Sample(ordinary)
+        let projection = tensor.Initializer.normal(scaled) else {
+            return .Err(.InvalidState)
+        }
+        let residual = ParameterInitializer.Sample(projection)
+        let gain = ParameterInitializer.Constant(1.0)
+        let width = shape.width
+        let shapes = self.shapes()
+        let epsilon = self.epsilon
+        let activation = self.activation
+        defer let tokens = Embedding.new(&builder.parameter(names.tokens, shapes.tokens, matrix_group, matrix)?)
+        defer let positions = &builder.parameter(names.positions, shapes.positions, matrix_group, matrix)?
+        defer var blocks: mem.Vec[DynamicPreNormTransformerBlock] = mem.Vec.new()
+        &blocks.reserve(shape.layers)?
+        var block = inout [shape, width, shapes, epsilon, activation, names, gain, gain_group, matrix_group, matrix, residual] |inout at: ParameterBuilderScope[S]| -> Result[DynamicPreNormTransformerBlock, TrainingError] where carries() {
+            defer let norm1 = LayerNorm.new(epsilon, gain: .Some(&at.parameter(names.attention_norm, shapes.gain, gain_group, gain)?), bias: .None)
+            defer let qkv = Linear.new(&at.parameter(names.qkv, shapes.qkv, matrix_group, matrix)?)
+            let projection = Linear.new(&at.parameter(names.projection, shapes.projection, matrix_group, residual)?)
+            defer let attention = dynamic_causal_attention(qkv, projection, heads: shape.heads, head_width: width / shape.heads)?
+            defer let norm2 = LayerNorm.new(epsilon, gain: .Some(&at.parameter(names.feed_norm, shapes.gain, gain_group, gain)?), bias: .None)
+            defer let expansion = Linear.new(&at.parameter(names.expansion, shapes.expansion, matrix_group, matrix)?)
+            let contraction = Linear.new(&at.parameter(names.contraction, shapes.contraction, matrix_group, residual)?)
+            .Ok(PreNormTransformerBlock.new(attention, norm1: norm1, norm2: norm2, expansion: expansion, contraction: contraction, activation: activation))
+        }
+        let prefix = copy(names.blocks)
+        for layer in UInt64(0)..shape.layers {
+            defer let name = fmt.render_owned("{prefix}.{layer}")?
+            &blocks.push(&builder.scoped(name.view(), &block)?).unwrap()
+        }
+        defer let norm = LayerNorm.new(epsilon, gain: .Some(&builder.parameter(names.final_norm, shapes.gain, gain_group, gain)?), bias: .None)
+        let output = Linear.new(
+            if self.tied {
+                &builder.tie(names.output, *tokens.weight())?
+            } else {
+                &builder.parameter(names.output, shapes.tokens, matrix_group, matrix)?
+            },
+        )
+        let layers = CausalDecoder.new(tokens, positions, blocks, norm, output, heads: shape.heads)?
+        .Ok(.{ parameters = builder.finish(), layers })
+    }
+}
+
+fn check_decoder_weight(archive: safetensors.Archive, name: Str, shape: [UInt64; 2], validate: Bool) -> Result[(), CheckpointError] {
+    let values = archive.elements[Float32, 2](name, shape)?
+    if validate {
+        for value in values {
+            if !value.is_finite() {
+                return .Err(.Contract)
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn check_decoder_slot(archive: safetensors.Archive, name: Str, shape: [UInt64; 2], indexed: Bool, expected: Option[tensor.ParameterGroup]) -> Result[(), CheckpointError] {
+    if !indexed {
+        return check_decoder_weight(archive, name, shape, expected.is_some())
+    }
+    defer let weight = state_tensor_name("model.", name)?
+    check_decoder_weight(archive, weight.view(), shape, expected.is_some())?
+    defer let group = optimizer_key(name, "group")?
+    let words = archive.elements[UInt64, 1](group.view(), [UInt64(9)])?
+    if expected.is_some() {
+        let rule = copy(expected).unwrap().checkpoint_words()
+        for i in UInt64(0)..rule.length() {
+            if words.at(i).unwrap() != rule[i] {
+                return .Err(.Contract)
+            }
+        }
+    }
+    let elements = shape[0] * shape[1]
+    for field in ["first", "second"] {
+        defer let moment = optimizer_key(name, field)?
+        let values = archive.elements[Float32, 1](moment.view(), [elements])?
+        if expected.is_some() {
+            for value in values {
+                if !tensor.valid_moment(value, field == "second") {
+                    return .Err(.Contract)
+                }
+            }
+        }
+    }
+    .Ok(())
+}

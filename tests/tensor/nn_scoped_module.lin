@@ -1,0 +1,73 @@
+import std.nn
+import std.tensor
+
+use nn.Module
+
+@derive(Release, nn.ModuleSpec)
+struct Nested {
+    projection: nn.DenseRows[1, 1],
+}
+
+@derive(Release)
+struct SharedWeight {
+    source: Str,
+}
+
+impl nn.ModuleSpec for SharedWeight {
+    type Built = nn.Dense[1, 1]
+
+    fn build(self: Self, inout parameters: nn.ParameterScope, _group: tensor.ParameterGroup, _key: tensor.RandomKey, inout _stream: UInt64) -> Result[Self.Built, nn.TrainingError] where carries() {
+        defer let source = parameters.parameter(self.source)?
+        defer let alias = parameters.scoped_name("weight")?
+        let weight = &parameters.tie_parameter(alias.view(), source)?
+        .Ok(nn.Dense.from_parameters(weight, bias: .None)?)
+    }
+}
+
+@derive(Release, nn.ModuleSpec)
+struct Network {
+    input: Nested,
+    output: SharedWeight,
+}
+
+@derive(Release, nn.ModuleSpec)
+struct Refused {
+    first: nn.DenseRows[1, 1],
+    second: nn.DenseRows[1, 1],
+}
+
+fn main() -> UInt8 {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let key = tensor.RandomKey.from_seed(1)
+    defer var parameters = nn.Parameters.new()
+    var stream = UInt64(0)
+
+    defer let refused = Refused {
+        first = nn.DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]),
+        second = nn.dense_rows("first", [[Float32(3.0)]], [Float32(0.0)]),
+    }
+    defer let failed = nn.build_module(refused, &parameters, group, key, &stream)
+    if !failed.is_err() || parameters.length() != 0 || stream != 0 {
+        return 1
+    }
+
+    defer let specification = Network {
+        input = Nested { projection = nn.DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]) },
+        output = SharedWeight { source = "input.projection.weight" },
+    }
+    defer let model = nn.build_module(specification, &parameters, group, key, &stream).unwrap()
+    if parameters.length() != 2 || stream != 1 || parameters.find("output.weight") != .Some(UInt64(0)) || parameters.at(0).unwrap().name() != "input.projection.weight" {
+        return 2
+    }
+    var scope = nn.GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = parameters.bind(&graph).unwrap()
+    let input = &graph.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let output = model.forward(&graph, bindings, input).unwrap()
+    defer let gradients = graph.backward(output).unwrap()
+    let weight = bindings.at(0).unwrap().value()
+    if graph.values(output, [UInt64(1), 1]).unwrap()[0] != Float32(12.0) || gradients.value_slice(graph, weight, [UInt64(1), 1]).unwrap()[0] != Float32(12.0) {
+        return 3
+    }
+    0
+}

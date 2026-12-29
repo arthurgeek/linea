@@ -1,0 +1,8 @@
+error[T-Equal]: `S.Built.Input` must be the same type as `S.Built.Output`, and here they are `nn.Features[2]` and `nn.Features[3]`
+ --> tests/tensor/nn_module_stack_refuses_shape_change.lin:5:26
+  |
+5 |     defer let stack = nn.module_stack(layers.as_slice())
+  |                          ^^^^^^^^^^^^ both sides of the equality must settle to one type
+ ::: std/nn/module_stack.lin
+L | pub fn module_stack[S: ModuleSpec](layers: mem.Slice[S]) -> ModuleStackSpec[S] where S.Built: Owned, S.Built.Input == S. ...
+  |                                                                                                      ------------------- required by this `where` clause

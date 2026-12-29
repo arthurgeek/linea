@@ -226,6 +226,31 @@ declaration; `--scope=all --detail=full` prints the exact native artifact.
 A missing standalone native body is reported without guessing why it vanished.
 The lower-level `emit-mlir` command retains its exact complete output contract.
 
+## Profile an optimized program
+
+`linea profile -O3 PATH --trace trace.json` builds and executes the program,
+recording authored call sites and the host monotonic clock. Add `--gpu` to
+collect Vulkan dispatch records and available timestamp query results. Pass
+application arguments after `--`. A trace is written once and refuses to
+replace an existing file. Ordinary builds and runs omit compiler-generated
+profiling calls.
+
+For example, the link checker requires a file containing one URL per line:
+
+```sh
+printf '%s\n' https://example.com > links.txt
+linea profile -O3 examples/link-checker/ --trace links-trace.json -- links.txt
+```
+
+The trace uses Chrome Trace Event JSON with schema-versioned metadata. GPU
+records carry device, submission, reusable command-buffer and pipeline IDs,
+shader hashes, dispatch geometry, source sites and raw device ticks. Host
+completion instants and device tick intervals have different clock domains;
+until calibrated, they cannot establish an aligned GPU timeline. Query
+availability, equal timestamps, dropped records and profiling overhead must
+be assessed before interpreting individual kernel durations. See
+[profiling](docs/profiling.md) for the format and calibration commands.
+
 ## Showcase: Interactive Mandelbrot
 
 The [Mandelbrot example](examples/mandelbrot/) renders at native resolution

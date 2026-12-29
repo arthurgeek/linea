@@ -1157,6 +1157,7 @@ const ArrayExpressionLayouts = std.AutoHashMapUnmanaged(ExprId, types_mod.ArrayS
 /// One discovered instance: its identity, and the symbol derived from it.
 pub const Instance = struct {
     key: InstanceKey,
+    /// Discovery holds the base spelling until it publishes profile variants.
     name: []const u8,
     array_result: types_mod.ArrayStorage = .ordinary,
     /// Physical facts shared by the SIMD variants of this logical instance.
@@ -1722,7 +1723,7 @@ pub const TableBuilder = struct {
             .built_in => |built_in| try symbolForGenerated(self.gpa, .built_in, .{ .member = .{ .program = program, .trait = built_in.trait, .member = built_in.member } }, &.{built_in.receiver}, key.self_ty, owned_impl, pool, owned_modes, owned_components, owned_type_requests, request_scope),
         };
         errdefer self.gpa.free(name);
-        if (owned_layouts.len != 0 or owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
+        if (owned_layouts.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
             var profile_name: std.ArrayList(u8) = .empty;
             defer profile_name.deinit(self.gpa);
             try profile_name.appendSlice(self.gpa, name);
@@ -1737,14 +1738,6 @@ pub const TableBuilder = struct {
                         .columnar_vec => ".vec",
                     };
                     try profile_name.print(self.gpa, "{d}{s}", .{ layout.ordinal, suffix });
-                }
-                try profile_name.append(self.gpa, ']');
-            }
-            if (owned_profiles.len != 0) {
-                try profile_name.appendSlice(self.gpa, "!profiles[");
-                for (owned_profiles, 0..) |profile, ordinal| {
-                    if (ordinal != 0) try profile_name.append(self.gpa, ',');
-                    try profile_name.print(self.gpa, "{d}", .{@intFromEnum(profile)});
                 }
                 try profile_name.append(self.gpa, ']');
             }
@@ -4323,7 +4316,7 @@ const Discovery = struct {
             return;
         }
         if (decl == self.raw_accesses.put) try self.recordFixedABIArguments(normal);
-        if (self.typing.lowers(decl) and !self.raw_accesses.selectsGpu(decl)) return;
+        if (self.typing.lowers(decl) and !self.raw_accesses.selectsGpu(decl) and !self.raw_accesses.selectsScalarRecording(decl)) return;
         if (self.ast.declIsExtern(decl) or self.ast.declIsExport(decl)) try self.recordFixedABIArguments(normal);
         if (self.ast.declBody(decl) == ExprId.none and !self.ast.declIsExtern(decl)) return;
         const recorded = normal.selection.own_args;
@@ -5310,11 +5303,18 @@ const RequestFlow = struct {
         // Stable original order keeps identity numbering deterministic. Allocate
         // every replacement before transferring ownership or mutating facts.
         var instances: std.ArrayList(Instance) = .empty;
-        errdefer instances.deinit(gpa);
+        errdefer {
+            for (instances.items) |instance| {
+                if (instance.key.input_profiles.len != 0) gpa.free(instance.name);
+            }
+            instances.deinit(gpa);
+        }
         try instances.ensureTotalCapacity(gpa, reached.len);
         var keyed: Chain(.newest_first) = .empty;
         errdefer keyed.deinit(gpa);
         try keyed.reserve(gpa, @intCast(reached.len), reached.len);
+        var profile_variants: std.StringHashMapUnmanaged(usize) = .empty;
+        defer profile_variants.deinit(gpa);
         for (builder.instances.items, 0..) |instance, old| {
             if (remap[old] == .none) continue;
             std.debug.assert(canonical[old].index() == old);
@@ -5322,7 +5322,21 @@ const RequestFlow = struct {
             const id = InstanceId.at(@intCast(instances.items.len));
             remap[old] = id;
             try keyed.note(gpa, instance.key.hash(), @intCast(id.index()));
-            instances.appendAssumeCapacity(instance);
+            var published = instance;
+            if (instance.key.input_profiles.len != 0) {
+                // Profiles carry discovery-local IDs. Only retained variants
+                // of this spelling need disambiguation in the emitted module.
+                const next = try profile_variants.getOrPut(gpa, instance.name);
+                if (!next.found_existing) next.value_ptr.* = 0;
+                const spelling = try std.fmt.allocPrint(gpa, "{s}!profiles[{d}]", .{ instance.name, next.value_ptr.* });
+                defer gpa.free(spelling);
+                var bounded: std.ArrayList(u8) = .empty;
+                errdefer bounded.deinit(gpa);
+                try symbol_names.appendBounded(gpa, &bounded, spelling);
+                published.name = try bounded.toOwnedSlice(gpa);
+                next.value_ptr.* += 1;
+            }
+            instances.appendAssumeCapacity(published);
         }
         // Alias remaps are needed by calls/references, but aliases do not
         // transfer ownership of another retained instance's key or fact row.
@@ -5390,7 +5404,11 @@ const RequestFlow = struct {
                 std.debug.assert(protocol.callee != .none);
             }
         }
-        for (builder.instances.items, 0..) |instance, old| if (!kept[old]) {
+        for (builder.instances.items, 0..) |instance, old| {
+            if (kept[old]) {
+                if (instance.key.input_profiles.len != 0) gpa.free(instance.name);
+                continue;
+            }
             gpa.free(instance.key.args);
             gpa.free(instance.key.impl_args);
             gpa.free(instance.key.representations);
@@ -5401,7 +5419,7 @@ const RequestFlow = struct {
             freeComponentRequests(gpa, instance.key.component_requests);
             freeTypeRequests(gpa, instance.key.type_requests);
             gpa.free(instance.name);
-        };
+        }
         old_facts = builder.representation_facts.iterator();
         while (old_facts.next()) |entry| if (!kept[entry.key_ptr.index()]) {
             entry.value_ptr.*.deinit(gpa);
@@ -9036,6 +9054,17 @@ const RequestTypeUses = struct {
         auxiliary_start: usize = 0,
         implementing_binding: ?ImplementingTraitBinding = null,
         implementing_scope: ?TraitScope = null,
+
+        fn query(self: Frame, context: InstanceId) Query {
+            return .{
+                .at = self.written.at,
+                .within = self.within,
+                .environment = self.environment,
+                .secondary = self.secondary,
+                .logical = self.logical,
+                .context = context,
+            };
+        }
     };
     patterns: RequestPatterns = .{},
     logical_scopes: RequestLogicalScopes = .{},
@@ -9528,15 +9557,18 @@ const RequestTypeUses = struct {
 
     fn readWithin(self: *RequestTypeUses, flow: *RequestFlow, written: node.TypeRef, within: DeclId, scope: Scope, context: InstanceId) !Id {
         if (!written.wasWritten()) return .ordinary;
+        const root: Frame = .{ .written = written, .within = within, .environment = scope.environment, .secondary = scope.secondary, .logical = scope.logical };
+        if (self.normalized.get(root.query(context))) |known| return known;
+
         const ast = &flow.program.ast;
         var pending: std.ArrayList(Frame) = .empty;
         defer pending.deinit(flow.gpa);
         var results: std.ArrayList(Id) = .empty;
         defer results.deinit(flow.gpa);
-        try pending.append(flow.gpa, .{ .written = written, .within = within, .environment = scope.environment, .secondary = scope.secondary, .logical = scope.logical });
+        try pending.append(flow.gpa, root);
         while (pending.pop()) |frame| {
             const ref = frame.written;
-            const query: Query = .{ .at = ref.at, .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical, .context = context };
+            const query = frame.query(context);
             if (frame.action == .enter) {
                 if (self.normalized.get(query)) |known| {
                     try results.append(flow.gpa, known);
@@ -13501,6 +13533,10 @@ test "simd canonical type use schemas close without recursive variable freshenin
     const normalized_count = flow.type_uses.normalized.count();
     const variables = flow.type_uses.patterns.parameters.count();
     try testing.expectEqual(@as(u32, 2), variables);
+    // All three lookups are warm. Even a caller with no scratch space left can reuse them.
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    flow.gpa = failing.allocator();
+    defer flow.gpa = gpa;
     for (0..4096) |_| {
         try testing.expectEqual(stable, try flow.type_uses.read(&flow, node_fields[1].written, node_decl, stable, inspect_context.?));
         try testing.expectEqual(reverse, try flow.type_uses.read(&flow, swap_fields[2].written, swap_decl, forward, inspect_context.?));
@@ -14011,6 +14047,40 @@ test "simd closed erased entry behaviors include generated call successors" {
     const same = try summaries.closedBehaviors();
     defer gpa.free(same);
     try testing.expectEqual(same[first.id.index()], same[second.id.index()]);
+}
+
+fn publishProfileVariants(gpa: std.mem.Allocator, extra_profiles: usize) !void {
+    var builder = TableBuilder.init(gpa);
+    defer builder.deinit();
+    for (0..extra_profiles) |_| _ = try builder.request_profiles.add(gpa, .unit, .ordinary);
+    const ids = [_]InstanceId{ .at(0), .at(1), .at(2) };
+    for (ids) |id| {
+        const inputs: []const RequestProfileId = if (id.index() == 0) &.{} else input: {
+            const profile = try builder.request_profiles.add(gpa, .u8, .unknown);
+            break :input try gpa.dupe(RequestProfileId, &.{profile});
+        };
+        {
+            errdefer gpa.free(inputs);
+            const name = try gpa.dupe(u8, ";worker");
+            errdefer gpa.free(name);
+            try builder.instances.append(gpa, .{
+                .key = .{ .body = .{ .declaration = .at(0) }, .args = &.{}, .self_ty = .poison, .input_profiles = inputs },
+                .name = name,
+            });
+        }
+        _ = try RepresentationFacts.insert(gpa, &builder.representation_facts, id);
+        try builder.reference_ranges.append(gpa, .{ .start = 0, .end = 0 });
+        try builder.roots.put(gpa, id, {});
+    }
+    try RequestFlow.publish(gpa, &builder, &ids, null);
+    try testing.expectEqualStrings(";worker", builder.instances.items[0].name);
+    try testing.expectEqualStrings(";worker$21profiles[0]", builder.instances.items[1].name);
+    try testing.expectEqualStrings(";worker$21profiles[1]", builder.instances.items[2].name);
+}
+
+test "simd published profile variants have stable distinct names" {
+    try publishProfileVariants(testing.allocator, 1);
+    try testing.checkAllAllocationFailures(testing.allocator, publishProfileVariants, .{7});
 }
 
 test "simd creator result keys and call scoped inputs preserve independent namespaces" {

@@ -1,0 +1,1112 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn identity_f32(value: Float32) -> Float32 {
+    value
+}
+
+fn softmax_row_max(left: Float32, right: Float32) -> Float32 {
+    if left != left {
+        left
+    } else if right != right || right > left {
+        right
+    } else {
+        left
+    }
+}
+
+fn centered_exponential(maximum: Float32, value: Float32) -> Float32 {
+    if maximum == Float32.from_bits(4286578688) {
+        0.0
+    } else {
+        (value - maximum).exp()
+    }
+}
+
+fn normalize_logit(sum: Float32, weight: Float32) -> Float32 {
+    if sum == 0.0 {
+        0.0
+    } else {
+        weight / sum
+    }
+}
+
+// The same scalar operations supply the native specialization and the
+// portable ordered graph. The mode keeps both helpers in the emitted image.
+fn softmax_row_scalar(left: Float32, right: Float32, mode: Float32) -> Float32 {
+    if mode == 0.0 {
+        centered_exponential(left, right)
+    } else {
+        normalize_logit(left, right)
+    }
+}
+
+// Mark exclusions in this private pipeline. Visible NaNs are canonicalized
+// first, so a user's NaN payload cannot impersonate the exclusion marker.
+fn mask_logit(value: Float32, masked: Float32) -> Float32 {
+    if masked != 0.0 {
+        Float32.from_bits(2143289345)
+    } else if value.is_nan() {
+        Float32.from_bits(2143289344)
+    } else {
+        value
+    }
+}
+
+fn masked_softmax_row_max(left: Float32, right: Float32) -> Float32 {
+    if right.to_bits() == 2143289345 {
+        left
+    } else if left.to_bits() == 2143289345 {
+        // The first kept logit replaces the empty-line marker, including
+        // a genuine negative infinity or canonical visible NaN.
+        right
+    } else {
+        softmax_row_max(left, right)
+    }
+}
+
+fn centered_masked_exponential(maximum: Float32, value: Float32) -> Float32 {
+    if value.to_bits() == 2143289345 {
+        // Only excluded terms have the private negative-zero weight.
+        // Kept exponentials still participate even when they underflow.
+        return Float32.from_bits(2147483648)
+    }
+    // As with CPU masked normalization, a kept invalid maximum makes the
+    // kept probabilities NaN. Exclusions remain zero even on that line.
+    (value - maximum).exp()
+}
+
+fn normalize_masked_logit(sum: Float32, weight: Float32) -> Float32 {
+    if weight.to_bits() == 2147483648 {
+        0.0
+    } else {
+        normalize_logit(sum, weight)
+    }
+}
+
+fn softmax_weighted_gradient(incoming: Float32, probability: Float32) -> Float32 {
+    if probability == 0.0 {
+        0.0
+    } else {
+        probability * incoming
+    }
+}
+
+fn softmax_center_gradient(dot: Float32, incoming: Float32) -> Float32 {
+    incoming - dot
+}
+
+// The uniform callback supplies the exact scalar fallback to the native row
+// adjoint. It uses the same weighting and centering as the portable path.
+fn softmax_adjoint_element(incoming: Float32, probability: Float32, dot: Float32) -> Float32 {
+    softmax_weighted_gradient(softmax_center_gradient(dot, incoming), probability)
+}
+
+fn unmasked_softmax_entry(_score: Float32) -> Float32 {
+    0.0
+}
+
+// The synthesized zero mask for the unmasked native fast path retains the
+// existing unmasked logits and its existing fallback semantics.
+fn unmasked_softmax_value(value: Float32, _mask: Float32) -> Float32 {
+    value
+}
+
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
+    /// Normalize scores along axis. Nonzero mask entries are excluded.
+    /// Excluded entries and fully masked lines yield positive zeros. Invalid
+    /// visible lines yield NaN at kept entries. The mask must match the input shape.
+    pub fn then_masked_softmax(sink self: Self, mask: tensor.Tensor[Float32, rank, Resident[R, Float32]], axis: UInt64, arithmetic: tensor.SoftmaxArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok: self, mask) {
+        defer let pending_logits = self
+        if axis >= rank || pending_logits.dimensions() != mask.dimensions() {
+            return .Err(.Shape)
+        }
+        if arithmetic == .Accelerated && axis + 1 == rank {
+            let retained_mask = ready(mask)?.into_operand()
+            return pending_logits.into_operand().accelerated_masked_row_softmax(retained_mask)
+        }
+        pending_logits.then_zip(mask, mask_logit)?.then_marked_softmax(axis)
+    }
+
+    /// Normalize finite scores along an axis. Negative infinity excludes
+    /// an entry. An entirely excluded line produces positive zeros.
+    pub fn then_softmax(sink self: Self, axis: UInt64) -> Result[Self, GpuError] where carries(.Ok: self) {
+        self.into_operand().start_softmax[0](axis, .Advance)
+    }
+
+    // Only internally encoded masks reach this path; users never supply a
+    // marker directly and the normalized result contains no marker bits.
+    fn then_marked_softmax(sink self: Self, axis: UInt64) -> Result[Self, GpuError] where carries(.Ok: self) {
+        self.into_operand().start_softmax[1](axis, .Advance)
+    }
+
+    /// Use the native row algorithm for an unmasked finite line when
+    /// supported. Otherwise retain the ordinary ordered implementation on
+    /// the same device. Native mask storage is formed without a host transfer.
+    internal fn then_softmax_with_policy(sink self: Self, axis: UInt64, arithmetic: tensor.SoftmaxArithmetic) -> Result[Self, GpuError] where carries(.Ok: self) {
+        defer let scores = self
+        if axis >= rank {
+            return .Err(.Shape)
+        }
+        if arithmetic == .Accelerated && axis + 1 == rank && scores.job.row_softmax_available(scores.shape[axis]) {
+            let mask = scores.retain_output()?.map(unmasked_softmax_entry)?.into_operand()
+            return scores.into_operand().accelerated_masked_row_softmax(mask, explicit_mask: false)
+        }
+        scores.then_softmax(axis)
+    }
+
+    /// Apply the softmax Jacobian to this upstream gradient using saved
+    /// probabilities. A zero probability ignores even a nonfinite gradient.
+    pub fn then_softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64, arithmetic: tensor.SoftmaxArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok: self, probabilities) {
+        self.into_operand().start_softmax_backward(probabilities, axis, .Advance, arithmetic)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, Float32, rank] {
+    /// Use the qualified native row algorithm when supported; otherwise
+    /// execute the existing mask and strict normalization on the same device.
+    /// Both inputs may still be pending, without a host synchronization.
+    internal fn accelerated_masked_row_softmax(sink self: Self, sink mask: Self, explicit_mask: Bool = true) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, mask) {
+        defer let scores = self
+        defer let excluded = mask
+        if rank == 0 || scores.shape != excluded.shape {
+            return .Err(.Shape)
+        }
+        let width = scores.shape[rank - 1]
+        let kernel = if explicit_mask {
+            mem.gpu_binary_typed[Float32, Float32, Float32](mask_logit)
+        } else {
+            mem.gpu_binary_typed[Float32, Float32, Float32](unmasked_softmax_value)
+        }
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        let PendingInput { job, shape, inputs } = scores
+        let PendingInput { job: mask_job, shape: _, inputs: _ } = excluded
+        let native = mem.gpu_zip_uniform(softmax_row_scalar)
+        match job.row_softmax_or_mask(mask_job, width, kernel, native, explicit_mask: explicit_mask) {
+            Ok((next, fused)) => {
+                let pending: Pending[R, Float32, rank] = .{ job = next, shape, inputs }
+                if fused {
+                    .Ok(pending)
+                } else if explicit_mask {
+                    pending.then_marked_softmax(rank - 1)
+                } else {
+                    pending.then_softmax(rank - 1)
+                }
+            },
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Start a new chain with the same semantics as then_softmax.
+    pub fn softmax(sink self: Self, axis: UInt64) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self) {
+        self.start_softmax[0](axis, .Retained)
+    }
+
+    fn start_softmax[let masked: UInt64](sink self: Self, axis: UInt64, mode: mem.AxisSubmission) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self) {
+        defer let scores = self
+        if axis >= rank {
+            return .Err(.Shape)
+        }
+        defer let retained_scores = scores.save_again()?
+        let negative_infinity = Float32.from_bits(4286578688)
+        let maxima = if masked == 0 {
+            scores.queue_fold([axis], negative_infinity, softmax_row_max, mode)?
+        } else {
+            scores.queue_fold([axis], Float32.from_bits(2143289345), masked_softmax_row_max, mode)?
+        }
+        defer let weights = if masked == 0 {
+            maxima.then_broadcast_zip_retained(retained_scores, centered_exponential)?
+        } else {
+            maxima.then_broadcast_zip_retained(retained_scores, centered_masked_exponential)?
+        }
+        defer let retained_weights = weights.retain_output()?
+        if masked == 0 {
+            let totals = weights.reduce_pending_axes([axis], 0.0, tensor.add_elements, compensated: true)?
+            return totals.then_broadcast_zip_retained(retained_weights, normalize_logit)
+        }
+        let totals = weights.into_operand().queue_fold([axis], 0.0, tensor.add_elements, .MaskedCompensated)?
+        totals.then_broadcast_zip_retained(retained_weights, normalize_masked_logit)
+    }
+
+    /// Start a new chain with the same semantics as then_softmax_backward.
+    pub fn softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64, arithmetic: tensor.SoftmaxArithmetic = .Accelerated) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, probabilities) {
+        self.start_softmax_backward(probabilities, axis, .Retained, arithmetic)
+    }
+
+    fn start_softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64, mode: mem.AxisSubmission, arithmetic: tensor.SoftmaxArithmetic) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, probabilities) {
+        defer let upstream = self
+        defer let saved = probabilities
+        let shape = copy(upstream.shape)
+        if axis >= rank || shape != saved.shape {
+            return .Err(.Shape)
+        }
+        if arithmetic == .Accelerated && axis + 1 == rank {
+            let kernel = mem.gpu_zip_uniform(softmax_adjoint_element)
+            let PendingInput { job, shape: _, inputs } = upstream
+            let PendingInput { job: probability_job, shape: _, inputs: probability_inputs } = saved
+            let (first, original) = match job.row_softmax_adjoint_or_original(probability_job, shape[axis], kernel) {
+                Ok(result) => result,
+                Err(code) => return .Err(runtime_error(code)),
+            }
+            let probability = original else {
+                return .Ok(.{ job = first, shape, inputs })
+            }
+            let portable: PendingInput[R, Float32, rank] = .{ job = first, shape = copy(shape), inputs }
+            let weights: PendingInput[R, Float32, rank] = .{ job = probability, shape, inputs = probability_inputs }
+            return portable.start_softmax_backward(weights, axis, mode, .Strict)
+        }
+        defer let incoming = upstream.save_again()?
+        defer let weights = saved.save_again()?
+        let weighted = upstream.queue_zip(saved, softmax_weighted_gradient, mode == .Retained)?
+        let dot = weighted.then_reduce_axes_keep_dims([axis], 0.0, tensor.add_elements)?
+        let centered = dot.then_broadcast_zip_retained(incoming, softmax_center_gradient)?
+        centered.then_zip_retained(weights, softmax_weighted_gradient)
+    }
+}
+
+fn causal_logits(future: Float32) -> [Float32; 9] {
+    [Float32(1000.0), future, -future, -1000.0, -1002.0, future, 1000.0, 1001.0, 999.0]
+}
+
+fn causal_mask() -> [Float32; 9] {
+    [Float32(0.0), 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+}
+
+test "queued causal softmax normalizes large logits and leaves masked positions at zero" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(3), 3]
+    defer let mask = device.upload(causal_mask().as_slice(), shape).unwrap()
+    // Perturb the logits after the diagonal while keeping every visible logit fixed.
+    for future in [Float32(10000.0), -10000.0] {
+        let logits = causal_logits(future)
+        defer let input = device.upload(logits.as_slice(), shape).unwrap()
+        let ready = submit_map(input, identity_f32).unwrap()
+        let pending = ready.then_masked_softmax(mask, 1).unwrap()
+        defer let result = pending.wait().unwrap()
+        defer let actual = download(result).unwrap()
+        // Independent 100-digit Decimal reference for the nine probabilities.
+        let expected: [Float64; 9] = [1.000000000000000000, 0.000000000000000000, 0.000000000000000000, 0.880797077977882444, 0.119202922022117556, 0.000000000000000000, 0.244728471054797652, 0.665240955774821890, 0.090030573170380458]
+        testing.assert_eq(result.dimensions(), shape, "queued softmax changed the logit shape")?
+        testing.assert_eq(actual.length(), UInt64(9), "queued softmax lost a probability")?
+        for index in UInt64(0)..9 {
+            testing.assert((Float64(actual[index]) - expected[index]).abs() <= 0.0000002, "queued softmax disagrees with the reference")?
+        }
+        for row in UInt64(0)..3 {
+            let start = row * 3
+            let sum = actual[start] + actual[start + 1] + actual[start + 2]
+            testing.assert((sum - 1.0).abs() <= 0.0000002, "queued softmax did not normalize a row")?
+            for column in (row + 1)..3 {
+                testing.assert_eq(actual[start + column].to_bits(), UInt32(0), "a causally masked probability is not positive zero")?
+            }
+        }
+    }
+}
+
+test "accelerated masked softmax preserves ordered finite row statistics" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(4), 8]
+    let tiny = Float32.from_bits(1)
+    let logits: [Float32; 32] = [
+        0.0,
+        -1.0,
+        2.0,
+        3.0,
+        -4.0,
+        -5.0,
+        7.0,
+        8.0,
+        0.0,
+        -80.0,
+        -103.0,
+        -90.0,
+        -104.0,
+        -0.5,
+        -3.0,
+        -9.0,
+        tiny,
+        -tiny,
+        0.0,
+        -0.0,
+        1e-7,
+        -1e-7,
+        1.0,
+        -1.0,
+        3.0,
+        2.0,
+        1.0,
+        0.0,
+        -1.0,
+        -2.0,
+        -3.0,
+        -4.0,
+    ]
+    let excluded: [Bool; 32] = [
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+    ]
+    var mask: [Float32; 32] = mem.filled(0.0)
+    for i in UInt64(0)..32 {
+        mask[i] = if excluded[i] {
+            1.0
+        } else {
+            0.0
+        }
+    }
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let node = &tape.input_slice(logits.as_slice(), shape).unwrap()
+    let softmax = &tape.masked_softmax(node, 1, excluded.as_slice()).unwrap()
+    let expected = tape.value_slice(softmax, shape).unwrap()
+    defer let input = device.upload(logits.as_slice(), shape).unwrap()
+    defer let masks = device.upload(mask.as_slice(), shape).unwrap()
+    defer let output = ready(input).unwrap().then_masked_softmax(masks, 1, .Accelerated).unwrap().wait().unwrap()
+    defer let values = download(output).unwrap()
+    for i in UInt64(0)..32 {
+        testing.assert_eq(values[i].to_bits(), expected[i].to_bits(), "ordered softmax probability")?
+    }
+    .Ok(())
+}
+
+test "queued causal softmax backward keeps masked gradients at zero" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(3), 3]
+    defer let mask = device.upload(causal_mask().as_slice(), shape).unwrap()
+    let logits = causal_logits(10000.0)
+    let infinity = Float32.from_bits(2139095040)
+    let nan = Float32.from_bits(2143289344)
+    let gradient = [Float32(3.0), infinity, nan, -0.75, 2.0, -infinity, 1.25, -0.5, 3.0]
+    defer let input = device.upload(logits.as_slice(), shape).unwrap()
+    defer let incoming = device.upload(gradient.as_slice(), shape).unwrap()
+    let ready = submit_map(input, identity_f32).unwrap()
+    defer let probabilities = ready.then_masked_softmax(mask, 1).unwrap()
+    let upstream = submit_map(incoming, identity_f32).unwrap()
+    let backward = upstream.then_softmax_backward(probabilities.retain_output().unwrap(), 1).unwrap()
+    defer let result = backward.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    // Independent 100-digit Decimal reference for the Jacobian-vector product.
+    let expected: [Float64; 9] = [0.000000000000000000, 0.0, 0.0, -0.288732359859642923, 0.288732359859642923, 0.0, 0.246348125571852724, -0.494528039389024005, 0.248179913817171281]
+    testing.assert_eq(result.dimensions(), shape, "queued softmax backward changed the gradient shape")?
+    testing.assert_eq(actual.length(), UInt64(9), "queued softmax backward lost a gradient")?
+    for index in UInt64(0)..9 {
+        testing.assert((Float64(actual[index]) - expected[index]).abs() <= 0.0000004, "queued softmax gradient disagrees with the reference")?
+    }
+    for row in UInt64(0)..3 {
+        let start = row * 3
+        let sum = actual[start] + actual[start + 1] + actual[start + 2]
+        testing.assert(sum.abs() <= 0.0000004, "queued softmax gradients did not sum to zero within a row")?
+        for column in (row + 1)..3 {
+            testing.assert_eq(actual[start + column].to_bits(), UInt32(0), "a causally masked gradient is not positive zero")?
+        }
+    }
+}
+
+test "queued masked softmax handles interior axes and fully masked lines" {
+    defer let device = compiled_test_device()?
+    defer let input = device.matrix([[Float32(8.0), 3.0], [8.0, 2.0]]).unwrap()
+    defer let mask = device.matrix([[Float32(0.0), 1.0], [0.0, 1.0]]).unwrap()
+    let queued = submit_map(input, identity_f32).unwrap()
+    defer let result = queued.then_masked_softmax(mask, 0).unwrap().wait().unwrap()
+    defer let actual = download(result).unwrap()
+    for i in UInt64(0)..4 {
+        let want = if i % 2 == 0 {
+            Float32(0.5)
+        } else {
+            Float32(0.0)
+        }
+        testing.assert_eq(actual[i].to_bits(), want.to_bits(), "masked axis changed")?
+    }
+    let invalid = submit_map(input, identity_f32).unwrap()
+    match invalid.then_masked_softmax(mask, 2) {
+        Err(code) => testing.assert_eq(code, GpuError.Shape, "invalid axis")?,
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "accepted nonexistent axis")
+        },
+    }
+}
+
+test "queued masked softmax retains small weights around a dominant score" {
+    defer let device = compiled_test_device()?
+    defer let values = tensor.skewed_softmax_logits()
+    defer let zeros = mem.Vec.filled(values.length(), Float32(0.0)).unwrap()
+    let shape = [UInt64(100001), 2]
+    defer let input = device.upload(values.as_slice(), shape).unwrap()
+    defer let mask = device.upload(zeros.as_slice(), shape).unwrap()
+    let ready = submit_map(input, identity_f32).unwrap()
+    defer let result = ready.then_masked_softmax(mask, 0).unwrap().wait().unwrap()
+    defer let actual = download(result).unwrap()
+    tensor.check_skewed_softmax(actual.as_slice())?
+}
+
+fn subtract_target_mass(mass: Float32, competitor: Float32) -> Float32 {
+    competitor - mass
+}
+
+fn norm_multiply(left: Float32, right: Float32) -> Float32 {
+    left * right
+}
+
+fn norm_divide(value: Float32, count: Float32) -> Float32 {
+    value / count
+}
+
+@linear
+struct QueuedCrossEntropy {
+    loss: Pending[mem.GpuBuffer, Float32, 0],
+    gradient: Pending[mem.GpuBuffer, Float32, 2],
+}
+
+@(opaque, linear, derive(Release))
+struct ClassTargets[R: mem.GpuResidentBuffer] {
+    shape: [UInt64; 2],
+    indices: tensor.Vector[UInt32, Resident[R, UInt32]],
+}
+
+internal fn validate_class_targets(shape: [UInt64; 2], targets: mem.Slice[UInt32]) -> Result[(), GpuError] {
+    if shape[0] == 0 || shape[1] == 0 || targets.length() != shape[0] {
+        return .Err(.Shape)
+    }
+    for row in UInt64(0)..shape[0] {
+        if UInt64(targets[row]) >= shape[1] {
+            return .Err(.Shape)
+        }
+    }
+    .Ok(())
+}
+
+fn upload_cross_entropy_labels(device: Device, shape: [UInt64; 2], targets: mem.Slice[UInt32]) -> Result[tensor.Vector[UInt32, Storage[UInt32]], GpuError] {
+    validate_class_targets(shape, targets)?
+    device.upload(targets, [shape[0]])
+}
+
+impl Device {
+    pub fn class_targets(self: Self, shape: [UInt64; 2], targets: mem.Slice[UInt32]) -> Result[ClassTargets[mem.GpuBuffer], GpuError] {
+        let indices = upload_cross_entropy_labels(self, shape, targets)?
+        .Ok(.{ shape = copy(shape), indices })
+    }
+}
+
+impl ArenaHandle {
+    pub fn class_targets(self: Self, shape: [UInt64; 2], targets: mem.Slice[UInt32]) -> Result[ClassTargets[mem.GpuArenaView], GpuError] where carries(.Ok: self) {
+        validate_class_targets(shape, targets)?
+        let indices = self.upload(targets, [shape[0]])?
+        .Ok(.{ shape = copy(shape), indices })
+    }
+}
+
+fn finite_cross_entropy_logit(value: Float32) -> Float32 {
+    if value.is_finite() {
+        value
+    } else {
+        Float32.from_bits(2143289344)
+    }
+}
+
+// The index buffer is internal to the loss. Each submission pins it
+// independently, so the caller may release it after the final enqueue.
+fn index_columns[R: mem.GpuResidentBuffer](sink job: mem.GpuJob[R], sink inputs: mem.Carried[R], labels: tensor.Vector[UInt32, Resident[R, UInt32]], columns: UInt64, operation: mem.IndexedColumns) -> Result[Pending[R, Float32, 2], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    defer let current = job
+    let width = match read operation {
+        PickSaved => UInt64(1),
+        Exclude => columns,
+        Place => columns,
+    }
+    let shape = [labels.dimensions()[0], width]
+    let count = tensor.element_count(shape) else {
+        return .Err(.Shape)
+    }
+    let bytes = output_bytes[Float32](count) else {
+        return .Err(.Shape)
+    }
+    match current.indexed_columns((*labels.storage()).buffer, columns, bytes, operation) {
+        Ok(next) => .Ok(.{ job = next, shape, inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+// Scale both terms before subtracting so opposite finite extremes can
+// contribute to a representable batch mean.
+fn half_shift_logit(maximum: Float32, value: Float32) -> Float32 {
+    0.5 * value - 0.5 * maximum
+}
+
+fn exp_half_shift(value: Float32) -> Float32 {
+    (2.0 * value).exp()
+}
+
+fn half_cross_entropy(target: Float32, total: Float32) -> Float32 {
+    0.5 * total.ln() - target
+}
+
+fn restore_small_loss(half_loss: Float32, competing_probability: Float32) -> Float32 {
+    // -log(1-p) = p + p²/2 + p³/3 + ... . For p below 1/1024,
+    // omitting the fourth term changes the answer by less than one ulp.
+    let p = competing_probability
+    if p < 0.0009765625 {
+        // Keep the full small loss until division by the batch scale.
+        // Halving the smallest subnormal here would round it to zero.
+        p * (1.0 + p * (0.5 + p / 3.0))
+    } else {
+        half_loss
+    }
+}
+
+fn relative_half_loss(relative: Float32, competing_probability: Float32) -> Float32 {
+    if competing_probability < 0.0009765625 {
+        relative * 0.5
+    } else {
+        relative
+    }
+}
+
+/// Labels are checked on the host before any loss work is queued. Nonfinite
+/// logits mark their row's gradient and the eventual mean loss with NaNs.
+pub fn mean_cross_entropy_pending(device: Device, sink input: Pending[mem.GpuBuffer, Float32, 2], targets: mem.Slice[UInt32]) -> Result[QueuedCrossEntropy, GpuError] where carries(.Ok: input) {
+    defer let pending_input = input
+    let shape = pending_input.dimensions()
+    defer let checked = device.class_targets(shape, targets)?
+    let (mean, gradient) = checked_class_loss(pending_input.map(finite_cross_entropy_logit)?, checked.indices)?
+    let loss = mean.reshape([]).unwrap()
+    .Ok(.{ loss, gradient })
+}
+
+// Share stable loss and target-exclusion work. Inference keeps no
+// gradient-sized dependency and queues no gradient placement or reduction.
+fn checked_class_rows[R: mem.GpuResidentBuffer](sink input: Pending[R, Float32, 2], labels: tensor.Vector[UInt32, Resident[R, UInt32]], keep_gradient: Bool) -> Result[(PendingInput[R, Float32, 2], PendingInput[R, Float32, 2], Pending[R, Float32, 2], Option[PendingInput[R, Float32, 2]]), GpuError] where carries(.Ok: input) {
+    let shape = input.dimensions()
+    defer let scores = input
+    defer let saved_scores = scores.retain_output()?
+    let negative_infinity = Float32.from_bits(4286578688)
+    let maxima = scores.then_reduce_axes_keep_dims([UInt64(1)], negative_infinity, softmax_row_max)?
+    defer let half_shifted = maxima.then_broadcast_zip_retained(saved_scores, half_shift_logit)?
+    defer let target_scores = half_shifted.retain_output()?
+    defer let weights = half_shifted.map(exp_half_shift)?
+    defer let saved_weights = weights.retain_output()?
+    defer let totals = weights.reduce_pending_axes([UInt64(1)], 0.0, tensor.add_elements, compensated: true)?
+    defer let loss_totals = totals.retain_output()?
+    let probabilities = totals.then_broadcast_zip_retained(saved_weights, normalize_logit)?
+    let Pending { job: probabilities_job, inputs: probability_inputs, shape: _ } = probabilities
+    defer let competing = index_columns(probabilities_job, probability_inputs, labels, shape[1], .Exclude)?
+    defer let saved_competing: Option[PendingInput[R, Float32, 2]] = if keep_gradient {
+        .Some(competing.retain_output()?)
+    } else {
+        .None
+    }
+    let others = competing.reduce_pending_axes([UInt64(1)], 0.0, tensor.add_elements, compensated: true)?
+    .Ok((target_scores, loss_totals, others, saved_competing))
+}
+
+fn finish_class_rows[R: mem.GpuResidentBuffer](sink target_scores: PendingInput[R, Float32, 2], sink loss_totals: PendingInput[R, Float32, 2], sink loss_others: PendingInput[R, Float32, 2], labels: tensor.Vector[UInt32, Resident[R, UInt32]], columns: UInt64) -> Result[Pending[R, Float32, 2], GpuError] where carries(.Ok: target_scores, loss_totals, loss_others) {
+    defer let totals = loss_totals
+    defer let others = loss_others
+    let PendingInput { job: target_job, inputs: target_inputs, shape: _ } = target_scores
+    let gold = index_columns(target_job, target_inputs, labels, columns, .PickSaved)?
+    let rounded = gold.then_zip_retained(totals, half_cross_entropy)?
+    rounded.then_zip_retained(others, restore_small_loss)
+}
+
+fn checked_class_loss[R: mem.GpuResidentBuffer](sink input: Pending[R, Float32, 2], labels: tensor.Vector[UInt32, Resident[R, UInt32]]) -> Result[(Pending[R, Float32, 2], Pending[R, Float32, 2]), GpuError] where carries(.Ok: input) {
+    let shape = input.dimensions()
+    let (target_scores, loss_totals, others, saved_competing) = checked_class_rows(input, labels, keep_gradient: true)?
+    defer let target_scores = target_scores
+    defer let loss_totals = loss_totals
+    defer let others = others
+    defer let saved = saved_competing.unwrap()
+    defer let loss_others = others.retain_output()?
+    defer let small_rows = others.retain_output()?
+    let Pending { job: mass_job, inputs: mass_inputs, shape: _ } = others
+    let mass = index_columns(mass_job, mass_inputs, labels, shape[1], .Place)?
+    let residual = mass.then_zip_retained(saved, subtract_target_mass)?
+    let row_count = Float32(shape[0])
+    defer let gradient = residual.map(tensor.uniform(norm_divide, row_count))?
+    defer let losses = finish_class_rows(target_scores, loss_totals, loss_others, labels, shape[1])?
+    // The largest stored magnitude bounds every half loss. Each term is in
+    // [0,1], and division by the row count happens only after reduction.
+    // A normal lower bound avoids a zero or subnormal divisor.
+    defer let rows = losses.retain_output()?
+    defer let scale = losses.then_reduce_axes_keep_dims([UInt64(0)], Float32.from_bits(8388608), softmax_row_max)?
+    defer let saved_scale = scale.retain_output()?
+    let relative = scale.then_broadcast_zip_retained(rows, normalize_logit)?
+    let halves = relative.then_zip_retained(small_rows, relative_half_loss)?
+    let total = halves.reduce_pending_axes([UInt64(0)], 0.0, tensor.add_elements, compensated: true)?
+    let factor = total.map(tensor.uniform(norm_divide, 0.5 * row_count))?
+    let mean = factor.then_zip_retained(saved_scale, norm_multiply)?
+    .Ok((mean, gradient))
+}
+
+/// Read one stable loss per class row, in original row order. The device
+/// computes the same Float32 loss stages as its training loss, without the
+/// gradient or batch mean. Two Float32 words per row retain the scale flag
+/// and avoid overflowing finite opposite-extreme scores when reconstructed
+/// in Float64. A nonfinite logit marks that row with NaN. Callers decide
+/// which rows contribute, including skipped context rows.
+pub fn class_losses(device: Device, scores: tensor.Matrix[Float32, Storage], targets: mem.Slice[UInt32]) -> Result[mem.Vec[Float64, mem.SystemAllocator], GpuError] {
+    class_losses_pending(device, ready(scores)?, targets)
+}
+
+/// Consume a pending logits result directly, preserving its dependency
+/// chain until the row losses are observed on the host.
+pub fn class_losses_pending(device: Device, sink input: Pending[mem.GpuBuffer, Float32, 2], targets: mem.Slice[UInt32]) -> Result[mem.Vec[Float64, mem.SystemAllocator], GpuError] {
+    defer let scores = input
+    if !scores.belongs_to(device) {
+        return .Err(.Shape)
+    }
+    let shape = scores.dimensions()
+    defer let labels = device.class_targets(shape, targets)?
+    let input = scores.map(finite_cross_entropy_logit)?
+    let (target_scores, loss_totals, others, unused) = checked_class_rows(input, labels.indices, keep_gradient: false)?
+    unused.release()
+    defer let target_scores = target_scores
+    defer let loss_totals = loss_totals
+    defer let others = others
+    let loss_others = others.retain_output()?
+    let losses = finish_class_rows(target_scores, loss_totals, loss_others, labels.indices, shape[1])?
+    defer let loss_tensor = losses.wait()?
+    defer let mass_tensor = others.wait()?
+    defer let row_losses = download(loss_tensor)?
+    defer let row_mass = download(mass_tensor)?
+    defer var result: mem.Vec[Float64] = mem.Vec.new()
+    if &result.reserve(shape[0]).is_err() {
+        return .Err(.Allocation)
+    }
+    for row in UInt64(0)..shape[0] {
+        let loss = Float64(row_losses[row])
+        let full = if row_mass[row] < 0.0009765625 {
+            loss
+        } else {
+            loss * 2.0
+        }
+        &result.push(full).unwrap()
+    }
+    .Ok(result)
+}
+
+test "queued cross entropy from large logits returns the mean loss and scaled gradients" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(3), 3]
+    let logits = [Float32(1000.0), 1001.0, 999.0, 1e20, 1e20, 1e20, -4000.0, -4000.0, -8000.0]
+    defer let input = device.upload(logits.as_slice(), shape).unwrap()
+    let pending = submit_map(input, identity_f32).unwrap()
+    let targets = [UInt32(0), 2, 1]
+    let QueuedCrossEntropy { loss, gradient } = mean_cross_entropy_pending(device, pending, targets.as_slice()).unwrap()
+    defer let loss_tensor = loss.wait().unwrap()
+    defer let gradient_tensor = gradient.wait().unwrap()
+    defer let actual_loss = download(loss_tensor).unwrap()
+    defer let actual_gradient = download(gradient_tensor).unwrap()
+    let expected_loss = Float64(1.066455144557478435)
+    let expected_gradient: [Float64; 9] = [-0.251757176315067449, 0.221746985258273963, 0.030010191056793486, 0.111111111111111111, 0.111111111111111111, -0.222222222222222222, 0.166666666666666667, -0.166666666666666667, 0.0]
+    testing.assert_eq(actual_loss.length(), UInt64(1), "mean cross entropy is not a scalar")?
+    testing.assert((Float64(actual_loss[0]) - expected_loss).abs() <= 0.0000003, "cross entropy differs from the independent reference")?
+    testing.assert_eq(gradient_tensor.dimensions(), shape, "cross entropy changed the logit-gradient shape")?
+    testing.assert_eq(actual_gradient.length(), UInt64(9), "cross entropy lost a logit gradient")?
+    for i in UInt64(0)..9 {
+        testing.assert((Float64(actual_gradient[i]) - expected_gradient[i]).abs() <= 0.0000002, "cross entropy gradient differs from the independent reference")?
+    }
+
+    let invalid = submit_map(input, identity_f32).unwrap()
+    let invalid_targets = [UInt32(0), 3, 1]
+    match mean_cross_entropy_pending(device, invalid, invalid_targets.as_slice()) {
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "invalid class index must yield a shape error")?,
+        Ok(QueuedCrossEntropy { loss: invalid_loss, gradient: invalid_gradient }) => {
+            invalid_loss.release()
+            invalid_gradient.release()
+            return testing.assert(false, "cross entropy accepted a class outside the logits")
+        },
+    }
+}
+
+test "queued cross entropy matches the CPU gradient on asymmetric class rows" {
+    defer let device = compiled_test_device()?
+    let rows = [[Float32(0.3), 1.1, -2.0], [0.5, -18.0, -17.0]]
+    let labels = [UInt32(1), 0]
+    let expected = tensor.mean_cross_entropy_with_gradient(rows, labels).unwrap()
+    defer let input = device.matrix(rows).unwrap()
+    let pending = submit_map(input, identity_f32).unwrap()
+    let { loss, gradient } = mean_cross_entropy_pending(device, pending, labels.as_slice()).unwrap()
+    defer let objective = loss.wait().unwrap()
+    defer let resident = gradient.wait().unwrap()
+    defer let actual = download(resident).unwrap()
+    for i in UInt64(0)..2 {
+        for j in UInt64(0)..3 {
+            testing.assert_eq(actual[i * 3 + j], expected.gradient[i][j], "gradient arithmetic differs")?
+        }
+    }
+    .Ok(())
+}
+
+test "queued cross entropy marks nonfinite logits without contaminating other row gradients" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(2), 2]
+    let logits = [Float32(0.0), Float32.from_bits(4286578688), 0.0, 0.0]
+    let targets = [UInt32(0), 1]
+    defer let input = device.upload(logits.as_slice(), shape).unwrap()
+    let pending = submit_map(input, identity_f32).unwrap()
+    let QueuedCrossEntropy { loss, gradient } = mean_cross_entropy_pending(device, pending, targets.as_slice()).unwrap()
+    defer let loss_tensor = loss.wait().unwrap()
+    defer let gradient_tensor = gradient.wait().unwrap()
+    defer let actual_loss = download(loss_tensor).unwrap()
+    defer let actual_gradient = download(gradient_tensor).unwrap()
+    testing.assert(actual_loss[0].is_nan(), "cross entropy accepted nonfinite logits as a valid loss")?
+    testing.assert(actual_gradient[0].is_nan() && actual_gradient[1].is_nan(), "invalid logits did not mark their row gradient")?
+    testing.assert_eq(actual_gradient[2], Float32(0.25), "invalid logits affected the next row")?
+    testing.assert_eq(actual_gradient[3], Float32(-0.25), "invalid logits affected the next target")?
+}
+
+test "queued cross entropy preserves finite means of extreme row losses" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(2), 2]
+    let maximum = Float32.from_bits(2139095039)
+    let rows = [[Float32(0.0), -maximum, 0.0, -maximum], [maximum, -maximum, 0.0, -maximum]]
+    let labels = [[UInt32(1), 1], [1, 0]]
+    for case in UInt64(0)..2 {
+        defer let input = device.upload(rows[case].as_slice(), shape).unwrap()
+        let pending = submit_map(input, identity_f32).unwrap()
+        let QueuedCrossEntropy { loss, gradient } = mean_cross_entropy_pending(device, pending, labels[case].as_slice()).unwrap()
+        defer let unused_gradient = gradient
+        defer let loss_tensor = loss.wait().unwrap()
+        defer let actual_loss = download(loss_tensor).unwrap()
+        testing.assert_eq(actual_loss[0].to_bits(), maximum.to_bits(), "cross entropy overflowed a representable mean")?
+    }
+    let repeated: [[Float32; 2]; 10] = mem.filled([Float32(0.0), -maximum])
+    let targets: [UInt32; 10] = mem.filled(UInt32(1))
+    defer let input = device.matrix(repeated).unwrap()
+    let pending = submit_map(input, identity_f32).unwrap()
+    let { loss, gradient } = mean_cross_entropy_pending(device, pending, targets.as_slice()).unwrap()
+    defer let unused = gradient
+    defer let objective = loss.wait().unwrap()
+    defer let actual = download(objective).unwrap()
+    testing.assert_eq(actual[0], maximum, "non-power-of-two batch overflowed")?
+}
+
+test "queued cross entropy preserves tiny losses and both signed gradients" {
+    defer let device = compiled_test_device()?
+    let gaps = [Float32(17.0), 45.0]
+    for i in UInt64(0)..2 {
+        let logits = [[Float32(0.0), -gaps[i]]]
+        let targets = [UInt32(0)]
+        let expected = tensor.mean_cross_entropy_with_gradient(logits, targets).unwrap()
+        defer let input = device.matrix(logits).unwrap()
+        let pending = submit_map(input, identity_f32).unwrap()
+        let QueuedCrossEntropy { loss, gradient } = mean_cross_entropy_pending(device, pending, targets.as_slice()).unwrap()
+        defer let objective = loss.wait().unwrap()
+        defer let result = gradient.wait().unwrap()
+        defer let actual = download(objective).unwrap()
+        defer let values = download(result).unwrap()
+        testing.assert((actual[0] / expected.mean - 1.0).abs() < 0.00001, "lost dominant target loss")?
+        testing.assert((values[0] / expected.gradient[0][0] - 1.0).abs() < 0.00001, "lost target gradient")?
+        testing.assert_eq(values[0], -values[1], "gradients do not cancel")?
+    }
+    // Probe the device exponential independently so a device flushing
+    // subnormals can be distinguished from losing a nonzero row in the mean.
+    for gap in [Float32(100.0), 103.0] {
+        let expected = Float32((-Float64(gap)).exp())
+        testing.assert(expected > 0.0, "reference should be subnormal")?
+        defer let probe = device.matrix([[-0.5 * gap]]).unwrap()
+        defer let exponential = submit_map(probe, exp_half_shift).unwrap().wait().unwrap()
+        defer let observed = download(exponential).unwrap()
+        testing.assert(observed[0] == 0.0 || observed[0] == expected, "unexpected device exponential")?
+        var rows: [Float32; 1536] = mem.filled(0.0)
+        for i in UInt64(0)..768 {
+            rows[2 * i + 1] = -gap
+        }
+        let labels: [UInt32; 768] = mem.filled(UInt32(0))
+        for count in [UInt64(1), 768] {
+            defer let input = device.upload(rows.as_slice().subspan(0, 2 * count).unwrap(), [count, UInt64(2)]).unwrap()
+            let pending = submit_map(input, identity_f32).unwrap()
+            let { loss, gradient } = mean_cross_entropy_pending(device, pending, labels.as_slice().subspan(0, count).unwrap()).unwrap()
+            defer let unused = gradient
+            defer let objective = loss.wait().unwrap()
+            defer let actual = download(objective).unwrap()
+            testing.assert_eq(actual[0].to_bits(), observed[0].to_bits(), "batch scaling lost a tiny mean")?
+        }
+    }
+}
+
+test "queued cross entropy stages one index per row and preserves single class failures" {
+    defer let device = compiled_test_device()?
+    var ids = [UInt32(4095), 1]
+    defer let labels = upload_cross_entropy_labels(device, [UInt64(2), 4096], ids.as_slice()).unwrap()
+    ids[0] = 0
+    defer let snapshot = download(labels).unwrap()
+    testing.assert_eq(snapshot.length(), UInt64(2), "label storage grew with class count")?
+    testing.assert_eq(snapshot[0], UInt32(4095), "upload depended on the caller after return")?
+    defer let input = device.matrix([[Float32(0.0)], [Float32.from_bits(2139095040)]]).unwrap()
+    let pending = submit_map(input, identity_f32).unwrap()
+    let QueuedCrossEntropy { loss, gradient } = mean_cross_entropy_pending(device, pending, [UInt32(0), 0].as_slice()).unwrap()
+    defer let result = gradient.wait().unwrap()
+    defer let objective = loss.wait().unwrap()
+    defer let values = download(result).unwrap()
+    defer let mean = download(objective).unwrap()
+    testing.assert_eq(values[0], Float32(0.0), "a certain class received a gradient")?
+    testing.assert(values[1] != values[1], "excluding the only class hid a nonfinite logit")?
+    testing.assert(mean[0] != mean[0], "nonfinite objective was lost")?
+}
+
+test "accelerated softmax adjoint agrees with an independent row dot" {
+    defer let device = compiled_test_device()?
+    let shape = [UInt64(4), 256]
+    defer let probabilities = mem.Vec.from_fn(
+        1024,
+        |i| {
+            if i % 256 < 128 {
+                Float32(0.0078125)
+            } else {
+                Float32(0.0)
+            }
+        },
+    ).unwrap()
+    defer let gradients = mem.Vec.from_fn(
+        1024,
+        |i| {
+            if i % 256 >= 128 {
+                Float32.from_bits(2143289344)
+            } else {
+                Float32(i % 31) * 0.000001
+            }
+        },
+    ).unwrap()
+    defer let p = device.upload(probabilities.as_slice(), shape).unwrap()
+    defer let g = device.upload(gradients.as_slice(), shape).unwrap()
+    defer let saved = ready(p).unwrap()
+    defer let result = ready(g).unwrap().then_softmax_backward(saved.retain_output().unwrap(), 1, .Accelerated).unwrap().wait().unwrap()
+    defer let actual = download(result).unwrap()
+    for row in UInt64(0)..4 {
+        var dot = Float64(0.0)
+        for col in UInt64(0)..128 {
+            dot += Float64(gradients[row * 256 + col]) / 128.0
+        }
+        for col in UInt64(0)..256 {
+            let at = row * 256 + col
+            if col >= 128 {
+                testing.assert_eq(actual[at].to_bits(), UInt32(0), "masked nonfinite upstream")?
+            } else {
+                let expected = (Float64(gradients[at]) - dot) / 128.0
+                testing.assert((Float64(actual[at]) - expected).abs() <= 2e-9 + 2e-6 * expected.abs(), "qualified softmax derivative")?
+            }
+        }
+    }
+}
+
+// Every row deliberately refuses the native parallel-dot admission. The
+// exact ordered fallback must agree with the unfused production pipeline.
+test "softmax adjoint rejected rows preserve exact ordered rounding" {
+    defer let device = compiled_test_device()?
+    let probability_edges = [Float32.from_bits(721420288), Float32.from_bits(1), -0.25, Float32.from_bits(2143289345), Float32.from_bits(2139095040), 0.25, 0.25, 0.25, 2.0]
+    let gradient_edges = [Float32(1.0), -1.0, 0.5, 0.0, 0.0, Float32.from_bits(1), Float32.from_bits(2143289345), Float32.from_bits(1325400064), 0.5]
+    let gradient_values = [Float32(1.0), -1.0, 0.25, -0.25, 0.0, -0.0, Float32.from_bits(1), Float32.from_bits(2155872256), Float32.from_bits(2139095040), Float32.from_bits(2143289345), Float32.from_bits(2139095039)]
+    for width in [UInt64(1), 31, 32, 33, 63, 64, 65, 127, 255, 256] {
+        let shape = [UInt64(9), width]
+        defer let probabilities = mem.Vec.from_fn(
+            9 * width,
+            [width, probability_edges] |index| {
+                let column = index % width
+                let row = index / width
+                if column == 0 {
+                    probability_edges[row]
+                } else if column % 11 >= 8 {
+                    if column % 2 == 0 {
+                        Float32(-0.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    Float32(1.0) / Float32(width)
+                }
+            },
+        ).unwrap()
+        defer let gradients = mem.Vec.from_fn(
+            9 * width,
+            [width, gradient_edges, gradient_values] |index| {
+                let column = index % width
+                let row = index / width
+                if column == 0 {
+                    gradient_edges[row]
+                } else if row == 0 {
+                    // Ordinary normal terms and alternating cancellation exercise
+                    // the long exact prefix of a rejected row.
+                    if column % 2 == 0 {
+                        Float32(0.0001)
+                    } else {
+                        -0.0001
+                    }
+                } else {
+                    gradient_values[column % gradient_values.length()]
+                }
+            },
+        ).unwrap()
+        defer let p = device.upload(probabilities.as_slice(), shape).unwrap()
+        defer let g = device.upload(gradients.as_slice(), shape).unwrap()
+        defer let saved = ready(p).unwrap()
+        defer let reference = ready(g).unwrap().then_softmax_backward(saved.retain_output().unwrap(), 1, .Strict).unwrap().wait().unwrap()
+        defer let result = ready(g).unwrap().then_softmax_backward(saved.retain_output().unwrap(), 1, .Accelerated).unwrap().wait().unwrap()
+        defer let expected = download(reference).unwrap()
+        defer let actual = download(result).unwrap()
+        for i in UInt64(0)..actual.length() {
+            testing.assert_eq(actual[i].to_bits(), expected[i].to_bits(), "rejected softmax row changed its ordered scalar result")?
+        }
+    }
+    .Ok(())
+}
+
+test "resident row class losses retain extreme and tiny losses without gradients" {
+    defer let device = compiled_test_device()?
+    let largest = Float32.from_bits(2139095039)
+    let nan = Float32.from_bits(2143289344)
+    let rows = [[largest, -largest], [Float32(0.0), -45.0], [nan, Float32(0.0)], [Float32(0.0), 0.0]]
+    let targets = [UInt32(1), 0, 0, 1]
+    defer let scores = device.matrix(rows).unwrap()
+    defer let losses = class_losses(device, scores, targets.as_slice()).unwrap()
+    testing.assert_eq(losses[0], Float64(largest) * 2.0, "finite gap overflowed")?
+    let tiny = tensor.class_loss(rows[1].as_slice(), targets[1]).unwrap()
+    testing.assert((losses[1] - tiny).abs() <= tiny * 0.00001, "tiny competing mass changed")?
+    testing.assert(losses[2].is_nan(), "nonfinite logits did not mark their row")?
+    let ordinary = tensor.class_loss(rows[3].as_slice(), targets[3]).unwrap()
+    testing.assert((losses[3] - ordinary).abs() <= 0.000001, "ordinary row loss differs")?
+    defer let wrong_count = class_losses(device, scores, [UInt32(0)].as_slice())
+    defer let wrong_class = class_losses(device, scores, [UInt32(0), 2, 0, 1].as_slice())
+    testing.assert(wrong_count.is_err() && wrong_class.is_err(), "invalid row targets accepted")?
+    defer let other = Device.open().unwrap()
+    defer let foreign = class_losses(other, scores, targets.as_slice())
+    testing.assert(foreign.is_err(), "foreign device accepted resident logits")
+}
+
+test "masked pending softmax omits excluded compensation terms and preserves visible zero weights" {
+    defer let device = compiled_test_device()?
+    let score = Float32.from_bits(3230428331)
+    let marker_payload = Float32.from_bits(2143289345)
+    let negative_infinity = Float32.from_bits(4286578688)
+    let positive_infinity = Float32.from_bits(2139095040)
+    // Excluding a term differs from keeping a zero-valued exponential.
+    // Exercise a real subnormal before an excluded term (guarded sum
+    // continuation), visible exceptional logits, and exceptional masks.
+    let rows = [
+        [score, 0.0, marker_payload, positive_infinity],
+        [score, 0.0, negative_infinity, marker_payload],
+        [score, 0.0, -1000.0, marker_payload],
+        [score, 0.0, -100.0, marker_payload],
+        [marker_payload, 0.0, positive_infinity, negative_infinity],
+        [marker_payload, positive_infinity, negative_infinity, 0.0],
+        [0.0, positive_infinity, marker_payload, negative_infinity],
+        [negative_infinity, negative_infinity, marker_payload, positive_infinity],
+        [score, 0.0, positive_infinity, marker_payload],
+    ]
+    let mask = [
+        [Float32(0.0), -0.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, -0.0, marker_payload, 1.0],
+    ]
+    let excluded = [
+        [false, false, true, true],
+        [false, false, false, true],
+        [false, false, false, true],
+        [false, false, false, true],
+        [false, false, true, true],
+        [true, true, true, true],
+        [false, false, true, true],
+        [false, false, true, true],
+        [false, false, true, true],
+    ]
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new(numerics: .Strict)
+    let node = &tape.input_slice(rows.as_slice().flatten(), [UInt64(9), 4]).unwrap()
+    let normalized = &tape.masked_softmax(node, 1, excluded.as_slice().flatten()).unwrap()
+    let expected = tape.value_slice(normalized, [UInt64(9), 4]).unwrap()
+    testing.assert_eq(expected[0].to_bits(), UInt32(1011418996), "independent visible first probability")?
+    testing.assert_eq(expected[1].to_bits(), UInt32(1065147363), "independent visible maximum probability")?
+    testing.assert_eq(expected[2].to_bits(), UInt32(0), "excluded probability is not positive zero")?
+    testing.assert_eq(expected[4].to_bits(), UInt32(1011418994), "kept zero changes the first probability")?
+    testing.assert_eq(expected[5].to_bits(), UInt32(1065147361), "kept zero changes the maximum probability")?
+    testing.assert_eq(expected[5].to_bits(), expected[9].to_bits(), "visible negative infinity and visible underflow differ")?
+    testing.assert(expected[14].to_bits() > 0 && expected[14].to_bits() < 8388608, "subnormal weight fixture lost its value")?
+    testing.assert_eq(expected[1].to_bits(), expected[33].to_bits(), "nonzero exceptional mask failed to exclude")?
+    // Test both row geometry and a nontrailing normalization axis, which
+    // must use the portable fallback even under Accelerated.
+    for vertical in [false, true] {
+        let transposed = tensor.fixed_transpose(rows)
+        let transposed_mask = tensor.fixed_transpose(mask)
+        let shape = if vertical {
+            [UInt64(4), 9]
+        } else {
+            [UInt64(9), 4]
+        }
+        let axis = if vertical {
+            UInt64(0)
+        } else {
+            UInt64(1)
+        }
+        defer let input = if vertical {
+            device.upload(transposed.as_slice().flatten(), shape).unwrap()
+        } else {
+            device.upload(rows.as_slice().flatten(), shape).unwrap()
+        }
+        defer let masks = if vertical {
+            device.upload(transposed_mask.as_slice().flatten(), shape).unwrap()
+        } else {
+            device.upload(mask.as_slice().flatten(), shape).unwrap()
+        }
+        for policy in [tensor.SoftmaxArithmetic.Strict, .Accelerated] {
+            defer let result = ready(input).unwrap().then_masked_softmax(masks, axis, policy).unwrap().wait().unwrap()
+            defer let values = download(result).unwrap()
+            for row in UInt64(0)..9 {
+                for column in UInt64(0)..4 {
+                    let index = if vertical {
+                        column * 9 + row
+                    } else {
+                        row * 4 + column
+                    }
+                    testing.assert_eq(values[index].to_bits(), expected[row * 4 + column].to_bits(), "masked compensated probability changed")?
+                }
+            }
+        }
+    }
+
+    // The unmasked synthetic-mask native path retains its existing visible
+    // negative-infinity zero term and all-negative-infinity zero line.
+    defer let unmasked = device.matrix([[score, Float32(0.0), negative_infinity], [negative_infinity, negative_infinity, negative_infinity]]).unwrap()
+    let unmasked_words = [UInt32(1011418994), 1065147361, 0, 0, 0, 0]
+    for policy in [tensor.SoftmaxArithmetic.Strict, .Accelerated] {
+        defer let result = ready(unmasked).unwrap().then_softmax_with_policy(1, policy).unwrap().wait().unwrap()
+        defer let values = download(result).unwrap()
+        for index in UInt64(0)..6 {
+            testing.assert_eq(values[index].to_bits(), unmasked_words[index], "unmasked pending semantics changed")?
+        }
+    }
+    .Ok(())
+}

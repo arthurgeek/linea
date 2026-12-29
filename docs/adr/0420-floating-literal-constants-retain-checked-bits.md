@@ -2,7 +2,9 @@
 
 Status: Accepted — 2026-12-20. Extends [0020](0020-a-constant-expression-is-defined.md),
 [0059](0059-one-table-answers-both-questions-about-a-constant-expression.md)
-and [0127](0127-constants-retain-distinct-values-and-infer-their-types.md).
+[0127](0127-constants-retain-distinct-values-and-infer-their-types.md) and
+[0226](0226-float32-is-a-second-binary-floating-point-width.md).
+Supersedes the float exclusion of [0140](0140-aggregate-constants-retain-checked-construction-plans.md).
 
 ## Context
 

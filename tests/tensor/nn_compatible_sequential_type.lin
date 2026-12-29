@@ -1,0 +1,19 @@
+import std.nn
+
+use nn.FeatureShape
+
+fn width[S: nn.FeatureShape]() -> UInt64 {
+    S.width()
+}
+
+fn check[M: nn.Module]() -> UInt8 {
+    if width[M.Input]() == 2 && width[M.Output]() == 1 {
+        0
+    } else {
+        1
+    }
+}
+
+fn main() -> UInt8 {
+    check[nn.Sequential[nn.Sequential[nn.Dense[2, 4], nn.Dense[4, 2]], nn.Dense[2, 1]]]()
+}

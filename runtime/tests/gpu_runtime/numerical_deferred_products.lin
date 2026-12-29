@@ -27,9 +27,9 @@ fn cartesian(device: gpu.Device, width: UInt64, height: UInt64, deferred_rows: B
     defer let first = gpu.prepare_map(columns, shift)?
     defer let result = if deferred_rows {
         let second = gpu.prepare_map(rows, half_word)?
-        gpu.outer_deferred(first, second, add_word)?.then_map(bits)?.submit()?
+        gpu.outer_deferred(first, second, add_word)?.map(bits)?.submit()?
     } else {
-        first.then_outer_map(rows, add_word)?.then_map(bits)?.submit()?
+        first.then_outer_map(rows, add_word)?.map(bits)?.submit()?
     }
     &row_arena.reset()?
     let completed = result.wait()?
@@ -54,7 +54,7 @@ fn empty_system_outer(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     defer let values = mem.Vec.filled(width, Float32(1.0)).unwrap()
     defer let columns = device.upload(values.as_slice(), [width])?
     defer let rows = device.upload(empty.as_slice(), [UInt64(0)])?
-    let plan = gpu.prepare_map(columns, shift)?.then_outer_map(rows, add_word)?.then_map(bits)?
+    let plan = gpu.prepare_map(columns, shift)?.then_outer_map(rows, add_word)?.map(bits)?
     defer let result = plan.submit()?.wait()?
     defer let words = gpu.download(result)?
     .Ok(result.dimensions() == [UInt64(0), width] && words.length() == 0)
@@ -69,7 +69,7 @@ fn products(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let left = left_arena.handle().upload(left_values.as_slice(), [UInt64(1), 2])?
     let right = right_arena.handle().upload(offsets.as_slice(), [UInt64(1), 2])?
     let matrix = right_arena.handle().upload(weights.as_slice(), [UInt64(2), 1])?
-    let plan = gpu.prepare_pipeline(left).then_zip(right, add_word)?.then_map(shift)?.then_matmul_map(matrix, bits)?
+    let plan = gpu.prepare_pipeline(left).then_zip(right, add_word)?.map(shift)?.then_matmul_map(matrix, bits)?
     defer let pending = plan.submit()?
     &right_arena.reset()?
     let product = pending.wait()?
@@ -82,7 +82,7 @@ fn empty_inner(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let empty: [Float32; 0] = []
     defer let left = device.upload(empty.as_slice(), [UInt64(2), 0])?
     defer let right = device.upload(empty.as_slice(), [UInt64(0), 3])?
-    let plan = gpu.prepare_map(left, shift)?.then_matmul_map(right, shift)?.then_map(bits)?
+    let plan = gpu.prepare_map(left, shift)?.then_matmul_map(right, shift)?.map(bits)?
     defer let product = plan.submit()?.wait()?
     defer let words = gpu.download(product)?
     if product.dimensions() != [UInt64(2), 3] || words.length() != 6 {

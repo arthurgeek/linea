@@ -18,7 +18,7 @@
       %value = spirv.Load "StorageBuffer" %from : [[word]]
       %one = spirv.Constant 1 : i32
 [[uniform_load]]
-      %mapped = spirv.FunctionCall @ROOT(%value, %argument) : ([[word]], [[word]]) -> [[word]]
+      %mapped = spirv.FunctionCall @ROOT(%value, %argument[[zip_argument]]) : ([[word]], [[word]][[zip_type]]) -> [[word]]
       spirv.Store "StorageBuffer" %to, %mapped : [[word]]
       spirv.Branch ^done
     ^done:

@@ -2,10 +2,32 @@ import std.gpu
 
 fn main() -> UInt8 {
     match gpu.Device.open() {
-        Err(reason) => if reason == .Unavailable { 0 } else { 2 },
+        Err(Unavailable) => (),
+        Err(_) => return 2,
         Ok(device) => {
             device.release()
-            4
+            return 4
         },
     }
+    for request in [gpu.DeviceRequest.Gpu, .Metal, .Vulkan] {
+        match request.open() {
+            Err(Unavailable) => (),
+            Err(_) => return 2,
+            Ok(device) => {
+                device.release()
+                return 4
+            },
+        }
+    }
+    for request in [gpu.DeviceRequest.Cpu, .Auto] {
+        match request.open() {
+            Ok(None) => (),
+            Err(_) => return 2,
+            Ok(Some(device)) => {
+                device.release()
+                return 4
+            },
+        }
+    }
+    0
 }

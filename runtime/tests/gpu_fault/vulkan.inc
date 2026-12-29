@@ -27,6 +27,12 @@ static void VKAPI_CALL fake_GetPhysicalDeviceProperties(VkPhysicalDevice physica
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *properties) {
     REQUIRE(properties->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
     fake_GetPhysicalDeviceProperties(physicalDevice, &properties->properties);
+    VkBaseOutStructure *extension = properties->pNext;
+    if (extension && extension->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
+        VkPhysicalDeviceIDProperties *identity = properties->pNext;
+        memset(identity->deviceUUID, 0x42, sizeof(identity->deviceUUID));
+        return;
+    }
     VkPhysicalDeviceFloatControlsProperties *controls = properties->pNext;
     REQUIRE(controls && controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES);
     ++state.controls_queries;
@@ -205,7 +211,7 @@ static void VKAPI_CALL fake_DestroyDescriptorSetLayout(VkDevice device, VkDescri
 }
 static VkResult VKAPI_CALL fake_CreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout) {
     (void)device; (void)pCreateInfo; (void)pAllocator; (void)pPipelineLayout;
-    REQUIRE(pCreateInfo->pushConstantRangeCount == 1 && pCreateInfo->pPushConstantRanges[0].size == 16); VkResult r = tick("CreatePipelineLayout"); *pPipelineLayout = HANDLE(VkPipelineLayout, r == VK_SUCCESS ? acquired(PIPELINE_LAYOUT, 0) : 0xdead); return r;
+    REQUIRE(pCreateInfo->pushConstantRangeCount == 1 && pCreateInfo->pPushConstantRanges[0].size == 32); VkResult r = tick("CreatePipelineLayout"); *pPipelineLayout = HANDLE(VkPipelineLayout, r == VK_SUCCESS ? acquired(PIPELINE_LAYOUT, 0) : 0xdead); return r;
 }
 static void VKAPI_CALL fake_DestroyPipelineLayout(VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks* pAllocator) {
     (void)device; (void)pipelineLayout; (void)pAllocator;
@@ -221,12 +227,19 @@ static VkResult VKAPI_CALL fake_CreateComputePipelines(VkDevice device, VkPipeli
     unsigned width = 64;
     if (length >= 3 && strcmp(entry + length - 3, "_32") == 0) width = 32;
     if (length >= 4 && strcmp(entry + length - 4, "_128") == 0) width = 128;
+    if (!strcmp(entry, "linea_matmul_tiled64")) width = 128;
     if (width == state.refused_width) {
         ++state.refused_width_attempts;
         r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     *pPipelines = (r == VK_SUCCESS || state.partial_pipeline) ? HANDLE(VkPipeline, acquired(PIPELINE, 0)) : VK_NULL_HANDLE;
-    if (*pPipelines) state.objects[ID(*pPipelines)].local_width = width;
+    if (*pPipelines) {
+        struct object *pipeline = &state.objects[ID(*pPipelines)];
+        pipeline->local_width = width;
+        if (!strcmp(entry, "linea_matmul_tiled")) pipeline->matrix_cells_per_lane = 4;
+        if (!strcmp(entry, "linea_matmul_tiled32")) pipeline->matrix_cells_per_lane = 16;
+        if (!strcmp(entry, "linea_matmul_tiled64")) pipeline->matrix_cells_per_lane = 32;
+    }
     return r;
 }
 static void VKAPI_CALL fake_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
@@ -338,7 +351,7 @@ static void VKAPI_CALL fake_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
 }
 static void VKAPI_CALL fake_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void* pValues) {
     (void)commandBuffer; (void)layout; (void)stageFlags; (void)offset; (void)size; (void)pValues;
-    REQUIRE(offset == 0 && (size == 4 || size == 8 || size == 16));
+    REQUIRE(offset == 0 && (size == 4 || size == 8 || size == 16 || size == 32));
     lock_state();
     state.push_bytes = size;
     memcpy(state.push_words, pValues, size);
@@ -360,7 +373,8 @@ static void VKAPI_CALL fake_CmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer buffer
     REQUIRE(target->usage == (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
     REQUIRE(offset == 0 && size == 7 * sizeof(uint32_t) && target->size == size);
     uint32_t words[7]; memcpy(words, data, size);
-    REQUIRE(words[0] > 0 && words[1] == 1 && words[2] == 1 && words[3] == 0 && words[4] == 1 && words[5] == 1 && words[6] == words[0] * 4);
+    REQUIRE(words[0] > 0 && words[1] == 1 && words[2] == 1 && words[3] == 0 && words[4] == 1 && words[5] == 1);
+    REQUIRE(words[6] == words[0] * 4 || words[6] == words[0] * 16 || words[6] == words[0] * 64);
     memcpy(state.objects[target->bound].bytes, data, size);
     command->indirect_buffer = ID(buffer);
 }
@@ -399,8 +413,15 @@ static void VKAPI_CALL fake_CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer bu
     uint32_t direct_groups;
     memcpy(&direct_groups, state.objects[state.objects[ID(buffer)].bound].bytes + 6 * sizeof(uint32_t),
         sizeof(direct_groups));
-    REQUIRE(groups[0] == (alternative ? (state.classifier_reject ? direct_groups : 0u) :
-                                       (state.classifier_reject ? 0u : direct_groups / 4)));
+    const unsigned cells = state.objects[command->pipeline].matrix_cells_per_lane;
+    if (!alternative) {
+        REQUIRE(cells == 4 || cells == 16 || cells == 32);
+        const unsigned groups_per_tile = cells * state.objects[command->pipeline].local_width / 64;
+        REQUIRE(groups[0] == (state.classifier_reject ? 0u : direct_groups / groups_per_tile));
+    } else {
+        REQUIRE(!cells);
+        REQUIRE(groups[0] == (state.classifier_reject ? direct_groups : 0u));
+    }
     REQUIRE(groups[1] == 1 && groups[2] == 1);
     record_dispatch(command);
     ++state.indirect_calls;
@@ -504,6 +525,8 @@ static VkResult VKAPI_CALL fake_WaitForFences(VkDevice device, uint32_t fenceCou
     changed(); unlock_state(); return result;
 }
 static void *test_dlsym(void *library, const char *name) {
+    /* Optional extension lookup: the mock exposes only portable Vulkan. */
+    if (!strcmp(name, "vkGetInstanceProcAddr")) return NULL;
     REQUIRE(library == &state); lock_state(); unsigned call = ++state.dlsym_calls; int missing = state.fail_symbol == call; unlock_state(); if (missing) return NULL;
     if (!strcmp(name, "vkEnumerateInstanceVersion")) { PFN_vkEnumerateInstanceVersion function = fake_EnumerateInstanceVersion; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkEnumerateInstanceExtensionProperties")) { PFN_vkEnumerateInstanceExtensionProperties function = fake_EnumerateInstanceExtensionProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }

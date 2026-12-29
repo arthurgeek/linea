@@ -1,6 +1,6 @@
 // 64 invocations cover a 16 by 16 tile. Each owns two rows and columns
 // eight positions apart. Only aligned output shapes use this entry.
-spirv.func @linea_matmul_tiled() "None" {
+spirv.func @$entry$() "None" {
 $variables$
   %position = spirv.Variable : !spirv.ptr<i32, Function>
   %zero = spirv.Constant 0 : i32
@@ -34,6 +34,13 @@ $variables$
     %tile_col = spirv.UMod %tile, %tiles_x : i32
     %row_base = spirv.IMul %tile_row, %sixteen : i32
     %col_base = spirv.IMul %tile_col, %sixteen : i32
+    // The row base is flattened over independent planes. The runtime
+    // admits only row-aligned tiles, so the right base is uniform per tile.
+    %rp = spirv.AccessChain %pc[%one] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
+    %rows = spirv.Load "PushConstant" %rp : i32
+    %batch = spirv.UDiv %row_base, %rows : i32
+    %right_size = spirv.IMul %inner, %columns : i32
+    %right_base = spirv.IMul %batch, %right_size : i32
     %lane_row = spirv.UDiv %lane, %eight : i32
     %lane_col = spirv.UMod %lane, %eight : i32
     %row0 = spirv.IAdd %row_base, %lane_row : i32
@@ -55,12 +62,7 @@ $initialize$
       %more = spirv.ULessThan %k, %inner : i32
       spirv.BranchConditional %more, ^body, ^done
     ^body:
-      %ak0 = spirv.IAdd %left0, %k : i32
-      %ak1 = spirv.IAdd %left1, %k : i32
-      %bk = spirv.IMul %k, %columns : i32
-      %bk0 = spirv.IAdd %bk, %col0 : i32
-      %bk1 = spirv.IAdd %bk, %col1 : i32
-      %ap0 = spirv.AccessChain %in[%zero, %ak0] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+$left_indices$$right_indices$      %ap0 = spirv.AccessChain %in[%zero, %ak0] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
       %ap1 = spirv.AccessChain %in[%zero, %ak1] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
       %bp0 = spirv.AccessChain %right[%zero, %bk0] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
       %bp1 = spirv.AccessChain %right[%zero, %bk1] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
@@ -91,5 +93,5 @@ $store$
   }
   spirv.Return
 }
-spirv.EntryPoint "GLCompute" @linea_matmul_tiled, @global, @dispatch_groups
-spirv.ExecutionMode @linea_matmul_tiled "LocalSize", 64, 1, 1
+spirv.EntryPoint "GLCompute" @$entry$, @global, @dispatch_groups
+spirv.ExecutionMode @$entry$ "LocalSize", 64, 1, 1

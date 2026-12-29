@@ -163,6 +163,8 @@
           buildInputs = [
             pkgs.zig
             pkgs.zls
+            # MiniGPT experiment and checkpoint recovery tests.
+            pkgs.fish
 
             # Backend toolchain. `mlir-opt` lowers the dialects the compiler
             # prints to the LLVM dialect and `mlir-translate` turns that into

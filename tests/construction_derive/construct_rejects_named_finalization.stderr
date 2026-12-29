@@ -1,0 +1,5 @@
+error[T-Reflection]: supply the three structural recipe operands by position
+  --> tests/construction_derive/construct_rejects_named_finalization.lin:13:9
+   |
+13 |         reflect.construct(
+   |         ^^^^^^^^^^^^^^^^^^ structural recipes are not named callable arguments

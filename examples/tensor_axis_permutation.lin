@@ -1,7 +1,10 @@
 // Transpose the same nonsquare tensor on host or resident device storage.
+import std.cli
+import std.env
 import std.gpu
 import std.io
 import std.tensor
+import std.tensor.execution
 import std.testing
 
 use io.IoError
@@ -9,7 +12,7 @@ use io.println
 
 @derive(Display, Release)
 enum TransposeError {
-    Cpu(@from tensor.CpuError),
+    Execution(@from execution.ExecutionError),
     Output(@from IoError),
 }
 
@@ -18,14 +21,26 @@ fn transpose[T, S: tensor.PermutationStorage[T]](values: tensor.Matrix[T, S]) ->
 }
 
 fn main() -> Result[UInt8, TransposeError] {
-    defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [Float32(4.0), 5.0, 6.0]])?
-    defer let output = transpose(input)?
-    let expected = [Float32(1.0), 4.0, 2.0, 5.0, 3.0, 6.0]
-    let values = output.values()
-    if output.dimensions() != [UInt64(3), 2] || values != expected.as_slice() {
+    defer var command = cli.Command.new("tensor_axis_permutation", "Transpose a matrix on the selected execution device.")
+    &command.option("device", "--device", "Execution device (cpu, gpu, metal, vulkan, auto)", default: .Some("cpu"))
+    let args = env.args()
+    defer let matches = command.parse_args(args) else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if matches.is_help() {
+        return .Ok(command.print_help(borrow matches))
+    }
+    let request = matches.get[execution.DeviceRequest]("device") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    defer let context = execution.Context.open(request)?
+    defer let input = context.matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]])?
+    defer let output: execution.Matrix[Float32, 3, 2] = input.transpose()?
+    let values = output.to_array()?
+    if values != [[Float32(1.0), 4.0], [2.0, 5.0], [3.0, 6.0]] {
         return .Ok(1)
     }
-    println("[{values[0]}, {values[1]}], [{values[2]}, {values[3]}], [{values[4]}, {values[5]}]")?
+    println("[{values[0][0]}, {values[0][1]}], [{values[1][0]}, {values[1][1]}], [{values[2][0]}, {values[2][1]}]")?
     .Ok(0)
 }
 

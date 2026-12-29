@@ -348,7 +348,9 @@ pub fn lower(
 
     const names = try gpa.alloc([]const u8, instances.instances.len + extra);
     var named: usize = 0;
+    var scalar_recording_decl: DeclId = .none;
     var gpu_unary_typed_decl: DeclId = .none;
+    var gpu_map_split_typed_decl: DeclId = .none;
     var gpu_binary_typed_decl: DeclId = .none;
     var gpu_matmul_map_typed_decl: DeclId = .none;
     var gpu_map_reduce_typed_decl: DeclId = .none;
@@ -360,9 +362,12 @@ pub fn lower(
     }
     for (instances.instances, 0..) |instance, i| {
         const declaration = if (instance.key.body == .declaration) instance.key.body.declaration else .none;
+        const recording = library.raw.selectsScalarRecording(declaration);
+        if (recording) scalar_recording_decl = declaration;
         const kind = library.raw.typedGpuKind(declaration);
         if (kind) |mode| switch (mode) {
             .map_typed => gpu_unary_typed_decl = declaration,
+            .map_split_typed => gpu_map_split_typed_decl = declaration,
             .zip_typed => gpu_binary_typed_decl = declaration,
             .matmul_map_typed => gpu_matmul_map_typed_decl = declaration,
             .map_reduce_typed => gpu_map_reduce_typed_decl = declaration,
@@ -370,7 +375,7 @@ pub fn lower(
             .zip_map_typed => gpu_zip_map_typed_decl = declaration,
             else => unreachable,
         };
-        names[i] = if (kind != null) try std.fmt.allocPrint(gpa, "{s}.{d}", .{ instance.name, i }) else try gpa.dupe(u8, instance.name);
+        names[i] = if (kind != null or recording) try std.fmt.allocPrint(gpa, "{s}.{d}", .{ instance.name, i }) else try gpa.dupe(u8, instance.name);
         named += 1;
     }
 
@@ -544,8 +549,19 @@ pub fn lower(
         .functions = functions,
         .source_file_count = source_file_count,
         .gpu_function = functionIfReached(instances, library.raw.gpu_function),
+        .gpu_scan_words = functionIfReached(instances, library.raw.gpu_scan_words),
         .gpu_reduce_function = functionIfReached(instances, library.raw.gpu_reduce_function),
+        .gpu_zip_uniform_function = functionIfReached(instances, library.raw.gpu_zip_uniform_function),
+        .gpu_zip_uniform_pair_function = functionIfReached(instances, library.raw.gpu_zip_uniform_pair_function),
+        .gpu_zip_uniform_triple_function = functionIfReached(instances, library.raw.gpu_zip_uniform_triple_function),
+        .scalar_recording_decl = scalar_recording_decl,
         .gpu_unary_typed_decl = gpu_unary_typed_decl,
+        .gpu_map_split_typed_decl = gpu_map_split_typed_decl,
+        .gpu_gelu_pair = functionIfReached(instances, program.libraryDeclIn("gpu", "gelu_accelerated_components") orelse .none),
+        .gpu_layer_norm_inverse = functionIfReached(instances, program.libraryDeclIn("tensor", "layer_norm_inverse_deviation") orelse .none),
+        .gpu_softmax_adjoint = functionIfReached(instances, program.libraryDeclIn("gpu", "softmax_adjoint_element") orelse .none),
+        .gpu_softmax_forward = functionIfReached(instances, program.libraryDeclIn("gpu", "softmax_row_scalar") orelse .none),
+        .gpu_add_elements = functionIfReached(instances, program.libraryDeclIn("tensor", "add_elements") orelse .none),
         .gpu_binary_typed_decl = gpu_binary_typed_decl,
         .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
         .gpu_map_reduce_typed_decl = gpu_map_reduce_typed_decl,
@@ -5828,6 +5844,7 @@ const Lowerer = struct {
 
         const outer = try self.numericLoop(if (output.column_major) columns else rows, span);
         const lane = try self.numericLoop(inner, span);
+        self.b.index_loops.items[lane.witness.index()].floating_matrix_contraction = left.element.isFloat();
         const across = try self.numericLoop(if (output.column_major) rows else columns, span);
         const row = if (output.column_major) across.position else outer.position;
         const column = if (output.column_major) outer.position else across.position;
@@ -7619,6 +7636,9 @@ const Lowerer = struct {
     fn materializeConstant(self: *Lowerer, value: types_mod.ConstantValue, written: TypeId, span: Span) std.mem.Allocator.Error!InstId {
         const ty = self.types().erased(written);
         if (self.isAggregate(ty)) return self.staticAddress(value, ty, span);
+        // Scalar MIR carries the exact widened value, as for a checked
+        // literal. A static instead holds the bytes of the stored type.
+        if (value == .floating) return self.emit(.constant, ty, span, .{ .constant = value.floating });
         const parts = &self.mono.scratch_parts;
         parts.clearRetainingCapacity();
         try self.layOutConstant(parts, value, ty, 0);

@@ -1,0 +1,97 @@
+import std.tensor
+import std.testing
+
+/// Record a linear projection using output-major weights and optional bias.
+/// The graph owns its nodes; the caller supplies their identifiers explicitly.
+pub fn linear_layer(inout graph: tensor.GradientTape[Float32, 2], input: UInt64, weight: UInt64, bias: Option[UInt64] = .None) -> Result[UInt64, tensor.GradientError] {
+    let input_shape = graph.node_shape(input)?
+    let weight_shape = graph.node_shape(weight)?
+    if input_shape[1] != weight_shape[1] {
+        return .Err(.Shape)
+    }
+    if bias.is_some() && graph.node_shape(copy(bias).unwrap())? != [UInt64(1), weight_shape[0]] {
+        return .Err(.Shape)
+    }
+    let columns = &graph.permute_axes(weight, [UInt64(1), 0])?
+    let projected = &graph.matmul(input, columns)?
+    match copy(bias) {
+        Some(offset) => &graph.binary_broadcast(projected, offset, .Add),
+        None => .Ok(projected),
+    }
+}
+
+/// Normalize each feature row, optionally applying learned gain and bias.
+pub fn layer_norm(inout graph: tensor.GradientTape[Float32, 2], input: UInt64, epsilon: Float32, gain: Option[UInt64] = .None, bias: Option[UInt64] = .None, arithmetic: Option[tensor.LayerNormArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    let width = graph.node_shape(input)?[1]
+    if gain.is_some() && graph.node_shape(copy(gain).unwrap())? != [UInt64(1), width] || bias.is_some() && graph.node_shape(copy(bias).unwrap())? != [UInt64(1), width] {
+        return .Err(.Shape)
+    }
+    let normalized = &graph.layer_norm(input, epsilon, arithmetic)?
+    let scaled = match copy(gain) {
+        Some(weight) => &graph.binary_broadcast(normalized, weight, .Multiply)?,
+        None => normalized,
+    }
+    match copy(bias) {
+        Some(offset) => &graph.binary_broadcast(scaled, offset, .Add),
+        None => .Ok(scaled),
+    }
+}
+
+/// Broadcast a complete position block across independent packed windows.
+pub fn repeat_position_rows(inout graph: tensor.GradientTape[Float32, 2], position: UInt64, windows: UInt64) -> Result[UInt64, tensor.GradientError] {
+    let shape = graph.node_shape(position)?
+    let rows = shape[0]
+    let width = shape[1]
+    if windows == 0 || rows == 0 || width == 0 || rows > UInt64.max / width || rows > UInt64.max / windows {
+        return .Err(.Shape)
+    }
+    if windows == 1 {
+        return .Ok(position)
+    }
+    let flat = &graph.reshape(position, [UInt64(1), rows * width])?
+    let repeated = &graph.broadcast_to(flat, [windows, rows * width])?
+    &graph.reshape(repeated, [windows * rows, width])
+}
+
+test "linear records output-major weights and broadcast bias" {
+    defer var graph: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let input = &graph.input_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let weight = &graph.input_slice([Float32(2.0), 1.0, -1.0, 3.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let bias = &graph.input_slice([Float32(1.0), -1.0].as_slice(), [UInt64(2)]).unwrap()
+    let result = linear_layer(&graph, input, weight, bias: .Some(bias)).unwrap()
+    testing.assert_eq(graph.value_slice(result, [UInt64(2), 2]).unwrap(), [Float32(5.0), 4.0, 11.0, 8.0].as_slice(), "linear output")?
+    defer let seed = tensor.matrix([[Float32(1.0), 1.0], [1.0, 1.0]]).unwrap()
+    defer let gradients = graph.backward_seeded(result, seed).unwrap()
+    testing.assert_eq(gradients.value_slice(bias, [UInt64(2)]).unwrap(), [Float32(2.0), 2.0].as_slice(), "bias accumulation")?
+    testing.assert(linear_layer(&graph, input, weight, bias: .Some(input)).is_err(), "bias is a feature vector")
+}
+
+test "position broadcasting accumulates one adjoint per window" {
+    defer var graph: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let input = &graph.input_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let repeated = repeat_position_rows(&graph, input, 2).unwrap()
+    testing.assert_eq(graph.node_shape(repeated).unwrap(), [UInt64(4), 2], "packed rows")?
+    testing.assert_eq(graph.value_slice(repeated, [UInt64(4), 2]).unwrap(), [Float32(1.0), 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0].as_slice(), "repeated positions")?
+    defer let seed = tensor.matrix([[Float32(1.0), 1.0], [1.0, 1.0], [2.0, 2.0], [2.0, 2.0]]).unwrap()
+    defer let gradients = graph.backward_seeded(repeated, seed).unwrap()
+    testing.assert_eq(gradients.value_slice(input, [UInt64(2), 2]).unwrap(), [Float32(3.0), 3.0, 3.0, 3.0].as_slice(), "repeated adjoints")?
+    testing.assert(repeat_position_rows(&graph, input, 0).is_err(), "zero windows")
+}
+
+test "layer normalization composes affine parameters without changing the numerical rule" {
+    defer var graph: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let input = &graph.input_slice([Float32(1.0), 3.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let gain = &graph.input_slice([Float32(2.0), 3.0].as_slice(), [UInt64(2)]).unwrap()
+    let bias = &graph.input_slice([Float32(1.0), -1.0].as_slice(), [UInt64(2)]).unwrap()
+    let output = layer_norm(&graph, input, 0.25, gain: .Some(gain), bias: .Some(bias)).unwrap()
+    let expected = tensor.layer_norm([Float32(1.0), 3.0], [Float32(2.0), 3.0], [Float32(1.0), -1.0], 0.25).unwrap()
+    testing.assert_eq(graph.value_slice(output, [UInt64(1), 2]).unwrap(), expected.output.as_slice(), "affine normalization")
+}
+
+test "planning exposes shape without materializing a primal" {
+    defer var graph: tensor.GradientTape[Float32, 2] = tensor.GradientTape.plan_only()
+    let input = &graph.input_slice([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let result = repeat_position_rows(&graph, input, 3).unwrap()
+    testing.assert_eq(graph.node_shape(result).unwrap(), [UInt64(3), 2], "planned shape")?
+    testing.assert(graph.node_shape(UInt64.max).is_err(), "unknown node refused")
+}

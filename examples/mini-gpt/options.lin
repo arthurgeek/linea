@@ -1,0 +1,278 @@
+import std.text
+import std.cli
+import std.gpu
+import std.nn
+import std.task
+import std.tensor
+
+@(copyable, derive(Release))
+struct PolicyRequest {
+    device: gpu.DeviceRequest,
+    numerics: Option[nn.Numerics],
+    matrix: Option[tensor.MatrixArithmetic],
+}
+
+fn policy_request(values: GlobalArguments) -> Result[PolicyRequest, cli.CliError] where borrows(values), carries(.Err: values) {
+    .Ok(.{
+        device = supplied[gpu.DeviceRequest](values.device, "--device")?.unwrap_or(.Auto),
+        numerics = supplied[nn.Numerics](values.numerics, "--numerics")?,
+        matrix = supplied[tensor.MatrixArithmetic](values.matrix, "--matrix-arithmetic")?,
+    })
+}
+
+fn resolve_policy(config: TrainingConfig, request: PolicyRequest, archived: Bool) -> TrainingConfig {
+    var selected = copy(config)
+    selected.numerics = copy(request.numerics).unwrap_or(selected.numerics)
+    selected.arithmetic = copy(request.matrix).unwrap_or(
+        if archived {
+            selected.arithmetic
+        } else {
+            selected.numerics.matrix()
+        },
+    )
+    selected
+}
+
+// Omitted options retain the base configuration. Explicit values, including
+// zero and an explicit schema default, remain distinct until resolution.
+@(copyable, derive(Release))
+struct TrainingOverrides {
+    vocabulary: Option[DecoderVocabulary],
+    split: Option[DatasetSplit],
+    context: Option[UInt64],
+    depth: Option[UInt64],
+    width: Option[UInt64],
+    heads: Option[UInt64],
+    feed: Option[UInt64],
+    tied: Option[Bool],
+    physical: Option[UInt64],
+    effective: Option[UInt64],
+    initialization_seed: Option[UInt64],
+    sampling_seed: Option[UInt64],
+    dropout_seed: Option[UInt64],
+    dropout: Option[Float32],
+    clip: Option[Float32],
+    workers: Option[task.Policy],
+    replay_depth: Option[UInt64],
+}
+
+impl TrainingOverrides {
+    fn decode(values: TrainArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Err: values) {
+        let tied: Option[Bool] = if values.tied && values.untied {
+            return .Err(.InvalidValue("--tied and --untied are mutually exclusive"))
+        } else if values.tied {
+            .Some(true)
+        } else if values.untied {
+            .Some(false)
+        } else {
+            .None
+        }
+        .Ok(.{
+            vocabulary = supplied[DecoderVocabulary](values.vocabulary, "--vocabulary")?,
+            split = supplied[DatasetSplit](values.split, "--split")?,
+            context = supplied[UInt64](values.context, "--context")?,
+            depth = supplied[UInt64](values.depth, "--depth")?,
+            width = supplied[UInt64](values.width, "--width")?,
+            heads = supplied[UInt64](values.heads, "--heads")?,
+            feed = supplied[UInt64](values.feed, "--feed")?,
+            tied,
+            physical = supplied[UInt64](values.physical, "--batch")?,
+            effective = supplied[UInt64](values.effective, "--effective-batch")?,
+            initialization_seed = supplied[UInt64](values.initialization_seed, "--initialization-seed")?,
+            sampling_seed = supplied[UInt64](values.sampling_seed, "--sampling-seed")?,
+            dropout_seed = supplied[UInt64](values.dropout_seed, "--dropout-seed")?,
+            dropout = supplied[Float32](values.dropout, "--dropout")?,
+            clip = supplied[Float32](values.clip, "--clip-norm")?,
+            workers = supplied[task.Policy](values.workers, "--workers")?,
+            replay_depth = supplied[UInt64](values.replay, "--replay-depth")?,
+        })
+    }
+
+    fn resolve(self: Self, base: TrainingConfig, request: PolicyRequest, archived: Bool) -> Result[TrainingConfig, cli.CliError] {
+        var config = resolve_policy(base, request, archived)
+        config.geometry.vocabulary = copy(self.vocabulary).unwrap_or(config.geometry.vocabulary)
+        config.split = copy(self.split).unwrap_or(config.split)
+        config.geometry.context = copy(self.context).unwrap_or(config.geometry.context)
+        config.geometry.depth = copy(self.depth).unwrap_or(config.geometry.depth)
+        config.geometry.width = copy(self.width).unwrap_or(config.geometry.width)
+        config.geometry.heads = copy(self.heads).unwrap_or(config.geometry.heads)
+        config.geometry.feed = copy(self.feed).unwrap_or(config.geometry.feed)
+        config.geometry.tied = copy(self.tied).unwrap_or(config.geometry.tied)
+        config.initialization_seed = copy(self.initialization_seed).unwrap_or(config.initialization_seed)
+        config.sampling_seed = copy(self.sampling_seed).unwrap_or(config.sampling_seed)
+        config.dropout_seed = copy(self.dropout_seed).unwrap_or(config.dropout_seed)
+        config.dropout = copy(self.dropout).unwrap_or(config.dropout)
+        config.workers = copy(self.workers).unwrap_or(copy(config.workers))
+        config.replay_depth = copy(self.replay_depth).unwrap_or(config.replay_depth)
+        let physical = copy(self.physical).unwrap_or(config.batch.physical())
+        let effective = copy(self.effective).unwrap_or(config.batch.effective())
+        let batch = nn.BatchGeometry.new(physical, effective) else {
+            return .Err(.InvalidValue("--batch and --effective-batch must be positive and --effective-batch must be a multiple of --batch"))
+        }
+        config.batch = batch
+        if config.geometry.heads == 0 || config.geometry.width == 0 || config.geometry.width % config.geometry.heads != 0 {
+            return .Err(.InvalidValue("--width and --heads must be positive and --width must be divisible by --heads"))
+        }
+        match copy(self.clip) {
+            Some(value) => config.clipping = if value == 0.0 {
+                .Disabled
+            } else {
+                .GlobalNorm(value)
+            },
+            None => (),
+        }
+        match config.validation_issue() {
+            Some(issue) => return .Err(.InvalidValue(match issue {
+                Geometry => "invalid model or training geometry",
+                ReplayDepth => "--replay-depth must be 1 or 2",
+                Workers => "--workers must be auto, sequential or a positive worker count",
+                SamplingSeed => "--sampling-seed must be nonzero",
+                Dropout => "--dropout must be at least 0 and less than 1",
+                Clipping => "--clip-norm must be finite and nonnegative",
+            })),
+            None => (),
+        }
+        .Ok(config)
+    }
+}
+
+// Parse each command once while the matches still own its argument text.
+// Training overrides stay optional until the checkpoint or defaults select
+// a base. Execution only sees typed values and validated relationships.
+@(copyable, derive(Release))
+struct TrainingInvocation {
+    corpus: Str,
+    destination: Str,
+    steps: UInt64,
+    report_every: UInt64,
+    measure_from: Option[UInt64],
+    overrides: TrainingOverrides,
+    continuation: Continuation,
+    resume: Option[Str],
+    initialize: Option[Str],
+    export_path: Option[Str],
+}
+
+impl TrainingInvocation {
+    fn decode(values: TrainArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
+        let corpus = values.corpus.view()
+        let destination = values.checkpoint.view()
+        let steps = value_of[UInt64](values.steps.view(), "--steps")?
+        let report_every = value_of[UInt64](values.report.view(), "--report-every")?
+        let measure_from = supplied[UInt64](values.measure_from, "--measure-from")?
+        match read measure_from {
+            Some(warmup) => if warmup == 0 || warmup >= steps || report_every != 0 {
+                return .Err(.InvalidValue("--measure-from requires at least one warmup and one measured update, with --report-every 0"))
+            },
+            None => (),
+        }
+        let overrides = TrainingOverrides.decode(values)?
+        let continuation: Continuation = if values.continue_run {
+            .Numerical
+        } else {
+            .Exact
+        }
+        let resume = option_view(values.resume)
+        let initialize = option_view(values.init_from)
+        let export_path = option_view(values.export_path)
+        if resume.is_some() && initialize.is_some() {
+            return .Err(.InvalidValue("--resume and --init-from are mutually exclusive"))
+        }
+        if export_path == .Some(copy(destination)) {
+            return .Err(.InvalidValue("checkpoint and weights export paths must differ"))
+        }
+        if resume.is_none() && continuation == .Numerical {
+            return .Err(.InvalidValue("--numerical-continuation requires --resume"))
+        }
+        .Ok(.{ corpus, destination, steps, report_every, measure_from, overrides, continuation, resume, initialize, export_path })
+    }
+}
+
+@(copyable, derive(Release))
+struct EvaluationInvocation {
+    corpus: Str,
+    span: Option[UInt64],
+    samples: UInt64,
+    seed: UInt64,
+    training_seed: Option[UInt64],
+    profile: Bool,
+    provenance: Option[Str],
+}
+
+impl EvaluationInvocation {
+    fn decode(values: EvaluationArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
+        let corpus = values.corpus.view()
+        let span = supplied[UInt64](values.context, "--context")?
+        let samples = value_of[UInt64](values.samples.view(), "--samples")?
+        let seed = value_of[UInt64](values.seed.view(), "--seed")?
+        let probe_seed = supplied[UInt64](values.training_seed, "--training-seed")?
+        let probe = values.probe
+        EvaluationInvocation.new(corpus, span, samples, seed, probe, probe_seed, values.profile, option_view(values.provenance))
+    }
+
+    fn new(corpus: Str, span: Option[UInt64], samples: UInt64, seed: UInt64, probe: Bool, probe_seed: Option[UInt64], profile: Bool, provenance: Option[Str]) -> Result[Self, cli.CliError] where carries(.Ok: corpus, provenance) {
+        if probe_seed.is_some() && !probe {
+            return .Err(.InvalidValue("--training-seed requires --training-probe"))
+        }
+        let training_seed: Option[UInt64] = if probe {
+            .Some(copy(probe_seed).unwrap_or(23))
+        } else {
+            .None
+        }
+        .Ok(.{ corpus = copy(corpus), span = copy(span), samples, seed, training_seed, profile, provenance = copy(provenance) })
+    }
+}
+
+@(copyable, derive(Release))
+struct GenerationInvocation {
+    prompt: Str,
+    count: UInt64,
+    seed: UInt64,
+    sampling: nn.GenerationSampling[256],
+}
+
+impl GenerationInvocation {
+    fn decode(values: GenerationArguments, vocabulary: DecoderVocabulary) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
+        let prompt = values.prompt.view()
+        let count = value_of[UInt64](values.tokens.view(), "--tokens")?
+        let seed = value_of[UInt64](values.seed.view(), "--seed")?
+        let requested_k = value_of[UInt64](values.top_k.view(), "--top-k")?
+        let top_p = value_of[Float32](values.top_p.view(), "--top-p")?
+        let temperature = value_of[Float32](values.temperature.view(), "--temperature")?
+        GenerationInvocation.new(prompt, count, seed, requested_k, top_p, temperature, vocabulary)
+    }
+
+    fn new(prompt: Str, count: UInt64, seed: UInt64, requested_k: UInt64, top_p: Float32, temperature: Float32, vocabulary: DecoderVocabulary) -> Result[Self, cli.CliError] where carries(.Ok: prompt) {
+        let top_k = if requested_k > vocabulary.size() {
+            vocabulary.size()
+        } else {
+            requested_k
+        }
+        let sampling = nn.GenerationSampling[256] { top_k, top_p, temperature }
+        if !sampling.valid(vocabulary.size()) {
+            return .Err(.InvalidValue("invalid generation sampling policy"))
+        }
+        .Ok(.{ prompt = copy(prompt), count, seed, sampling })
+    }
+}
+
+fn option_view(value: Option[String]) -> Option[Str] where borrows(value), carries(.Some: value) {
+    match read value {
+        Some(text) => .Some(text.view()),
+        None => .None,
+    }
+}
+
+fn value_of[T: text.Parse](value: Str, flag: Str) -> Result[T, cli.CliError] where carries(.Err: value, flag) {
+    let parsed = value.parse[T]() else |_| {
+        return .Err(.InvalidOptionValue(copy(flag), copy(value)))
+    }
+    .Ok(parsed)
+}
+
+fn supplied[T: text.Parse](value: Option[String], flag: Str) -> Result[Option[T], cli.CliError] where borrows(value), carries(.Err: value, flag) {
+    match read value {
+        Some(text) => .Ok(.Some(value_of[T](text.view(), flag)?)),
+        None => .Ok(.None),
+    }
+}

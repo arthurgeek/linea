@@ -1,0 +1,5 @@
+error[T-Derive]: this derive entry is not supported
+  --> tests/construction_derive/a_value_fold_refuses_an_empty_struct.lin:20:9
+   |
+20 | @derive(Count)
+   |         ^^^^^ a structural value fold needs a nonempty product within the compiler's nesting limit

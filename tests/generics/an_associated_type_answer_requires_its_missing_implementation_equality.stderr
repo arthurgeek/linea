@@ -1,0 +1,5 @@
+error[T-Bound]: `Built` requires `Stage`, and `Repeated[S.Built]` does not implement it
+  --> tests/generics/an_associated_type_answer_requires_its_missing_implementation_equality.lin:20:18
+   |
+20 |     type Built = Repeated[S.Built]
+   |                  ^^^^^^^^ implement it for that type, or drop the bound

@@ -98,7 +98,7 @@ pub const exit_io: u8 = 74;
 /// classified before this is asked.
 fn refusalStatus(tool: toolchain.Tool) u8 {
     return switch (tool) {
-        .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val, .spirv_dis => exit_defect,
+        .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val, .spirv_dis, .metal_shader_converter => exit_defect,
         .cc, .target_plan => exit_io,
     };
 }
@@ -189,7 +189,7 @@ pub const Out = struct {
 fn dumpGpuImageInspection(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, sink: *Sink, definitions: []const bool, program: *const @import("../syntax/expanded_program.zig").ExpandedProgram, request: inspection.Request, scratch: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !?u8 {
     const prefix = try toolchain.uniqueTarget(gpa, io, scratch, "linea-inspection-image");
     defer gpa.free(prefix);
-    const images = switch (try gpu_driver.prepare(gpa, io, module, sink, prefix, false, true)) {
+    const images = switch (try gpu_driver.prepare(gpa, io, module, sink, prefix, false, true, false)) {
         .images => |images| images,
         .defect => return exit_defect,
         .failure => |failure| return try gpuInspectionFailure(gpa, err, failure),
@@ -430,7 +430,7 @@ fn defaultOptLevel(tag: cli.Tag) []const u8 {
 /// The switch names every command, so a new one is decided here.
 fn holdsCDeclarations(tag: cli.Tag) bool {
     return switch (tag) {
-        .check, .run, .build, .@"test", .bench, .emit_mlir, .dump_mlir, .dump_llvm, .dump_asm => true,
+        .check, .run, .profile, .build, .@"test", .bench, .emit_mlir, .dump_mlir, .dump_llvm, .dump_asm => true,
         .fmt, .lsp, .init, .dump_tokens, .dump_ast, .dump_expanded, .dump_mir, .dump_inferred, .dump_mono => false,
     };
 }
@@ -453,6 +453,19 @@ pub const spec: cli.Spec = .{
             .options = &.{
                 optLevelOption(toolchain.run_level),
                 check_storage_option,
+            },
+        },
+        .{
+            .tag = .profile,
+            .name = "profile",
+            .operand = "<path> [-- <args>...]",
+            .help = "compile and run a program with source-correlated performance tracing",
+            .passthrough = true,
+            .options = &.{
+                optLevelOption(toolchain.build_level),
+                .{ .name = "--trace", .arity = .value, .metavar = "<path>", .help = "create a Chrome Trace JSON file (default: trace.json)" },
+                .{ .name = "--gpu", .arity = .flag, .help = "include GPU runtime tracing" },
+                .{ .name = "--include-call", .arity = .value, .metavar = "<name>", .help = "also trace calls whose callee contains this name (repeatable)" },
             },
         },
         .{ .tag = .check, .name = "check", .operand = "<path>", .help = "report diagnostics without generating code" },
@@ -549,6 +562,7 @@ const BuildRequest = struct {
     /// The symbols C gives the program's `extern` declarations where they
     /// are not their names.
     foreign_symbols: []const mlir_backend.ForeignSymbol = &.{},
+    profile: ?mlir_backend.ProfileOptions = null,
 };
 
 /// Source ownership ends before the host artifact pipeline. GPU serialization,
@@ -778,7 +792,10 @@ fn retainNativeAction(source: std.mem.Allocator, durable: std.mem.Allocator, io:
 const PreparedGpu = union(enum) { images: []gpu_backend.Image, stop: u8 };
 
 fn prepareGpu(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, sink: *Sink, prefix: []const u8, err: *std.Io.Writer, retain_failure: bool) !PreparedGpu {
-    return switch (try gpu_driver.prepare(gpa, io, module, sink, prefix, true, retain_failure)) {
+    // The executable selects its physical device at run time. Include every
+    // configured provider's admitted images independently of that selection.
+    const native_metal = toolchain.Tool.metal_shader_converter.enabled();
+    return switch (try gpu_driver.prepare(gpa, io, module, sink, prefix, true, retain_failure, native_metal)) {
         .images => |images| .{ .images = images },
         .defect => .{ .stop = exit_defect },
         .failure => |failure| blk: {
@@ -868,6 +885,7 @@ fn prepareArtifact(
             .sanitize = mlir_backend.Sanitizer.named(sanitize),
             .migratable_task_entries = req.artifact == .executable,
             .foreign_symbols = req.foreign_symbols,
+            .profile = req.profile,
         })) |status| return .{ .stop = status };
         if (callable_proof) try hashed.writer.flush();
         try out.flush();
@@ -1004,6 +1022,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     var error_format: ErrorFormat = .human;
     var out_path: ?[]const u8 = null;
     var opt_level: []const u8 = defaultOptLevel(cmd.tag);
+    var trace_path: []const u8 = "trace.json";
+    var trace_gpu = false;
+    var trace_calls: std.ArrayList([]const u8) = .empty;
+    defer trace_calls.deinit(gpa);
     var keep = false;
     var filter: []const u8 = "";
     var deny_skips = false;
@@ -1066,6 +1088,16 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                     return exit_usage;
                 }
                 opt_level = o.value;
+            } else if (std.mem.eql(u8, o.name, "--trace")) {
+                trace_path = o.value;
+            } else if (std.mem.eql(u8, o.name, "--gpu")) {
+                trace_gpu = true;
+            } else if (std.mem.eql(u8, o.name, "--include-call")) {
+                if (o.value.len == 0) {
+                    try stderr_w.writeAll("error: --include-call requires a nonempty callee name\n");
+                    return exit_usage;
+                }
+                try trace_calls.append(gpa, o.value);
             } else if (std.mem.eql(u8, o.name, "--keep")) {
                 keep = true;
             } else if (std.mem.eql(u8, o.name, "--deny-skips")) {
@@ -1130,7 +1162,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     // against the spellings it holds. The table is where a command exists, and
     // a run of string comparisons beside it is that table written twice: one
     // added to the spec and to nothing else compiled and did nothing.
-    const is_run = cmd.tag == .run;
+    const is_run = cmd.tag == .run or cmd.tag == .profile;
     const is_dump_tokens = expose_dumps and cmd.tag == .dump_tokens;
     const is_dump_ast = expose_dumps and cmd.tag == .dump_ast;
     const is_dump_expanded = cmd.tag == .dump_expanded;
@@ -1609,6 +1641,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                                 .native = program.native,
                                 .link = program.link,
                                 .foreign_symbols = foreign_symbols,
+                                .profile = if (cmd.tag == .profile) .{ .path = trace_path, .gpu = trace_gpu, .include_calls = trace_calls.items } else null,
                             }, if (is_run) .{ .program = .{ .args = program_args, .output = run_output } } else .build);
                             switch (prepared) {
                                 .stop => |status| {

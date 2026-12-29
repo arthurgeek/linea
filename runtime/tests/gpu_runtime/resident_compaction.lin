@@ -1,0 +1,74 @@
+import std.gpu
+import std.mem
+
+fn check(device: gpu.Device, size: UInt64, mode: UInt64) -> Result[Bool, gpu.GpuError] {
+    defer var values = mem.Vec.filled(size, UInt32(0)).unwrap()
+    defer var keep = mem.Vec.filled(size, false).unwrap()
+    defer var expected: mem.Vec[UInt32] = mem.Vec.new()
+    for index in UInt64(0)..size {
+        values[index] = UInt32.max - UInt32(index % 17)
+        keep[index] = mode == 1 || (mode == 2 && (index % 5 == 0 || index % 256 == 255))
+        if keep[index] {
+            &expected.push(values[index]).unwrap()
+        }
+    }
+    defer let input = device.upload(values.as_slice(), [size])?
+    defer let selected = device.upload(keep.as_slice(), [size])?
+    defer let result = gpu.compact(input, selected)?
+    defer let actual = gpu.download(result)?
+    if result.dimensions() != [expected.length()] || actual.as_slice() != expected.as_slice() {
+        return .Ok(false)
+    }
+    let pending = gpu.compact_pending(input, selected)?
+    defer let resident = pending.complete()?
+    defer let count = gpu.download(*resident.count())?
+    defer let words = gpu.download(*resident.words())?
+    if count.length() != 1 || UInt64(count[0]) != expected.length() || words.length() != size {
+        return .Ok(false)
+    }
+    for index in UInt64(0)..size {
+        let expected_word = if index < expected.length() {
+            expected[index]
+        } else {
+            UInt32(0)
+        }
+        if words[index] != expected_word {
+            return .Ok(false)
+        }
+    }
+    defer let exact = resident.materialize()?
+    defer let decoded = gpu.download(exact)?
+    .Ok(decoded.as_slice() == expected.as_slice())
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    for count in [UInt64(0), 1, 255, 256, 257, 65537] {
+        for mode in UInt64(0)..3 {
+            if !check(device, count, mode)? {
+                return .Ok(1)
+            }
+        }
+    }
+    defer let input = device.upload([UInt32(0), 1].as_slice(), [UInt64(2)])?
+    defer let short = device.upload([true].as_slice(), [UInt64(1)])?
+    defer let mismatch = gpu.compact(input, short)
+    if !mismatch.is_err() {
+        return .Ok(2)
+    }
+    defer let foreign = gpu.Device.open()?
+    defer let other = foreign.upload([false, true].as_slice(), [UInt64(2)])?
+    defer let mixed_pending = gpu.compact_pending(input, other)
+    if !mixed_pending.is_err() {
+        return .Ok(4)
+    }
+    defer let mixed = gpu.compact(input, other)
+    if !mixed.is_err() {
+        return .Ok(3)
+    }
+    defer let mixed_resident = gpu.compact_resident(input, other)
+    if !mixed_resident.is_err() {
+        return .Ok(4)
+    }
+    .Ok(0)
+}

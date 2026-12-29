@@ -1,0 +1,164 @@
+import decoder_archive
+import std.hash
+import std.io
+import std.json
+import std.mem
+import std.nn
+import std.testing
+
+@derive(Release, json.Decode[mem.SystemAllocator])
+struct MatrixManifest {
+    schema_version: UInt64,
+    panels: mem.Vec[Observation],
+}
+
+let matrix_workloads = ["training", "evaluation_full", "evaluation_sampled", "generation_cached", "generation_rolling", "end_to_end"]
+
+let matrix_backends = ["CPU", "Metal", "Vulkan"]
+
+let matrix_profiles = ["characters p8/e64", "characters p32/e64", "bytes p8/e64", "bytes p32/e64"]
+
+let required_panels = UInt64(54)
+
+let supported_panels = UInt64(72)
+
+fn workload_index(name: Str) -> Option[UInt64] {
+    for index in UInt64(0)..matrix_workloads.length() {
+        if matrix_workloads[index] == name {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+fn matrix_slot(architecture: decoder_archive.DecoderGeometry, batch: nn.BatchGeometry, backend: Str, workload: Str) -> Option[UInt64] {
+    if !production_geometry(architecture, batch) {
+        return .None
+    }
+    let index = workload_index(workload)?
+    let profile = if architecture.vocabulary == .Characters {
+        UInt64(0)
+    } else {
+        UInt64(2)
+    }
+    let physical = if batch.physical() == 8 {
+        UInt64(0)
+    } else {
+        UInt64(1)
+    }
+    for device in UInt64(0)..matrix_backends.length() {
+        if matrix_backends[device] == backend {
+            return .Some(((profile + physical) * matrix_backends.length() + device) * matrix_workloads.length() + index)
+        }
+    }
+    .None
+}
+
+fn slot_for(panel: ProductionPanel) -> Option[UInt64] {
+    let machine = production_environment(panel.linea_identity.view())?
+    let (_, hardware) = machine.split_once("/backend=")?
+    let (backend, _) = hardware.split_once("/")?
+    matrix_slot(panel.architecture, panel.batch, backend, panel.workload.view())
+}
+
+fn report_slot(slot: UInt64, status: Str) {
+    let profile = matrix_profiles[slot / 18]
+    let backend = matrix_backends[(slot / 6) % 3]
+    let workload = matrix_workloads[slot % 6]
+    io.println("{profile} {backend} {workload} {status}").unwrap()
+}
+
+fn qualify_matrix(encoded: Str) -> UInt8 {
+    defer let matrix = json.decode[MatrixManifest](encoded) else |error| {
+        error.release()
+        io.eprintln("invalid V9 matrix manifest")
+        return 1
+    }
+    if matrix.schema_version != 1 || matrix.panels.length() > supported_panels {
+        io.eprintln("invalid V9 matrix version or panel count")
+        return 1
+    }
+    defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
+    var present: [Bool; supported_panels] = mem.filled(false)
+    var passed = UInt64(0)
+    var failed = false
+    for record in matrix.panels.as_slice() {
+        defer let bytes = checked_log(*record, &seen) else {
+            io.eprintln("missing, altered or repeated matrix panel")
+            return 1
+        }
+        let text = Str.from_bytes(bytes.as_slice()) else |_| {
+            return 1
+        }
+        defer let panel = json.decode[ProductionPanel](text) else |error| {
+            error.release()
+            io.eprintln("invalid production panel in matrix")
+            return 1
+        }
+        let slot = slot_for(panel) else {
+            io.eprintln("unsupported V9 matrix cell")
+            return 1
+        }
+        if present[slot] {
+            report_slot(slot, "duplicate")
+            return 1
+        }
+        present[slot] = true
+        let (short, long) = production_ratios(panel) else {
+            report_slot(slot, "invalid evidence")
+            failed = true
+            continue
+        }
+        let acceptable = short.within_budget() && long.within_budget()
+        report_slot(
+            slot,
+            if acceptable {
+                "pass"
+            } else {
+                "over budget"
+            },
+        )
+        print_ratios(short, long)
+        if acceptable {
+            if slot < required_panels {
+                passed += 1
+            }
+        } else {
+            failed = true
+        }
+    }
+    for slot in UInt64(0)..required_panels {
+        if !present[slot] {
+            report_slot(slot, "missing")
+            failed = true
+        }
+    }
+    io.println("{passed} of {required_panels} required panels passed").unwrap()
+    if failed {
+        1
+    } else {
+        0
+    }
+}
+
+test "each V9 architecture, backend and workload has a distinct matrix slot" {
+    var found: [Bool; supported_panels] = mem.filled(false)
+    for vocabulary in [decoder_archive.DecoderVocabulary.Characters, .Bytes] {
+        for physical in [UInt64(8), 32] {
+            let geometry = decoder_archive.DecoderGeometry.v9(vocabulary: vocabulary)
+            let batch = nn.BatchGeometry.new(physical, 64).unwrap()
+            for backend in matrix_backends {
+                for workload in matrix_workloads {
+                    let slot = matrix_slot(geometry, batch, backend, workload).unwrap()
+                    testing.assert(!found[slot], "duplicated matrix cell")?
+                    found[slot] = true
+                    testing.assert((slot < required_panels) == (vocabulary == .Characters || physical == 8), "mandatory profile changed")?
+                }
+            }
+        }
+    }
+    for present in found {
+        testing.assert(present, "matrix slot skipped")?
+    }
+    .Ok(())
+}

@@ -1,0 +1,27 @@
+trait Duplicate {
+    fn count(self: Self) -> UInt64
+
+    fn twice(sink self: Self) -> (Self, Self) where Self: Copyable, carries(self) {
+        (copy(self), self)
+    }
+}
+
+template impl Duplicate {
+    fn count(self: Self) -> UInt64 {
+        match read self {
+            reflect.case => reflect.case.component_count,
+        }
+    }
+}
+
+@derive(Release, Duplicate)
+struct Owned {
+    text: String,
+}
+
+fn main() -> UInt8 {
+    let value = Owned { text = "owned".to_owned().unwrap() }
+    let _ = value.count()
+    defer let pair = value.twice()
+    0
+}

@@ -4,6 +4,8 @@ Status: Accepted — 2026-09-21; extended by [0422](0422-checked-newtype-constru
 [0425](0425-type-only-sum-cases-expand-without-a-subject.md) and
 [0450](0450-reflected-construction-can-prioritize-annotated-fields.md).
 
+Extended by [0449](0449-structural-product-type-folds-answer-associated-types.md).
+
 The one-template clause is superseded by
 [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md).
 

@@ -532,6 +532,18 @@ long linea_dir_open_up(unsigned long stream, unsigned long *parent) {
     return open_stream(dirfd((DIR *)(uintptr_t)stream), "..", 1, parent);
 }
 
+/* Only a positive answer authorizes folding. Unknown filesystems retain
+ * bytewise comparisons until publication performs its atomic name check. */
+long linea_dir_case_insensitive(unsigned long stream) {
+#if defined(_PC_CASE_SENSITIVE)
+    const int fd = dirfd((DIR *)(uintptr_t)stream);
+    return fpathconf(fd, _PC_CASE_SENSITIVE) == 0;
+#else
+    (void)stream;
+    return 0;
+#endif
+}
+
 long linea_dir_identity(unsigned long stream, unsigned long *device, unsigned long *inode,
                         unsigned long *birth_seconds, unsigned long *birth_nanoseconds) {
     const int fd = dirfd((DIR *)(uintptr_t)stream);

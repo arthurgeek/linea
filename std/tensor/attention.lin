@@ -1,0 +1,547 @@
+import std.mem
+import std.num
+import std.testing
+
+pub struct AttentionRow[let count: UInt64, let width: UInt64] {
+    output: [Float32; width],
+    weights: [Float32; count],
+}
+
+/// Receives one scaled, pre-softmax logit for each visible key, in row order.
+pub trait AttentionLogitObserver {
+    fn observe(inout self: Self, score: Float32)
+}
+
+struct IgnoreAttentionLogits {}
+
+impl AttentionLogitObserver for IgnoreAttentionLogits {
+    fn observe(inout _self: Self, _score: Float32) {}
+}
+
+/// Attend to the first visible rows of a fixed key/value table. The
+/// excluded suffix is never read, even when it contains nonfinite data.
+/// An empty prefix yields an all-zero output and positive-zero weights.
+pub fn attend_prefix[let count: UInt64, let key_width: UInt64, let value_width: UInt64](
+    query: [Float32; key_width],
+    keys: [[Float32; key_width]; count],
+    values: [[Float32; value_width]; count],
+    visible: UInt64,
+    scale: Float32,
+) -> Option[AttentionRow[count, value_width]] {
+    let empty: [Float32; 0] = []
+    var ignore = IgnoreAttentionLogits {}
+    prefix_row[0, 0, count, key_width, value_width, IgnoreAttentionLogits](query, keys, values, visible, scale, empty.as_slice(), 0, &ignore)
+}
+
+// Specialize the multiplier away for ordinary attention, including
+// single-row decoding. Only causal entries can reach this helper.
+fn attention_multiplier[let masked: UInt64](value: Float32, mask: mem.Slice[Float32], index: UInt64) -> Float32 {
+    if masked == 0 {
+        return value
+    }
+    apply_dropout(value, mask[index])
+}
+
+fn prefix_row[let masked: UInt64, let observed: UInt64, let count: UInt64, let key_width: UInt64, let value_width: UInt64, O: AttentionLogitObserver](
+    query: [Float32; key_width],
+    keys: [[Float32; key_width]; count],
+    values: [[Float32; value_width]; count],
+    visible: UInt64,
+    scale: Float32,
+    mask: mem.Slice[Float32],
+    offset: UInt64,
+    inout observer: O,
+) -> Option[AttentionRow[count, value_width]] {
+    if visible > count {
+        return .None
+    }
+    var output: [Float32; value_width] = mem.filled(0.0)
+    var weights: [Float32; count] = mem.filled(0.0)
+    var peak = Float32.from_bits(4286578688)
+    for column in UInt64(0)..visible {
+        let score = num.dot(query, keys[column]) * scale
+        if observed != 0 {
+            &observer.observe(score)
+        }
+        weights[column] = score
+        if score > peak {
+            peak = score
+        }
+    }
+    var total = Float32(0.0)
+    var correction = Float32(0.0)
+    for column in UInt64(0)..visible {
+        let weight = (weights[column] - peak).exp()
+        weights[column] = weight
+        let (next, lost) = compensated_add(total, correction, weight, add_elements, subtract_elements)
+        total = next
+        correction = lost
+    }
+    for column in UInt64(0)..visible {
+        let weight = normalize_weight(weights[column], total)
+        weights[column] = weight
+        let effective = attention_multiplier[masked](weight, mask, offset + column)
+        for feature in UInt64(0)..value_width {
+            output[feature] += effective * values[column][feature]
+        }
+    }
+    .Some(.{ output, weights })
+}
+
+struct CapturedLogits {
+    scores: [Float32; 6],
+    count: UInt64,
+}
+
+impl AttentionLogitObserver for CapturedLogits {
+    fn observe(inout self: Self, score: Float32) {
+        self.scores[self.count] = score
+        self.count += 1
+    }
+}
+
+test "observed attention captures visible logits in row order without changing dropout output" {
+    let q = [[Float32(1.0)], [2.0], [3.0]]
+    let k = [[Float32(2.0)], [-4.0], [8.0]]
+    let v = [[Float32(4.0)], [2.0], [1.0]]
+    let mask = [Float32(1.0), 0.0, 0.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0]
+    var observed: CapturedLogits = .{ scores = mem.filled(0.0), count = 0 }
+    let ordinary = causal_attention_dropout(q, k, v, 0.5, mask.as_slice()).unwrap()
+    let result = causal_attention_observed(q, k, v, 0.5, .Some(mask.as_slice()), &observed).unwrap()
+    testing.assert_eq(result.output, ordinary.output, "observing changed output")?
+    testing.assert_eq(result.weights, ordinary.weights, "observing changed probabilities")?
+    testing.assert_eq(observed.count, UInt64(6), "one observation per visible logit")?
+    testing.assert_eq(observed.scores, [Float32(1.0), 2.0, -4.0, 3.0, -6.0, 12.0], "expected raw scaled scores")?
+    let wrong = [Float32(0.0)]
+    testing.assert(causal_attention_observed(q, k, v, 0.5, .Some(wrong.as_slice()), &observed).is_none(), "accepted wrong mask length")?
+    testing.assert_eq(observed.count, UInt64(6), "invalid mask emitted observations")
+}
+
+test "observed attention reports no logits for an empty sequence" {
+    let empty: [[Float32; 1]; 0] = []
+    var observed: CapturedLogits = .{ scores = mem.filled(0.0), count = 0 }
+    let result = causal_attention_observed(empty, empty, empty, 1.0, .None, &observed).unwrap()
+    testing.assert_eq(result.output, empty, "empty output")?
+    testing.assert_eq(result.weights, [], "empty probabilities")?
+    testing.assert_eq(observed.count, UInt64(0), "empty sequence emitted observations")
+}
+
+test "attention prefix excludes masked keys and values with different feature widths" {
+    let nan = Float32.from_bits(2143289344)
+    let keys = [[Float32(1000.0)], [1000.0], [nan]]
+    let values = [[Float32(2.0), 5.0], [4.0, 7.0], [nan, nan]]
+    let row = attend_prefix([Float32(1.0)], keys, values, 2, 0.5).unwrap()
+    testing.assert_eq(row.output, [Float32(3.0), 6.0], "wrong weighted sum")?
+    testing.assert_eq(row.weights, [Float32(0.5), 0.5, 0.0], "wrong normalization")?
+    testing.assert_eq(row.weights[2].to_bits(), UInt32(0), "mask lost positive zero")?
+    let empty = attend_prefix([Float32(1.0)], keys, values, 0, 1.0).unwrap()
+    testing.assert_eq(empty.output, [Float32(0.0), 0.0], "empty prefix read data")?
+    testing.assert(attend_prefix([Float32(1.0)], keys, values, 4, 1.0).is_none(), "accepted an out-of-bounds prefix")?
+}
+
+/// One causal attention head. Cached rows are valid while the projections
+/// and positions of earlier inputs stay unchanged.
+@(opaque, copyable, derive(Release))
+struct AttentionCache[let capacity: UInt64, let key_width: UInt64, let value_width: UInt64] {
+    keys: [[Float32; key_width]; capacity],
+    values: [[Float32; value_width]; capacity],
+    count: UInt64,
+}
+
+impl[let capacity: UInt64, let key_width: UInt64, let value_width: UInt64] AttentionCache[capacity, key_width, value_width] {
+    pub fn new() -> Self {
+        let key: [Float32; key_width] = mem.filled(0.0)
+        let value: [Float32; value_width] = mem.filled(0.0)
+        .{ keys = mem.filled(key), values = mem.filled(value), count = 0 }
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    /// Forget all rows without clearing storage. The next append starts a new prefix.
+    pub fn reset(inout self: Self) {
+        self.count = 0
+    }
+
+    /// Include this row in its own attention. Refuse overflow without evicting a row.
+    pub fn append(inout self: Self, query: [Float32; key_width], key: [Float32; key_width], value: [Float32; value_width], scale: Float32) -> Option[AttentionRow[capacity, value_width]] {
+        let row = self.count
+        if row == capacity {
+            return .None
+        }
+        self.keys[row] = copy(key)
+        self.values[row] = copy(value)
+        self.count += 1
+        attend_prefix(query, self.keys, self.values, self.count, scale)
+    }
+}
+
+test "attention cache matches causal rows and retains independent key and value widths" {
+    let q = [[Float32(1.0), 2.0], [-1.0, 0.5], [2.0, -3.0]]
+    let k = [[Float32(1.0), -1.0], [0.0, 1.0], [0.5, 1.5]]
+    let v = [[Float32(2.0)], [-1.0], [4.0]]
+    let full = causal_attention(q, k, v, 0.5)
+    var cache: AttentionCache[3, 2, 1] = AttentionCache.new()
+    for i in UInt64(0)..3 {
+        testing.assert_eq(cache.length(), i, "wrong prefix length")?
+        let row = &cache.append(q[i], k[i], v[i], 0.5).unwrap()
+        testing.assert_eq(row.output, full.output[i], "cached result")?
+        testing.assert_eq(row.weights, full.weights[i], "cached weights")?
+    }
+    testing.assert((&cache.append(q[0], k[0], v[0], 0.5)).is_none(), "accepted overflow")?
+    testing.assert_eq(cache.length(), UInt64(3), "evicted a live row")?
+    testing.assert_eq(cache.values[0][0], Float32(2.0), "first row overwritten")
+}
+
+test "attention cache reset hides stale rows and zero capacity refuses every append" {
+    var empty: AttentionCache[0, 1, 1] = AttentionCache.new()
+    testing.assert((&empty.append([1.0], [1.0], [1.0], 1.0)).is_none(), "zero capacity")?
+    var cache: AttentionCache[2, 1, 1] = AttentionCache.new()
+    let _ = &cache.append([1.0], [2.0], [4.0], 1.0).unwrap()
+    let _ = &cache.append([1.0], [3.0], [Float32.from_bits(2143289344)], 1.0).unwrap()
+    &cache.reset()
+    testing.assert_eq(cache.length(), UInt64(0), "reset retained the prefix")?
+    let fresh = &cache.append([1.0], [1.0], [7.0], 1.0).unwrap()
+    testing.assert_eq(fresh.output[0], Float32(7.0), "stale value after reset")?
+    testing.assert_eq(fresh.weights[1].to_bits(), UInt32(0), "stale probability")
+}
+
+pub struct CausalAttention[let time: UInt64, let value_width: UInt64] {
+    output: [[Float32; value_width]; time],
+    weights: [[Float32; time]; time],
+}
+
+pub struct CausalAttentionGradient[let time: UInt64, let key_width: UInt64, let value_width: UInt64] {
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    scores: [[Float32; time]; time],
+}
+
+/// Adjoints of the input projections to a causal attention head.
+pub struct CausalAttentionInputGradient[let time: UInt64, let key_width: UInt64, let value_width: UInt64] {
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+}
+
+/// Apply scaled dot-product attention to one head. Row i can see rows
+/// zero through i. Save the returned weights for causal_attention_backward.
+pub fn causal_attention[let time: UInt64, let key_width: UInt64, let value_width: UInt64](
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    scale: Float32,
+) -> CausalAttention[time, value_width] {
+    let empty: [Float32; 0] = []
+    var ignore = IgnoreAttentionLogits {}
+    attention_pass[0, 0, time, key_width, value_width, IgnoreAttentionLogits](queries, keys, values, scale, empty.as_slice(), &ignore)
+}
+
+/// Use a flattened row-major square mask from Dropout.mask. The returned
+/// weights are the original softmax probabilities, before dropout.
+pub fn causal_attention_dropout[let time: UInt64, let key_width: UInt64, let value_width: UInt64](
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    scale: Float32,
+    mask: mem.Slice[Float32],
+) -> Option[CausalAttention[time, value_width]] {
+    if mask.length() != time * time {
+        return .None
+    }
+    var ignore = IgnoreAttentionLogits {}
+    .Some(attention_pass[1, 0, time, key_width, value_width, IgnoreAttentionLogits](queries, keys, values, scale, mask, &ignore))
+}
+
+/// Observe causal logits during the forward pass, before softmax and optional
+/// dropout. An invalid mask returns None without emitting observations.
+pub fn causal_attention_observed[let time: UInt64, let key_width: UInt64, let value_width: UInt64, O: AttentionLogitObserver](
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    scale: Float32,
+    mask: Option[mem.Slice[Float32]],
+    inout observer: O,
+) -> Option[CausalAttention[time, value_width]] {
+    match copy(mask) {
+        None => {
+            let empty: [Float32; 0] = []
+            .Some(attention_pass[0, 1, time, key_width, value_width, O](queries, keys, values, scale, empty.as_slice(), &observer))
+        },
+        Some(weights) => {
+            if weights.length() != time * time {
+                return .None
+            }
+            .Some(attention_pass[1, 1, time, key_width, value_width, O](queries, keys, values, scale, weights, &observer))
+        },
+    }
+}
+
+fn attention_pass[let masked: UInt64, let observed: UInt64, let time: UInt64, let key_width: UInt64, let value_width: UInt64, O: AttentionLogitObserver](
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    scale: Float32,
+    mask: mem.Slice[Float32],
+    inout observer: O,
+) -> CausalAttention[time, value_width] {
+    let zero_row: [Float32; value_width] = mem.filled(0.0)
+    let zero_weights: [Float32; time] = mem.filled(0.0)
+    var output: [[Float32; value_width]; time] = mem.filled(zero_row)
+    var weights: [[Float32; time]; time] = mem.filled(zero_weights)
+    for row in UInt64(0)..time {
+        let { output: context, weights: probabilities } = prefix_row[masked, observed, time, key_width, value_width, O](queries[row], keys, values, row + 1, scale, mask, row * time, &observer).unwrap()
+        output[row] = context
+        weights[row] = probabilities
+    }
+    .{ output, weights }
+}
+
+/// Differentiate the weighted outputs using the original inputs, scale
+/// and saved probabilities. Scores are the scaled logits before softmax.
+/// Future score derivatives are positive zero.
+pub fn causal_attention_backward[let time: UInt64, let key_width: UInt64, let value_width: UInt64](
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    weights: [[Float32; time]; time],
+    upstream: [[Float32; value_width]; time],
+    scale: Float32,
+) -> CausalAttentionGradient[time, key_width, value_width] {
+    let empty: [Float32; 0] = []
+    let zero: [Float32; time] = mem.filled(0.0)
+    var scores: [[Float32; time]; time] = mem.filled(zero)
+    let { queries: dq, keys: dk, values: dv } = attention_pullback[0, time, time, key_width, value_width](queries, keys, values, weights, upstream, scale, empty.as_slice(), &scores)
+    .{ queries = dq, keys = dk, values = dv, scores }
+}
+
+/// Replay exactly the forward mask against the saved pre-dropout weights.
+pub fn causal_attention_dropout_backward[let time: UInt64, let key_width: UInt64, let value_width: UInt64](
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    weights: [[Float32; time]; time],
+    upstream: [[Float32; value_width]; time],
+    scale: Float32,
+    mask: mem.Slice[Float32],
+) -> Option[CausalAttentionGradient[time, key_width, value_width]] {
+    if mask.length() != time * time {
+        return .None
+    }
+    let zero: [Float32; time] = mem.filled(0.0)
+    var scores: [[Float32; time]; time] = mem.filled(zero)
+    let { queries: dq, keys: dk, values: dv } = attention_pullback[1, time, time, key_width, value_width](queries, keys, values, weights, upstream, scale, mask, &scores)
+    .Some(.{ queries = dq, keys = dk, values = dv, scores })
+}
+
+/// Differentiate the query, key and value inputs with one scratch row of
+/// weight derivatives. Supply the forward dropout multipliers when used.
+pub fn causal_attention_inputs_backward[let time: UInt64, let key_width: UInt64, let value_width: UInt64](
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    weights: [[Float32; time]; time],
+    upstream: [[Float32; value_width]; time],
+    scale: Float32,
+    mask: Option[mem.Slice[Float32]],
+) -> Option[CausalAttentionInputGradient[time, key_width, value_width]] {
+    var ignored: [[Float32; time]; 0] = []
+    match copy(mask) {
+        None => {
+            let empty: [Float32; 0] = []
+            .Some(attention_pullback[0, 0, time, key_width, value_width](queries, keys, values, weights, upstream, scale, empty.as_slice(), &ignored))
+        },
+        Some(multipliers) => {
+            if multipliers.length() != time * time {
+                return .None
+            }
+            .Some(attention_pullback[1, 0, time, key_width, value_width](queries, keys, values, weights, upstream, scale, multipliers, &ignored))
+        },
+    }
+}
+
+fn attention_pullback[let masked: UInt64, let recorded: UInt64, let time: UInt64, let key_width: UInt64, let value_width: UInt64](
+    queries: [[Float32; key_width]; time],
+    keys: [[Float32; key_width]; time],
+    values: [[Float32; value_width]; time],
+    weights: [[Float32; time]; time],
+    upstream: [[Float32; value_width]; time],
+    scale: Float32,
+    mask: mem.Slice[Float32],
+    inout scores: [[Float32; time]; recorded],
+) -> CausalAttentionInputGradient[time, key_width, value_width] where requires(recorded == 0 || recorded == time) {
+    let zero_row: [Float32; key_width] = mem.filled(0.0)
+    let zero_value: [Float32; value_width] = mem.filled(0.0)
+    var queries_gradient: [[Float32; key_width]; time] = mem.filled(zero_row)
+    var keys_gradient: [[Float32; key_width]; time] = mem.filled(zero_row)
+    var values_gradient: [[Float32; value_width]; time] = mem.filled(zero_value)
+    var weight_gradients: [Float32; time] = mem.filled(0.0)
+    for row in UInt64(0)..time {
+        let visible = row + 1
+        var center = Float32(0.0)
+        for column in UInt64(0)..visible {
+            let index = row * time + column
+            let weight_gradient = attention_multiplier[masked](num.dot(upstream[row], values[column]), mask, index)
+            let effective = attention_multiplier[masked](weights[row][column], mask, index)
+            weight_gradients[column] = weight_gradient
+            center += weights[row][column] * weight_gradient
+            for feature in UInt64(0)..value_width {
+                values_gradient[column][feature] += effective * upstream[row][feature]
+            }
+        }
+        for column in UInt64(0)..visible {
+            // Softmax's Jacobian times the upstream weights needs only a dot
+            // product and a centered elementwise multiply.
+            let score_gradient = weights[row][column] * (weight_gradients[column] - center)
+            if recorded != 0 {
+                scores[row][column] = score_gradient
+            }
+            let scaled = score_gradient * scale
+            for feature in UInt64(0)..key_width {
+                queries_gradient[row][feature] += scaled * keys[column][feature]
+                keys_gradient[column][feature] += scaled * queries[row][feature]
+            }
+        }
+    }
+    .{ queries = queries_gradient, keys = keys_gradient, values = values_gradient }
+}
+
+test "input-only attention pullback preserves masked and ordinary adjoints" {
+    let q = [[Float32(0.25)], [0.5], [-1.0]]
+    let k = [[Float32(2.0)], [-0.5], [0.75]]
+    let v = [[Float32(1.0), 4.0], [-1.0, 0.0], [0.5, 1.0]]
+    let dy = [[Float32(0.0), 1.0], [1.0, -0.5], [1.0, -2.0]]
+    let mask = [Float32(0.0), 1.0, 1.0, 2.0, 0.0, 1.0, 0.0, 2.0, 2.0]
+    let plain = causal_attention(q, k, v, 0.75)
+    let all = causal_attention_backward(q, k, v, plain.weights, dy, 0.75)
+    let inputs = causal_attention_inputs_backward(q, k, v, plain.weights, dy, 0.75, .None).unwrap()
+    testing.assert_eq(inputs.queries, all.queries, "ordinary query adjoint")?
+    testing.assert_eq(inputs.keys, all.keys, "ordinary key adjoint")?
+    testing.assert_eq(inputs.values, all.values, "ordinary value adjoint")?
+    let dropped = causal_attention_dropout(q, k, v, 0.75, mask.as_slice()).unwrap()
+    let all_masked = causal_attention_dropout_backward(q, k, v, dropped.weights, dy, 0.75, mask.as_slice()).unwrap()
+    let masked = causal_attention_inputs_backward(q, k, v, dropped.weights, dy, 0.75, .Some(mask.as_slice())).unwrap()
+    testing.assert_eq(masked.queries, all_masked.queries, "masked query adjoint")?
+    testing.assert_eq(masked.keys, all_masked.keys, "masked key adjoint")?
+    testing.assert_eq(masked.values, all_masked.values, "masked value adjoint")?
+    let short = mask.as_slice().subspan(0, 8).unwrap()
+    testing.assert(causal_attention_inputs_backward(q, k, v, plain.weights, dy, 0.75, .Some(short)).is_none(), "invalid mask shape")
+}
+
+test "attention excludes future positions from prefix outputs" {
+    let queries = [[Float32(0.0), 0.0], [0.0, 0.0], [0.0, 0.0]]
+    let keys = [[Float32(0.0), 0.0], [0.0, 0.0], [0.0, 0.0]]
+    let values = [[Float32(2.0), 4.0], [4.0, 8.0], [6.0, 12.0]]
+    let original = causal_attention(queries, keys, values, 0.5)
+    let changed_keys = [[Float32(0.0), 0.0], [0.0, 0.0], [9.0, -70.0]]
+    let changed_values = [[Float32(2.0), 4.0], [4.0, 8.0], [-12.0, 90.0]]
+    let changed = causal_attention(queries, changed_keys, changed_values, 0.5)
+    testing.assert_eq(original.output[0], [Float32(2.0), 4.0], "row zero did not attend to its current position")?
+    testing.assert_eq(original.output[1], [Float32(3.0), 6.0], "equal visible scores did not average their values")?
+    testing.assert_eq(original.output[0], changed.output[0], "future input changed row zero")?
+    testing.assert_eq(original.output[1], changed.output[1], "future input changed row one")?
+    for row in UInt64(0)..3 {
+        for future in row + 1..3 {
+            testing.assert_eq(original.weights[row][future].to_bits(), UInt32(0), "masked probability must be positive zero")?
+        }
+    }
+}
+
+test "attention backward excludes future positions and matches a two-choice derivative" {
+    let queries = [[Float32(1.0), 1.0], [1.0, 0.0], [0.0, 0.0]]
+    let keys = [[Float32(1.0), 0.0], [1.0, 2.0], [20.0, 40.0]]
+    let values = [[Float32(2.0), 4.0], [4.0, 8.0], [6.0, 12.0]]
+    let forward = causal_attention(queries, keys, values, 0.5)
+    let upstream = [[Float32(0.0), 0.0], [1.0, 0.0], [0.0, 0.0]]
+    let gradient = causal_attention_backward(queries, keys, values, forward.weights, upstream, 0.5)
+    testing.assert_eq(gradient.scores[1], [Float32(-0.5), 0.5, 0.0], "attention score gradient differs from the analytical derivative")?
+    testing.assert_eq(gradient.queries[1], [Float32(0.0), 0.5], "query gradient lost the score scaling")?
+    testing.assert_eq(gradient.keys[0], [Float32(-0.25), 0.0], "key gradient lost its negative contribution")?
+    testing.assert_eq(gradient.keys[1], [Float32(0.25), 0.0], "key gradient lost its positive contribution")?
+    testing.assert_eq(gradient.keys[2], [Float32(0.0), 0.0], "a future key received a gradient")?
+    testing.assert_eq(gradient.values[2], [Float32(0.0), 0.0], "a future value received a gradient")?
+    for row in UInt64(0)..3 {
+        for future in row + 1..3 {
+            testing.assert_eq(gradient.scores[row][future].to_bits(), UInt32(0), "masked score gradient must be positive zero")?
+        }
+    }
+}
+
+test "attention keeps independent key and value widths" {
+    let q = [[Float32(1.0)], [2.0]]
+    let k = [[Float32(0.0)], [0.0]]
+    let v = [[Float32(2.0), 1.0, 0.0], [4.0, 3.0, 2.0]]
+    let result = causal_attention(q, k, v, 0.5)
+    testing.assert_eq(result.output[1], [Float32(3.0), 2.0, 1.0], "mixed value width")?
+    let delta = [[Float32(0.0), 0.0, 0.0], [0.0, 0.0, 1.0]]
+    let gradient = causal_attention_backward(q, k, v, result.weights, delta, 0.5)
+    testing.assert_eq(gradient.keys, [[Float32(-0.5)], [0.5]], "last value component must contribute to both keys")?
+    testing.assert_eq(gradient.values[0], [Float32(0.0), 0.0, 0.5], "value gradient width")?
+}
+
+test "attention dropout keeps the softmax and ignores future multipliers" {
+    let q = [[Float32(0.0)], [0.0]]
+    let v = [[Float32(2.0), 3.0], [6.0, 7.0]]
+    let mask = [Float32(0.0), Float32.from_bits(2143289344), 0.0, 2.0]
+    let pass = causal_attention_dropout(q, q, v, 1.0, mask.as_slice()).unwrap()
+    testing.assert_eq(pass.output[0], [Float32(0.0), 0.0], "fully dropped row")?
+    testing.assert_eq(pass.output[1], [Float32(6.0), 7.0], "inverted scaling")?
+    testing.assert_eq(pass.weights[0], [Float32(1.0), 0.0], "causal mask")?
+    testing.assert_eq(pass.weights[1], [Float32(0.5), 0.5], "retain probabilities")?
+}
+
+test "attention dropout differentiates through dropped logits and retained values" {
+    let q = [[Float32(0.0), 0.0], [1.0, 0.0]]
+    let k = [[Float32(0.0), 0.0], [0.0, 2.0]]
+    let v = [[Float32(7.0)], [4.0]]
+    let dy = [[Float32(3.0)], [1.0]]
+    let mask = [Float32(0.0), Float32.from_bits(2143289344), 0.0, 2.0]
+    let pass = causal_attention_dropout(q, k, v, 0.5, mask.as_slice()).unwrap()
+    let grad = causal_attention_dropout_backward(q, k, v, pass.weights, dy, 0.5, mask.as_slice()).unwrap()
+    testing.assert_eq(grad.values, [[Float32(0.0)], [1.0]], "use dropped probabilities for values")?
+    testing.assert_eq(grad.scores[0], [Float32(0.0), 0.0], "fully dropped row")?
+    testing.assert_eq(grad.scores[1], [Float32(-2.0), 2.0], "softmax still couples both logits")?
+    testing.assert_eq(grad.queries[1], [Float32(0.0), 2.0], "query chain rule")?
+    testing.assert_eq(grad.keys, [[Float32(-1.0), 0.0], [1.0, 0.0]], "key chain rule")?
+}
+
+test "attention dropout validates the full square mask in both passes" {
+    let q = [[Float32(1.0)], [2.0]]
+    let mask = [Float32(1.0), 1.0, 1.0, 1.0, 1.0]
+    let plain = causal_attention(q, q, q, 1.0)
+    for count in [UInt64(0), 3, 5] {
+        let bad = mask.as_slice().subspan(0, count).unwrap()
+        testing.assert(causal_attention_dropout(q, q, q, 1.0, bad).is_none(), "forward extent")?
+        testing.assert(causal_attention_dropout_backward(q, q, q, plain.weights, q, 1.0, bad).is_none(), "backward extent")?
+    }
+    let ones = mask.as_slice().subspan(0, 4).unwrap()
+    let pass = causal_attention_dropout(q, q, q, 1.0, ones).unwrap()
+    testing.assert_eq(pass.output, plain.output, "identity forward")?
+    let grad = causal_attention_dropout_backward(q, q, q, pass.weights, q, 1.0, ones).unwrap()
+    let expected = causal_attention_backward(q, q, q, plain.weights, q, 1.0)
+    testing.assert_eq(grad.scores, expected.scores, "identity backward")?
+}
+
+test "attention dropout replays a seeded mask for a numerical derivative" {
+    let q = [[Float32(0.0)], [0.4], [0.7]]
+    let k = [[Float32(-1.0)], [0.5], [1.0]]
+    let v = [[Float32(1.0)], [-2.0], [0.5]]
+    let dy = [[Float32(0.0)], [0.0], [1.0]]
+    let key = RandomKey.from_seed(23).with_stream(5)
+    let rule = Dropout.new(0.2).unwrap()
+    defer let mask = rule.mask(key, [UInt64(3), 3]).unwrap().unwrap()
+    let pass = causal_attention_dropout(q, k, v, 0.75, mask.values()).unwrap()
+    defer let replay = rule.mask(key, [UInt64(3), 3]).unwrap().unwrap()
+    let grad = causal_attention_dropout_backward(q, k, v, pass.weights, dy, 0.75, replay.values()).unwrap()
+    let h = Float32(0.001)
+    var perturbed = copy(q)
+    perturbed[2][0] = q[2][0] + h
+    let plus = causal_attention_dropout(perturbed, k, v, 0.75, mask.values()).unwrap()
+    perturbed[2][0] = q[2][0] - h
+    let minus = causal_attention_dropout(perturbed, k, v, 0.75, mask.values()).unwrap()
+    let slope = (plus.output[2][0] - minus.output[2][0]) / (2.0 * h)
+    testing.assert(slope.abs() > 0.001, "nontrivial derivative")?
+    testing.assert((grad.queries[2][0] - slope).abs() < 0.0003, "query derivative")?
+}

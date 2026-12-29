@@ -1,0 +1,352 @@
+// Train the projections around independent causal attention heads.
+import std.mem
+import std.tensor
+import std.testing
+
+@derive(Release)
+pub struct AttentionParameters[let width: UInt64] {
+    query: [[Float32; width]; width],
+    key: [[Float32; width]; width],
+    value: [[Float32; width]; width],
+    output: [[Float32; width]; width],
+}
+
+impl[let width: UInt64] AttentionParameters[width] {
+    pub fn identity() -> Self {
+        let zero: [Float32; width] = mem.filled(0.0)
+        var matrix: [[Float32; width]; width] = mem.filled(zero)
+        for feature in UInt64(0)..width {
+            matrix[feature][feature] = 1.0
+        }
+        .{ query = copy(matrix), key = copy(matrix), value = copy(matrix), output = matrix }
+    }
+}
+
+@derive(Release)
+pub struct ProjectedAttention[let time: UInt64, let width: UInt64, let heads: UInt64] {
+    output: [[Float32; width]; time],
+    probabilities: [[[Float32; time]; time]; heads],
+    query: [[Float32; width]; time],
+    key: [[Float32; width]; time],
+    value: [[Float32; width]; time],
+    context: [[Float32; width]; time],
+}
+
+struct ProjectedGradient[let time: UInt64, let width: UInt64, let heads: UInt64] {
+    input: [[Float32; width]; time],
+    parameters: AttentionParameters[width],
+    scores: [[[Float32; time]; time]; heads],
+}
+
+fn read_head[let time: UInt64, let width: UInt64, let head_width: UInt64](values: [[Float32; width]; time], first: UInt64) -> [[Float32; head_width]; time] {
+    let zero: [Float32; head_width] = mem.filled(0.0)
+    var head: [[Float32; head_width]; time] = mem.filled(zero)
+    for row in UInt64(0)..time {
+        for feature in UInt64(0)..head_width {
+            head[row][feature] = values[row][first + feature]
+        }
+    }
+    head
+}
+
+fn write_head[let time: UInt64, let width: UInt64, let head_width: UInt64](inout values: [[Float32; width]; time], head: [[Float32; head_width]; time], first: UInt64) {
+    for row in UInt64(0)..time {
+        for feature in UInt64(0)..head_width {
+            values[row][first + feature] = head[row][feature]
+        }
+    }
+}
+
+// View one window of row-major [head, query, key] multipliers. The
+// producer owns the mask and can reuse it for the pullback.
+@(opaque, copyable)
+struct HeadMask[phantom let time: UInt64, phantom let heads: UInt64] {
+    values: mem.Slice[Float32],
+}
+
+impl[let time: UInt64, let heads: UInt64] HeadMask[time, heads] {
+    pub fn new(values: mem.Slice[Float32]) -> Option[Self] where carries(values) {
+        if time == 0 || heads == 0 || time > UInt64.max / time / heads || values.length() != time * time * heads {
+            return .None
+        }
+        .Some(.{ values = copy(values) })
+    }
+
+    fn slice(self: Self, head: UInt64) -> mem.Slice[Float32] where carries(self) {
+        self.values.subspan(head * time * time, time * time).unwrap()
+    }
+}
+
+pub fn projected_attention[let time: UInt64, let width: UInt64, let heads: UInt64, let head_width: UInt64](
+    input: [[Float32; width]; time],
+    weights: AttentionParameters[width],
+    scale: Float32,
+) -> ProjectedAttention[time, width, heads] where requires(heads > 0 && head_width > 0 && width / head_width == heads && width % head_width == 0) {
+    projected_attention_masked[time, width, heads, head_width](input, weights, scale, .None)
+}
+
+pub fn projected_attention_backward[let time: UInt64, let width: UInt64, let heads: UInt64, let head_width: UInt64](
+    input: [[Float32; width]; time],
+    weights: AttentionParameters[width],
+    forward: ProjectedAttention[time, width, heads],
+    upstream: [[Float32; width]; time],
+    scale: Float32,
+) -> ProjectedGradient[time, width, heads] where requires(heads > 0 && head_width > 0 && width / head_width == heads && width % head_width == 0) {
+    projected_attention_backward_masked[time, width, heads, head_width](input, weights, forward, upstream, scale, .None)
+}
+
+struct IgnoreProjectedLogits {}
+
+impl tensor.AttentionLogitObserver for IgnoreProjectedLogits {
+    fn observe(inout _self: Self, _score: Float32) {}
+}
+
+pub fn projected_attention_masked[let time: UInt64, let width: UInt64, let heads: UInt64, let head_width: UInt64](
+    input: [[Float32; width]; time],
+    weights: AttentionParameters[width],
+    scale: Float32,
+    mask: Option[HeadMask[time, heads]],
+) -> ProjectedAttention[time, width, heads] where requires(heads > 0 && head_width > 0 && width / head_width == heads && width % head_width == 0) {
+    var ignore = IgnoreProjectedLogits {}
+    projected_attention_forward[0, time, width, heads, head_width, IgnoreProjectedLogits](input, weights, scale, mask, &ignore)
+}
+
+pub fn projected_attention_observed[let time: UInt64, let width: UInt64, let heads: UInt64, let head_width: UInt64, O: tensor.AttentionLogitObserver](
+    input: [[Float32; width]; time],
+    weights: AttentionParameters[width],
+    scale: Float32,
+    mask: Option[HeadMask[time, heads]],
+    inout observer: O,
+) -> ProjectedAttention[time, width, heads] where requires(heads > 0 && head_width > 0 && width / head_width == heads && width % head_width == 0) {
+    projected_attention_forward[1, time, width, heads, head_width, O](input, weights, scale, mask, &observer)
+}
+
+fn projected_attention_forward[let observed: UInt64, let time: UInt64, let width: UInt64, let heads: UInt64, let head_width: UInt64, O: tensor.AttentionLogitObserver](
+    input: [[Float32; width]; time],
+    weights: AttentionParameters[width],
+    scale: Float32,
+    mask: Option[HeadMask[time, heads]],
+    inout observer: O,
+) -> ProjectedAttention[time, width, heads] where requires(heads > 0 && head_width > 0 && width / head_width == heads && width % head_width == 0) {
+    let query = tensor.fixed_linear(input, weights.query)
+    let key = tensor.fixed_linear(input, weights.key)
+    let value = tensor.fixed_linear(input, weights.value)
+    let zero: [Float32; width] = mem.filled(0.0)
+    let zero_scores: [Float32; time] = mem.filled(0.0)
+    let zero_head: [[Float32; time]; time] = mem.filled(zero_scores)
+    var context: [[Float32; width]; time] = mem.filled(zero)
+    var probabilities: [[[Float32; time]; time]; heads] = mem.filled(zero_head)
+    for head in UInt64(0)..heads {
+        let first = head * head_width
+        let q = read_head[time, width, head_width](query, first)
+        let k = read_head[time, width, head_width](key, first)
+        let v = read_head[time, width, head_width](value, first)
+        let { output, weights: head_probabilities } = if observed != 0 {
+            match copy(mask) {
+                None => tensor.causal_attention_observed(q, k, v, scale, .None, &observer).unwrap(),
+                Some(saved) => tensor.causal_attention_observed(q, k, v, scale, .Some(saved.slice(head)), &observer).unwrap(),
+            }
+        } else {
+            match copy(mask) {
+                None => tensor.causal_attention(q, k, v, scale),
+                Some(saved) => tensor.causal_attention_dropout(q, k, v, scale, saved.slice(head)).unwrap(),
+            }
+        }
+        write_head(&context, output, first)
+        probabilities[head] = head_probabilities
+    }
+    let output = tensor.fixed_linear(context, weights.output)
+    .{ output, probabilities, query, key, value, context }
+}
+
+// The last block needs only one query. Recompute keys and values for the
+// live prefix because sliding the window changes absolute positions.
+pub fn last_attention[let time: UInt64, let width: UInt64, let heads: UInt64, let head_width: UInt64](
+    input: [[Float32; width]; time],
+    weights: AttentionParameters[width],
+    position: UInt64,
+    scale: Float32,
+) -> [Float32; width] where requires(heads > 0 && head_width > 0 && width / head_width == heads && width % head_width == 0) {
+    let query = tensor.fixed_linear([copy(input[position])], weights.query)[0]
+    let zero: [Float32; width] = mem.filled(0.0)
+    var keys: [[Float32; width]; time] = mem.filled(zero)
+    var values: [[Float32; width]; time] = mem.filled(zero)
+    for row in UInt64(0)..position + 1 {
+        keys[row] = tensor.fixed_linear([copy(input[row])], weights.key)[0]
+        values[row] = tensor.fixed_linear([copy(input[row])], weights.value)[0]
+    }
+    var context = zero
+    for head in UInt64(0)..heads {
+        let first = head * head_width
+        var q: [Float32; head_width] = mem.filled(0.0)
+        for feature in UInt64(0)..head_width {
+            q[feature] = query[first + feature]
+        }
+        let k = read_head[time, width, head_width](keys, first)
+        let v = read_head[time, width, head_width](values, first)
+        let result = tensor.attend_prefix(q, k, v, position + 1, scale).unwrap()
+        for feature in UInt64(0)..head_width {
+            context[first + feature] = result.output[feature]
+        }
+    }
+    tensor.fixed_linear([context], weights.output)[0]
+}
+
+test "last attention agrees with every causal row when context and width differ" {
+    let parameters: AttentionParameters[4] = AttentionParameters.identity()
+    let input = [[Float32(1.0), 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0], [2.0, -1.0, -2.0, 3.0]]
+    let full = projected_attention[3, 4, 2, 2](input, parameters, 0.75)
+    for row in UInt64(0)..3 {
+        testing.assert_eq(last_attention[3, 4, 2, 2](input, parameters, row, 0.75), full.output[row], "prefix changed attention")?
+    }
+}
+
+pub fn projected_attention_backward_masked[let time: UInt64, let width: UInt64, let heads: UInt64, let head_width: UInt64](
+    input: [[Float32; width]; time],
+    weights: AttentionParameters[width],
+    forward: ProjectedAttention[time, width, heads],
+    upstream: [[Float32; width]; time],
+    scale: Float32,
+    mask: Option[HeadMask[time, heads]],
+) -> ProjectedGradient[time, width, heads] where requires(heads > 0 && head_width > 0 && width / head_width == heads && width % head_width == 0) {
+    let zero: [Float32; time] = mem.filled(0.0)
+    let empty: [[Float32; time]; time] = mem.filled(zero)
+    var scores: [[[Float32; time]; time]; heads] = mem.filled(empty)
+    let (gradient, parameters) = projected_pullback[heads, time, width, heads, head_width](input, weights, forward, upstream, scale, mask, &scores)
+    .{ input = gradient, parameters, scores }
+}
+
+pub fn projected_pullback[let recorded: UInt64, let time: UInt64, let width: UInt64, let heads: UInt64, let head_width: UInt64](
+    input: [[Float32; width]; time],
+    weights: AttentionParameters[width],
+    forward: ProjectedAttention[time, width, heads],
+    upstream: [[Float32; width]; time],
+    scale: Float32,
+    mask: Option[HeadMask[time, heads]],
+    inout scores: [[[Float32; time]; time]; recorded],
+) -> ([[Float32; width]; time], AttentionParameters[width]) where requires(heads > 0 && head_width > 0 && width / head_width == heads && width % head_width == 0 && (recorded == 0 || recorded == heads)) {
+    let (context_gradient, output_gradient) = tensor.fixed_linear_backward(forward.context, weights.output, upstream)
+    let zero: [Float32; width] = mem.filled(0.0)
+    var queries: [[Float32; width]; time] = mem.filled(zero)
+    var keys: [[Float32; width]; time] = mem.filled(zero)
+    var values: [[Float32; width]; time] = mem.filled(zero)
+    for head in UInt64(0)..heads {
+        let first = head * head_width
+        let q = read_head[time, width, head_width](forward.query, first)
+        let k = read_head[time, width, head_width](forward.key, first)
+        let v = read_head[time, width, head_width](forward.value, first)
+        let gradient = read_head[time, width, head_width](context_gradient, first)
+        let (dq, dk, dv) = if recorded == 0 {
+            let multipliers: Option[mem.Slice[Float32]] = match copy(mask) {
+                None => .None,
+                Some(saved) => .Some(saved.slice(head)),
+            }
+            let { queries: a, keys: b, values: c } = tensor.causal_attention_inputs_backward(q, k, v, forward.probabilities[head], gradient, scale, multipliers).unwrap()
+            (a, b, c)
+        } else {
+            let { queries: a, keys: b, values: c, scores: derivatives } = match copy(mask) {
+                None => tensor.causal_attention_backward(q, k, v, forward.probabilities[head], gradient, scale),
+                Some(saved) => tensor.causal_attention_dropout_backward(q, k, v, forward.probabilities[head], gradient, scale, saved.slice(head)).unwrap(),
+            }
+            scores[head] = derivatives
+            (a, b, c)
+        }
+        write_head(&queries, dq, first)
+        write_head(&keys, dk, first)
+        write_head(&values, dv, first)
+    }
+    let (query_input, query_gradient) = tensor.fixed_linear_backward(input, weights.query, queries)
+    let (key_input, key_gradient) = tensor.fixed_linear_backward(input, weights.key, keys)
+    let (value_input, value_gradient) = tensor.fixed_linear_backward(input, weights.value, values)
+    var input_gradient = query_input
+    for row in UInt64(0)..time {
+        for feature in UInt64(0)..width {
+            input_gradient[row][feature] += key_input[row][feature] + value_input[row][feature]
+        }
+    }
+    (input_gradient, .{ query = query_gradient, key = key_gradient, value = value_gradient, output = output_gradient })
+}
+
+test "attention projections differentiate keys and queries independently" {
+    let weights: AttentionParameters[1] = .{
+        query = [[Float32(2.0)]],
+        key = [[Float32(0.5)]],
+        value = [[Float32(3.0)]],
+        output = [[Float32(0.25)]],
+    }
+    let input = [[Float32(1.0)], [2.0]]
+    let forward = projected_attention[2, 1, 1, 1](input, weights, 0.25)
+    let gradient = projected_attention_backward[2, 1, 1, 1](input, weights, forward, [[Float32(0.0)], [1.0]], 0.25)
+    testing.assert_eq(forward.output[0][0], Float32(0.75), "the first token must use its projected value")?
+    testing.assert_eq(forward.probabilities[0][0][1].to_bits(), UInt32(0), "the first token attended to a future key")?
+    testing.assert_eq(gradient.scores[0][0][1].to_bits(), UInt32(0), "a masked score received a gradient")?
+    let p = Float64(1.0) / (1.0 + Float64(-0.5).exp())
+    let score_derivative = Float64(0.75) * p * (1.0 - p)
+    testing.assert((Float64(gradient.parameters.query[0][0]) - score_derivative * 0.25).abs() <= 0.000001, "query weight used the wrong partner")?
+    testing.assert((Float64(gradient.parameters.key[0][0]) - score_derivative).abs() <= 0.000001, "key weight used the wrong partner")?
+    testing.assert((Float64(gradient.parameters.value[0][0]) - 0.25 * (1.0 + p)).abs() <= 0.000001, "value projection lost its attention weights")?
+    testing.assert((Float64(gradient.parameters.output[0][0]) - 3.0 * (1.0 + p)).abs() <= 0.000001, "output projection lost its context values")?
+}
+
+alias FourHeadWeights = AttentionParameters[64]
+
+test "four sixteen-channel heads retain separate causal probabilities and gradients" {
+    let weights = FourHeadWeights.identity()
+    let zero: [Float32; 64] = mem.filled(0.0)
+    var input: [[Float32; 64]; 2] = mem.filled(zero)
+    var upstream: [[Float32; 64]; 2] = mem.filled(zero)
+    for head in UInt64(0)..4 {
+        input[0][head * 16] = Float32(head + 1)
+        input[1][head * 16] = Float32(head + 2)
+    }
+    upstream[1][32] = 1.0
+    let forward = projected_attention[2, 64, 4, 16](input, weights, 0.25)
+    let backward = projected_attention_backward[2, 64, 4, 16](input, weights, forward, upstream, 0.25)
+    for head in UInt64(0)..4 {
+        let p = Float64(1.0) / (1.0 + (-Float64(head + 2) * 0.25).exp())
+        testing.assert_eq(forward.probabilities[head][0][1].to_bits(), UInt32(0), "a head admitted a future token")?
+        testing.assert((Float64(forward.probabilities[head][1][1]) - p).abs() <= 0.000001, "a head used another head's scores")?
+        testing.assert((Float64(forward.output[1][head * 16]) - (Float64(head + 1) + p)).abs() <= 0.000001, "concatenation changed the head's output channel")?
+        for row in UInt64(0)..2 {
+            for column in UInt64(0)..2 {
+                let score = backward.scores[head][row][column]
+                if head == 2 && row == 1 {
+                    let direction = if column == 0 {
+                        Float64(-1.0)
+                    } else {
+                        Float64(1.0)
+                    }
+                    let expected = direction * p * (1.0 - p)
+                    testing.assert((Float64(score) - expected).abs() <= 0.000001, "a selected head score differs from the reference")?
+                } else {
+                    testing.assert_eq(score.to_bits(), UInt32(0), "a score without an upstream contribution received a gradient")?
+                }
+            }
+        }
+    }
+}
+
+test "projected attention applies independent head masks in both directions" {
+    let weights: AttentionParameters[2] = AttentionParameters.identity()
+    let input = [[Float32(2.0), 4.0], [0.0, 0.0]]
+    let multipliers = [Float32(2.0), 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0]
+    let mask: HeadMask[2, 2] = HeadMask.new(multipliers.as_slice()).unwrap()
+    let pass = projected_attention_masked[2, 2, 2, 1](input, weights, 1.0, mask: .Some(copy(mask)))
+    testing.assert_eq(pass.output[0], [Float32(4.0), 0.0], "singleton multipliers")?
+    testing.assert_eq(pass.output[1], [Float32(2.0), 0.0], "opposite head choices")?
+    testing.assert_eq(pass.probabilities[1][1], [Float32(0.5), 0.5], "pre-dropout probabilities")?
+    let upstream = [[Float32(0.0), 0.0], [1.0, 1.0]]
+    let grad = projected_attention_backward_masked[2, 2, 2, 1](input, weights, pass, upstream, 1.0, mask: .Some(mask))
+    testing.assert_eq(grad.scores[0][1], [Float32(1.0), -1.0], "first head scores")?
+    testing.assert_eq(grad.scores[1][1], [Float32(0.0), 0.0], "second head scores")?
+    testing.assert_eq(grad.input[0], [Float32(1.0), 0.0], "first value")?
+    testing.assert_eq(grad.input[1], [Float32(2.0), 1.0], "query and second value")?
+}
+
+test "projected attention requires exactly one square per head" {
+    let mask: [Float32; 8] = mem.filled(1.0)
+    let few: Option[HeadMask[2, 3]] = HeadMask.new(mask.as_slice())
+    testing.assert(few.is_none(), "missing head")?
+    let many: Option[HeadMask[2, 1]] = HeadMask.new(mask.as_slice())
+    testing.assert(many.is_none(), "extra head")?
+}

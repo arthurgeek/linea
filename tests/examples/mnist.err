@@ -1,0 +1,14 @@
+error: missing required argument 'dataset'
+usage: mnist <dataset> [options]
+
+Train and evaluate a handwritten digit classifier.
+
+options:
+  --cpu                     Train and evaluate on the CPU (default)
+  --gpu                     Train and evaluate on the selected GPU
+  --device <value>          Select cpu, gpu, metal, vulkan or auto
+  --updates <value>         Number of 100-image training updates (default: 1800)
+  --seed <value>            Nonzero initialization and sampling seed (default: 42)
+  --eval-batches <value>    Number of held-out 100-image batches (default: 100)
+  --resume <value>          Resume a complete supervised training checkpoint
+  --save <value>            Atomically save model, optimizer and sampler as SafeTensors

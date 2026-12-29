@@ -56,7 +56,7 @@ fn dependent_products(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let mapped = gpu.submit_map(left, increment)?
     let product = mapped.then_matmul_map(right, increment)?
     let sum = product.then_reduce_map(Float32(5.0), increment, combine)?
-    let final = sum.then_map(increment)?
+    let final = sum.map(increment)?
     defer let result = final.wait()?
     defer let values = gpu.download(result)?
     if values.length() != 1 || values[0].to_bits() != Float32(26.0).to_bits() {
@@ -65,7 +65,7 @@ fn dependent_products(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
 
     let counted = gpu.submit_map(left, increment)?.then_matmul_map(right, score)?
     let total = counted.then_reduce_map(UInt32(5), increment_word, combine_words)?
-    defer let signed_total = total.then_map(signed)?.wait()?
+    defer let signed_total = total.map(signed)?.wait()?
     defer let words = gpu.download(signed_total)?
     .Ok(words.length() == 1 && words[0] == -25)
 }
@@ -74,7 +74,7 @@ fn deferred_maps(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let input = [Float32(-2.0), 1.0, 3.0]
     defer let source = device.upload(input.as_slice(), [UInt64(3)])?
     let encoded = gpu.prepare_map(source, score)?
-    let prepared = encoded.then_map(signed)?
+    let prepared = encoded.map(signed)?
     defer let complete = prepared.submit()?.wait()?
     defer let values = gpu.download(complete)?
     .Ok(values.length() == 3 && values[0] == -32 && values[1] == -31 && values[2] == -31)
@@ -87,26 +87,26 @@ fn deferred_chunks(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let source = arena.handle().upload(input.as_slice(), [UInt64(3)])?
     gpu.prepare_pipeline_in(stage_arena.handle(), source).release()
     &stage_arena.rewind()
-    let initial = gpu.prepare_pipeline_in(stage_arena.handle(), source).then_map(tensor.uniform(scale, 2.0))?
+    let initial = gpu.prepare_pipeline_in(stage_arena.handle(), source).map(tensor.uniform(scale, 2.0))?
     // Seventeen later stages cross the native recording limit. The last map
     // checks the exact value after every increment, including the uniform map.
-    let plan = initial.then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(increment)?
-        .then_map(bits)?
+    let plan = initial.map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(increment)?
+        .map(bits)?
     let pending = plan.submit()?
     &stage_arena.rewind()
     let complete = pending.wait()?
@@ -137,7 +137,7 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     let right = right_arena.handle().upload(right_values.as_slice(), [UInt64(1), 2])?
     let mapped = gpu.submit_map(left, increment)?
     let zipped = mapped.then_zip(right, mix)?
-    let converted = zipped.then_map(signed)?
+    let converted = zipped.map(signed)?
     let complete = converted.wait()?
     &right_arena.reset()?
     defer let actual = gpu.download(complete)?
@@ -161,10 +161,10 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     let empty_right: [UInt32; 0] = []
     defer let left_empty = device.upload(empty_left.as_slice(), [UInt64(0)])?
     defer let right_empty = device.upload(empty_right.as_slice(), [UInt64(0)])?
-    let empty_pending = gpu.submit_map(left_empty, increment)?.then_zip(right_empty, mix)?.then_map(signed)?
+    let empty_pending = gpu.submit_map(left_empty, increment)?.then_zip(right_empty, mix)?.map(signed)?
     defer let empty_output = empty_pending.wait()?
     defer let empty = gpu.download(empty_output)?
-    defer let empty_batch = gpu.prepare_map(left_empty, score)?.then_map(signed)?.submit()?.wait()?
+    defer let empty_batch = gpu.prepare_map(left_empty, score)?.map(signed)?.submit()?.wait()?
     defer let batch_values = gpu.download(empty_batch)?
     .Ok(
         if empty.length() == 0 && batch_values.length() == 0 && dependent_products(device)? && deferred_maps(device)? && deferred_chunks(device)? {

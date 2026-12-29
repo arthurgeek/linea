@@ -202,8 +202,8 @@ pub fn typecheck(
     return typecheckWithScratch(gpa, gpa, program, resolution, sink);
 }
 
-/// The recurrence graph belongs to a single query. The driver can release
-/// its edges and relaxation buffers independently of the retained typing.
+/// The call graph, query frames, height edges and relaxation buffers are
+/// temporary. The driver can release them independently of retained typing.
 pub fn typecheckWithScratch(
     gpa: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -1636,7 +1636,10 @@ fn typecheckInternal(
     // A source template's member reads `Self` as the template's open
     // parameter, the reading its signature is held to, so its annotations are
     // read in that scope below rather than here.
-    for (program.template_members) |plan| try c.template_signatures.put(gpa, plan.member, .{ .template = plan.template, .signature = plan.signature });
+    for (program.template_members) |plan| {
+        if (ast.declTag(plan.member) != .function) continue;
+        try c.template_signatures.put(gpa, plan.member, .{ .template = plan.template, .signature = plan.signature });
+    }
     for (0..ast.declCount()) |i| {
         const owner = node.DeclId.at(@intCast(i));
         if (resolution.parametersOf(owner).len == 0) continue;
@@ -1655,6 +1658,7 @@ fn typecheckInternal(
         c.generic = node.DeclId.none;
     }
     for (program.template_members) |plan| {
+        if (ast.declTag(plan.member) != .function) continue;
         c.current = program.moduleOf(plan.member);
         c.generic = plan.member;
         c.symbolic_self_owner = plan.member;
@@ -9060,6 +9064,10 @@ const Checker = struct {
         site: ArrayStorageSite,
     ) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(source);
+        // Reflected types belong only to structural source expansion. An
+        // ordinary written reflection type has already been refused by
+        // resolution; never treat its recipe as a settled-reference arity.
+        if (ref.at != .none and self.ast.tokenTag(ref.at) == .keyword_reflect) return .poison;
         // Record fields and known signatures declare their physical layout.
         // A qualifier on another named type use must still diagnose here.
         if ((ref.kind == .named or ref.kind == .selection) and (ref.soa or ref.simd)) {
@@ -11365,11 +11373,13 @@ const Checker = struct {
         run: Run,
         at: TokenId,
     ) std.mem.Allocator.Error!Selected {
-        if (!self.ast.declIsSignature(owner)) return .{};
-        const trait = self.traitDeclaring(owner) orelse return .{};
+        const template_pairing = self.template_signatures.get(owner);
+        const signature = if (template_pairing) |pairing| pairing.signature else owner;
+        if (!self.ast.declIsSignature(signature)) return .{};
+        const trait = self.traitDeclaring(signature) orelse return .{};
         const held = self.self_at_call orelse return .{};
         if (held == .poison) return .{};
-        const trait_args = self.traitArgumentsHere(trait);
+        const trait_args = if (template_pairing) |pairing| self.param_types[pairing.template.index()] else self.traitArgumentsHere(trait);
         if (!self.builder.awaitsTypes(held, trait_args)) return .{};
 
         const declaring = try self.traitDeclaringForSelf(trait, ref, run, at) orelse return .{};
@@ -12074,7 +12084,7 @@ const Checker = struct {
         // arguments, both held to it where they are declared.
         if (callee == ExprId.none) {
             if (self.program.generatedOriginAt(self.ast.fileOf(tok), self.ast.tokenSpan(tok))) |origin| {
-                if (origin.copied or origin.template_expr == ExprId.none) return false;
+                if (origin.copied or (origin.template_expr == ExprId.none and origin.template_type == null)) return false;
             }
         }
         const parameters = self.ast.declTypeParams(decl);
@@ -19881,6 +19891,10 @@ const Checker = struct {
                     qualifiedResult(self.ast, self.res, written.within) and self.ast.declReturnRef(written.within).at == written.reference.at)),
             .component => |component| switch (component.part) {
                 .field => |field| storage: {
+                    // Tuple components use field ordinals for diagnostics,
+                    // but their types come from the arguments alone. They
+                    // carry no field layout and their parts may be unwritten.
+                    if (self.ast.exprTag(component.construction) == .tuple_literal) break :storage false;
                     const enclosing = self.builder.construction_types.items[component.construction.index()];
                     if (self.builder.get(enclosing) != .struct_) break :storage false;
                     break :storage self.builder.view().fieldStorage(enclosing, field.index()).array == .columnar;
@@ -23844,7 +23858,7 @@ const Checker = struct {
 
         // Generic selectors are compiler-owned declarations. Their callable
         // shape is checked below and again after monomorphization.
-        if (!library or self.raw_accesses.typedGpuArity(d) == null) try self.checkRuntimeSymbol(d, library);
+        if (!library or (self.raw_accesses.typedGpuArity(d) == null and !self.raw_accesses.selectsScalarRecording(d))) try self.checkRuntimeSymbol(d, library);
 
         if (library and self.float_math_candidates.operationOf(d) != null) {
             if (self.float_math.operationOf(d) != null) return;
@@ -24816,6 +24830,19 @@ const Checker = struct {
     }
 
     fn validStorageSignature(self: *Checker, d: DeclId) !bool {
+        if (self.raw_accesses.selectsScalarRecording(d)) {
+            const parameters = self.ast.declTypeParams(d);
+            if (self.ast.declVisibility(d) != .private or parameters.len != 1 or
+                parameters[0].kind != .type or parameters[0].bounds.len() != 0 or
+                parameters[0].default.wasWritten() or parameters[0].phantom or
+                self.ast.declWherePredicates(d).len != 0) return false;
+            const signature = switch (self.builder.get(self.decl_signatures.get(d))) {
+                .callable => |signature| signature,
+                else => return false,
+            };
+            return self.builder.view().validScalarRecordingSelector(signature, d);
+        }
+
         if (self.raw_accesses.typedGpuKind(d)) |kind| {
             if (self.ast.declVisibility(d) != .private or self.ast.declTypeParams(d).len != kind.typedParameterCount()) return false;
             const signature = switch (self.builder.get(self.decl_signatures.get(d))) {
@@ -34774,6 +34801,18 @@ const Checker = struct {
             else
                 self.ast.tokenSpan(at);
 
+            // The written answer belongs to the supplier's implementation.
+            // Its enclosing where predicates justify the conditional traits
+            // it promises, just as they do for a function returning this type.
+            const previous_generic = self.generic;
+            const previous_module = self.current;
+            self.generic = member;
+            self.current = self.program.moduleOf(member);
+            defer {
+                self.generic = previous_generic;
+                self.current = previous_module;
+            }
+
             _ = try self.reportUndischarged(
                 self.ast.declName(declared),
                 bounds,
@@ -35234,6 +35273,7 @@ const Checker = struct {
             if (!try self.templateParametersMatch(template, trait)) try self.invalid_templates.put(self.gpa, template, {});
         }
         for (self.program.template_members) |plan| {
+            if (self.ast.declTag(plan.member) != .function) continue;
             const symbolic_self = try self.templateSelf(plan.template);
             self.current = self.program.moduleOf(plan.member);
             self.generic = plan.member;
@@ -39153,8 +39193,8 @@ const Checker = struct {
         // Filled per token rather than by asking every declaration about every
         // expression: that question is the product of the two, and this pass
         // asks it whether or not a program has anything for it to find.
-        const by_token = try self.gpa.alloc(node.DeclId, self.ast.tokenCount());
-        defer self.gpa.free(by_token);
+        const by_token = try self.scratch.alloc(node.DeclId, self.ast.tokenCount());
+        defer self.scratch.free(by_token);
         @memset(by_token, node.DeclId.none);
         for (0..self.ast.declCount()) |i| {
             const d = node.DeclId.at(@intCast(i));
@@ -39163,8 +39203,8 @@ const Checker = struct {
             @memset(by_token[extent.start.index()..extent.end.index()], d);
         }
 
-        const owner = try self.gpa.alloc(node.DeclId, self.ast.exprCount());
-        defer self.gpa.free(owner);
+        const owner = try self.scratch.alloc(node.DeclId, self.ast.exprCount());
+        defer self.scratch.free(owner);
         for (0..self.ast.exprCount()) |e| {
             const at = self.ast.exprMain(node.ExprId.at(@intCast(e))).index();
             owner[e] = by_token[at];
@@ -39172,8 +39212,8 @@ const Checker = struct {
 
         // Index outgoing calls once so each reached body visits its own run.
         const decls = self.ast.declCount();
-        const starts = try self.gpa.alloc(u32, decls + 1);
-        defer self.gpa.free(starts);
+        const starts = try self.scratch.alloc(u32, decls + 1);
+        defer self.scratch.free(starts);
         @memset(starts, 0);
 
         var total: u32 = 0;
@@ -39185,11 +39225,11 @@ const Checker = struct {
         }
         for (1..decls + 1) |i| starts[i] += starts[i - 1];
 
-        const calls = try self.gpa.alloc(node.ExprId, total);
-        defer self.gpa.free(calls);
+        const calls = try self.scratch.alloc(node.ExprId, total);
+        defer self.scratch.free(calls);
 
-        const cursor = try self.gpa.alloc(u32, decls);
-        defer self.gpa.free(cursor);
+        const cursor = try self.scratch.alloc(u32, decls);
+        defer self.scratch.free(cursor);
         @memcpy(cursor, starts[0..decls]);
 
         for (0..self.ast.exprCount()) |e| {
@@ -39201,13 +39241,13 @@ const Checker = struct {
         }
 
         const may_recur = try self.callsMayRecur(owner);
-        defer self.gpa.free(may_recur);
+        defer self.scratch.free(may_recur);
         const component = try self.recurrenceComponents(owner);
-        defer self.gpa.free(component);
+        defer self.scratch.free(component);
         // A supplier's paths depend only on its declared implementation.
         // Reuse them across growing calls, keeping each query's frame local.
         var origins: types_mod.ImplementationOriginCache = .{};
-        defer origins.deinit(self.gpa);
+        defer origins.deinit(self.scratch);
 
         for (self.calls.items, 0..) |call, row| {
             const from = owner[call.at.index()];
@@ -39218,6 +39258,10 @@ const Checker = struct {
                 .closure_recovery, .array_view, .array_length, .closure, .indirect, .generic_callable, .erased => continue,
             };
 
+            // Even a constructor-growing edge cannot reenter its caller if
+            // the dispatch target lies outside the caller's component.
+            const target = self.recurrenceTarget(call) orelse continue;
+            if (component[from.index()] != component[target.index()]) continue;
             var grows = try self.instantiatesLarger(call.selection.own_args, from) or
                 try self.instantiatesLarger(call.selection.impl_args, from);
             if (call.selection.impl_args.len == 0) {
@@ -39282,11 +39326,11 @@ const Checker = struct {
         return self.ast.declTypeParams(d).len + @intFromBool(self.ast.declIsProvided(d));
     }
 
-    /// `d`'s recurrence parameters as its own body reads them. Allocated from
-    /// the checker's allocator and the caller's.
+    /// `d`'s recurrence parameters as its own body reads them. The caller
+    /// frees the returned scratch allocation.
     fn recurrenceParameters(self: *const Checker, d: DeclId) std.mem.Allocator.Error![]TypeId {
         const own = self.param_types[d.index()];
-        const out = try self.gpa.alloc(TypeId, self.recurrenceParameterCount(d));
+        const out = try self.scratch.alloc(TypeId, self.recurrenceParameterCount(d));
         @memcpy(out[0..own.len], own);
         if (out.len > own.len) out[own.len] = self.builder.internedParameter(@intCast(d.index()), @intCast(own.len)) orelse .poison;
         return out;
@@ -39294,14 +39338,14 @@ const Checker = struct {
 
     /// What a direct call instantiates `target`'s recurrence parameters with:
     /// its own type arguments, and the `Self` a provided operation was reached
-    /// at. Allocated from the checker's allocator and the caller's.
+    /// at. Allocated from scratch storage and freed by the caller.
     fn recurrenceArguments(self: *const Checker, call: types_mod.NormalizedCall, target: DeclId) std.mem.Allocator.Error![]TypeId {
         const own = call.selection.own_args;
         const provided_self: ?TypeId = if (self.ast.declIsProvided(target))
             if (call.selection.implementation) |implementation| implementation.self_ty else null
         else
             null;
-        const out = try self.gpa.alloc(TypeId, own.len + @intFromBool(provided_self != null));
+        const out = try self.scratch.alloc(TypeId, own.len + @intFromBool(provided_self != null));
         @memcpy(out[0..own.len], own);
         if (provided_self) |held| out[own.len] = held;
         return out;
@@ -39330,9 +39374,9 @@ const Checker = struct {
         const Edge = struct { from: Node, to: Node };
         const Dispatch = struct { signature: DeclId, head: types_mod.Head };
         var dispatches: std.AutoHashMapUnmanaged(Dispatch, Node) = .empty;
-        defer dispatches.deinit(self.gpa);
+        defer dispatches.deinit(self.scratch);
         var edges: std.ArrayList(Edge) = .empty;
-        defer edges.deinit(self.gpa);
+        defer edges.deinit(self.scratch);
         for (self.calls.items) |call| {
             const from = owner[call.at.index()];
             if (from == .none) continue;
@@ -39340,7 +39384,7 @@ const Checker = struct {
             var to: Node = @enumFromInt(target.index());
             if (self.dispatchedToSuppliers(call)) |implementation| {
                 if (self.recurrenceHead(implementation.self_ty)) |head| {
-                    const entry = try dispatches.getOrPut(self.gpa, .{ .signature = target, .head = head });
+                    const entry = try dispatches.getOrPut(self.scratch, .{ .signature = target, .head = head });
                     if (!entry.found_existing) {
                         const index = std.math.cast(u32, declarations + dispatches.count() - 1) orelse return error.OutOfMemory;
                         entry.value_ptr.* = @enumFromInt(index);
@@ -39351,42 +39395,42 @@ const Checker = struct {
                         while (candidates.next()) |candidate| {
                             const row = self.builder.implementations[candidate];
                             const member = self.supply.memberOf(row.decl, target) orelse continue;
-                            try edges.append(self.gpa, .{ .from = entry.value_ptr.*, .to = @enumFromInt(member.index()) });
+                            try edges.append(self.scratch, .{ .from = entry.value_ptr.*, .to = @enumFromInt(member.index()) });
                         }
                     }
                     to = entry.value_ptr.*;
                 }
             }
-            try edges.append(self.gpa, .{ .from = @enumFromInt(from.index()), .to = to });
+            try edges.append(self.scratch, .{ .from = @enumFromInt(from.index()), .to = to });
         }
         for (0..declarations) |i| {
             const signature = DeclId.at(@intCast(i));
             for (self.supply.membersOf(signature)) |member| {
-                try edges.append(self.gpa, .{ .from = @enumFromInt(i), .to = @enumFromInt(member) });
+                try edges.append(self.scratch, .{ .from = @enumFromInt(i), .to = @enumFromInt(member) });
             }
         }
         const count = declarations + dispatches.count();
-        const outgoing = try self.gpa.alloc(u32, count);
-        defer self.gpa.free(outgoing);
+        const outgoing = try self.scratch.alloc(u32, count);
+        defer self.scratch.free(outgoing);
         @memset(outgoing, 0);
-        const starts = try self.gpa.alloc(u32, count + 1);
-        defer self.gpa.free(starts);
+        const starts = try self.scratch.alloc(u32, count + 1);
+        defer self.scratch.free(starts);
         @memset(starts, 0);
         for (edges.items) |edge| {
             outgoing[@intFromEnum(edge.from)] += 1;
             starts[@intFromEnum(edge.to) + 1] += 1;
         }
         for (1..count + 1) |i| starts[i] += starts[i - 1];
-        const cursor = try self.gpa.dupe(u32, starts[0..count]);
-        defer self.gpa.free(cursor);
-        const predecessors = try self.gpa.alloc(Node, edges.items.len);
-        defer self.gpa.free(predecessors);
+        const cursor = try self.scratch.dupe(u32, starts[0..count]);
+        defer self.scratch.free(cursor);
+        const predecessors = try self.scratch.alloc(Node, edges.items.len);
+        defer self.scratch.free(predecessors);
         for (edges.items) |edge| {
             predecessors[cursor[@intFromEnum(edge.to)]] = edge.from;
             cursor[@intFromEnum(edge.to)] += 1;
         }
-        const pending = try self.gpa.alloc(Node, count);
-        defer self.gpa.free(pending);
+        const pending = try self.scratch.alloc(Node, count);
+        defer self.scratch.free(pending);
         var tail: usize = 0;
         for (outgoing, 0..) |degree, i| if (degree == 0) {
             pending[tail] = @enumFromInt(i);
@@ -39404,7 +39448,7 @@ const Checker = struct {
                 }
             }
         }
-        const result = try self.gpa.alloc(bool, declarations);
+        const result = try self.scratch.alloc(bool, declarations);
         for (outgoing[0..declarations], result) |degree, *may_recur| may_recur.* = degree != 0;
         if (self.retained == null) return result;
 
@@ -39414,10 +39458,10 @@ const Checker = struct {
         // program adds: one the library call reaches, and that reaches it
         // back. Every other retained call keeps the library's verdict, so it
         // is not queried again.
-        const successors = try self.gpa.alloc(Node, edges.items.len);
-        defer self.gpa.free(successors);
-        const forward = try self.gpa.alloc(u32, count + 1);
-        defer self.gpa.free(forward);
+        const successors = try self.scratch.alloc(Node, edges.items.len);
+        defer self.scratch.free(successors);
+        const forward = try self.scratch.alloc(u32, count + 1);
+        defer self.scratch.free(forward);
         @memset(forward, 0);
         for (edges.items) |edge| forward[@intFromEnum(edge.from) + 1] += 1;
         for (1..count + 1) |i| forward[i] += forward[i - 1];
@@ -39426,10 +39470,10 @@ const Checker = struct {
             successors[cursor[@intFromEnum(edge.from)]] = edge.to;
             cursor[@intFromEnum(edge.from)] += 1;
         }
-        const from_application = try self.gpa.alloc(bool, count);
-        defer self.gpa.free(from_application);
-        const to_application = try self.gpa.alloc(bool, count);
-        defer self.gpa.free(to_application);
+        const from_application = try self.scratch.alloc(bool, count);
+        defer self.scratch.free(from_application);
+        const to_application = try self.scratch.alloc(bool, count);
+        defer self.scratch.free(to_application);
         inline for (.{ .{ from_application, successors, forward }, .{ to_application, predecessors, starts } }) |walk| {
             const seen = walk[0];
             @memset(seen, false);
@@ -39470,8 +39514,8 @@ const Checker = struct {
     /// storage follow declarations, calls and supplied members.
     fn recurrenceComponents(self: *const Checker, owner: []const DeclId) ![]u32 {
         const count = self.ast.declCount();
-        const starts = try self.gpa.alloc(u32, count + 1);
-        defer self.gpa.free(starts);
+        const starts = try self.scratch.alloc(u32, count + 1);
+        defer self.scratch.free(starts);
         @memset(starts, 0);
         for (self.calls.items) |call| {
             const from = owner[call.at.index()];
@@ -39481,10 +39525,10 @@ const Checker = struct {
         }
         for (0..count) |i| starts[i + 1] += @intCast(self.supply.membersOf(DeclId.at(@intCast(i))).len);
         for (1..count + 1) |i| starts[i] += starts[i - 1];
-        const targets = try self.gpa.alloc(u32, starts[count]);
-        defer self.gpa.free(targets);
-        const cursor = try self.gpa.dupe(u32, starts[0..count]);
-        defer self.gpa.free(cursor);
+        const targets = try self.scratch.alloc(u32, starts[count]);
+        defer self.scratch.free(targets);
+        const cursor = try self.scratch.dupe(u32, starts[0..count]);
+        defer self.scratch.free(cursor);
         for (self.calls.items) |call| {
             const from = owner[call.at.index()];
             if (from == .none) continue;
@@ -39500,22 +39544,22 @@ const Checker = struct {
         }
 
         const unvisited = std.math.maxInt(u32);
-        const order = try self.gpa.alloc(u32, count);
-        defer self.gpa.free(order);
+        const order = try self.scratch.alloc(u32, count);
+        defer self.scratch.free(order);
         @memset(order, unvisited);
-        const low = try self.gpa.alloc(u32, count);
-        defer self.gpa.free(low);
-        const on_stack = try self.gpa.alloc(bool, count);
-        defer self.gpa.free(on_stack);
+        const low = try self.scratch.alloc(u32, count);
+        defer self.scratch.free(low);
+        const on_stack = try self.scratch.alloc(bool, count);
+        defer self.scratch.free(on_stack);
         @memset(on_stack, false);
-        const component = try self.gpa.alloc(u32, count);
-        errdefer self.gpa.free(component);
+        const component = try self.scratch.alloc(u32, count);
+        errdefer self.scratch.free(component);
         var stack: std.ArrayList(u32) = .empty;
-        defer stack.deinit(self.gpa);
+        defer stack.deinit(self.scratch);
         // A declaration being visited and the next of its edges to follow.
         const Entered = struct { node: u32, next: u32 };
         var visits: std.ArrayList(Entered) = .empty;
-        defer visits.deinit(self.gpa);
+        defer visits.deinit(self.scratch);
         var visited: u32 = 0;
         var components: u32 = 0;
         for (0..count) |first| {
@@ -39526,9 +39570,9 @@ const Checker = struct {
                     order[v] = visited;
                     low[v] = visited;
                     visited += 1;
-                    try stack.append(self.gpa, v);
+                    try stack.append(self.scratch, v);
                     on_stack[v] = true;
-                    try visits.append(self.gpa, .{ .node = v, .next = starts[v] });
+                    try visits.append(self.scratch, .{ .node = v, .next = starts[v] });
                     enter = null;
                 }
                 const top = &visits.items[visits.items.len - 1];
@@ -39566,7 +39610,7 @@ const Checker = struct {
         from: node.DeclId,
     ) std.mem.Allocator.Error!bool {
         var search: ParameterSearch = .{ .checker = self, .owner = from, .other = self.headParametersOf(from), .projection = .walks_on, .memoized = true };
-        defer search.memo.deinit(self.gpa);
+        defer search.memo.deinit(self.scratch);
         for (args) |a| {
             if (!self.namesParameterExactly(a) and try search.visit(a)) return true;
         }
@@ -39613,7 +39657,8 @@ const Checker = struct {
         /// The weight one unresolved projection adds over what it is selected
         /// from.
         const projection_rise: Weight = 1 << 64;
-        const Edge = struct { from: u32, to: u32 };
+        // Both vertex IDs fit in a single hash key.
+        const Edge = packed struct(u64) { from: u32, to: u32 };
         const Outer = union(enum) {
             unknown,
             known: types_mod.Head,
@@ -39664,7 +39709,7 @@ const Checker = struct {
         };
 
         fn deinit(self: *Reachability) void {
-            const gpa = self.checker.gpa;
+            const gpa = self.checker.scratch;
             var frames = self.frames.valueIterator();
             while (frames.next()) |frame| {
                 gpa.free(frame.own);
@@ -39700,7 +39745,7 @@ const Checker = struct {
             if (declaration == self.root) return;
             const frame = self.frames.getPtr(declaration).?;
             if (frame.queued) return;
-            try self.queue.append(self.checker.gpa, declaration);
+            try self.queue.append(self.checker.scratch, declaration);
             frame.queued = true;
         }
 
@@ -39713,8 +39758,8 @@ const Checker = struct {
             const slots = if (key.implementation) frame.impl_slots else frame.own_slots;
             const slot = &slots[key.index];
             const vertex = try self.allocateVertices(1);
-            try slot.alternatives.append(self.checker.gpa, .{ .outer = outer, .vertex = vertex });
-            try self.alternatives.put(self.checker.gpa, identity, vertex);
+            try slot.alternatives.append(self.checker.scratch, .{ .outer = outer, .vertex = vertex });
+            try self.alternatives.put(self.checker.scratch, identity, vertex);
             try self.queueDeclaration(key.declaration);
             return vertex;
         }
@@ -39742,16 +39787,16 @@ const Checker = struct {
             const c = self.checker;
             const over = c.headParametersOf(self.root);
             const initial_own = try c.recurrenceParameters(self.root);
-            defer c.gpa.free(initial_own);
-            const initial_impl = try c.gpa.dupe(TypeId, if (over == .none) &.{} else c.param_types[over.index()]);
-            defer c.gpa.free(initial_impl);
-            const own_slots = try emptySlots(c.gpa, initial_own.len);
-            defer freeSlots(c.gpa, own_slots);
-            const impl_slots = try emptySlots(c.gpa, initial_impl.len);
-            defer freeSlots(c.gpa, impl_slots);
+            defer c.scratch.free(initial_own);
+            const initial_impl = try c.scratch.dupe(TypeId, if (over == .none) &.{} else c.param_types[over.index()]);
+            defer c.scratch.free(initial_impl);
+            const own_slots = try emptySlots(c.scratch, initial_own.len);
+            defer freeSlots(c.scratch, own_slots);
+            const impl_slots = try emptySlots(c.scratch, initial_impl.len);
+            defer freeSlots(c.scratch, impl_slots);
             for ([_][]Slot{ own_slots, impl_slots }) |slots| for (slots) |*slot| {
                 const vertex = try self.allocateVertices(1);
-                try slot.alternatives.append(c.gpa, .{ .outer = .unknown, .vertex = vertex });
+                try slot.alternatives.append(c.scratch, .{ .outer = .unknown, .vertex = vertex });
                 try self.edge(root_source, vertex, 0);
             };
             self.input_own = own_slots;
@@ -39763,15 +39808,15 @@ const Checker = struct {
             while (self.queue.pop()) |declaration| {
                 const pending = self.frames.getPtr(declaration).?;
                 pending.queued = false;
-                const pending_own_slots = try copySlots(c.gpa, pending.own_slots);
-                defer freeSlots(c.gpa, pending_own_slots);
-                const pending_impl_slots = try copySlots(c.gpa, pending.impl_slots);
-                defer freeSlots(c.gpa, pending_impl_slots);
+                const pending_own_slots = try copySlots(c.scratch, pending.own_slots);
+                defer freeSlots(c.scratch, pending_own_slots);
+                const pending_impl_slots = try copySlots(c.scratch, pending.impl_slots);
+                defer freeSlots(c.scratch, pending_impl_slots);
                 // Recursive edges may widen the stored frame during this visit.
-                const own = try c.gpa.dupe(TypeId, pending.own);
-                defer c.gpa.free(own);
-                const implementation = try c.gpa.dupe(TypeId, pending.implementation);
-                defer c.gpa.free(implementation);
+                const own = try c.scratch.dupe(TypeId, pending.own);
+                defer c.scratch.free(own);
+                const implementation = try c.scratch.dupe(TypeId, pending.implementation);
+                defer c.scratch.free(implementation);
                 const frame: Frame = .{ .own = own, .implementation = implementation, .own_slots = pending_own_slots, .impl_slots = pending_impl_slots };
                 var scan = Scan.init(self, declaration, frame);
                 defer scan.deinit();
@@ -39899,19 +39944,19 @@ const Checker = struct {
 
         fn enqueue(self: *Reachability, declaration: DeclId, own: []const TypeId, implementation: []const TypeId) !Frame {
             const c = self.checker;
-            const entry = try self.frames.getOrPut(c.gpa, declaration);
+            const entry = try self.frames.getOrPut(c.scratch, declaration);
             var changed = !entry.found_existing;
             if (!entry.found_existing) {
                 entry.value_ptr.* = .{ .own = &.{}, .implementation = &.{} };
                 const own_count = c.recurrenceParameterCount(declaration);
-                entry.value_ptr.own = try c.gpa.alloc(TypeId, own_count);
+                entry.value_ptr.own = try c.scratch.alloc(TypeId, own_count);
                 @memset(entry.value_ptr.own, .poison);
                 const over = c.headParametersOf(declaration);
                 const impl_count = if (over == .none) 0 else c.ast.declTypeParams(over).len;
-                entry.value_ptr.implementation = try c.gpa.alloc(TypeId, impl_count);
+                entry.value_ptr.implementation = try c.scratch.alloc(TypeId, impl_count);
                 @memset(entry.value_ptr.implementation, .poison);
-                entry.value_ptr.own_slots = try emptySlots(c.gpa, own_count);
-                entry.value_ptr.impl_slots = try emptySlots(c.gpa, impl_count);
+                entry.value_ptr.own_slots = try emptySlots(c.scratch, own_count);
+                entry.value_ptr.impl_slots = try emptySlots(c.scratch, impl_count);
                 if (own.len == own_count) @memcpy(entry.value_ptr.own, own);
                 if (implementation.len == impl_count) @memcpy(entry.value_ptr.implementation, implementation);
             } else {
@@ -39950,13 +39995,16 @@ const Checker = struct {
         fn call(self: *Reachability, recorded: types_mod.NormalizedCall, scan: *Scan) !void {
             const c = self.checker;
             const target = c.recurrenceTarget(recorded) orelse return;
+            // A signature has edges to all its suppliers. If it cannot
+            // reach the root, none of those suppliers can return there.
+            if (!self.withRoot(target)) return;
             if (c.dispatchedToSuppliers(recorded)) |implementation| {
                 const own = try self.arguments(recorded.selection.own_args, scan);
-                defer c.gpa.free(own);
+                defer c.scratch.free(own);
                 const signature = target;
                 const receiver = try self.through(implementation.self_ty, scan);
                 const args = try self.arguments(implementation.args, scan);
-                defer c.gpa.free(args);
+                defer c.scratch.free(args);
                 if (receiver != .poison and std.mem.indexOfScalar(TypeId, args, .poison) == null) {
                     if (try c.builder.implementationChoiceWithin(self.root, DeclId.at(implementation.trait), args, receiver)) |choice| {
                         if (choice.declaredImplementation()) |selected| {
@@ -39986,13 +40034,12 @@ const Checker = struct {
                 }
                 return;
             }
-            if (!self.withRoot(target)) return;
             const implementation = try self.arguments(recorded.selection.impl_args, scan);
-            defer c.gpa.free(implementation);
+            defer c.scratch.free(implementation);
             const written = try c.recurrenceArguments(recorded, target);
-            defer c.gpa.free(written);
+            defer c.scratch.free(written);
             const direct = try self.arguments(written, scan);
-            defer c.gpa.free(direct);
+            defer c.scratch.free(direct);
             const frame = try self.enqueue(target, direct, implementation);
             try self.transfer(written, frame.own.len, target, false, scan, true);
             try self.transfer(recorded.selection.impl_args, frame.implementation.len, target, true, scan, true);
@@ -40006,7 +40053,7 @@ const Checker = struct {
             const c = self.checker;
             if (frame.implementation.len == 0) return;
             const implementation = c.enclosingImplementation(member) orelse return;
-            const origins = try self.origins.get(c.gpa, &c.builder, c.implementations, implementation);
+            const origins = try self.origins.get(c.scratch, &c.builder, c.implementations, implementation);
             for (0..frame.implementation.len) |i| {
                 const to: SlotKey = .{ .declaration = member, .implementation = true, .index = @intCast(i) };
                 const origin = if (i < origins.origins.len) origins.origins[i] else null;
@@ -40037,8 +40084,8 @@ const Checker = struct {
         }
 
         fn arguments(self: *Reachability, source: []const TypeId, scan: *Scan) ![]TypeId {
-            const mapped = try self.checker.gpa.alloc(TypeId, source.len);
-            errdefer self.checker.gpa.free(mapped);
+            const mapped = try self.checker.scratch.alloc(TypeId, source.len);
+            errdefer self.checker.scratch.free(mapped);
             for (source, mapped) |argument, *result| result.* = try self.through(argument, scan);
             return mapped;
         }
@@ -40061,17 +40108,18 @@ const Checker = struct {
             memo: std.AutoHashMapUnmanaged(Key, bool) = .empty,
             heights: std.AutoHashMapUnmanaged(Key, []Term) = .empty,
 
-            const Key = struct { ty: TypeId, substitute: bool };
+            // Keep the full TypeId in both substitution scopes.
+            const Key = packed struct(u64) { ty: TypeId, substitute: bool, padding: u31 = 0 };
 
             fn init(query: *Reachability, declaration: DeclId, frame: Frame) Scan {
                 return .{ .query = query, .checker = query.checker, .declaration = declaration, .over = query.checker.headParametersOf(declaration), .frame = frame };
             }
 
             fn deinit(self: *Scan) void {
-                self.memo.deinit(self.checker.gpa);
+                self.memo.deinit(self.checker.scratch);
                 var heights = self.heights.valueIterator();
-                while (heights.next()) |terms| self.checker.gpa.free(terms.*);
-                self.heights.deinit(self.checker.gpa);
+                while (heights.next()) |terms| self.checker.scratch.free(terms.*);
+                self.heights.deinit(self.checker.scratch);
             }
 
             /// Exact replacements belong to the original caller's scope.
@@ -40090,19 +40138,19 @@ const Checker = struct {
                 const key: Key = .{ .ty = ty, .substitute = substitute };
                 if (self.heights.get(key)) |answer| return answer;
                 var terms: std.AutoHashMapUnmanaged(TermKey, Weight) = .empty;
-                defer terms.deinit(self.checker.gpa);
+                defer terms.deinit(self.checker.scratch);
                 try self.measure(key, &terms);
-                const answer = try self.checker.gpa.alloc(Term, terms.count());
-                errdefer self.checker.gpa.free(answer);
+                const answer = try self.checker.scratch.alloc(Term, terms.count());
+                errdefer self.checker.scratch.free(answer);
                 var entries = terms.iterator();
                 var at: usize = 0;
                 while (entries.next()) |entry| : (at += 1) answer[at] = .{ .vertex = entry.key_ptr.vertex, .outer = entry.key_ptr.outer, .offset = entry.value_ptr.* };
-                try self.heights.put(self.checker.gpa, key, answer);
+                try self.heights.put(self.checker.scratch, key, answer);
                 return answer;
             }
 
             fn contribute(self: *Scan, terms: *std.AutoHashMapUnmanaged(TermKey, Weight), vertex: u32, outer: Outer, offset: Weight) !void {
-                const entry = try terms.getOrPut(self.checker.gpa, .{ .vertex = vertex, .outer = outer });
+                const entry = try terms.getOrPut(self.checker.scratch, .{ .vertex = vertex, .outer = outer });
                 entry.value_ptr.* = if (entry.found_existing) @max(entry.value_ptr.*, offset) else offset;
             }
 
@@ -40182,7 +40230,7 @@ const Checker = struct {
                 const key: Key = .{ .ty = ty, .substitute = substitute };
                 if (self.memo.get(key)) |answer| return answer;
                 const answer = try self.inspect(ty, substitute);
-                try self.memo.put(self.checker.gpa, key, answer);
+                try self.memo.put(self.checker.scratch, key, answer);
                 return answer;
             }
 
@@ -40409,7 +40457,7 @@ const Checker = struct {
         fn visit(self: *ParameterSearch, ty: TypeId) std.mem.Allocator.Error!bool {
             if (self.memoized) if (self.memo.get(ty)) |answer| return answer;
             const answer = try self.inspect(ty);
-            if (self.memoized) try self.memo.put(self.checker.gpa, ty, answer);
+            if (self.memoized) try self.memo.put(self.checker.scratch, ty, answer);
             return answer;
         }
 
@@ -41515,16 +41563,17 @@ const Checker = struct {
     }
 
     const EqualityInputs = struct {
+        declaration: node.DeclId,
         sides: []const types_mod.TypeEqualities.Side,
-        slot: Settling,
+        settling: []const Settling,
     };
 
     fn equalityInputs(self: *const Checker, d: node.DeclId, settling: []const Settling) ?EqualityInputs {
         const sides = self.contextual_constraints.equalities.ownSides(d);
         if (sides.len == 0) return null;
         for (settling) |slot| {
-            if (slot.owner == d and std.mem.indexOfScalar(TypeId, slot.found, .poison) != null)
-                return .{ .sides = sides, .slot = slot };
+            if (std.mem.indexOfScalar(TypeId, slot.found, .poison) != null)
+                return .{ .declaration = d, .sides = sides, .settling = settling };
         }
         return null;
     }
@@ -41540,9 +41589,9 @@ const Checker = struct {
             for ([_]TypeId{ side.lhs, side.rhs }, 0..) |ty, direction| {
                 dependencies.clearRetainingCapacity();
                 visited.clearRetainingCapacity();
-                const partial = try self.equalitySideWhileOpen(inputs.slot.owner, ty, inputs.slot);
+                const partial = try self.equalitySideWhileOpen(inputs, ty);
                 if (partial == .poison) continue;
-                try self.openInferenceParameters(partial, &.{inputs.slot}, &dependencies, &visited);
+                try self.openInferenceParameters(partial, inputs.settling, &dependencies, &visited);
                 const job = start + i * 2 + direction;
                 var keys = dependencies.keyIterator();
                 while (keys.next()) |key| try work.waitFor(self.gpa, key.*, job);
@@ -41554,35 +41603,55 @@ const Checker = struct {
     /// One side is known. Match the opposite side to it where its shape can
     /// determine any parameters left open by arguments and other constraints.
     fn settleEqualityInput(self: *Checker, id: ExprId, inputs: EqualityInputs, job: usize) std.mem.Allocator.Error!bool {
-        const s = inputs.slot;
-        const d = s.owner;
+        const d = inputs.declaration;
         const side = inputs.sides[job / 2];
         const left_open = job % 2 != 0;
         const original = if (left_open) side.lhs else side.rhs;
-        const open = try self.equalitySideWhileOpen(d, original, s);
-        if (open == .poison or !try self.hasOpenParameter(open, &.{s})) return true;
-        const settled = try self.equalitySideWhileOpen(d, if (left_open) side.rhs else side.lhs, s);
+        const open = try self.equalitySideWhileOpen(inputs, original);
+        if (open == .poison or !try self.hasOpenParameter(open, inputs.settling)) return true;
+        const settled = try self.equalitySideWhileOpen(inputs, if (left_open) side.rhs else side.lhs);
         if (settled == .poison) return true;
-        var clash: ?Clash = null;
-        const matched = try self.settle(open, settled, d, s.found, &clash);
-        const now = try self.equalitySideWhileOpen(d, original, s);
-        if (matched and !try self.hasOpenParameter(now, &.{s})) return true;
+        var matched = true;
+        for (inputs.settling) |slot| {
+            var clash: ?Clash = null;
+            if (!try self.settle(open, settled, slot.owner, slot.found, &clash)) {
+                matched = false;
+                break;
+            }
+        }
+        const now = try self.equalitySideWhileOpen(inputs, original);
+        if (matched and !try self.hasOpenParameter(now, inputs.settling)) return true;
         // An associated type does not determine its receiver. Another
         // equality may still determine that receiver and wake this side.
-        if (self.builder.standinOf(now) != null and try self.hasOpenParameter(now, &.{s})) return true;
+        if (self.builder.standinOf(now) != null and try self.hasOpenParameter(now, inputs.settling)) return true;
         try self.reportEqualityUnmet(d, side.predicate, if (left_open) now else settled, if (left_open) settled else now, self.ast.fileOf(self.ast.exprMain(id)), self.ast.tokenSpan(self.ast.exprMain(id)));
         return false;
     }
 
-    /// One side of `d`'s equality with what the call has settled so far
-    /// substituted, and each parameter still open standing for itself.
-    fn equalitySideWhileOpen(self: *Checker, d: node.DeclId, side: TypeId, s: Settling) std.mem.Allocator.Error!TypeId {
-        const partial = try self.gpa.alloc(TypeId, s.found.len);
-        defer self.gpa.free(partial);
-        for (partial, s.found, 0..) |*slot, found, k| slot.* = if (found != .poison) found else if (k < s.parameters.len) s.parameters[k] else .poison;
-        const with_self = try self.withSettledSelf(d, partial);
-        defer if (with_self.ptr != partial.ptr) self.gpa.free(with_self);
-        return self.builder.substituteWithin(self.generic, side, d.index(), with_self);
+    /// Read the same own and enclosing arguments as a settled equality.
+    /// Open parameters keep their symbolic types until an inference input
+    /// settles them. A generic receiver's associated type therefore selects
+    /// through the receiver already supplied to the method.
+    fn equalitySideWhileOpen(self: *Checker, inputs: EqualityInputs, side: TypeId) std.mem.Allocator.Error!TypeId {
+        const d = inputs.declaration;
+        var own: []const TypeId = &.{};
+        var enclosing: ?BoundSettlement = null;
+        var arguments: [2][]TypeId = undefined;
+        var count: usize = 0;
+        defer for (arguments[0..count]) |argument| self.gpa.free(argument);
+        for (inputs.settling) |s| {
+            const partial = try self.gpa.alloc(TypeId, s.found.len);
+            arguments[count] = partial;
+            count += 1;
+            for (partial, s.found, 0..) |*slot, found, k| slot.* = if (found != .poison) found else if (k < s.parameters.len) s.parameters[k] else .poison;
+            if (s.owner == d) own = partial else enclosing = .{ .decl = s.owner, .settled = partial };
+        }
+        if (enclosing == null and self.ast.declIsSignature(d)) {
+            if (self.traitDeclaring(d)) |trait| enclosing = .{ .decl = trait, .settled = self.trait_args_at_call };
+        }
+        const with_self = try self.withSettledSelf(d, own);
+        defer if (with_self.ptr != own.ptr) self.gpa.free(with_self);
+        return self.equalitySideAt(d, side, with_self, enclosing);
     }
 
     /// Each pending input enters the ready queue once. Input type nodes are visited
@@ -46659,7 +46728,9 @@ test "nested growing calls are each diagnosed once" {
     var ast = try parse(gpa, &source, .from(0), tokens, &sink);
     var resolved = try resolveTree(gpa, &ast, &sink);
     try testing.expect(!sink.hasErrors());
-    _ = try typecheckTree(gpa, &resolved, &sink);
+    // The recurrence walk uses a separate allocator whose allocations must
+    // all be released when checking returns, even for rejected calls.
+    _ = try typecheckWithScratch(gpa, testing.allocator, &resolved.expanded, &resolved.resolution, &sink);
 
     try testing.expectEqual(@as(u32, 2), sink.error_count);
     var inner = false;

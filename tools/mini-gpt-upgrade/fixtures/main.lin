@@ -1,0 +1,209 @@
+// Synthetic fixtures exercise individual legacy layouts and corruptions.
+// The independent historical writers' original bytes live in history/.
+import std.fs
+import std.json
+import std.mem
+import std.hash
+import std.nn
+import decoder_archive
+
+fn take(inout object: json.Value, name: Str) -> json.Value {
+    (&object.remove_member(name)).unwrap().unwrap()
+}
+
+fn set(inout object: json.Value, name: Str, sink value: json.Value) {
+    (&object.insert(name, value)).settled().unwrap().release()
+}
+
+fn flatten(inout state: json.Value, key: Str) {
+    defer var values = take(&state, key)
+    if key == "architecture" {
+        for field in ["vocabulary", "context", "depth", "width", "heads", "feed", "tied"] {
+            set(&state, field, take(&values, field))
+        }
+    } else {
+        set(&state, "physical", take(&values, "physical"))
+        set(&state, "effective", take(&values, "effective"))
+    }
+}
+
+fn legacy_state(inout value: json.Value, version: UInt64, training: Bool) {
+    if !training {
+        flatten(&value, "architecture")
+        flatten(&value, "batch")
+        if version == 1 {
+            take(&value, "lineage").release()
+        }
+        return
+    }
+    var trajectory = take(&value, "trajectory")
+    take(&trajectory, "accepted").release()
+    take(&trajectory, "sampler_integrity").release()
+    if version < 4 {
+        flatten(&trajectory, "architecture")
+        flatten(&trajectory, "batch")
+    }
+    if version == 2 {
+        take(&trajectory, "draws").release()
+        value.release()
+        value = trajectory
+        return
+    }
+    let effective = if version == 4 {
+        trajectory.get("batch").unwrap().get("effective").unwrap().as_uint64().unwrap()
+    } else {
+        trajectory.get("effective").unwrap().as_uint64().unwrap()
+    }
+    let words = [
+        trajectory.get("sampling_seed").unwrap().as_uint64().unwrap(),
+        effective,
+        trajectory.get("completed").unwrap().as_uint64().unwrap(),
+        trajectory.get("draws").unwrap().as_uint64().unwrap(),
+        trajectory.get("cursor").unwrap().as_uint64().unwrap(),
+    ]
+    var bytes: [UInt8; 40] = mem.filled(0)
+    for slot in UInt64(0)..words.length() {
+        for j in UInt64(0)..8 {
+            bytes[slot * 8 + j] = UInt8((words[slot] >> (8 * j)) & 255)
+        }
+    }
+    let digest = hash.DigestWords.from_digest(hash.sha256(bytes.as_slice()).unwrap())
+    defer var encoded = String.new()
+    json.encode(&encoded, digest).unwrap()
+    set(&trajectory, "sampler_integrity", json.parse(encoded.view()).unwrap())
+    set(&value, "trajectory", trajectory)
+}
+
+fn with_progress(inout root: json.Value) -> UInt64 {
+    let progress = root.get("training.progress").unwrap()
+    let end = progress.get("data_offsets").unwrap().elements().unwrap()[1].as_uint64().unwrap()
+    let start = end - 64
+    var record = take(&root, "training.progress")
+    var shape = json.Value.array()
+    &shape.append(json.Value.from_uint(7).unwrap()).settled().unwrap()
+    set(&record, "shape", shape)
+    var extent = json.Value.array()
+    &extent.append(json.Value.from_uint(start).unwrap()).settled().unwrap()
+    &extent.append(json.Value.from_uint(end - 8).unwrap()).settled().unwrap()
+    set(&record, "data_offsets", extent)
+    set(&root, "training.progress", record)
+    var digest = take(&root, "training.data_sha256")
+    var digest_extent = json.Value.array()
+    &digest_extent.append(json.Value.from_uint(end - 8).unwrap()).settled().unwrap()
+    &digest_extent.append(json.Value.from_uint(end + 24).unwrap()).settled().unwrap()
+    set(&digest, "data_offsets", digest_extent)
+    set(&root, "training.data_sha256", digest)
+    end
+}
+
+fn corrupt_tensor(inout bytes: mem.Vec[UInt8], root: json.Value, header: UInt64, name: Str, offset: UInt64, value: UInt64) {
+    let tensor = root.get(name).unwrap()
+    let first = tensor.get("data_offsets").unwrap().elements().unwrap()[0].as_uint64().unwrap()
+    for i in UInt64(0)..8 {
+        bytes[8 + header + first + offset + i] = UInt8((value >> (8 * i)) & 255)
+    }
+}
+
+fn fixture(input: Str, output: Str, schema: Str, version: UInt64, abbreviated: Bool = false, corrupt: Str = "") {
+    let training = input == "first"
+    defer var bytes = fs.read_file(fs.Path.from_str(input).unwrap(), max_bytes: 1048576).settled().unwrap()
+    var start = UInt64(0)
+    for i in UInt64(0)..8 {
+        start = start | (UInt64(bytes[i]) << (i * 8))
+    }
+    defer var root = json.parse_bytes(bytes.as_slice().subspan(8, start).unwrap()).unwrap()
+    var metadata = take(&root, "__metadata__")
+    let state_key = if training {
+        "nn.training_checkpoint.application_state"
+    } else {
+        "nn.state_dict.application_state"
+    }
+    let schema_key = if training {
+        "nn.training_checkpoint.application_schema"
+    } else {
+        "nn.state_dict.application_schema"
+    }
+    defer var state = json.parse(metadata.get(state_key).unwrap().as_str().unwrap()).unwrap()
+    legacy_state(&state, version, training)
+    if corrupt == "clock" {
+        // The stored progress still records one update. A converter must
+        // refuse this disagreement before replaying two trillion windows.
+        set(&state, "completed", json.Value.from_uint(1000000000000).unwrap())
+    } else if corrupt == "large" {
+        let updates = UInt64(500001)
+        let seed = state.get("sampling_seed").unwrap().as_uint64().unwrap()
+        let context = state.get("context").unwrap().as_uint64().unwrap()
+        defer let corpus = fs.read_file(fs.Path.from_str("corpus").unwrap(), max_bytes: 1048576).settled().unwrap()
+        let bound = decoder_archive.DatasetSplit.Upstream.boundary(corpus.length()) - context
+        let sampler = nn.WindowSampler.replay(seed, bound, updates * 2).unwrap()
+        set(&state, "completed", json.Value.from_uint(updates).unwrap())
+        set(&state, "cursor", json.Value.from_uint(sampler.state_word()).unwrap())
+        corrupt_tensor(&bytes, root, start, "training.progress", 0, updates)
+    } else if corrupt == "moment" {
+        corrupt_tensor(&bytes, root, start, "optimizer.transformer.wte.weight.second", 0, 2143289344)
+    } else if corrupt == "negative-moment" {
+        corrupt_tensor(&bytes, root, start, "optimizer.transformer.wte.weight.second", 0, 3212836864)
+    } else if corrupt == "weight" {
+        corrupt_tensor(&bytes, root, start, "transformer.wte.weight", 0, 2139095040)
+    } else if corrupt == "group" {
+        corrupt_tensor(&bytes, root, start, "optimizer.transformer.wte.weight.group", 0, 5)
+    } else if corrupt == "progress" {
+        corrupt_tensor(&bytes, root, start, "training.progress", 56, 4)
+    } else if corrupt == "lineage" {
+        set(&state, "lineage", json.parse(r#"{"version":1,"mode":"numerical","sequence":0,"parent_sha256":{"first":0,"second":0,"third":0,"fourth":0},"update":1,"source_identity":"prior","target_identity":"new","source_strict":false,"source_strict_matrix":false,"target_strict":false,"target_strict_matrix":false}"#).unwrap())
+    } else if corrupt == "identity" {
+        set(&state, "source_identity", json.Value.string("").unwrap())
+    } else if corrupt != "" {
+        var trajectory = take(&state, "trajectory")
+        if corrupt == "missing" {
+            take(&trajectory, "worker_mode").release()
+        } else if corrupt == "dropout_bits" {
+            set(&trajectory, corrupt, json.Value.from_uint(2139095040).unwrap())
+        } else {
+            set(&trajectory, corrupt, json.Value.from_uint(9).unwrap())
+        }
+        set(&state, "trajectory", trajectory)
+    }
+    let size = bytes.length() - start - 8
+    var end = size
+    if abbreviated {
+        end = with_progress(&root)
+        set(&metadata, "nn.training_checkpoint.version", json.Value.string("2-indexed").unwrap())
+    }
+    defer let rendered = json.render(state).unwrap()
+    set(&metadata, state_key, json.Value.string(rendered.view()).unwrap())
+    set(&metadata, schema_key, json.Value.string(schema).unwrap())
+    set(&root, "__metadata__", metadata)
+    defer var header = json.render(root).unwrap()
+    let padding = (8 - header.length() % 8) % 8
+    &header.append("        ".slice(0, padding).unwrap()).unwrap()
+    var prefix: [UInt8; 8] = mem.filled(0)
+    for i in UInt64(0)..8 {
+        prefix[i] = UInt8((header.length() >> (i * 8)) & 255)
+    }
+    let payload = bytes.as_slice().subspan(start + 8, size).unwrap()
+    let length = if abbreviated {
+        end - 8
+    } else {
+        end
+    }
+    let parts = [prefix.as_slice(), header.as_bytes(), payload.subspan(0, length).unwrap(), payload.subspan(end, size - end).unwrap()]
+    fs.save_atomic_parts(fs.Path.from_str(output).unwrap(), parts.as_slice(), policy: .CreateNew).unwrap()
+}
+
+fn main() -> UInt8 {
+    fixture("first", "two-seven", "linea-causal-decoder-2", 2, abbreviated: true)
+    fixture("first", "two-eight", "linea-causal-decoder-2", 2)
+    fixture("first", "bad-clock", "linea-causal-decoder-2", 2, corrupt: "clock")
+    fixture("first", "large-clock", "linea-causal-decoder-2", 2, corrupt: "large")
+    fixture("first", "three", "linea-causal-decoder-3", 3)
+    fixture("first", "four", "linea-causal-decoder-4", 4)
+    fixture("weights", "one-weights", "linea-causal-decoder-weights-1", 1)
+    fixture("weights", "two-weights", "linea-causal-decoder-weights-2", 2)
+    fixture("weights", "bad-identity", "linea-causal-decoder-weights-1", 1, corrupt: "identity")
+    fixture("weights", "weight", "linea-causal-decoder-weights-2", 2, corrupt: "weight")
+    for bad in ["worker_mode", "replay_depth", "missing", "moment", "negative-moment", "group", "progress", "lineage", "dropout_bits"] {
+        fixture("first", bad, "linea-causal-decoder-4", 4, corrupt: bad)
+    }
+    0
+}

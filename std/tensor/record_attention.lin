@@ -1,0 +1,151 @@
+import std.testing
+
+test "recorded causal attention keeps future derivatives zero and sums repeated uses" {
+    defer var tape: GradientTape[Float64, 2] = GradientTape.new()
+    defer let x = from_slice_typed([Float64(1.0), 1.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let v = from_slice_typed([Float64(2.0), 6.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let s = from_slice_typed([Float64(0.5)].as_slice(), [UInt64(1), 1]).unwrap()
+    let shared = &tape.input(x).unwrap()
+    let values = &tape.input(v).unwrap()
+    let scale = &tape.input(s).unwrap()
+    let head = &tape.causal_attention(shared, shared, values, scale).unwrap()
+    defer let y = tape.value(head.output).unwrap()
+    testing.assert_eq(y.values(), [Float64(2.0), 4.0].as_slice(), "visible mean")?
+    defer let gradients = tape.backward_seeded(head.output, x).unwrap()
+    defer let ds = gradients.value(head.scores).unwrap()
+    testing.assert_eq(ds.values(), [Float64(0.0), 0.0, -1.0, 1.0].as_slice(), "score gradients")?
+    defer let dx = gradients.value(shared).unwrap()
+    testing.assert_eq(dx.values(), [Float64(-0.5), 0.5].as_slice(), "query and key contributions")?
+    defer let dv = gradients.value(values).unwrap()
+    testing.assert_eq(dv.values(), [Float64(1.5), 0.5].as_slice(), "value gradients")?
+}
+
+test "recorded causal attention uses the original softmax for a dropped key" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    defer let x = matrix([[Float32(1.0)], [1.0]]).unwrap()
+    defer let s = matrix([[Float32(1.0)]]).unwrap()
+    let node = &tape.input(x).unwrap()
+    let scale = &tape.input(s).unwrap()
+    let rule = Dropout.new(0.625).unwrap()
+    let key = RandomKey.from_seed(0)
+    defer let mask = rule.mask(key, [UInt64(2), 2]).unwrap().unwrap()
+    let m = mask.values()
+    testing.assert(m[2] > 0.0 && m[3] == 0.0, "mixed mask")?
+    let head = &tape.causal_attention(node, node, node, scale, dropout: .Some((rule, key))).unwrap()
+    defer let p = tape.value(head.probabilities).unwrap()
+    testing.assert_eq(p.values(), [Float32(1.0), 0.0, 0.5, 0.5].as_slice(), "original probabilities")?
+    defer let y = tape.value(head.output).unwrap()
+    testing.assert_eq(y.values(), [m[0], 0.5 * m[2]].as_slice(), "masked value mix")?
+    defer let gradients = tape.backward_seeded(head.output, x).unwrap()
+    defer let ds = gradients.value(head.scores).unwrap()
+    testing.assert_eq(ds.values(), [Float32(0.0), 0.0, m[2] * 0.25, -m[2] * 0.25].as_slice(), "dropped key still affects denominator")?
+}
+
+test "recorded causal attention differentiates scale with disabled dropout" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    defer let x = matrix([[Float32(1.0)], [1.0]]).unwrap()
+    defer let k = matrix([[Float32(0.0)], [2.0]]).unwrap()
+    defer let s = matrix([[Float32(0.0)]]).unwrap()
+    let query = &tape.input(x).unwrap()
+    let key = &tape.input(k).unwrap()
+    let scale = &tape.input(s).unwrap()
+    let off = Dropout.new(0.0).unwrap()
+    let head = &tape.causal_attention(query, key, key, scale, dropout: .Some((off, RandomKey.from_seed(7)))).unwrap()
+    testing.assert_eq(head.output, head.probabilities + 1, "no dropout node")?
+    defer let gradients = tape.backward_seeded(head.output, x).unwrap()
+    defer let ds = gradients.value(scale).unwrap()
+    testing.assert_eq(ds.values()[0], Float32(1.0), "second row contributes the variance of the keys")?
+}
+
+test "recorded causal attention validates all nodes before recording" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    defer let x = matrix([[Float32(1.0), 2.0]]).unwrap()
+    defer let s = matrix([[Float32(0.5)]]).unwrap()
+    let a = &tape.input(x).unwrap()
+    let b = &tape.input(s).unwrap()
+    testing.assert((&tape.causal_attention(a, b, a, b)).is_err(), "unequal query and key width")?
+    testing.assert((&tape.causal_attention(a, a, a, a)).is_err(), "scale must be scalar")?
+    testing.assert((&tape.causal_attention(a, a, 99, b)).is_err(), "unknown value node")?
+    testing.assert_eq(&tape.input(s).unwrap(), UInt64(2), "rejected operations left nodes")?
+    let head = &tape.causal_attention(a, a, b, b).unwrap()
+    defer let y = tape.value(head.output).unwrap()
+    testing.assert_eq(y.values()[0], Float32(0.5), "singleton with distinct value width")?
+    defer let empty = from_slice_typed(x.values().subspan(0, 0).unwrap(), [UInt64(0), 2]).unwrap()
+    let missing = &tape.input(empty).unwrap()
+    testing.assert((&tape.causal_attention(missing, missing, missing, b)).is_err(), "empty time axis")?
+    testing.assert((&tape.causal_attention(a, a, missing, b)).is_err(), "unequal value length")?
+}
+
+/// Node numbers in the caller's tape. Scores include the scale.
+/// Probabilities precede dropout. Output uses the effective weights.
+pub struct AttentionNodes {
+    scores: UInt64,
+    probabilities: UInt64,
+    output: UInt64,
+}
+
+impl[T: GradientFloat + Owned + Shareable] GradientTape[T, 2] {
+    /// One causal head on nonempty [time, features] matrices. Query and
+    /// key shapes agree. Values may have a different feature count. A
+    /// [1, 1] scale node can be shared or differentiated like any input.
+    pub fn causal_attention(inout self: Self, queries: UInt64, keys: UInt64, values: UInt64, scale: UInt64, dropout: Option[(Dropout, RandomKey)] = .None, softmax: Option[SoftmaxArithmetic] = .None) -> Result[AttentionNodes, GradientError] {
+        for id in [queries, keys, values, scale] {
+            if id >= self.nodes.length() {
+                return .Err(.UnknownNode)
+            }
+        }
+        let shape = copy(self.nodes[queries].shape)
+        let time = shape[0]
+        if time == 0 || shape[1] == 0 || self.nodes[keys].shape != shape || self.nodes[values].shape[0] != time || self.nodes[values].shape[1] == 0 || self.nodes[scale].shape != [UInt64(1), 1] {
+            return .Err(.Shape)
+        }
+
+        // Reserve the complete composition before publishing any node.
+        let limit = UInt64.max / T.cpu_bytes()
+        if time > limit / time {
+            return .Err(.Shape)
+        }
+        let cells = time * time
+        let masked = match read dropout {
+            Some(pair) => pair.0.enabled(),
+            None => false,
+        }
+        let extra = if masked {
+            cells
+        } else {
+            UInt64(0)
+        }
+        var total = UInt64(0)
+        for n in [self.nodes[keys].count, cells, cells, cells, extra, self.nodes[values].count] {
+            if n > limit - self.adjoint_count - total {
+                return .Err(.Shape)
+            }
+            total += n
+        }
+        &self.nodes.reserve(
+            if masked {
+                UInt64(6)
+            } else {
+                UInt64(5)
+            },
+        ).map_err(gradient_oom)?
+        if !self.planning {
+            &self.values.reserve(total).map_err(gradient_oom)?
+        }
+        &self.masks.reserve(cells).map_err(gradient_oom)?
+        if !self.planning {
+            &self.slopes.reserve(extra).map_err(gradient_oom)?
+        }
+
+        let columns = &self.permute_axes(keys, [UInt64(1), 0])?
+        let dots = &self.matmul(queries, columns)?
+        let scores = &self.binary_broadcast(dots, scale, .Multiply)?
+        let probabilities = &self.normalize_axis(scores, 1, false, .None, causal: true, arithmetic: softmax)?
+        let effective = match copy(dropout) {
+            Some(pair) => &self.dropout(probabilities, pair.0, pair.1)?,
+            None => probabilities,
+        }
+        let output = &self.matmul(effective, values)?
+        .Ok(.{ scores, probabilities, output })
+    }
+}

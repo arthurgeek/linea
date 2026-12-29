@@ -1,0 +1,48 @@
+trait Count {
+    fn total(self: Self) -> UInt64
+}
+
+struct Holder {
+    value: UInt64,
+}
+
+template impl Count where reflect.target: struct {
+    fn total(self: Self) -> UInt64 {
+        let value = UInt64(10)
+        match read self {
+            reflect.case => {
+                let total = reflect.fold(
+                    reflect.components,
+                    |field| {
+                        let local = field.of(self) + value
+                        local
+                    },
+                    |previous, field| {
+                        let value = previous
+                        let saved = [value] || value
+                        let value = field.of(self)
+                        let holder: Holder = .{ value }
+                        let Holder { value } = holder
+                        saved() + value
+                    },
+                )
+                total + value
+            },
+        }
+    }
+}
+
+@derive(Count)
+struct Triple {
+    first: UInt64,
+    second: UInt64,
+    third: UInt64,
+}
+
+fn main() -> UInt8 {
+    let values = Triple { first = 3, second = 5, third = 7 }
+    if values.total() != 35 {
+        return 1
+    }
+    0
+}

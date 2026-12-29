@@ -42,7 +42,8 @@ impl Storage[Float32] for Fake {
         .Ok(.{ count = self.count })
     }
 
-    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Error] {
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: tensor.MatrixArithmetic) -> Result[Self, Error] {
+        let _ = borrow policy
         let _ = borrow right
         let _ = borrow rows
         let _ = borrow inner

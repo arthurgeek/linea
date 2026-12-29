@@ -1,0 +1,12 @@
+import std.nn
+
+@derive(Release, nn.ModuleSpec)
+struct InvalidModel {
+    first: nn.SeededDense[2, 4],
+    second: nn.SeededDense[3, 1],
+}
+
+fn main() -> UInt8 {
+    defer let model = InvalidModel { first = nn.seeded_dense[2, 4]("first"), second = nn.seeded_dense[3, 1]("second") }
+    0
+}

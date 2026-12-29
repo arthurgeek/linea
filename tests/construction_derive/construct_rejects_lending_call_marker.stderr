@@ -1,0 +1,5 @@
+error[T-Reflection]: write the structural recipe without a call marker
+  --> tests/construction_derive/construct_rejects_lending_call_marker.lin:13:9
+   |
+13 |         &reflect.construct(
+   |         ^^^^^^^^^^^^^^^^^^^ a structural recipe is an expression, not a lending call or newtype constructor

@@ -1,0 +1,66 @@
+import std.env
+import std.gpu
+import std.tensor
+
+fn main() -> UInt8 {
+    let smallest = Float32.from_bits(1)
+    let negative_zero = Float32.from_bits(2147483648)
+    let infinity = Float32.from_bits(2139095040)
+    let negative_infinity = Float32.from_bits(4286578688)
+    let nan = Float32.from_bits(2143289345)
+    let values = [
+        Float32(1e20),
+        smallest,
+        negative_zero,
+        infinity,
+        nan,
+        1.0,
+        smallest,
+        negative_zero,
+        1.0,
+        2.0,
+        -1e20,
+        smallest,
+        negative_zero,
+        negative_infinity,
+        3.0,
+        1.0,
+        smallest,
+        negative_zero,
+        1.0,
+        4.0,
+    ]
+    let shape = [UInt64(4), 5]
+    defer let cpu = tensor.from_slice(values.as_slice(), shape).unwrap()
+    defer let result = cpu.sum_axis_blocked(0, 2).unwrap()
+    let expected = [UInt32(0), 4, 0, 2143289344, 2143289344]
+    for i in UInt64(0)..5 {
+        if result.values()[i].to_bits() != expected[i] {
+            return 1
+        }
+    }
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 2,
+    }
+    defer let resident = device.upload(values.as_slice(), shape).unwrap()
+    defer let stored = resident.sum_axis_blocked(0, 2).unwrap()
+    defer let direct = gpu.download(stored).unwrap()
+    let source = gpu.ready(resident).unwrap()
+    defer let retained = source.retain_output().unwrap().sum_axis_blocked(0, 2).unwrap().wait().unwrap()
+    defer let advanced = source.then_sum_axis_blocked(0, 2).unwrap().wait().unwrap()
+    defer let saved = gpu.download(retained).unwrap()
+    defer let after = gpu.download(advanced).unwrap()
+    for i in UInt64(0)..5 {
+        if direct[i].to_bits() != expected[i] || saved[i].to_bits() != expected[i] || after[i].to_bits() != expected[i] {
+            return 3
+        }
+    }
+    0
+}

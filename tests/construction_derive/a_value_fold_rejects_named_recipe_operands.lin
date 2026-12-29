@@ -1,0 +1,26 @@
+trait Count {
+    fn total(self: Self) -> UInt64
+}
+
+template impl Count where reflect.target: struct {
+    fn total(self: Self) -> UInt64 {
+        match read self {
+            reflect.case => reflect.fold(
+                reflect.components,
+                |field| field.of(self),
+                step: |previous, field| {
+                    let prefix = previous
+                    prefix + field.of(self)
+                },
+            ),
+        }
+    }
+}
+
+@derive(Count)
+struct Empty { value: UInt64 }
+
+fn main() -> UInt8 {
+    let _ = Empty { value = 1 }
+    0
+}

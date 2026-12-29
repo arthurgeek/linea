@@ -1,0 +1,138 @@
+import std.hash
+import std.json
+import std.mem
+import std.tensor
+import std.testing
+import std.time
+
+/// An absolute, synchronized interval of indexed training updates. The
+/// observer only reads the monotonic clock at the two accepted boundaries.
+@(opaque, copyable, derive(Release))
+struct TrainingInterval {
+    from_update: UInt64,
+    end_update: UInt64,
+    targets: UInt64,
+    started: Option[time.Instant],
+    observed: UInt64,
+    elapsed_ns: Option[UInt64],
+}
+
+impl TrainingInterval {
+    pub fn new(completed: UInt64, steps: UInt64, warmup: UInt64, batch: BatchGeometry, targets_per_sample: UInt64) -> Option[Self] {
+        if warmup == 0 || warmup >= steps || steps > UInt64.max - completed || targets_per_sample == 0 {
+            return .None
+        }
+        let targets = tensor.element_count([steps - warmup, batch.effective(), targets_per_sample])?
+        .Some(.{ from_update = completed + warmup, end_update = completed + steps, targets, started = .None, observed = completed, elapsed_ns = .None })
+    }
+
+    /// Observe a completed optimizer update. Refuse repeated or skipped
+    /// updates and only read the clock at the two measured boundaries.
+    pub fn observe(inout self: Self, update: UInt64) -> Bool {
+        if self.observed >= self.end_update || update != self.observed + 1 {
+            return false
+        }
+        self.observed = update
+        if update == self.from_update {
+            self.started = .Some(time.Instant.now())
+        } else if update == self.end_update {
+            let start = mem.replace(&self.started, .None) else {
+                return false
+            }
+            self.elapsed_ns = .Some(time.Instant.now().since(start).nanoseconds())
+        }
+        true
+    }
+
+    /// The ordinary training path may pass a disabled measurement.
+    pub fn record(inout measurement: Option[Self], update: UInt64) -> Bool {
+        let prior = mem.replace(&measurement, .None) else {
+            return true
+        }
+        var interval = prior
+        let accepted = &interval.observe(update)
+        measurement = .Some(interval)
+        accepted
+    }
+
+    pub fn finish(self: Self, completed: UInt64) -> Option[(UInt64, UInt64, UInt64, UInt64)] {
+        let ns = copy(self.elapsed_ns)?
+        if ns == 0 || completed != self.end_update {
+            return .None
+        }
+        .Some((self.from_update, self.end_update, self.targets, ns))
+    }
+}
+
+test "training measurement checks absolute clocks and boundaries" {
+    let batch = BatchGeometry.new(8, 64).unwrap()
+    testing.assert(TrainingInterval.new(0, 1, 1, batch, 256).is_none(), "empty interval")?
+    testing.assert(TrainingInterval.new(UInt64.max, 2, 1, batch, 256).is_none(), "overflowing clock")?
+    testing.assert(TrainingInterval.new(0, 2, 1, batch, UInt64.max).is_none(), "overflowing targets")?
+    var disabled: Option[TrainingInterval] = .None
+    testing.assert(TrainingInterval.record(&disabled, 7), "disabled timer")?
+    testing.assert(disabled.is_none(), "disabled timer changed")?
+    var interval = TrainingInterval.new(3, 2, 1, batch, 256).unwrap()
+    testing.assert(!&interval.observe(5), "missing warmup boundary")?
+    var enabled = Option.Some(interval)
+    testing.assert(TrainingInterval.record(&enabled, 4), "warmup boundary")?
+    interval = enabled.unwrap()
+    testing.assert(!&interval.observe(4), "duplicate warmup boundary")?
+    testing.assert(interval.finish(4).is_none(), "unfinished interval")?
+    testing.assert(&interval.observe(5), "end boundary")?
+    testing.assert(!&interval.observe(5), "duplicate end boundary")?
+    testing.assert(!&interval.observe(5), "duplicate end boundary")?
+    testing.assert(interval.finish(6).is_none(), "wrong final clock")
+}
+
+/// The resolved optimizer contract, using exact widened Float32 values.
+@(copyable, derive(Release, Equatable, json.Encode, json.Decode[mem.SystemAllocator]))
+pub struct AdamWProfile {
+    beta1: Float64,
+    beta2: Float64,
+    epsilon: Float64,
+    weight_decay: Float64,
+    peak: Float64,
+    minimum: Float64,
+    warmup: UInt64,
+    decay: UInt64,
+}
+
+impl AdamWProfile {
+    pub fn from_group(group: tensor.ParameterGroup) -> Option[Self] {
+        let settings = match copy(group.rule) {
+            AdamW(value) => value,
+            _ => return .None,
+        }
+        let (peak, minimum, warmup, decay) = group.schedule.parameters()
+        .Some(.{
+            beta1 = Float64(settings.moments.beta1),
+            beta2 = Float64(settings.moments.beta2),
+            epsilon = Float64(settings.moments.epsilon),
+            weight_decay = Float64(settings.decay),
+            peak = Float64(peak),
+            minimum = Float64(minimum),
+            warmup,
+            decay,
+        })
+    }
+}
+
+/// Encoded outside the measured interval. The application supplies both
+/// its final state and the resolved model-specific execution contract.
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+pub struct TrainingTiming[T, C] {
+    schema_version: UInt64,
+    mode: String[mem.SystemAllocator],
+    execution_identity: String[mem.SystemAllocator],
+    numerics: String[mem.SystemAllocator],
+    matrix_arithmetic: String[mem.SystemAllocator],
+    from_update: UInt64,
+    end_update: UInt64,
+    targets: UInt64,
+    state: T,
+    contract: C,
+    starting_archive: Option[hash.DigestWords],
+    data_sha256: String[mem.SystemAllocator],
+    elapsed_ns: UInt64,
+}

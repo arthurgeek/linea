@@ -1,0 +1,161 @@
+// Feed-forward sublayer with ReLU or exact GELU and explicit parameter gradients.
+import std.mem
+import std.tensor
+import std.testing
+
+@derive(Release)
+pub struct FeedForward[let width: UInt64, let expanded: UInt64] {
+    up: [[Float32; width]; expanded],
+    up_bias: [Float32; expanded],
+    down: [[Float32; expanded]; width],
+    down_bias: [Float32; width],
+}
+
+pub fn zero_feed_forward[let width: UInt64, let expanded: UInt64]() -> FeedForward[width, expanded] {
+    let input: [Float32; width] = mem.filled(0.0)
+    let hidden: [Float32; expanded] = mem.filled(0.0)
+    .{ up = mem.filled(input), down = mem.filled(hidden), up_bias = hidden, down_bias = input }
+}
+
+impl[let width: UInt64, let expanded: UInt64] FeedForward[width, expanded] {
+    pub fn add_scaled(inout self: Self, other: Self, scale: Float32) {
+        for unit in UInt64(0)..expanded {
+            self.up_bias[unit] += scale * other.up_bias[unit]
+            for feature in UInt64(0)..width {
+                self.up[unit][feature] += scale * other.up[unit][feature]
+                self.down[feature][unit] += scale * other.down[feature][unit]
+            }
+        }
+        for feature in UInt64(0)..width {
+            self.down_bias[feature] += scale * other.down_bias[feature]
+        }
+    }
+}
+
+struct Forward[let width: UInt64, let expanded: UInt64] {
+    output: [Float32; width],
+    activation: [Float32; expanded],
+    slope: [Float32; expanded],
+}
+
+struct Backward[let width: UInt64, let expanded: UInt64] {
+    input: [Float32; width],
+    weights: FeedForward[width, expanded],
+}
+
+struct ForwardRows[let rows: UInt64, let width: UInt64, let expanded: UInt64] {
+    output: [[Float32; width]; rows],
+    activation: [[Float32; expanded]; rows],
+    slope: [[Float32; expanded]; rows],
+}
+
+pub fn feed_forward_rows[let rows: UInt64, let width: UInt64, let expanded: UInt64](weights: FeedForward[width, expanded], input: [[Float32; width]; rows], gelu: Bool = false) -> ForwardRows[rows, width, expanded] {
+    var activation = tensor.fixed_linear(input, weights.up)
+    var slope: [[Float32; expanded]; rows] = mem.filled(mem.filled[Float32, expanded](0.0))
+    for row in UInt64(0)..rows {
+        if gelu {
+            let (values, gradients) = tensor.biased_gelu_with_derivative(activation[row], weights.up_bias)
+            activation[row] = values
+            slope[row] = gradients
+        } else {
+            for unit in UInt64(0)..expanded {
+                activation[row][unit] = tensor.bias_relu(activation[row][unit], weights.up_bias[unit])
+                if activation[row][unit] > 0.0 {
+                    slope[row][unit] = 1.0
+                }
+            }
+        }
+    }
+    var output = tensor.fixed_linear(activation, weights.down)
+    for row in UInt64(0)..rows {
+        for feature in UInt64(0)..width {
+            output[row][feature] += weights.down_bias[feature]
+        }
+    }
+    .{ output, activation, slope }
+}
+
+pub fn feed_forward[let width: UInt64, let expanded: UInt64](weights: FeedForward[width, expanded], input: [Float32; width], gelu: Bool = false) -> Forward[width, expanded] {
+    let pass = feed_forward_rows(weights, [copy(input)], gelu: gelu)
+    .{ output = copy(pass.output[0]), activation = copy(pass.activation[0]), slope = copy(pass.slope[0]) }
+}
+
+pub fn feed_forward_backward[let width: UInt64, let expanded: UInt64](weights: FeedForward[width, expanded], input: [Float32; width], activation: [Float32; expanded], upstream: [Float32; width], slopes: [Float32; expanded]) -> Backward[width, expanded] {
+    let zero_input: [Float32; width] = mem.filled(0.0)
+    let zero_expanded: [Float32; expanded] = mem.filled(0.0)
+    var up: [[Float32; width]; expanded] = mem.filled(zero_input)
+    var up_bias: [Float32; expanded] = mem.filled(0.0)
+    var down: [[Float32; expanded]; width] = mem.filled(zero_expanded)
+    var input_gradient: [Float32; width] = mem.filled(0.0)
+    for unit in UInt64(0)..expanded {
+        var derivative = Float32(0.0)
+        for feature in UInt64(0)..width {
+            down[feature][unit] = upstream[feature] * activation[unit]
+            derivative += upstream[feature] * weights.down[feature][unit]
+        }
+        let factor = slopes[unit]
+        if factor != 0.0 {
+            derivative *= factor
+            up_bias[unit] = derivative
+            for feature in UInt64(0)..width {
+                up[unit][feature] = derivative * input[feature]
+                input_gradient[feature] += derivative * weights.up[unit][feature]
+            }
+        }
+    }
+    .{ input = input_gradient, weights = .{ up, up_bias, down, down_bias = copy(upstream) } }
+}
+
+test "the feed-forward sublayer propagates active gradients and zeros inactive ones" {
+    let weights: FeedForward[2, 3] = .{
+        up = [[Float32(2.0), 1.0], [-1.0, 0.5], [0.5, -0.5]],
+        up_bias = [Float32(0.0), 0.0, -1.0],
+        down = [[Float32(1.0), 2.0, -1.0], [0.5, -2.0, 1.0]],
+        down_bias = [Float32(0.5), -0.5],
+    }
+    let input = [Float32(1.0), -1.0]
+    let forward = feed_forward(weights, input)
+    testing.assert_eq(forward.activation, [Float32(1.0), 0.0, 0.0], "the positive, negative, and zero preactivations were not handled correctly")?
+    testing.assert_eq(forward.output, [Float32(1.5), 0.0], "the second projection used the wrong activations")?
+    let backward = feed_forward_backward(weights, input, forward.activation, [Float32(2.0), -1.0], forward.slope)
+    testing.assert_eq(backward.input, [Float32(3.0), 1.5], "the input gradient should use only the active unit")?
+    testing.assert_eq(backward.weights.up, [[Float32(1.5), -1.5], [0.0, 0.0], [0.0, 0.0]], "the first projection gradient mishandled a ReLU")?
+    testing.assert_eq(backward.weights.up_bias, [Float32(1.5), 0.0, 0.0], "the first bias gradient used the wrong Jacobian")?
+    testing.assert_eq(backward.weights.down, [[Float32(2.0), 0.0, 0.0], [-1.0, 0.0, 0.0]], "the second projection gradient used the wrong activations")?
+    testing.assert_eq(backward.weights.down_bias, [Float32(2.0), -1.0], "the second bias gradient must pass upstream through")?
+}
+
+test "exact GELU differentiates biased negative input and zero" {
+    let w: FeedForward[1, 2] = .{ up = [[1.0], [1.0]], up_bias = [-2.0, -1.0], down = [[1.0, 1.0]], down_bias = [0.0] }
+    let pass = feed_forward(w, [1.0], gelu: true)
+    testing.assert(pass.activation[0] < -0.158 && pass.activation[0] > -0.159, "negative output")?
+    testing.assert_eq(pass.slope[1], Float32(0.5), "zero slope")?
+    let back = feed_forward_backward(w, [1.0], pass.activation, [1.0], pass.slope)
+    testing.assert(back.input[0] > 0.416 && back.input[0] < 0.417, "negative derivative")?
+}
+
+test "batched feed-forward preserves ReLU and GELU outputs and slopes" {
+    var weights = zero_feed_forward[32, 33]()
+    var input: [[Float32; 32]; 32] = mem.filled(mem.filled[Float32, 32](0.0))
+    for row in UInt64(0)..32 {
+        for feature in UInt64(0)..32 {
+            input[row][feature] = (Float32((row + 3 * feature) % 11) - 5.0) / 16.0
+        }
+    }
+    for unit in UInt64(0)..33 {
+        weights.up_bias[unit] = (Float32(unit % 3) - 1.0) / 16.0
+        for feature in UInt64(0)..32 {
+            weights.up[unit][feature] = (Float32((unit + feature) % 7) - 3.0) / 32.0
+            weights.down[feature][unit] = (Float32((feature + 2 * unit) % 5) - 2.0) / 32.0
+        }
+    }
+    for gelu in [false, true] {
+        let batch = feed_forward_rows(weights, input, gelu: gelu)
+        for row in UInt64(0)..32 {
+            let single = feed_forward(weights, input[row], gelu: gelu)
+            testing.assert_eq(batch.output[row], single.output, "batched output")?
+            testing.assert_eq(batch.activation[row], single.activation, "batched activation")?
+            testing.assert_eq(batch.slope[row], single.slope, "batched activation slope")?
+        }
+    }
+}

@@ -109,9 +109,14 @@ pub const GpuSelectorKind = enum(u64) {
     map_reduce_typed,
     map_chain_typed,
     zip_map_typed,
+    zip_uniform = 4096,
+    map_split_typed = 16384,
+    zip_uniform_pair = 32768,
+    scan_words = 131072,
+    zip_uniform_triple = 65536,
 
     pub fn isTyped(self: GpuSelectorKind) bool {
-        return self == .map_typed or self == .zip_typed or self == .matmul_map_typed or self.isPair();
+        return self == .map_typed or self == .zip_typed or self == .matmul_map_typed or self == .map_split_typed or self.isPair();
     }
 
     pub fn isPair(self: GpuSelectorKind) bool {
@@ -132,7 +137,9 @@ pub const GpuSelectorKind = enum(u64) {
 
     pub fn imageSuffix(self: GpuSelectorKind) []const u8 {
         return switch (self) {
+            .scan_words => "_scan",
             .map_typed => "_map",
+            .map_split_typed => "_map_split",
             .zip_typed => "_zip",
             .matmul_map_typed => "_matmul_map",
             .map_reduce_typed => "_map_reduce",
@@ -161,13 +168,17 @@ pub const GpuSelectorKind = enum(u64) {
     }
 
     pub fn inputType(self: GpuSelectorKind) TypeId {
+        if (self == .scan_words) return .u32;
         return if (self == self.base() or self.isTyped()) .f32 else .f64;
     }
 
     pub fn arity(self: GpuSelectorKind) ?u32 {
         return switch (self) {
-            .map, .map_f64, .map_typed, .matmul_map_typed => 1,
-            .reduce, .zip_words, .reduce_f64, .zip_typed, .map_reduce_typed, .map_chain_typed, .zip_map_typed => 2,
+            .map, .map_f64, .map_typed, .matmul_map_typed, .map_split_typed => 1,
+            .reduce, .zip_words, .scan_words, .reduce_f64, .zip_typed, .map_reduce_typed, .map_chain_typed, .zip_map_typed => 2,
+            .zip_uniform => 3,
+            .zip_uniform_pair => 4,
+            .zip_uniform_triple => 5,
             .matmul, .matmul_f64 => null,
         };
     }
@@ -8569,6 +8580,28 @@ pub const Typing = struct {
         return gpuElementType(ty);
     }
 
+    /// Certify the private scalar recording selector. Generic declaration
+    /// checking proves one homogeneous parameter; MIR also checks the
+    /// concrete Float32 or Float64 substitution.
+    pub fn validScalarRecordingSelector(self: *const Typing, signature: CallableSignature, declaration: ?DeclId) bool {
+        if (signature.result != .u64 or signature.invocation != .read or signature.contracts.len != 0) return false;
+        const parameters = self.callableParams(signature);
+        if (parameters.len != 2) return false;
+        for (parameters) |param| {
+            if (param.convention != .read or param.stable_address or param.default != .absent) return false;
+        }
+        if (parameters[1].ty != .u64) return false;
+        const body = switch (self.get(parameters[0].ty)) {
+            .callable => |body| body,
+            else => return false,
+        };
+        if (body.invocation != .read or body.contracts.len != 0 or body.param_count != 1) return false;
+        const input = self.callableParams(body)[0];
+        if (input.convention != .read or input.stable_address or input.default != .absent or input.ty != body.result) return false;
+        if (declaration) |_| return self.gpuTypedParameter(body.result, 0, declaration);
+        return body.result == .f32 or body.result == .f64;
+    }
+
     pub fn validTypedGpuSelectorSignature(self: *const Typing, signature: CallableSignature, arity: u32, declaration: ?DeclId) bool {
         if (signature.result != .u64 or signature.invocation != .read or signature.contracts.len != 0) return false;
         const parameters = self.callableParams(signature);
@@ -8589,8 +8622,32 @@ pub const Typing = struct {
     }
 
     pub fn validTypedSelector(self: *const Typing, signature: CallableSignature, kind: GpuSelectorKind, declaration: ?DeclId) bool {
+        if (kind == .map_split_typed) return self.validSplitGpuSelector(signature, declaration);
         if (!kind.isPair()) return self.validTypedGpuSelectorSignature(signature, kind.arity().?, declaration);
         return self.validPairedGpuSelector(signature, kind, declaration);
+    }
+
+    fn validSplitGpuSelector(self: *const Typing, signature: CallableSignature, declaration: ?DeclId) bool {
+        if (signature.result != .u64 or signature.invocation != .read or signature.contracts.len != 0) return false;
+        const parameters = self.callableParams(signature);
+        if (parameters.len != 1) return false;
+        const callable = parameters[0];
+        if (callable.convention != .read or callable.stable_address or callable.default != .absent) return false;
+        const body = switch (self.get(callable.ty)) {
+            .callable => |body| body,
+            else => return false,
+        };
+        if (body.invocation != .read or body.contracts.len != 0 or body.param_count != 1) return false;
+        const input = self.callableParams(body)[0];
+        if (input.convention != .read or input.stable_address or input.default != .absent or
+            !self.gpuTypedParameter(input.ty, 0, declaration)) return false;
+        const pair = switch (self.get(body.result)) {
+            .array => |array| array,
+            else => return false,
+        };
+        const length = self.get(pair.length);
+        return length == .length and length.length.value == 2 and
+            self.gpuTypedParameter(pair.element, 1, declaration);
     }
 
     fn validPairedGpuSelector(self: *const Typing, signature: CallableSignature, kind: GpuSelectorKind, declaration: ?DeclId) bool {
@@ -18911,6 +18968,21 @@ test "callable parameter names do not separate types, and conversion keeps posit
 // Some malformed metadata has no source form: Float32 defaults are not
 // constants, and stable-address parameters arise only from borrow contracts.
 // Hold the shared predicate to these independently of source validation.
+test "split GPU selector requires exactly two homogeneous scalar results" {
+    var builder = try Typing.Builder.init(testing.allocator);
+    defer builder.deinit();
+    const value: CallableParam = .{ .spelling = "value", .convention = .read, .ty = .f32, .default = .absent };
+    const pair = try builder.arrayOfLength(.f32, try builder.lengthOf(2));
+    const singleton = try builder.arrayOfLength(.f32, try builder.lengthOf(1));
+    const triple = try builder.arrayOfLength(.f32, try builder.lengthOf(3));
+    for ([_]TypeId{ pair, singleton, triple, .f32 }) |result| {
+        const callback = try builder.internCallable(&.{value}, result, &.{}, .read);
+        const parameter: CallableParam = .{ .spelling = "body", .convention = .read, .ty = callback, .default = .absent };
+        const selector = try builder.internCallable(&.{parameter}, .u64, &.{}, .read);
+        try testing.expectEqual(result == pair, builder.view().validTypedSelector(builder.get(selector).callable, .map_split_typed, null));
+    }
+}
+
 test "GPU selector signatures retain every metadata constraint" {
     var builder = try Typing.Builder.init(testing.allocator);
     defer builder.deinit();
@@ -18919,7 +18991,7 @@ test "GPU selector signatures retain every metadata constraint" {
         if (kind.isTyped()) continue;
         const arity = kind.arity();
         const scalar: CallableParam = .{ .spelling = "value", .convention = .read, .ty = kind.inputType(), .default = .absent };
-        const body_params = [_]CallableParam{ scalar, scalar };
+        const body_params = [_]CallableParam{scalar} ** 5;
         const body = try builder.internCallable(body_params[0 .. arity orelse 0], kind.bodyResult(), &.{}, .read);
         const body_param: CallableParam = .{ .spelling = "body", .convention = .read, .ty = body, .default = .absent };
         const params: []const CallableParam = if (arity != null) &.{body_param} else &.{};
@@ -18963,7 +19035,7 @@ test "GPU selector signatures retain every metadata constraint" {
                 1 => changed_params[position].stable_address = true,
                 2 => changed_params[position].default = .call_site,
                 3 => changed_params[position].ty = if (kind.inputType() == .f64) .f32 else .f64,
-                4 => result = if (kind == .zip_words) .f32 else .u32,
+                4 => result = if (kind.bodyResult() == .u32) .f32 else .u32,
                 5 => invocation = .sink,
                 else => unreachable,
             }

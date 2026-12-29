@@ -46,20 +46,537 @@ struct Pending[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64] {
     inputs: mem.Carried[B],
 }
 
-impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank] {
-    /// Queue a map that reads this result on its device.
-    pub fn then_map[B: PendingMapBody](sink self: Self, body: B) -> Result[Pending[R, B.Output, rank], GpuError] where B.Input == T, B.Output: Element, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
-        let Pending { job, shape, inputs } = self
-        let selected = body.select_pending_map()
-        let kernel = copy(selected.kernel)
+/// A queued operation's completion without its output tensor.
+@(opaque, linear)
+struct Completion[B: mem.GpuResidentBuffer] {
+    job: mem.GpuCompletion[B],
+    inputs: mem.Carried[B],
+}
+
+impl[R: mem.GpuResidentBuffer] Completion[R] {
+    /// Observe the operation's success or device error.
+    pub fn wait(sink self: Self) -> Result[(), GpuError] {
+        let Completion { job, inputs: _ } = self
+        match job.wait() {
+            Ok(_) => .Ok(()),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+impl[R: mem.GpuResidentBuffer] Release for Completion[R] {
+    fn release(sink self: Self) {
+        let Completion { job, inputs: _ } = self
+        job.release()
+    }
+}
+
+/// A saved device result for use as a read-only dependency of a later submission.
+@(opaque, linear)
+struct PendingInput[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64] {
+    job: mem.GpuJob[B],
+    shape: [UInt64; rank],
+    inputs: mem.Carried[B],
+}
+
+impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for PendingInput[R, T, rank] {
+    fn release(sink self: Self) {
+        let PendingInput { job, shape: _, inputs: _ } = self
+        job.release()
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] PendingInput[R, T, rank] {
+    // Adapt the storage layout only. The left operand of a saved pair must
+    // still start a separate chain, even when both inputs name one job.
+    fn dependency(sink self: Self) -> Pending[R, T, rank] where carries(.job: self.job), carries(.inputs: self.inputs) {
+        let PendingInput { job, shape, inputs } = self
+        .{ job, shape, inputs }
+    }
+
+    /// Join saved inputs along an axis without advancing either producer.
+    pub fn concat(sink self: Self, sink right: Self, axis: UInt64) -> Result[Pending[R, T, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        queue_concat(self.dependency(), right.dependency(), axis, retained_pair: true)
+    }
+
+    /// Broadcast the saved left operand to the right shape and combine in order.
+    pub fn broadcast_zip[U: Element, V: Element](sink self: Self, sink right: PendingInput[R, U, rank], body: fn(left: T, right: U) -> V where carries()) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.dependency().queue_broadcast_zip(right.dependency(), body, retained_pair: true)
+    }
+
+    // Apply compact factors to a dense saved result without changing the
+    // dense result's allocation domain. The callable sees (factor, value).
+    fn broadcast_factors(sink self: Self, sink factors: Self, body: fn(factor: T, value: T) -> T where carries()) -> Result[Pending[R, T, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, factors) {
+        defer let dense = self
+        defer let compact = factors
+        let plan = tensor.broadcast_plan(compact.shape, dense.shape) else {
+            return .Err(.Shape)
+        }
+        let (width, columns) = broadcast_repetition(plan) else {
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_binary_typed(body)
         if !kernel.is_available() {
-            job.release()
             return .Err(.UnsupportedFunction)
         }
-        match job.then_map(kernel, selected.uses_uniform, selected.uniform, mem.gpu_size[T](), mem.gpu_size[B.Output]()) {
+        let PendingInput { job, shape, inputs } = dense
+        let PendingInput { job: other, shape: _, inputs: _ } = compact
+        match job.zip_broadcast_join(other, kernel, plan.length(), width, mem.gpu_size[T](), repeat_right: true, retained_pair: true, columns: columns) {
             Ok(next) => .Ok(.{ job = next, shape, inputs }),
             Err(code) => .Err(runtime_error(code)),
         }
+    }
+
+    fn save_again(self: Self) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        match self.job.retain_output() {
+            Ok(job) => .Ok(.{ job, shape = copy(self.shape), inputs = copy(self.inputs) }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Start a binary operation from two saved inputs without advancing either producer.
+    pub fn zip[U: Element, V: Element](sink self: Self, sink right: PendingInput[R, U, rank], body: fn(left: T, right: U) -> V where carries()) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.queue_zip(right, body, retained: true)
+    }
+
+    fn queue_zip[U: Element, V: Element](sink self: Self, sink right: PendingInput[R, U, rank], body: fn(left: T, right: U) -> V where carries(), retained: Bool) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        zip_pending_kernel[R, T, U, V, rank](self.dependency(), right.dependency(), mem.gpu_binary_typed(body), .None, retained)
+    }
+
+    /// Start a new chain using the saved value without advancing its producer.
+    pub fn map[B: PendingMapBody](sink self: Self, body: B) -> Result[Pending[R, B.Output, rank], GpuError] where B.Input == T, B.Output: Element, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let PendingInput { job, shape, inputs } = self
+        queue_map(job, shape, inputs, body, retained: true)
+    }
+
+    /// Map two related scalar results directly into independent resident
+    /// tensors. Each result is a saved dependency, so either can be consumed
+    /// without advancing the other. The admitted storage ABI is 32-bit.
+    pub fn map_split[O: Element](sink self: Self, body: fn(value: T) -> [O; 2] where carries()) -> Result[(PendingInput[R, O, rank], PendingInput[R, O, rank]), GpuError] where carries(.Ok: self) {
+        defer let source = self
+        if mem.gpu_size[T]() != 4 || mem.gpu_size[O]() != 4 {
+            return .Err(.UnsupportedFunction)
+        }
+        let kernel = mem.gpu_map_split_typed(body)
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        let PendingInput { job, shape, inputs } = source
+        match job.map_split_retained(kernel) {
+            Ok((first, second)) => .Ok((
+                .{ job = first, shape = copy(shape), inputs = copy(inputs) },
+                .{ job = second, shape, inputs },
+            )),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Settle the saved producer and return a reference to its immutable
+    /// device storage. Wait for other consumers before host readback.
+    pub fn wait(sink self: Self) -> Result[tensor.Tensor[T, rank, Resident[R, T]], GpuError] where carries(.Ok: self.job) {
+        let PendingInput { job, shape, inputs: _ } = self
+        publish_result[R, T, rank](job, shape)
+    }
+
+    /// Start a separate chain from a rectangular region of this saved result.
+    pub fn slice(sink self: Self, origin: [UInt64; rank], extent: [UInt64; rank]) -> Result[Pending[R, T, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        defer let current = self
+        let plan = tensor.slice_plan(current.shape, origin, extent) else {
+            return .Err(.Shape)
+        }
+        let bytes = output_bytes[T](plan.length()) else {
+            return .Err(.Shape)
+        }
+        let PendingInput { job, shape: _, inputs } = current
+        match job.slice_retained(plan.dimensions(), plan.source_strides(), bytes, mem.gpu_size[T](), plan.source_offset()) {
+            Ok(next) => .Ok(.{ job = next, shape = plan.dimensions(), inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Place this saved result between constant borders on each axis.
+    pub fn pad(sink self: Self, low: [UInt64; rank], high: [UInt64; rank], value: T) -> Result[Pending[R, T, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        defer let current = self
+        let plan = tensor.pad_plan(current.shape, low, high) else {
+            return .Err(.Shape)
+        }
+        let bytes = output_bytes[T](plan.length()) else {
+            return .Err(.Shape)
+        }
+        let PendingInput { job, shape, inputs } = current
+        match job.pad_retained(shape, plan.dimensions(), low, bytes, mem.gpu_size[T](), mem.gpu_bits(value)) {
+            Ok(next) => .Ok(.{ job = next, shape = plan.dimensions(), inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Expand a saved result along compatible trailing axes and new leading axes.
+    pub fn broadcast_to[let output_rank: UInt64](sink self: Self, shape: [UInt64; output_rank]) -> Result[Pending[R, T, output_rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let PendingInput { job, shape: input, inputs } = self
+        queue_broadcast[R, T, rank, output_rank](job, inputs, input, shape, retained: true)
+    }
+
+    /// Start a separate chain with an owned copy in the requested axis order.
+    pub fn permute_axes(sink self: Self, axes: [UInt64; rank]) -> Result[Pending[R, T, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        defer let current = self
+        let plan = tensor.permutation_plan(current.shape, axes) else {
+            return .Err(.Shape)
+        }
+        let PendingInput { job, shape: _, inputs } = current
+        queue_indexed_copy[R, T, rank](job, inputs, plan.dimensions(), plan.source_strides(), plan.length(), retained: true)
+    }
+
+    /// Start an independent ordered fold from a saved output. The producer
+    /// keeps its right to advance. The new chain owns the reduced result.
+    pub fn reduce_axes_keep_dims[let axes_count: UInt64, B: tensor.BinaryBody](sink self: Self, axes: [UInt64; axes_count], initial: T, body: B) -> Result[Pending[R, T, rank], GpuError] where B.Element == T, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        self.queue_fold(axes, initial, body, .Retained)
+    }
+
+    fn queue_fold[let axes_count: UInt64, B: tensor.BinaryBody](sink self: Self, axes: [UInt64; axes_count], initial: T, body: B, mode: mem.AxisSubmission) -> Result[Pending[R, T, rank], GpuError] where B.Element == T, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let PendingInput { job, shape, inputs } = self
+        queue_axis_fold(job, shape, inputs, axes, initial, body, mode)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer] PendingInput[R, Float32, 2] {
+    /// Start an independent blocked matrix sum while retaining the producer.
+    pub fn sum_axis_blocked(sink self: Self, axis: UInt64, block: UInt64) -> Result[Pending[R, Float32, 2], GpuError] where carries(.Ok: self) {
+        self.start_sum_axis_blocked(axis, block, .Retained)
+    }
+
+    fn start_sum_axis_blocked(sink self: Self, axis: UInt64, block: UInt64, mode: mem.AxisSubmission) -> Result[Pending[R, Float32, 2], GpuError] where carries(.Ok: self) {
+        defer let source = self
+        if axis >= 2 || block == 0 {
+            return .Err(.Shape)
+        }
+        var output = copy(source.shape)
+        output[axis] = 1
+        let (grouped, first, second) = tensor.blocked_sum_geometry(source.shape, axis, block) else {
+            return source.queue_fold([axis], 0.0, tensor.add_elements, mode)
+        }
+        let PendingInput { job, shape: _, inputs } = source
+        let blocks: PendingInput[R, Float32, 3] = .{ job, shape = grouped, inputs }
+        let partials = blocks.queue_fold([first], 0.0, tensor.add_elements, mode)?
+        let total = partials.then_reduce_axes_keep_dims([second], 0.0, tensor.add_elements)?
+        .Ok(total.reshape(output).unwrap())
+    }
+}
+
+impl[R: mem.GpuResidentBuffer] Pending[R, Float32, 2] {
+    /// Advance a matrix through the explicitly grouped sum algorithm.
+    pub fn then_sum_axis_blocked(sink self: Self, axis: UInt64, block: UInt64) -> Result[Self, GpuError] where carries(.Ok: self) {
+        self.into_operand().start_sum_axis_blocked(axis, block, .Advance)
+    }
+}
+
+fn queue_map[R: mem.GpuResidentBuffer, let rank: UInt64, B: PendingMapBody](sink job: mem.GpuJob[R], sink shape: [UInt64; rank], sink inputs: mem.Carried[R], body: B, retained: Bool) -> Result[Pending[R, B.Output, rank], GpuError] where B.Input: Element, B.Output: Element, carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    let selected = body.select_pending_map()
+    let count = if selected.uses_uniform {
+        UInt64(1)
+    } else {
+        0
+    }
+    submit_selected_map[R, B.Input, B.Output, rank](job, shape, inputs, selected.kernel, count, UInt64(selected.uniform.to_bits()), retained)
+}
+
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, Float32, rank] {
+    /// Apply a two-scalar zip to two retained inputs without advancing either producer.
+    pub fn zip_uniform_pair(sink self: Self, sink right: Self, body: fn(left: Float32, right: Float32, first: Float32, second: Float32) -> Float32, first: Float32, second: Float32) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        zip_pending_kernel[R, Float32, Float32, Float32, rank](self.dependency(), right.dependency(), mem.gpu_zip_uniform_pair(body), .Some([first, second].as_slice()), true)
+    }
+
+    /// Apply a three-scalar zip to two retained inputs without advancing either producer.
+    pub fn zip_uniform_triple(sink self: Self, sink right: Self, body: fn(left: Float32, right: Float32, first: Float32, second: Float32, third: Float32) -> Float32, first: Float32, second: Float32, third: Float32) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        zip_pending_kernel[R, Float32, Float32, Float32, rank](self.dependency(), right.dependency(), mem.gpu_zip_uniform_triple(body), .Some([first, second, third].as_slice()), true)
+    }
+
+    /// Start an independent chain with two scalar arguments shared across all elements.
+    pub fn map_uniform_pair(sink self: Self, body: fn(value: Float32, first: Float32, second: Float32) -> Float32, first: Float32, second: Float32) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let PendingInput { job, shape, inputs } = self
+        queue_map_pair(job, shape, inputs, body, first, second, retained: true)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
+    /// Strict ordered matrix contraction with one existing accumulator per
+    /// output cell. Each term rounds before its addition to that seed.
+    pub fn seeded_batched_matmul(sink self: Self, sink right: Self, sink initial: Self) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right, initial) {
+        defer let left = self
+        defer let other = right
+        defer let seed = initial
+        let product = tensor.batched_product(left.shape, other.shape) else {
+            return .Err(.Shape)
+        }
+        queue_seeded_product(left, other, seed, product)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
+
+    /// Apply a Float32 function with one shared scalar to equal-shaped pending inputs.
+    pub fn zip_uniform(sink self: Self, sink right: Self, body: fn(left: Float32, right: Float32, scalar: Float32) -> Float32, scalar: Float32) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        zip_pending_kernel[R, Float32, Float32, Float32, rank](self, right, mem.gpu_zip_uniform(body), .Some([scalar].as_slice()))
+    }
+
+    /// Advance only this chain, with a saved right input on the same device.
+    pub fn zip_uniform_retained(sink self: Self, sink right: PendingInput[R, Float32, rank], body: fn(left: Float32, right: Float32, scalar: Float32) -> Float32, scalar: Float32) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.zip_uniform(right.dependency(), body, scalar)
+    }
+
+    /// Apply an elementwise function with two runtime Float32 scalars.
+    pub fn zip_uniform_pair(sink self: Self, sink right: Self, body: fn(left: Float32, right: Float32, first: Float32, second: Float32) -> Float32, first: Float32, second: Float32) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        zip_pending_kernel[R, Float32, Float32, Float32, rank](self, right, mem.gpu_zip_uniform_pair(body), .Some([first, second].as_slice()))
+    }
+
+    /// Advance this chain while retaining the right operand's dependency.
+    pub fn zip_uniform_pair_retained(sink self: Self, sink right: PendingInput[R, Float32, rank], body: fn(left: Float32, right: Float32, first: Float32, second: Float32) -> Float32, first: Float32, second: Float32) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.zip_uniform_pair(right.dependency(), body, first, second)
+    }
+
+    /// Apply an elementwise function with three runtime Float32 scalars.
+    pub fn zip_uniform_triple(sink self: Self, sink right: Self, body: fn(left: Float32, right: Float32, first: Float32, second: Float32, third: Float32) -> Float32, first: Float32, second: Float32, third: Float32) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        zip_pending_kernel[R, Float32, Float32, Float32, rank](self, right, mem.gpu_zip_uniform_triple(body), .Some([first, second, third].as_slice()))
+    }
+
+    /// Advance this chain while retaining the right operand's dependency.
+    pub fn zip_uniform_triple_retained(sink self: Self, sink right: PendingInput[R, Float32, rank], body: fn(left: Float32, right: Float32, first: Float32, second: Float32, third: Float32) -> Float32, first: Float32, second: Float32, third: Float32) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.zip_uniform_triple(right.dependency(), body, first, second, third)
+    }
+
+    /// Use the transpose of each retained right-hand matrix without materializing it.
+    pub fn batched_matmul_right_transposed_retained(sink self: Self, sink right: PendingInput[R, Float32, rank], policy: tensor.MatrixArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        queue_batched_matmul(self, right.dependency(), retained_pair: false, transpose_right: true, policy: policy)
+    }
+
+    /// Multiply independent row-major matrices using each right-hand transpose.
+    pub fn batched_matmul_right_transposed(sink self: Self, sink right: Self, policy: tensor.MatrixArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        queue_batched_matmul(self, right, retained_pair: false, transpose_right: true, policy: policy)
+    }
+
+    /// Advance this chain with two scalar arguments shared across all elements.
+    pub fn then_map_uniform_pair(sink self: Self, body: fn(value: Float32, first: Float32, second: Float32) -> Float32, first: Float32, second: Float32) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
+        queue_map_pair(job, shape, inputs, body, first, second, retained: false)
+    }
+}
+
+fn queue_map_pair[R: mem.GpuResidentBuffer, let rank: UInt64](sink job: mem.GpuJob[R], sink shape: [UInt64; rank], sink inputs: mem.Carried[R], body: fn(value: Float32, first: Float32, second: Float32) -> Float32, first: Float32, second: Float32, retained: Bool) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    let bits = UInt64(first.to_bits()) | (UInt64(second.to_bits()) << 32)
+    submit_selected_map[R, Float32, Float32, rank](job, shape, inputs, mem.gpu_zip_uniform(body), 2, bits, retained)
+}
+
+fn submit_selected_map[R: mem.GpuResidentBuffer, I: Element, O: Element, let rank: UInt64](sink job: mem.GpuJob[R], sink shape: [UInt64; rank], sink inputs: mem.Carried[R], kernel: mem.GpuKernel, count: UInt64, bits: UInt64, retained: Bool) -> Result[Pending[R, O, rank], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    if !kernel.is_available() {
+        job.release()
+        return .Err(.UnsupportedFunction)
+    }
+    match job.map(retained, kernel, count, bits, mem.gpu_size[I](), mem.gpu_size[O]()) {
+        Ok(next) => .Ok(.{ job = next, shape, inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+fn publish_result[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64](sink job: mem.GpuJob[R], shape: [UInt64; rank]) -> Result[tensor.Tensor[T, rank, Resident[R, T]], GpuError] where carries(.Ok: job) {
+    let data: Resident[R, T] = completed(job)?
+    tensor.Tensor.from_storage(data, shape)
+}
+
+fn queue_broadcast[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, let output_rank: UInt64](sink job: mem.GpuJob[R], sink inputs: mem.Carried[R], input: [UInt64; rank], shape: [UInt64; output_rank], retained: Bool) -> Result[Pending[R, T, output_rank], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    let plan = tensor.broadcast_plan(input, shape) else {
+        job.release()
+        return .Err(.Shape)
+    }
+    queue_indexed_copy[R, T, output_rank](job, inputs, plan.dimensions(), plan.source_strides(), plan.length(), retained)
+}
+
+fn queue_indexed_copy[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64](sink job: mem.GpuJob[R], sink inputs: mem.Carried[R], shape: [UInt64; rank], strides: [UInt64; rank], count: UInt64, retained: Bool) -> Result[Pending[R, T, rank], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    defer let current = job
+    let bytes = output_bytes[T](count) else {
+        return .Err(.Shape)
+    }
+    match current.then_broadcast(shape, strides, bytes, mem.gpu_size[T](), retained) {
+        Ok(next) => .Ok(.{ job = next, shape = copy(shape), inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+fn queue_axis_fold[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, let axes_count: UInt64, B: tensor.BinaryBody](sink job: mem.GpuJob[R], shape: [UInt64; rank], sink inputs: mem.Carried[R], axes: [UInt64; axes_count], initial: T, body: B, mode: mem.AxisSubmission) -> Result[Pending[R, T, rank], GpuError] where B.Element == T, carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    defer let current = job
+    let plan = tensor.axis_reduction_plan(shape, axes) else {
+        return .Err(.Shape)
+    }
+    let kernel = axis_reduce_kernel[T, B](body) else {
+        return .Err(.UnsupportedFunction)
+    }
+    let bytes = output_bytes[T](plan.length()) else {
+        return .Err(.Shape)
+    }
+    match current.then_reduce_axes(kernel, plan.input_dimensions(), plan.dimensions(), bytes, mem.gpu_bits(initial), mode) {
+        Ok(next) => .Ok(.{ job = next, shape = plan.dimensions(), inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank] {
+
+    /// Queue a binary operation after both pending inputs. The result uses the left allocation domain.
+    pub fn zip[U: Element, V: Element](sink self: Self, sink right: Pending[R, U, rank], body: fn(left: T, right: U) -> V where carries()) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        zip_pending_kernel[R, T, U, V, rank](self, right, mem.gpu_binary_typed(body))
+    }
+
+    /// Join two pending inputs using a compiled elementwise operation.
+    pub fn zip_compiled[U: Element, V: Element](sink self: Self, sink right: Pending[R, U, rank], operation: Elementwise[T, U, V]) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        zip_pending_kernel[R, T, U, V, rank](self, right, operation.kernel)
+    }
+
+    /// Join two independent chains in block order along one axis.
+    pub fn concat(sink self: Self, sink right: Self, axis: UInt64) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        queue_concat(self, right, axis, retained_pair: false)
+    }
+
+    /// Queue independent matrix products after both pending inputs.
+    pub fn batched_matmul(sink self: Self, sink right: Self, policy: tensor.MatrixArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        queue_batched_matmul(self, right, retained_pair: false, policy: policy)
+    }
+
+    // Move the original reference into the common operand representation.
+    // Only the first submission of a normalization needs its advance right.
+    fn into_operand(sink self: Self) -> PendingInput[R, T, rank] where carries(.job: self.job), carries(.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
+        .{ job, shape, inputs }
+    }
+
+    /// Give up the result without a host wait. Use the returned completion
+    /// to observe errors later. Previously retained consumers keep their
+    /// own reference to the result storage.
+    pub fn into_completion(sink self: Self) -> Completion[R] where carries(.job: self.job), carries(.inputs: self.inputs) {
+        let Pending { job, shape: _, inputs } = self
+        .{ job = job.into_completion(), inputs }
+    }
+
+    /// Read the result shape without waiting for its elements.
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.shape)
+    }
+
+    /// Save a read-only dependency while retaining this chain's right to advance.
+    /// Retain a producer for another recorded segment binding. The new
+    /// owner keeps the same completion dependency and immutable storage.
+    internal fn retain_binding(self: Self) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        .Ok(self.retain_output()?.dependency())
+    }
+
+    pub fn retain_output(self: Self) -> Result[PendingInput[R, T, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        match self.job.retain_output() {
+            Ok(job) => .Ok(.{ job, shape = copy(self.shape), inputs = copy(self.inputs) }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Queue a binary operation with a saved result of the same shape and device.
+    /// A saved result on the same chain must precede this stage.
+    pub fn then_zip_retained[U: Element, V: Element](
+        sink self: Self,
+        sink right: PendingInput[R, U, rank],
+        body: fn(left: T, right: U) -> V where carries(),
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let PendingInput { job, shape, inputs } = right
+        let dependency: Pending[R, U, rank] = .{ job, shape, inputs }
+        self.zip(dependency, body)
+    }
+
+    /// Broadcast this input to the saved input's shape, then combine them
+    /// in operand order. Repeated runs of one value need no expanded buffer.
+    pub fn then_broadcast_zip_retained[U: Element, V: Element](
+        sink self: Self,
+        sink right: PendingInput[R, U, rank],
+        body: fn(left: T, right: U) -> V where carries(),
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let PendingInput { job, shape, inputs } = right
+        let dependency: Pending[R, U, rank] = .{ job, shape, inputs }
+        self.then_broadcast_zip_pending(dependency, body)
+    }
+
+    /// Consume both pending results and broadcast the left input to the
+    /// right shape. The left input supplies the result allocation domain.
+    pub fn then_broadcast_zip_pending[U: Element, V: Element](
+        sink self: Self,
+        sink right: Pending[R, U, rank],
+        body: fn(left: T, right: U) -> V where carries(),
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.queue_broadcast_zip(right, body, retained_pair: false)
+    }
+
+    fn queue_broadcast_zip[U: Element, V: Element](
+        sink self: Self,
+        sink right: Pending[R, U, rank],
+        body: fn(left: T, right: U) -> V where carries(),
+        retained_pair: Bool,
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        defer let first = self
+        defer let second = right
+        if first.shape == second.shape {
+            return zip_pending_kernel[R, T, U, V, rank](first, second, mem.gpu_binary_typed(body), .None, retained_pair)
+        }
+        let plan = tensor.broadcast_plan(first.shape, second.shape) else {
+            return .Err(.Shape)
+        }
+        let (width, columns) = broadcast_repetition(plan) else {
+            let expanded = first.then_copy_indexed(plan.dimensions(), plan.source_strides(), plan.length(), retained_pair)?
+            return expanded.zip(second, body)
+        }
+        let kernel = mem.gpu_binary_typed(body)
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        let Pending { job, shape: _, inputs } = first
+        let Pending { job: right_job, shape, inputs: _ } = second
+        match job.zip_broadcast_join(right_job, kernel, plan.length(), width, mem.gpu_size[V](), retained_pair: retained_pair, columns: columns) {
+            Ok(next) => .Ok(.{ job = next, shape, inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    // Apply a compact factor to each trailing run. The shader reads
+    // (factor, value), while the dense input owns the result domain.
+    fn apply_row_factors(sink self: Self, sink factors: Self, body: fn(factor: T, value: T) -> T where carries()) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, factors) {
+        defer let dense = self
+        defer let compact = factors
+        let plan = tensor.broadcast_plan(compact.shape, dense.shape) else {
+            return .Err(.Shape)
+        }
+        let width = if plan.length() == 0 {
+            UInt64(1)
+        } else {
+            let run = broadcast_run_width(plan) else {
+                return .Err(.Shape)
+            }
+            run
+        }
+        let kernel = mem.gpu_binary_typed(body)
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        let Pending { job, shape, inputs } = dense
+        let Pending { job: rows, shape: _, inputs: _ } = compact
+        match job.zip_broadcast_join(rows, kernel, plan.length(), width, mem.gpu_size[T](), repeat_right: true) {
+            Ok(next) => .Ok(.{ job = next, shape, inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Queue independent matrix products with a saved result on the same device.
+    /// A saved result on the same chain must precede this stage.
+    pub fn then_batched_matmul_retained(sink self: Self, sink right: PendingInput[R, T, rank], policy: tensor.MatrixArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let PendingInput { job, shape, inputs } = right
+        let dependency: Pending[R, T, rank] = .{ job, shape, inputs }
+        self.batched_matmul(dependency, policy)
+    }
+
+    /// Queue a map that reads this result on its device.
+    pub fn map[B: PendingMapBody](sink self: Self, body: B) -> Result[Pending[R, B.Output, rank], GpuError] where B.Input == T, B.Output: Element, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
+        queue_map(job, shape, inputs, body, retained: false)
     }
 
     /// Queue a binary map with another resident tensor of the same shape.
@@ -114,6 +631,66 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
         }
     }
 
+    /// Change the shape without submitting work or waiting for the result.
+    /// An incompatible shape returns the original pending result.
+    pub fn reshape[let output_rank: UInt64](sink self: Self, shape: [UInt64; output_rank]) -> Result[Pending[R, T, output_rank], Self] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs), carries(.Err: self) {
+        let count = tensor.element_count(shape) else {
+            return .Err(self)
+        }
+        if tensor.element_count(self.shape) != .Some(count) {
+            return .Err(self)
+        }
+        let Pending { job, shape: _, inputs } = self
+        .Ok(.{ job, shape = copy(shape), inputs })
+    }
+
+    /// Reshape a result whose original geometry will not be retried.
+    /// An incompatible extent settles the pending result and reports Shape.
+    pub fn reshape_or_release[let output_rank: UInt64](sink self: Self, shape: [UInt64; output_rank]) -> Result[Pending[R, T, output_rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        match self.reshape(shape) {
+            Ok(reshaped) => .Ok(reshaped),
+            Err(original) => {
+                original.release()
+                .Err(.Shape)
+            },
+        }
+    }
+
+    /// Queue a trailing-axis broadcast of the pending result to a new shape.
+    pub fn then_broadcast_to[let output_rank: UInt64](sink self: Self, shape: [UInt64; output_rank]) -> Result[Pending[R, T, output_rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape: input, inputs } = self
+        queue_broadcast[R, T, rank, output_rank](job, inputs, input, shape, retained: false)
+    }
+
+    /// Queue an owned permutation while keeping the input resident.
+    pub fn then_permute_axes(sink self: Self, axes: [UInt64; rank]) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        defer let current = self
+        let plan = tensor.permutation_plan(current.shape, axes) else {
+            return .Err(.Shape)
+        }
+        current.then_copy_indexed(plan.dimensions(), plan.source_strides(), plan.length())
+    }
+
+    fn then_copy_indexed[let output_rank: UInt64](sink self: Self, shape: [UInt64; output_rank], strides: [UInt64; output_rank], count: UInt64, retained: Bool = false) -> Result[Pending[R, T, output_rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape: _, inputs } = self
+        queue_indexed_copy[R, T, output_rank](job, inputs, shape, strides, count, retained)
+    }
+
+    /// Queue a row-major seeded fold that keeps selected axes as singletons.
+    pub fn then_reduce_axes_keep_dims[let axes_count: UInt64, B: tensor.BinaryBody](sink self: Self, axes: [UInt64; axes_count], initial: T, body: B) -> Result[Self, GpuError] where B.Element == T, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        self.reduce_pending_axes(axes, initial, body, compensated: false)
+    }
+
+    fn reduce_pending_axes[let axes_count: UInt64, B: tensor.BinaryBody](sink self: Self, axes: [UInt64; axes_count], initial: T, body: B, compensated: Bool) -> Result[Self, GpuError] where B.Element == T, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
+        let mode: mem.AxisSubmission = if compensated {
+            .Compensated
+        } else {
+            .Advance
+        }
+        queue_axis_fold(job, shape, inputs, axes, initial, body, mode)
+    }
+
     /// Queue an ordered mapped reduction, yielding a pending scalar tensor.
     pub fn then_reduce_map[V: Element](
         sink self: Self,
@@ -165,12 +742,69 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
     /// Settle the queued operations and take ownership of the result.
     pub fn wait(sink self: Self) -> Result[tensor.Tensor[T, rank, Resident[R, T]], GpuError] where carries(.Ok: self.job) {
         let Pending { job, shape, inputs: _ } = self
-        let data: Resident[R, T] = completed(job)?
-        tensor.Tensor.from_storage(data, shape)
+        publish_result[R, T, rank](job, shape)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, T: Element] PendingInput[R, T, 2] {
+    /// Start a matrix product from two saved inputs without advancing either producer.
+    pub fn matmul[V: Element](sink self: Self, sink right: PendingInput[R, T, 2], body: fn(value: T) -> V where carries()) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        matmul_pending_kernel[R, T, V](self.dependency(), right.dependency(), mem.gpu_matmul_map_typed(body), true)
+    }
+
+    /// Gather rows directly from a saved result. The producer can still advance.
+    pub fn gather_rows(sink self: Self, indices: mem.Slice[UInt32]) -> Result[Pending[R, T, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let PendingInput { job, shape, inputs } = self
+        queue_row_gather[R, T](job, shape, inputs, indices, retained: true)
+    }
+}
+
+fn queue_row_gather[R: mem.GpuResidentBuffer, T: Element](sink job: mem.GpuJob[R], shape: [UInt64; 2], sink inputs: mem.Carried[R], indices: mem.Slice[UInt32], retained: Bool) -> Result[Pending[R, T, 2], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    let plan = tensor.row_gather_plan(shape, indices) else {
+        job.release()
+        return .Err(.Shape)
+    }
+    let bytes = output_bytes[T](plan.length()) else {
+        job.release()
+        return .Err(.Shape)
+    }
+    match job.then_gather_rows(plan.indices(), shape[0], shape[1], bytes, mem.gpu_size[T](), retained) {
+        Ok(next) => .Ok(.{ job = next, shape = plan.dimensions(), inputs }),
+        Err(code) => .Err(runtime_error(code)),
     }
 }
 
 impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
+
+    /// Queue a matrix product with a callable applied to each rounded result.
+    pub fn matmul_map[V: Element](sink self: Self, sink right: Self, body: fn(value: T) -> V where carries()) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        matmul_pending_kernel[R, T, V](self, right, mem.gpu_matmul_map_typed(body))
+    }
+
+    /// Queue an ordinary matrix product with the selected arithmetic policy.
+    pub fn matmul(sink self: Self, sink right: Self, policy: tensor.MatrixArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        queue_batched_matmul(self, right, retained_pair: false, policy: policy)
+    }
+
+    /// Queue a compiled product and epilogue after both pending operands.
+    pub fn matmul_compiled[V: Element](sink self: Self, sink right: Self, plan: CompiledMatmulMap[T, V]) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        matmul_pending_kernel[R, T, V](self, right, plan.kernel)
+    }
+
+    /// Queue a row lookup using the result of this operation.
+    pub fn then_gather_rows(sink self: Self, indices: mem.Slice[UInt32]) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
+        queue_row_gather[R, T](job, shape, inputs, indices, retained: false)
+    }
+
+    /// Queue a matrix product with a saved right operand from the same device.
+    /// A saved result on the same chain must precede this stage.
+    pub fn then_matmul_retained[V: Element](sink self: Self, sink right: PendingInput[R, T, 2], body: fn(value: T) -> V where carries()) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let PendingInput { job, shape, inputs } = right
+        let dependency: Pending[R, T, 2] = .{ job, shape, inputs }
+        self.matmul_map(dependency, body)
+    }
+
     /// Queue a matrix product with a callable applied to each rounded result.
     pub fn then_matmul_map[V: Element](
         sink self: Self,
@@ -225,22 +859,54 @@ impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
 }
 
 impl[R: mem.GpuResidentBuffer] Pending[R, Float32, 2] {
+    pub fn then_matmul_prefix(sink self: Self, sink right: PendingInput[R, Float32, 2], visible: UInt64, layout: PrefixLayout = .Rows, policy: tensor.MatrixArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        defer let left = self
+        defer let source = right
+        let product = prefix_product(left.shape, source.shape, visible, layout) else {
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_matrix[Float32]()
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        let Pending { job, shape: _, inputs } = left
+        let PendingInput { job: saved, shape: _, inputs: _ } = source
+        match job.matrix_join(saved, kernel, 1, product.rows, product.inner, product.columns, output_bytes: 4, retained_pair: false, transpose_right: product.transposed, accelerated: policy == .Accelerated) {
+            Ok(next) => .Ok(.{ job = next, shape = [product.rows, product.columns], inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+impl[R: mem.GpuResidentBuffer] Pending[R, Float32, 2] {
     /// Queue a source-ordered scatter into a zero-initialized result.
     pub fn then_scatter_add_rows(sink self: Self, indices: mem.Slice[UInt32], rows: UInt64) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
         let Pending { job, shape, inputs } = self
-        let plan = tensor.row_scatter_plan(shape, indices, rows) else {
-            job.release()
-            return .Err(.Shape)
-        }
-        let bytes = scatter_output_bytes(plan) else {
-            job.release()
-            return .Err(.Shape)
-        }
-        let output = plan.dimensions()
-        match job.then_scatter_add_rows(plan.indices(), output[0], output[1], bytes) {
-            Ok(next) => .Ok(.{ job = next, shape = output, inputs }),
-            Err(code) => .Err(runtime_error(code)),
-        }
+        queue_row_scatter(job, shape, inputs, indices, rows, retained: false)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer] PendingInput[R, Float32, 2] {
+    /// Sum rows of a saved matrix into a new result in source order.
+    pub fn scatter_add_rows(sink self: Self, indices: mem.Slice[UInt32], rows: UInt64) -> Result[Pending[R, Float32, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let PendingInput { job, shape, inputs } = self
+        queue_row_scatter(job, shape, inputs, indices, rows, retained: true)
+    }
+}
+
+fn queue_row_scatter[R: mem.GpuResidentBuffer](sink job: mem.GpuJob[R], shape: [UInt64; 2], sink inputs: mem.Carried[R], indices: mem.Slice[UInt32], rows: UInt64, retained: Bool) -> Result[Pending[R, Float32, 2], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    let plan = tensor.row_scatter_plan(shape, indices, rows) else {
+        job.release()
+        return .Err(.Shape)
+    }
+    let bytes = scatter_output_bytes(plan) else {
+        job.release()
+        return .Err(.Shape)
+    }
+    let output = plan.dimensions()
+    match job.then_scatter_add_rows(plan.indices(), output[0], output[1], bytes, retained) {
+        Ok(next) => .Ok(.{ job = next, shape = output, inputs }),
+        Err(code) => .Err(runtime_error(code)),
     }
 }
 
@@ -265,22 +931,363 @@ test "pending row scatter stages indices and accumulates in source order" {
     testing.assert_eq(actual[1], Float32(6.0), "scatter lost a mapped update or changed the addition order")?
 }
 
-/// Queue a binary operation after both pending inputs. The result uses the left allocation domain.
-pub fn zip_pending[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
-    sink left: Pending[B, L, rank],
-    sink right: Pending[B, R, rank],
-    body: fn(left: L, right: R) -> T where carries(),
-) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
-    zip_pending_kernel[B, L, R, T, rank](left, right, mem.gpu_binary_typed(body))
+test "pending uniform zip reads an earlier value of its own advancing chain" {
+    defer let device = compiled_test_device()?
+    defer let source = device.matrix([[Float32(3.0), -2.0]]).unwrap()
+    let original = submit_map(source, identity_f32).unwrap()
+    let saved = original.retain_output().unwrap()
+    let advanced = original.map(double).unwrap()
+    defer let result = advanced.zip_uniform_retained(saved, scaled_difference, -0.5).unwrap().wait().unwrap()
+    defer let values = download(result).unwrap()
+    testing.assert_eq(values[0], Float32(-1.5), "positive input")?
+    testing.assert_eq(values[1], Float32(1.0), "negative input")
 }
 
-/// Queue an admitted binary plan after both pending inputs.
-pub fn zip_pending_compiled[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
-    sink left: Pending[B, L, rank],
-    sink right: Pending[B, R, rank],
-    operation: Elementwise[L, R, T],
-) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
-    zip_pending_kernel[B, L, R, T, rank](left, right, operation.kernel)
+test "pending uniform zip rejects a saved shape mismatch without consuming the producer" {
+    defer let device = compiled_test_device()?
+    defer let a = device.matrix([[Float32(3.0), 4.0]]).unwrap()
+    defer let b = device.matrix([[Float32(8.0)]]).unwrap()
+    let left = submit_map(a, identity_f32).unwrap()
+    defer let right = submit_map(b, identity_f32).unwrap()
+    match left.zip_uniform_retained(right.retain_output().unwrap(), scaled_difference, 0.5) {
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "shape error")?,
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "incompatible shapes accepted")
+        },
+    }
+    defer let result = right.map(increment).unwrap().wait().unwrap()
+    defer let values = download(result).unwrap()
+    testing.assert_eq(values[0], Float32(9.0), "producer lost its advancement right")
+}
+
+// A suffix of zero strides repeats each compact element consecutively.
+// The source count excludes any additional broadcast in the prefix.
+fn broadcast_run_width[let rank: UInt64](plan: tensor.BroadcastPlan[rank]) -> Option[UInt64] {
+    if plan.length() == 0 {
+        return .None
+    }
+    let strides = plan.source_strides()
+    let shape = plan.dimensions()
+    var width = UInt64(1)
+    for offset in UInt64(0)..rank {
+        let axis = rank - 1 - offset
+        if strides[axis] != 0 {
+            break
+        }
+        width *= shape[axis]
+    }
+    if plan.length() / width == plan.source_length() {
+        .Some(width)
+    } else {
+        .None
+    }
+}
+
+// A dense suffix of the compact operand can also be repeated as a
+// whole: the shader uses the linear output index modulo its length.
+fn broadcast_repetition[let rank: UInt64](plan: tensor.BroadcastPlan[rank]) -> Option[(UInt64, Bool)] {
+    match broadcast_run_width(plan) {
+        Some(width) => return .Some((width, false)),
+        None => (),
+    }
+    if plan.length() == 0 || plan.source_length() == 0 {
+        return .None
+    }
+    let strides = plan.source_strides()
+    let shape = plan.dimensions()
+    var width = UInt64(1)
+    var prefix = false
+    for offset in UInt64(0)..rank {
+        let axis = rank - 1 - offset
+        if shape[axis] <= 1 {
+            continue
+        }
+        if strides[axis] == 0 {
+            prefix = true
+        } else {
+            if prefix || strides[axis] != width {
+                return .None
+            }
+            width *= shape[axis]
+        }
+    }
+    if width == plan.source_length() {
+        .Some((width, true))
+    } else {
+        .None
+    }
+}
+
+test "compact broadcast repetitions distinguish complete rows and trailing runs" {
+    let rows = tensor.broadcast_plan([UInt64(1), 3], [UInt64(5), 3]).unwrap()
+    testing.assert_eq(broadcast_repetition(rows), .Some((UInt64(3), true)), "repeat a dense row")?
+    let factors = tensor.broadcast_plan([UInt64(5), 1], [UInt64(5), 3]).unwrap()
+    testing.assert_eq(broadcast_repetition(factors), .Some((UInt64(3), false)), "repeat each factor")?
+    let scalar = tensor.broadcast_plan([UInt64(1), 1], [UInt64(5), 3]).unwrap()
+    testing.assert_eq(broadcast_repetition(scalar), .Some((UInt64(15), false)), "one scalar")?
+    let middle = tensor.broadcast_plan([UInt64(2), 1, 3], [UInt64(2), 4, 3]).unwrap()
+    testing.assert_eq(broadcast_repetition(middle), .None, "internal-axis repetition needs general strides")
+}
+
+fn check_row_factor_arenas(device: Device) -> Result[Bool, GpuError] {
+    defer var dense_arena = Arena.open(device, 1048576)?
+    defer var row_arena = Arena.open(device, 1048576)?
+    let dense = dense_arena.handle().upload([Float32(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2])?
+    let compact = row_arena.handle().upload([Float32(3.0), 7.0].as_slice(), [UInt64(2), 1])?
+    defer let data = submit_map(dense, increment)?
+    let factors = submit_map(compact, double)?
+    let joined = data.apply_row_factors(factors, norm_subtract)?
+    let result = joined.wait()?
+    &row_arena.reset()?
+    defer let actual = download(result)?
+    &dense_arena.reset()?
+    .Ok(actual.length() == 4 && actual[0] == 4.0 && actual[3] == 9.0)
+}
+
+/// Start an independent pending chain from a published device tensor.
+/// This retains the input storage without copying or dispatching work.
+impl[T: Element, let rank: UInt64] Pending[mem.GpuBuffer, T, rank] {
+    internal fn belongs_to(self: Self, device: Device) -> Bool {
+        self.job.belongs_to(device.resource)
+    }
+}
+
+pub fn ready[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64](input: tensor.Tensor[T, rank, Resident[R, T]]) -> Result[Pending[R, T, rank], GpuError] where carries(.Ok.job: input) {
+    match mem.GpuJob.ready((*input.storage()).buffer) {
+        Ok(job) => .Ok(.{ job, shape = input.dimensions(), inputs = .{} }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+test "dropout device keeps Philox masks resident for both directions" {
+    defer let device = compiled_test_device()?
+    let key = tensor.RandomKey.from_seed(81985529216486895).with_stream(324508639)
+    let rule = tensor.Dropout.new(0.2).unwrap()
+    let shape = [UInt64(1), 7]
+    defer let cpu = rule.mask_in(mem.system(), key, shape).unwrap().unwrap()
+    let values = [Float32(1.0), 0.0, -3.0, 4.0, 5.0, 6.0, 7.0]
+    let seeds = [Float32(-8.0), 3.0, 4.0, 9.0, 5.0, -1.0, -6.0]
+    defer let input = device.upload(values.as_slice(), shape).unwrap()
+    defer let upstream = device.upload(seeds.as_slice(), shape).unwrap()
+    let mask = device.dropout_mask_pending(rule, key, shape).unwrap().unwrap()
+    let saved = mask.retain_output().unwrap()
+    let forward = ready(input).unwrap().zip(mask, tensor.apply_dropout).unwrap()
+    let backward = ready(upstream).unwrap().then_zip_retained(saved, tensor.apply_dropout).unwrap()
+    defer let output = forward.wait().unwrap()
+    defer let gradient = backward.wait().unwrap()
+    defer let actual = download(output).unwrap()
+    defer let change = download(gradient).unwrap()
+    for i in UInt64(0)..7 {
+        testing.assert_eq(actual[i], values[i] * cpu.values()[i], "forward draw or scale")?
+        testing.assert_eq(change[i], seeds[i] * cpu.values()[i], "backward changed the mask")?
+    }
+}
+
+test "dropout device bypass avoids submission and enabled masks check extents" {
+    defer let device = compiled_test_device()?
+    let key = tensor.RandomKey.from_seed(0)
+    let shape = [UInt64(4294967296)]
+    for rule in [tensor.Dropout.new(0.0).unwrap(), tensor.Dropout.new(0.5, training: false).unwrap()] {
+        defer let skipped = device.dropout_mask_pending(rule, key, shape).unwrap()
+        testing.assert(skipped.is_none(), "identity rule requested storage")?
+    }
+    match device.dropout_mask_pending(tensor.Dropout.new(0.5).unwrap(), key, shape) {
+        Err(Shape) => .Ok(()),
+        Err(_) => testing.assert(false, "wrong refusal"),
+        Ok(unexpected) => {
+            unexpected.release()
+            testing.assert(false, "oversized mask")
+        },
+    }
+}
+
+test "ready starts independent pending chains from immutable resident storage" {
+    defer let device = compiled_test_device()?
+    defer let input = device.matrix([[Float32(2.0), -3.0]]).unwrap()
+    let left = ready(input).unwrap()
+    let saved = left.retain_output().unwrap()
+    let right = ready(input).unwrap()
+    defer let sum = left.map(double).unwrap().zip(right, tensor.add_elements).unwrap().wait().unwrap()
+    defer let original = saved.wait().unwrap()
+    defer let values = download(sum).unwrap()
+    defer let unchanged = download(original).unwrap()
+    testing.assert_eq(values[0], Float32(6.0), "first element")?
+    testing.assert_eq(values[1], Float32(-9.0), "second element")?
+    testing.assert_eq(unchanged[1], Float32(-3.0), "changed saved input")?
+    defer let published = ready(input).unwrap().wait().unwrap()
+    testing.assert_eq(published.dimensions(), input.dimensions(), "ready shape")?
+    defer var arena = Arena.open(device, 1048576).unwrap()
+    {
+        let empty: [Float32; 0] = []
+        let source = arena.handle().upload(empty.as_slice(), [UInt64(0)]).unwrap()
+        let chain = ready(source).unwrap()
+        let result = chain.map(double).unwrap().wait().unwrap()
+        defer let output = download(result).unwrap()
+        testing.assert_eq(output.length(), UInt64(0), "empty arena dependency")?
+    }
+    &arena.reset().unwrap()
+}
+
+test "pending broadcast zip consumes two live branches with compact row factors" {
+    defer let device = compiled_test_device()?
+    testing.assert(check_row_factor_arenas(device).unwrap(), "result must survive row arena reset in factor-first order")?
+    defer let rows = device.matrix([[Float32(3.0)], [7.0]]).unwrap()
+    defer let matrix = device.matrix([[Float32(1.0), 2.0], [3.0, 4.0]]).unwrap()
+    let left = submit_map(rows, double).unwrap()
+    let right = submit_map(matrix, increment).unwrap()
+    defer let result = left.then_broadcast_zip_pending(right, norm_subtract).unwrap().wait().unwrap()
+    defer let values = download(result).unwrap()
+    testing.assert_eq(result.dimensions(), matrix.dimensions(), "broadcast output shape")?
+    let expected = [Float32(4.0), 3.0, 10.0, 9.0]
+    for i in UInt64(0)..4 {
+        testing.assert_eq(values[i], expected[i], "pending operand order")?
+    }
+    let bad = submit_map(matrix, double).unwrap()
+    let narrow = submit_map(rows, increment).unwrap()
+    match bad.then_broadcast_zip_pending(narrow, norm_subtract) {
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "cannot shrink the left operand"),
+        Ok(value) => {
+            value.release()
+            testing.assert(false, "accepted a smaller broadcast destination")
+        },
+    }
+}
+
+test "pending broadcast zip repeats compact values over a trailing suffix in operand order" {
+    defer let device = compiled_test_device()?
+    let scales = [Float32(3.0), 7.0]
+    let data = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    defer let a = device.upload(scales.as_slice(), [UInt64(2), 1, 1]).unwrap()
+    defer let b = device.upload(data.as_slice(), [UInt64(2), 2, 2]).unwrap()
+    defer let right = submit_map(b, identity_f32).unwrap()
+    let saved = right.retain_output().unwrap()
+    let left = submit_map(a, identity_f32).unwrap()
+    defer let output = left.then_broadcast_zip_retained(saved, norm_subtract).unwrap().wait().unwrap()
+    defer let actual = download(output).unwrap()
+    testing.assert_eq(output.dimensions(), b.dimensions(), "wrong broadcast dimensions")?
+    for i in UInt64(0)..8 {
+        testing.assert_eq(actual[i], scales[i / 4] - data[i], "wrong repeated left value")?
+    }
+}
+
+test "pending broadcast zip preserves nontrailing expansion and rejects incompatible axes" {
+    defer let device = compiled_test_device()?
+    defer let a = device.matrix([[Float32(3.0), 7.0]]).unwrap()
+    defer let b = device.matrix([[Float32(1.0), 2.0], [4.0, 6.0]]).unwrap()
+    defer let wrong = device.matrix([[Float32(1.0), 2.0, 3.0]]).unwrap()
+    defer let right = submit_map(b, identity_f32).unwrap()
+    let invalid = submit_map(wrong, identity_f32).unwrap()
+    match invalid.then_broadcast_zip_retained(right.retain_output().unwrap(), norm_subtract) {
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "wrong error")?,
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "wrong axis accepted")
+        },
+    }
+    let left = submit_map(a, identity_f32).unwrap()
+    defer let output = left.then_broadcast_zip_retained(right.retain_output().unwrap(), norm_subtract).unwrap().wait().unwrap()
+    defer let actual = download(output).unwrap()
+    let expected = [Float32(2.0), 5.0, -1.0, 1.0]
+    for i in UInt64(0)..4 {
+        testing.assert_eq(actual[i], expected[i], "wrong column")?
+    }
+}
+
+test "retained dense result combines compact columns without advancing either producer" {
+    defer let device = compiled_test_device()?
+    defer let compact = device.matrix([[Float32(3.0), 7.0, -1.0]]).unwrap()
+    defer let dense = device.matrix([[Float32(1.0), 2.0, 4.0], [8.0, 6.0, 3.0]]).unwrap()
+    defer let left = ready(dense).unwrap()
+    defer let right = ready(compact).unwrap()
+    let factors = right.retain_output().unwrap()
+    let values = left.retain_output().unwrap()
+    defer let output = values.broadcast_factors(factors, norm_subtract).unwrap().wait().unwrap()
+    defer let actual = download(output).unwrap()
+    let expected = [Float32(2.0), 5.0, -5.0, -5.0, 1.0, -4.0]
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "compact factors in callable order")?
+    defer let original = left.retain_output().unwrap().wait().unwrap()
+    defer let observed = download(original).unwrap()
+    testing.assert_eq(observed.as_slice(), [Float32(1.0), 2.0, 4.0, 8.0, 6.0, 3.0].as_slice(), "producer unchanged")
+}
+
+test "queued uniform pairs preserve argument order and producer advancement" {
+    defer let device = compiled_test_device()?
+    defer let source = device.matrix([[Float32(-3.0), 8.0]]).unwrap()
+    let pending = submit_map(source, identity_f32).unwrap()
+    let branch = pending.retain_output().unwrap().map_uniform_pair(scaled_difference, 1.0, -2.0).unwrap()
+    let main = pending.then_map_uniform_pair(scaled_difference, -2.0, 3.0).unwrap()
+    defer let saved = branch.wait().unwrap()
+    defer let result = main.wait().unwrap()
+    defer let a = download(saved).unwrap()
+    defer let b = download(result).unwrap()
+    testing.assert_eq(a[0], Float32(8.0), "saved first")?
+    testing.assert_eq(a[1], Float32(-14.0), "saved last")?
+    testing.assert_eq(b[0], Float32(-3.0), "advancing first")?
+    testing.assert_eq(b[1], Float32(30.0), "advancing last")?
+}
+
+fn scaled_difference(left: Float32, right: Float32, factor: Float32) -> Float32 {
+    (left - right) * factor
+}
+
+test "pending uniform zip preserves operand order and the runtime scalar" {
+    defer let device = compiled_test_device()?
+    defer let a = device.matrix([[Float32(3.0), -2.0, 1.0]]).unwrap()
+    defer let b = device.matrix([[Float32(2.0), 4.0, 1.0]]).unwrap()
+    for factor in [Float32(0.25), -2.0, Float32.from_bits(2147483648)] {
+        let left = submit_map(a, identity_f32).unwrap()
+        let right = submit_map(b, identity_f32).unwrap()
+        defer let result = left.zip_uniform(right, scaled_difference, factor).unwrap().wait().unwrap()
+        defer let values = download(result).unwrap()
+        testing.assert_eq(values[0].to_bits(), factor.to_bits(), "scalar bits")?
+        testing.assert_eq(values[1].to_bits(), (Float32(-6.0) * factor).to_bits(), "operand order")?
+        testing.assert_eq(values[2].to_bits(), (Float32(0.0) * factor).to_bits(), "signed zero")?
+    }
+}
+
+fn affine_difference(left: Float32, right: Float32, first: Float32, second: Float32) -> Float32 {
+    (left * first) - (right * second)
+}
+
+fn affine_offset(left: Float32, right: Float32, first: Float32, second: Float32, third: Float32) -> Float32 {
+    affine_difference(left, right, first, second) + third
+}
+
+test "pending multi-uniform zip retains both producers and rejects incompatible shapes" {
+    defer let device = compiled_test_device()?
+    defer let a = device.matrix([[Float32(3.0), 4.0]]).unwrap()
+    defer let b = device.matrix([[Float32(2.0), 1.0]]).unwrap()
+    defer let invalid = device.matrix([[Float32(1.0)], [2.0]]).unwrap()
+    defer let first = ready(a).unwrap()
+    defer let second = ready(b).unwrap()
+    defer let wrong = ready(invalid).unwrap()
+    defer let mismatch = first.retain_output().unwrap().zip_uniform_pair(wrong.retain_output().unwrap(), affine_difference, 2.0, 3.0)
+    testing.assert(mismatch.is_err(), "accepted an incompatible shape")?
+    defer let paired = first.retain_output().unwrap().zip_uniform_pair(second.retain_output().unwrap(), affine_difference, 2.0, 3.0).unwrap().wait().unwrap()
+    defer let pair_values = download(paired).unwrap()
+    testing.assert_eq(pair_values.as_slice(), [Float32(0.0), 5.0].as_slice(), "incorrect pair argument order")?
+    defer let same_producer = first.retain_output().unwrap().zip_uniform_triple(first.retain_output().unwrap(), affine_offset, 2.0, 3.0, 5.0).unwrap().wait().unwrap()
+    defer let same_values = download(same_producer).unwrap()
+    testing.assert_eq(same_values.as_slice(), [Float32(2.0), 1.0].as_slice(), "shared saved input lost")?
+    defer let next = first.zip_uniform_triple(second, affine_offset, 2.0, 3.0, 7.0).unwrap().wait().unwrap()
+    defer let next_values = download(next).unwrap()
+    testing.assert_eq(next_values.as_slice(), [Float32(7.0), 12.0].as_slice(), "saved pair consumed either advancing producer")
+}
+
+test "pending uniform zip refuses equal counts with incompatible shapes" {
+    defer let device = compiled_test_device()?
+    defer let a = device.matrix([[Float32(1.0), 2.0]]).unwrap()
+    defer let b = device.matrix([[Float32(1.0)], [2.0]]).unwrap()
+    let left = submit_map(a, identity_f32).unwrap()
+    let right = submit_map(b, identity_f32).unwrap()
+    match left.zip_uniform(right, scaled_difference, 2.0) {
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "shape error"),
+        Ok(value) => {
+            value.release()
+            testing.assert(false, "incompatible shapes accepted")
+        },
+    }
 }
 
 test "pending compiled zip joins both mapped branches in operand order" {
@@ -290,17 +1297,88 @@ test "pending compiled zip joins both mapped branches in operand order" {
     let operation = compile_zip_map[Float32, Float32, Float32, Float32](zip_difference, half).unwrap()
     let first = submit_map(left, double).unwrap()
     let second = submit_map(right, increment).unwrap()
-    let joined = zip_pending_compiled(first, second, operation).unwrap()
+    let joined = first.zip_compiled(second, operation).unwrap()
     defer let result = joined.wait().unwrap()
     defer let actual = download(result).unwrap()
     testing.assert_eq(actual[0], Float32(1.0), "wrong first difference")?
     testing.assert_eq(actual[1], Float32(0.0), "wrong second difference")
 }
 
+// Two independent uniform zips share a retained input. The results own
+// separate storage and retain all dependencies through common completion.
+fn zip_uniform_shared[B: mem.GpuResidentBuffer, let rank: UInt64](sink first: Pending[B, Float32, rank], sink second: Pending[B, Float32, rank], sink common: Pending[B, Float32, rank], first_body: fn(left: Float32, right: Float32, scalar: Float32) -> Float32, second_body: fn(left: Float32, right: Float32, scalar: Float32) -> Float32, first_scalar: Float32, second_scalar: Float32) -> Result[(Pending[B, Float32, rank], Pending[B, Float32, rank]), GpuError] where carries(.Ok: first, second, common) {
+    defer let left = first
+    defer let right = second
+    defer let shared = common
+    if left.shape != right.shape || left.shape != shared.shape {
+        return .Err(.Shape)
+    }
+    let first_kernel = mem.gpu_zip_uniform(first_body)
+    let second_kernel = mem.gpu_zip_uniform(second_body)
+    if !first_kernel.is_available() || !second_kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let Pending { job: a, shape, inputs: _ } = left
+    let Pending { job: b, shape: _, inputs: _ } = right
+    let Pending { job: c, shape: _, inputs: _ } = shared
+    match a.zip_uniform_shared(b, c, first_kernel, second_kernel, first_scalar, second_scalar) {
+        Ok((x, y)) => .Ok((.{ job = x, shape = copy(shape), inputs = .{} }, .{ job = y, shape, inputs = .{} })),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+fn zip_uniform_fanout_chain[B: mem.GpuResidentBuffer, let rank: UInt64](sink first: Pending[B, Float32, rank], sink second: Pending[B, Float32, rank], sink common: Pending[B, Float32, rank], sink late: Pending[B, Float32, rank], kernels: [mem.GpuKernel; 4], scalars: [Float32; 7], retained_late: Bool) -> Result[(Pending[B, Float32, rank], Pending[B, Float32, rank], Pending[B, Float32, rank]), GpuError] where carries(.Ok: first, second, common, late) {
+    defer let left = first
+    defer let right = second
+    defer let shared = common
+    defer let last = late
+    if left.shape != right.shape || left.shape != shared.shape || left.shape != last.shape {
+        return .Err(.Shape)
+    }
+    for i in UInt64(0)..4 {
+        if !kernels[i].is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+    }
+    let Pending { job: a, shape, inputs: _ } = left
+    let Pending { job: b, shape: _, inputs: _ } = right
+    let Pending { job: c, shape: _, inputs: _ } = shared
+    let Pending { job: d, shape: _, inputs: _ } = last
+    match a.zip_uniform_fanout_chain(b, c, d, kernels, scalars, retained_late) {
+        Ok((x, y, z)) => .Ok((.{ job = x, shape = copy(shape), inputs = .{} }, .{ job = y, shape = copy(shape), inputs = .{} }, .{ job = z, shape, inputs = .{} })),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+// A triple-uniform zip followed by a pair-uniform zip whose left operand
+// is independent. Both use the ordinary scalar callbacks and output layout.
+fn zip_uniform_chain[B: mem.GpuResidentBuffer, let rank: UInt64](sink first: Pending[B, Float32, rank], sink second: Pending[B, Float32, rank], sink late: Pending[B, Float32, rank], first_body: fn(left: Float32, right: Float32, first: Float32, second: Float32, third: Float32) -> Float32, second_body: fn(left: Float32, right: Float32, first: Float32, second: Float32) -> Float32, first_scalars: [Float32; 3], second_scalars: [Float32; 2], retained_late: Bool) -> Result[Pending[B, Float32, rank], GpuError] where carries(.Ok: first, second, late) {
+    defer let left = first
+    defer let right = second
+    defer let last = late
+    if left.shape != right.shape || left.shape != last.shape {
+        return .Err(.Shape)
+    }
+    let first_kernel = mem.gpu_zip_uniform_triple(first_body)
+    let second_kernel = mem.gpu_zip_uniform_pair(second_body)
+    if !first_kernel.is_available() || !second_kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let Pending { job: a, shape, inputs: _ } = left
+    let Pending { job: b, shape: _, inputs: _ } = right
+    let Pending { job: c, shape: _, inputs: _ } = last
+    match a.zip_uniform_chain(b, c, first_kernel, second_kernel, first_scalars, second_scalars, retained_late) {
+        Ok(result) => .Ok(.{ job = result, shape, inputs = .{} }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
 fn zip_pending_kernel[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
     sink left: Pending[B, L, rank],
     sink right: Pending[B, R, rank],
     kernel: mem.GpuKernel,
+    uniforms: Option[mem.Slice[Float32]] = .None,
+    retained_pair: Bool = false,
 ) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
     defer let first = left
     defer let second = right
@@ -312,28 +1390,78 @@ fn zip_pending_kernel[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Eleme
     }
     let Pending { job, shape, inputs } = first
     let Pending { job: right_job, shape: _, inputs: _ } = second
-    match job.zip_join(right_job, kernel, mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()) {
+    match job.zip_join(right_job, kernel, mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T](), uniforms, retained_pair) {
         Ok(next) => .Ok(.{ job = next, shape, inputs }),
         Err(code) => .Err(runtime_error(code)),
     }
 }
 
-/// Queue a matrix product after both pending matrices, applying the callable to each rounded result.
-pub fn matmul_pending[B: mem.GpuResidentBuffer, T: Element, V: Element](
-    sink left: Pending[B, T, 2],
-    sink right: Pending[B, T, 2],
-    body: fn(value: T) -> V where carries(),
-) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
-    matmul_pending_kernel[B, T, V](left, right, mem.gpu_matmul_map_typed(body))
+fn queue_concat[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
+    sink left: Pending[B, T, rank],
+    sink right: Pending[B, T, rank],
+    axis: UInt64,
+    retained_pair: Bool,
+) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    defer let first = left
+    defer let second = right
+    let plan = tensor.concat_plan(first.shape, second.shape, axis) else {
+        return .Err(.Shape)
+    }
+    let bytes = output_bytes[T](plan.length()) else {
+        return .Err(.Shape)
+    }
+    let words = mem.gpu_size[T]() / 4
+    if bytes / 4 > UInt64(UInt32.max) {
+        return .Err(.Shape)
+    }
+    let Pending { job, shape: _, inputs } = first
+    let Pending { job: right_job, shape: _, inputs: _ } = second
+    match job.concat_join(right_job, bytes, plan.left_block_length() * words, plan.right_block_length() * words, retained_pair) {
+        Ok(next) => .Ok(.{ job = next, shape = plan.dimensions(), inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
 }
 
-/// Queue a compiled product and epilogue after both pending operands.
-pub fn matmul_pending_compiled[B: mem.GpuResidentBuffer, T: Element, V: Element](
-    sink left: Pending[B, T, 2],
-    sink right: Pending[B, T, 2],
-    plan: CompiledMatmulMap[T, V],
-) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
-    matmul_pending_kernel[B, T, V](left, right, plan.kernel)
+// Pack immutable A and initial words in one existing storage binding.
+// No extra host transfer or dependency is introduced by the kernel ABI.
+fn queue_seeded_product[B: mem.GpuResidentBuffer, let rank: UInt64](sink left: Pending[B, Float32, rank], sink right: Pending[B, Float32, rank], sink initial: Pending[B, Float32, rank], product: tensor.BatchedProduct[rank]) -> Result[Pending[B, Float32, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right, initial) {
+    defer let first = left
+    defer let other = right
+    defer let seed = initial
+    let count = tensor.element_count(first.shape) else {
+        return .Err(.Shape)
+    }
+    if seed.shape != product.shape || count > UInt64(UInt32.max) || product.count > UInt64(UInt32.max) - count {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_matrix[Float32]()
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    defer let flat_left = first.reshape_or_release([count])?
+    let flat_seed = seed.reshape_or_release([product.count])?
+    let packed = queue_concat(flat_left, flat_seed, 0, retained_pair: true)?
+    let Pending { job, shape: _, inputs } = packed
+    let Pending { job: right_job, shape: _, inputs: _ } = other
+    match job.matrix_join(right_job, kernel, product.batches, product.rows, product.inner, product.columns, output_bytes: 4, retained_pair: true, transpose_right: false, accelerated: false, seeded: true) {
+        Ok(result) => .Ok(.{ job = result, shape = copy(product.shape), inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+test "pending ordinary matrix product preserves policy and rectangular geometry" {
+    defer let device = compiled_test_device()?
+    defer let left = device.upload([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0].as_slice(), [UInt64(2), 3]).unwrap()
+    defer let right = device.upload([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0].as_slice(), [UInt64(3), 2]).unwrap()
+    for policy in [tensor.MatrixArithmetic.Accelerated, .Strict] {
+        let first = ready(left).unwrap()
+        let second = ready(right).unwrap()
+        defer let product = first.matmul(second, policy: policy).unwrap().wait().unwrap()
+        defer let actual = download(product).unwrap()
+        testing.assert_eq(product.dimensions(), [UInt64(2), 2], "ordinary product shape")?
+        testing.assert_eq(actual.as_slice(), [Float32(22.0), 28.0, 49.0, 64.0].as_slice(), "ordinary product values")?
+    }
+    .Ok(())
 }
 
 test "pending compiled matrix join applies its epilogue to both mapped inputs" {
@@ -343,7 +1471,7 @@ test "pending compiled matrix join applies its epilogue to both mapped inputs" {
     let operation = compile_matmul_map[Float32, Float32](increment).unwrap()
     let first = submit_map(left, double).unwrap()
     let second = submit_map(right, increment).unwrap()
-    let joined = matmul_pending_compiled(first, second, operation).unwrap()
+    let joined = first.matmul_compiled(second, operation).unwrap()
     defer let result = joined.wait().unwrap()
     defer let actual = download(result).unwrap()
     testing.assert_eq(result.dimensions(), [UInt64(1), 1], "wrong output shape")?
@@ -354,6 +1482,7 @@ fn matmul_pending_kernel[B: mem.GpuResidentBuffer, T: Element, V: Element](
     sink left: Pending[B, T, 2],
     sink right: Pending[B, T, 2],
     kernel: mem.GpuKernel,
+    retained_pair: Bool = false,
 ) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
     defer let first = left
     defer let second = right
@@ -365,23 +1494,51 @@ fn matmul_pending_kernel[B: mem.GpuResidentBuffer, T: Element, V: Element](
     }
     let Pending { job, shape: left_shape, inputs } = first
     let Pending { job: right_job, shape: _, inputs: _ } = second
-    match job.matmul_join(right_job, kernel, shape[0], left_shape[1], shape[1], mem.gpu_size[V]()) {
+    match job.matmul_join(right_job, kernel, shape[0], left_shape[1], shape[1], output_bytes: mem.gpu_size[V](), retained_pair: retained_pair) {
         Ok(next) => .Ok(.{ job = next, shape, inputs }),
         Err(code) => .Err(runtime_error(code)),
     }
 }
 
-/// Queue independent matrix products after both pending inputs.
-pub fn batched_matmul_pending[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
+fn queue_batched_matmul[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
     sink left: Pending[B, T, rank],
     sink right: Pending[B, T, rank],
+    retained_pair: Bool,
+    transpose_right: Bool = false,
+    policy: tensor.MatrixArithmetic = .Accelerated,
+    transpose_left: Bool = false,
 ) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
     defer let first = left
     defer let second = right
-    let product = tensor.batched_product(first.shape, second.shape) else {
+    var left_shape = copy(first.shape)
+    if transpose_left {
+        if rank < 2 {
+            return .Err(.Shape)
+        }
+        left_shape[rank - 2] = first.shape[rank - 1]
+        left_shape[rank - 1] = first.shape[rank - 2]
+    }
+    var right_shape = copy(second.shape)
+    if transpose_right {
+        if rank < 2 {
+            return .Err(.Shape)
+        }
+        right_shape[rank - 2] = second.shape[rank - 1]
+        right_shape[rank - 1] = second.shape[rank - 2]
+    }
+    let product = tensor.batched_product(left_shape, right_shape) else {
         return .Err(.Shape)
     }
-    if element_count[T, rank](product.shape).is_none() {
+    queue_batched_product(first, second, product, retained_pair, transpose_right, policy, transpose_left)
+}
+
+// Both rank-preserving batched products and flattened row-plane products
+// arrive here with checked logical geometry. The runtime retains the
+// authoritative storage, device, numerical admission and padding checks.
+fn queue_batched_product[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](sink left: Pending[B, T, rank], sink right: Pending[B, T, rank], product: tensor.BatchedProduct[rank], retained_pair: Bool, transpose_right: Bool, policy: tensor.MatrixArithmetic, transpose_left: Bool) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    defer let first = left
+    defer let second = right
+    if output_bytes[T](product.count).is_none() {
         return .Err(.Shape)
     }
     let kernel = mem.gpu_matrix[T]()
@@ -390,10 +1547,79 @@ pub fn batched_matmul_pending[B: mem.GpuResidentBuffer, T: Element, let rank: UI
     }
     let Pending { job, shape: _, inputs } = first
     let Pending { job: right_job, shape: _, inputs: _ } = second
-    match job.batched_matmul_join(right_job, kernel, product.batches, product.rows, product.inner, product.columns, mem.gpu_size[T]()) {
+    match job.batched_matmul_join(right_job, kernel, product.batches, product.rows, product.inner, product.columns, output_bytes: mem.gpu_size[T](), retained_pair: retained_pair, transpose_right: transpose_right, accelerated: policy == .Accelerated, transpose_left: transpose_left) {
         Ok(next) => .Ok(.{ job = next, shape = copy(product.shape), inputs }),
         Err(code) => .Err(runtime_error(code)),
     }
+}
+
+test "pending left transposed products preserve rectangular batched layouts and fallback" {
+    defer let device = compiled_test_device()?
+    for dimensions in [[UInt64(3), 5, 4], [128, 512, 256]] {
+        let rows = dimensions[0]
+        let inner = dimensions[1]
+        let columns = dimensions[2]
+        for rejected in [false, true] {
+            defer var a = mem.Vec.filled(2 * rows * inner, Float32(0.0)).unwrap()
+            for plane in UInt64(0)..2 {
+                for row in UInt64(0)..rows {
+                    let k = (row + plane) % inner
+                    a[plane * rows * inner + k * rows + row] = Float32(Int64(row % 7) - 3)
+                }
+            }
+            if rejected {
+                a[0] = Float32.from_bits(1)
+            }
+            defer let left = device.upload(a.as_slice(), [UInt64(2), inner, rows]).unwrap()
+            for right_transposed in [false, true] {
+                defer var b = mem.Vec.filled(2 * inner * columns, Float32(0.0)).unwrap()
+                for plane in UInt64(0)..2 {
+                    for k in UInt64(0)..inner {
+                        for column in UInt64(0)..columns {
+                            let relative = if right_transposed {
+                                column * inner + k
+                            } else {
+                                k * columns + column
+                            }
+                            b[plane * inner * columns + relative] = Float32((k + 2 * column + plane) % 5)
+                        }
+                    }
+                }
+                let shape = if right_transposed {
+                    [UInt64(2), columns, inner]
+                } else {
+                    [UInt64(2), inner, columns]
+                }
+                defer let right = device.upload(b.as_slice(), shape).unwrap()
+                let policy = if rows == 3 {
+                    tensor.MatrixArithmetic.Strict
+                } else {
+                    tensor.MatrixArithmetic.Accelerated
+                }
+                let queued = queue_batched_matmul(ready(left).unwrap(), ready(right).unwrap(), retained_pair: false, transpose_right: right_transposed, policy: policy, transpose_left: true).unwrap()
+                defer let result = queued.wait().unwrap()
+                defer let actual = download(result).unwrap()
+                testing.assert_eq(result.dimensions(), [UInt64(2), rows, columns], "logical product geometry")?
+                for plane in UInt64(0)..2 {
+                    for row in UInt64(0)..rows {
+                        let k = (row + plane) % inner
+                        let value = a[plane * rows * inner + k * rows + row]
+                        for column in UInt64(0)..columns {
+                            let expected = value * Float32((k + 2 * column + plane) % 5)
+                            let index = plane * rows * columns + row * columns + column
+                            let bits = if expected == 0.0 {
+                                UInt32(0)
+                            } else {
+                                expected.to_bits()
+                            }
+                            testing.assert_eq(actual[index].to_bits(), bits, "left-transposed product changed an element")?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
 }
 
 test "pending batched products preserve batch order and reject oversized results" {
@@ -407,7 +1633,7 @@ test "pending batched products preserve batch order and reject oversized results
     defer let columns = device.upload(values.as_slice(), [UInt64(2), 2, 1]).unwrap()
     let left = submit_map(rows, double).unwrap()
     let right = submit_map(columns, increment).unwrap()
-    let product = batched_matmul_pending(left, right).unwrap()
+    let product = left.batched_matmul(right).unwrap()
     defer let result = product.wait().unwrap()
     defer let actual = download(result).unwrap()
     testing.assert_eq(result.dimensions(), [UInt64(2), 1, 1], "pending product changed its shape")?
@@ -419,7 +1645,7 @@ test "pending batched products preserve batch order and reject oversized results
     defer let narrow = device.upload(empty.as_slice(), [UInt64(1), 0, 1]).unwrap()
     let a = submit_map(tall, double).unwrap()
     let b = submit_map(narrow, increment).unwrap()
-    testing.assert(batched_shape_error(batched_matmul_pending(a, b)), "pending output byte overflow did not return Shape")?
+    testing.assert(batched_shape_error(a.batched_matmul(b)), "pending output byte overflow did not return Shape")?
 }
 
 /// Queue a resident row lookup from checked host indices.
@@ -447,7 +1673,7 @@ test "pending row gather stages host indices before a dependent map" {
         submit_gather_rows(input, indices.as_slice()).unwrap()
     }
     input.release()
-    defer let output = pending.then_map(increment).unwrap().wait().unwrap()
+    defer let output = pending.map(increment).unwrap().wait().unwrap()
     defer let actual = download(output).unwrap()
     let expected = [Float32(4.0), 5.0, 2.0, 3.0, 4.0, 5.0]
     testing.assert_eq(output.dimensions(), [UInt64(3), 2], "the pending gather lost a repeated row")?
@@ -615,11 +1841,439 @@ test "pending maps publish the final result after dependent dispatch" {
     let values = [Float32(1.0), 2.0, -3.0]
     defer let source = device.upload(values.as_slice(), [UInt64(3)]).unwrap()
     let first = submit_map(source, double).unwrap()
-    let second = first.then_map(increment).unwrap()
+    let second = first.map(increment).unwrap()
     defer let result = second.wait().unwrap()
     defer let actual = download(result).unwrap()
     testing.assert_eq(actual[0].to_bits(), Float32(3.0).to_bits(), "first result differs")?
     testing.assert_eq(actual[1].to_bits(), Float32(5.0).to_bits(), "second result differs")?
     testing.assert_eq(actual[2].to_bits(), Float32(-5.0).to_bits(), "third result differs")?
     .Ok(())
+}
+
+test "queued retained reductions branch without consuming the original chain" {
+    defer let device = compiled_test_device()?
+    let data = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    defer let input = device.upload(data.as_slice(), [UInt64(2), 3]).unwrap()
+    let source = submit_map(input, identity_f32).unwrap()
+    let left = source.retain_output().unwrap()
+    let right = source.retain_output().unwrap()
+    let columns = left.reduce_axes_keep_dims([UInt64(0)], 10.0, tensor.add_elements).unwrap()
+    let original = source.map(identity_f32).unwrap()
+    let rows = right.reduce_axes_keep_dims([UInt64(1)], 0.0, tensor.add_elements).unwrap()
+    defer let total = columns.then_reduce_axes_keep_dims([UInt64(1)], 0.0, tensor.add_elements).unwrap().wait().unwrap()
+    defer let horizontal = rows.wait().unwrap()
+    defer let unchanged = original.wait().unwrap()
+    defer let x = download(total).unwrap()
+    defer let y = download(horizontal).unwrap()
+    defer let z = download(unchanged).unwrap()
+    testing.assert_eq(x[0], Float32(51.0), "lost seed or branch result")?
+    testing.assert_eq(y[0], Float32(6.0), "first row changed")?
+    testing.assert_eq(y[1], Float32(15.0), "second row changed")?
+    for i in UInt64(0)..6 {
+        testing.assert_eq(z[i], data[i], "the fold changed the original result")?
+    }
+}
+
+test "queued blocked matrix sums preserve retained producers and grouping" {
+    defer let device = compiled_test_device()?
+    let values = [Float32(1e20), 2.0, 1.0, 2.0, -1e20, 2.0, 1.0, 2.0]
+    defer let input = device.upload(values.as_slice(), [UInt64(4), 2]).unwrap()
+    let source = ready(input).unwrap()
+    let retained = source.retain_output().unwrap()
+    let blocked = retained.sum_axis_blocked(0, 2).unwrap()
+    defer let ordered = source.then_reduce_axes_keep_dims([UInt64(0)], 0.0, tensor.add_elements).unwrap().wait().unwrap()
+    defer let result = blocked.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    defer let original = download(ordered).unwrap()
+    testing.assert_eq(result.dimensions(), [UInt64(1), 2], "kept matrix shape")?
+    testing.assert_eq(actual.as_slice(), [Float32(0.0), 8.0].as_slice(), "blocked column grouping")?
+    testing.assert_eq(original.as_slice(), [Float32(1.0), 8.0].as_slice(), "retained branch changed ordered result")?
+    defer let row = device.upload([Float32(1e20), 1.0, -1e20, 1.0].as_slice(), [UInt64(1), 4]).unwrap()
+    defer let horizontal = ready(row).unwrap().then_sum_axis_blocked(1, 2).unwrap().wait().unwrap()
+    defer let row_sum = download(horizontal).unwrap()
+    testing.assert_eq(row_sum.as_slice(), [Float32(0.0)].as_slice(), "blocked row grouping")?
+    let invalid_source = ready(input).unwrap()
+    let invalid = invalid_source.then_sum_axis_blocked(0, 0)
+    defer let refused = invalid
+    testing.assert(refused.is_err(), "zero block accepted")
+}
+
+test "queued retained reduction rejects repeated axes and leaves the producer usable" {
+    defer let device = compiled_test_device()?
+    defer let input = device.upload([Float32(3.0), 7.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let source = submit_map(input, identity_f32).unwrap()
+    let saved = source.retain_output().unwrap()
+    match saved.reduce_axes_keep_dims([UInt64(1), 1], 0.0, tensor.add_elements) {
+        Ok(unexpected) => {
+            unexpected.release()
+            return testing.assert(false, "repeated axis accepted")
+        },
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "wrong reduction error")?,
+    }
+    defer let result = source.then_reduce_axes_keep_dims([UInt64(1)], 1.0, tensor.add_elements).unwrap().wait().unwrap()
+    defer let value = download(result).unwrap()
+    testing.assert_eq(value[0], Float32(11.0), "producer lost its output")
+}
+
+fn scale_embedding(value: Float32) -> Float32 {
+    value * 0.5
+}
+
+test "pending broadcast expands an embedding row before a resident map" {
+    defer let device = compiled_test_device()?
+    let table = [Float32(1.5), -2.0, 4.0, -8.0]
+    defer let weights = device.upload(table.as_slice(), [UInt64(2), 2]).unwrap()
+    let ids = [UInt32(1)]
+    let row = submit_gather_rows(weights, ids.as_slice()).unwrap()
+    let expanded = row.then_broadcast_to([UInt64(2), 3, 2]).unwrap()
+    let scaled = expanded.map(scale_embedding).unwrap()
+    defer let result = scaled.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    let expected = [Float32(2.0), -4.0, 2.0, -4.0, 2.0, -4.0, 2.0, -4.0, 2.0, -4.0, 2.0, -4.0]
+    testing.assert_eq(result.dimensions(), [UInt64(2), 3, 2], "the result lost a broadcast axis")?
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "the broadcast read or repeated the wrong row")?
+}
+
+test "resident strided copy preserves large tiled packed and fallback layouts" {
+    defer let device = compiled_test_device()?
+    defer var data: mem.Vec[UInt32] = mem.Vec.new()
+    &data.reserve(24576).unwrap()
+    for i in UInt64(0)..24576 {
+        &data.push(UInt32.max - UInt32(i)).unwrap()
+    }
+
+    // Both dimensions have partial tiles, and every word is distinctive.
+    defer let rectangle = device.upload(data.as_slice().subspan(0, 17028).unwrap(), [UInt64(129), 132]).unwrap()
+    defer let transposed = rectangle.permute_axes([UInt64(1), 0]).unwrap()
+    defer let flipped = download(transposed).unwrap()
+    for row in UInt64(0)..132 {
+        for column in UInt64(0)..129 {
+            testing.assert_eq(flipped[row * 129 + column], data[column * 132 + row], "partial transpose tile changed a word")?
+        }
+    }
+
+    // A retained producer must remain valid after the packed permutation.
+    defer let joined = device.upload(data.as_slice(), [UInt64(4), 32, 6, 32]).unwrap()
+    defer let producer = ready(joined).unwrap()
+    defer let ordered = producer.retain_output().unwrap().permute_axes([UInt64(0), 2, 1, 3]).unwrap().wait().unwrap()
+    defer let packed = download(ordered).unwrap()
+    for batch in UInt64(0)..4 {
+        for head in UInt64(0)..6 {
+            for time in UInt64(0)..32 {
+                for feature in UInt64(0)..32 {
+                    let from = ((batch * 32 + time) * 6 + head) * 32 + feature
+                    let to = ((batch * 6 + head) * 32 + time) * 32 + feature
+                    testing.assert_eq(packed[to], data[from], "packed head permutation changed a word")?
+                }
+            }
+        }
+    }
+    defer let untouched = producer.wait().unwrap()
+    defer let original = download(untouched).unwrap()
+    testing.assert_eq(original.as_slice(), data.as_slice(), "retained input changed")?
+
+    // The odd trailing extent cannot use four-word groups.
+    defer let row = device.upload(data.as_slice().subspan(0, 129).unwrap(), [UInt64(1), 129]).unwrap()
+    defer let expanded = row.broadcast_to([UInt64(132), 129]).unwrap()
+    defer let repeated = download(expanded).unwrap()
+    for i in UInt64(0)..17028 {
+        testing.assert_eq(repeated[i], data[i % 129], "fallback broadcast changed a word")?
+    }
+    .Ok(())
+}
+
+test "pending reshape returns the same operation on a shape error" {
+    defer let device = compiled_test_device()?
+    let values = [Float32(8.0), -4.0, 6.0, -2.0]
+    defer let input = device.upload(values.as_slice(), [UInt64(1), 4]).unwrap()
+    let ids = [UInt32(0)]
+    let row = submit_gather_rows(input, ids.as_slice()).unwrap()
+    let recovered = match row.reshape([UInt64.max, 2]) {
+        Ok(unexpected) => {
+            unexpected.release()
+            return testing.assert(false, "reshape accepted an overflowing extent")
+        },
+        Err(original) => original,
+    }
+    let same = match recovered.reshape([UInt64(3)]) {
+        Ok(unexpected) => {
+            unexpected.release()
+            return testing.assert(false, "reshape changed the element count")
+        },
+        Err(original) => original,
+    }
+    let reshaped = match same.reshape([UInt64(4)]) {
+        Ok(result) => result,
+        Err(original) => {
+            original.release()
+            return testing.assert(false, "reshape refused an equal element count")
+        },
+    }
+    let scaled = reshaped.map(scale_embedding).unwrap()
+    defer let result = scaled.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    let expected = [Float32(4.0), -2.0, 3.0, -1.0]
+    testing.assert_eq(result.dimensions(), [UInt64(4)], "pending reshape returned the wrong dimensions")?
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "pending reshape changed the order of the values")?
+}
+
+test "consuming pending reshape settles both invalid head geometries and retains the producer" {
+    defer let device = compiled_test_device()?
+    defer var arena = Arena.open(device, 1048576).unwrap()
+    {
+        let values = [Float32(1.0), -2.0, 3.0, -4.0, 5.0, -6.0]
+        defer let source = arena.handle().upload(values.as_slice(), [UInt64(2), 3]).unwrap()
+        defer let producer = submit_map(source, identity_f32).unwrap()
+        let wrong_split = producer.retain_output().unwrap().dependency().reshape_or_release([UInt64(2), 2, 2])
+        match wrong_split {
+            Err(Shape) => (),
+            Ok(unexpected) => {
+                unexpected.release()
+                return testing.assert(false, "invalid head split accepted")
+            },
+            Err(_) => return testing.assert(false, "invalid head split reported the wrong reason"),
+        }
+        defer let heads = producer.retain_output().unwrap().dependency().reshape_or_release([UInt64(2), 1, 3]).unwrap()
+        let wrong_join = heads.retain_output().unwrap().dependency().reshape_or_release([UInt64.max, 2])
+        match wrong_join {
+            Err(Shape) => (),
+            Ok(unexpected) => {
+                unexpected.release()
+                return testing.assert(false, "overflowing head join accepted")
+            },
+            Err(_) => return testing.assert(false, "invalid head join reported the wrong reason"),
+        }
+        defer let joined = heads.reshape_or_release([UInt64(2), 3]).unwrap().wait().unwrap()
+        defer let observed = download(joined).unwrap()
+        testing.assert_eq(observed.as_slice(), values.as_slice(), "successful reshape changed values")?
+        defer let original = producer.wait().unwrap()
+        defer let retained = download(original).unwrap()
+        testing.assert_eq(retained.as_slice(), values.as_slice(), "refusal damaged retained producer")?
+    }
+    &arena.reset().unwrap()
+    .Ok(())
+}
+
+test "queued retained broadcasts read the saved row across rank changes" {
+    defer let device = compiled_test_device()?
+    defer let input = device.matrix([[Float32(2.0), -1.0]]).unwrap()
+    defer let producer = submit_map(input, increment).unwrap()
+    match producer.retain_output().unwrap().broadcast_to([UInt64(3), 3]) {
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "incompatible trailing axis accepted")
+        },
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "wrong broadcast error")?,
+    }
+    let saved = producer.retain_output().unwrap()
+    let empty = producer.retain_output().unwrap().broadcast_to([UInt64(0), 2]).unwrap()
+    let advanced = producer.map(double).unwrap()
+    let expanded = saved.broadcast_to([UInt64(2), 2, 2]).unwrap()
+    defer let output = expanded.wait().unwrap()
+    defer let other = advanced.wait().unwrap()
+    defer let zero = empty.wait().unwrap()
+    defer let values = download(output).unwrap()
+    defer let after = download(other).unwrap()
+    testing.assert_eq(zero.dimensions(), [UInt64(0), 2], "empty broadcast")?
+    testing.assert_eq(output.dimensions(), [UInt64(2), 2, 2], "leading axis")?
+    testing.assert_eq(values.as_slice(), [Float32(3.0), 0.0, 3.0, 0.0, 3.0, 0.0, 3.0, 0.0].as_slice(), "saved row")?
+    testing.assert_eq(after.as_slice(), [Float32(6.0), 0.0].as_slice(), "advanced row")?
+}
+
+test "queued retained branches preserve the source and scatter duplicate rows in order" {
+    defer let device = compiled_test_device()?
+    let data = [Float32(1e20), 2.0, -1e20, 3.0, 1.0, 4.0]
+    defer let input = device.upload(data.as_slice(), [UInt64(3), 2]).unwrap()
+    let producer = submit_map(input, identity_f32).unwrap()
+    let snapshot = producer.retain_output().unwrap()
+    let columns = producer.retain_output().unwrap()
+    let rows = producer.retain_output().unwrap()
+    let lookup = producer.retain_output().unwrap()
+    let transposed = columns.permute_axes([UInt64(1), 0]).unwrap()
+    let advanced = producer.then_gather_rows([UInt32(1)].as_slice()).unwrap()
+    let gathered = lookup.gather_rows([UInt32(2), 0, 2].as_slice()).unwrap()
+    let grouped = rows.scatter_add_rows([UInt32(1), 1, 1].as_slice(), 2).unwrap()
+    defer let selected = gathered.wait().unwrap()
+    defer let selected_data = download(selected).unwrap()
+    defer let original = snapshot.wait().unwrap()
+    defer let result = advanced.wait().unwrap()
+    defer let sums = grouped.wait().unwrap()
+    defer let flipped = transposed.wait().unwrap()
+    defer let a = download(original).unwrap()
+    defer let b = download(result).unwrap()
+    defer let c = download(sums).unwrap()
+    defer let d = download(flipped).unwrap()
+    testing.assert_eq(a.as_slice(), data.as_slice(), "saved result changed")?
+    testing.assert_eq(b.as_slice(), [Float32(-1e20), 3.0].as_slice(), "producer could not advance")?
+    testing.assert_eq(selected_data.as_slice(), [Float32(1.0), 4.0, 1e20, 2.0, 1.0, 4.0].as_slice(), "retained gather lost a repeated row")?
+    testing.assert_eq(c.as_slice(), [Float32(0.0), 0.0, 1.0, 9.0].as_slice(), "scatter reordered additions")?
+    testing.assert_eq(flipped.dimensions(), [UInt64(2), 3], "wrong transpose shape")?
+    testing.assert_eq(d.as_slice(), [Float32(1e20), -1e20, 1.0, 2.0, 3.0, 4.0].as_slice(), "wrong transpose")?
+}
+
+test "queued retained invalid permutations and indices leave the producer usable" {
+    defer let device = compiled_test_device()?
+    defer let input = device.matrix([[Float32(7.0), 11.0]]).unwrap()
+    defer let producer = submit_map(input, identity_f32).unwrap()
+    match producer.retain_output().unwrap().permute_axes([UInt64(1), 1]) {
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "duplicate axis accepted")
+        },
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "wrong permutation error")?,
+    }
+    match producer.retain_output().unwrap().gather_rows([UInt32(1)].as_slice()) {
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "invalid gather accepted")
+        },
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "wrong gather error")?,
+    }
+    match producer.retain_output().unwrap().scatter_add_rows([UInt32(2)].as_slice(), 2) {
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "invalid row accepted")
+        },
+        Err(reason) => testing.assert_eq(reason, GpuError.Shape, "wrong scatter error")?,
+    }
+    defer let result = producer.wait().unwrap()
+    defer let values = download(result).unwrap()
+    testing.assert_eq(values[1], Float32(11.0), "lost producer after refusal")?
+}
+
+test "dropout offsets retain all lanes across a workgroup and high counter carry" {
+    defer let device = compiled_test_device()?
+    let key = tensor.RandomKey.from_seed(81985529216486895).with_stream(324508639)
+    let rule = tensor.Dropout.new(0.5).unwrap()
+    for offset in [UInt64(1), 2, 3, 17179869183, UInt64.max] {
+        let start = offset / 4
+        let mask = device.dropout_mask_pending(rule, key.with_offset(offset), [UInt64(256)]).unwrap().unwrap()
+        defer let result = mask.wait().unwrap()
+        defer let actual = download(result).unwrap()
+        for i in UInt64(0)..256 {
+            let at = offset % 4 + i
+            let draw = key.uniform_block(start + at / 4)[at % 4]
+            let expected = if draw < 0.5 {
+                Float32(0.0)
+            } else {
+                Float32(2.0)
+            }
+            testing.assert_eq(actual[i], expected, "shifted resident mask")?
+        }
+    }
+}
+
+test "dropout device matches exact masks for extreme probabilities" {
+    defer let device = compiled_test_device()?
+    let key = tensor.RandomKey.from_seed(81985529216486895).with_stream(324508639).with_offset(17179869183)
+    for probability in [Float32.from_bits(1), Float32(0.000000059604644775390625), Float32(0.2), Float32.from_bits(1065353215)] {
+        let rule = tensor.Dropout.new(probability).unwrap()
+        let shape = [UInt64(259)]
+        defer let expected = rule.mask(key, shape).unwrap().unwrap()
+        let pending = device.dropout_mask_pending(rule, key, shape).unwrap().unwrap()
+        defer let result = pending.wait().unwrap()
+        defer let actual = download(result).unwrap()
+        for i in UInt64(0)..259 {
+            testing.assert_eq(actual[i].to_bits(), expected.values()[i].to_bits(), "inverted mask bits")?
+        }
+    }
+}
+
+test "gpu completion without a result preserves both queued consumers" {
+    defer let device = compiled_test_device()?
+    defer let values = device.matrix([[Float32(1.0), 3.0]]).unwrap()
+    let producer = submit_map(values, double).unwrap()
+    let first_input = producer.retain_output().unwrap()
+    let second_input = producer.retain_output().unwrap()
+    let first = first_input.map(double).unwrap()
+    let second = second_input.map(identity_f32).unwrap()
+    let completion = producer.into_completion()
+    defer let first_result = first.wait().unwrap()
+    defer let second_result = second.wait().unwrap()
+    completion.wait().unwrap()
+    defer let first_values = download(first_result).unwrap()
+    defer let second_values = download(second_result).unwrap()
+    testing.assert_eq(first_values[0], Float32(4.0), "first retained branch")?
+    testing.assert_eq(first_values[1], Float32(12.0), "first result stays live")?
+    testing.assert_eq(second_values[0], Float32(2.0), "second retained branch")?
+    testing.assert_eq(second_values[1], Float32(6.0), "second result stays live")
+}
+
+test "gpu completion without a result settles an unconsumed operation" {
+    defer let device = compiled_test_device()?
+    defer let values = device.matrix([[Float32(1.0)]]).unwrap()
+    let unused = submit_map(values, double).unwrap().into_completion()
+    unused.wait().unwrap()
+    // Reuse the same device. A completion owns no result tensor.
+    let next = submit_map(values, double).unwrap().into_completion()
+    next.release()
+    .Ok(())
+}
+
+test "gpu completion keeps arena storage live until settlement" {
+    defer let device = compiled_test_device()?
+    defer var arena = Arena.open(device, 1048576).unwrap()
+    let completion = {
+        let handle = arena.handle()
+        defer let values = handle.matrix([[Float32(2.0)]]).unwrap()
+        submit_map(values, double).unwrap().into_completion()
+    }
+    completion.wait().unwrap()
+    &arena.reset().unwrap()
+    .Ok(())
+}
+
+fn split_test_values(value: Float32) -> [Float32; 2] where carries() {
+    [value, value + 1.0]
+}
+
+test "device split map retains both result generations for independent consumers" {
+    defer let device = compiled_test_device()?
+    let values = [Float32(-0.0), -1.0, 2.0, Float32.from_bits(1), Float32.from_bits(2143289344)]
+    defer let input = device.upload(values.as_slice(), [UInt64(5)]).unwrap()
+    defer let producer = ready(input).unwrap()
+    let source = producer.retain_output().unwrap()
+    let (first, second) = source.map_split(split_test_values).unwrap()
+    let left_saved = first.save_again().unwrap()
+    let right_saved = second.save_again().unwrap()
+    let joined = first.zip(second, tensor.add_elements).unwrap()
+    defer let sum = joined.wait().unwrap()
+    defer let left = left_saved.wait().unwrap()
+    defer let right = right_saved.wait().unwrap()
+    defer let a = download(left).unwrap()
+    defer let b = download(right).unwrap()
+    defer let c = download(sum).unwrap()
+    for i in UInt64(0)..values.length() {
+        let expected = split_test_values(values[i])
+        testing.assert_eq(a[i].to_bits(), expected[0].to_bits(), "first split result")?
+        testing.assert_eq(b[i].to_bits(), expected[1].to_bits(), "second split result")?
+        testing.assert_eq(c[i].to_bits(), (expected[0] + expected[1]).to_bits(), "both results can feed one successor")?
+    }
+    .Ok(())
+}
+
+test "resident seeded matrix contraction preserves live ordered accumulators" {
+    defer let device = compiled_test_device()?
+    let negative_zero = Float32.from_bits(2147483648)
+    defer let left = device.upload([Float32(1.0), 1.0, negative_zero, negative_zero].as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let right = device.upload([Float32(-1e20), 1.0, 1.0, 1.0].as_slice(), [UInt64(2), 2, 1]).unwrap()
+    defer let seed = device.upload([Float32(1e20), negative_zero].as_slice(), [UInt64(2), 1, 1]).unwrap()
+    defer let result = ready(left).unwrap().seeded_batched_matmul(ready(right).unwrap(), ready(seed).unwrap()).unwrap().wait().unwrap()
+    defer let values = download(result).unwrap()
+    testing.assert_eq(values[0].to_bits(), Float32(1.0).to_bits(), "live contraction seed rounded as post-add")?
+    testing.assert_eq(values[1].to_bits(), negative_zero.to_bits(), "seeded negative zero disappeared")?
+    defer let unchanged = download(seed).unwrap()
+    testing.assert_eq(unchanged[0].to_bits(), Float32(1e20).to_bits(), "initial storage changed")?
+    let empty: [Float32; 0] = []
+    defer let no_left = device.upload(empty.as_slice(), [UInt64(1), 0]).unwrap()
+    defer let no_right = device.upload(empty.as_slice(), [UInt64(0), 2]).unwrap()
+    let special = Float32.from_bits(2143289345)
+    defer let initial = device.matrix([[negative_zero, special]]).unwrap()
+    defer let copied = ready(no_left).unwrap().seeded_batched_matmul(ready(no_right).unwrap(), ready(initial).unwrap()).unwrap().wait().unwrap()
+    defer let bits = download(copied).unwrap()
+    testing.assert_eq(bits[0].to_bits(), negative_zero.to_bits(), "empty seed lost signed zero")?
+    testing.assert_eq(bits[1].to_bits(), special.to_bits(), "empty seed changed raw NaN bits")?
+    defer let bad = device.upload([Float32(0.0)].as_slice(), [UInt64(1), 1, 1]).unwrap()
+    defer let refused = ready(left).unwrap().seeded_batched_matmul(ready(right).unwrap(), ready(bad).unwrap())
+    testing.assert(refused.is_err(), "different seed shape admitted")
 }

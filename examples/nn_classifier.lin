@@ -1,0 +1,164 @@
+// A reusable two-layer classifier trained from one model declaration.
+import std.cli
+import std.env
+import std.gpu
+import std.io
+import std.nn
+import std.tensor
+import std.testing
+import std.text
+
+use nn.ModuleSpec
+
+@derive(Display, Release, From[tensor.OptimizerError], From[nn.TrainingError], From[io.IoError])
+enum ClassifierError {
+    Optimizer(tensor.OptimizerError),
+    Training(nn.TrainingError),
+    Output(io.IoError),
+    Incorrect,
+}
+
+type Bit = UInt8 where it in 0..=1
+
+impl text.Parse for Bit {
+    fn parse(text: Str) -> Result[Bit, text.ParseError] where carries() {
+        if text == "0" {
+            return .Ok(Bit(0))
+        }
+        if text == "1" {
+            return .Ok(Bit(1))
+        }
+        .Err(.Syntax(0))
+    }
+}
+
+fn examples() -> [[Float32; 2]; 4] {
+    [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+}
+
+let classes: [UInt32; 4] = [0, 1, 1, 0]
+
+@derive(Release, nn.ModuleSpec)
+struct XorSpec {
+    hidden: nn.DenseRows[2, 4],
+    activation: nn.ReluSpec[nn.Features[4]],
+    output: nn.DenseRows[4, 2],
+}
+
+fn classifier(device: gpu.DeviceRequest) -> Result[nn.ModuleTrainer[XorSpec.Built], ClassifierError] {
+    let optimizer = nn.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0)?
+    let model = XorSpec {
+        hidden = nn.Dense.rows(weights: [[Float32(1.0), 1.0], [-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]], bias: [Float32(0.0), 1.0, 0.0, 0.0]),
+        activation = nn.relu_spec[4](),
+        output = nn.Dense.rows(weights: [[Float32(0.1), -0.1, 0.1, -0.1], [-0.1, 0.1, -0.1, 0.1]], bias: [Float32(0.0), 0.0]),
+    }
+    .Ok(nn.train_model(model, optimizer, device: device, workers: .Sequential)?)
+}
+
+fn main() -> Result[UInt8, ClassifierError] {
+    defer var command = cli.Command.new("nn_classifier", "Train a neural network to learn XOR.")
+    &command.flag("cpu", "--cpu", "Train on the CPU (default)")
+    &command.flag("gpu", "--gpu", "Train on the GPU")
+    &command.option("device", "--device", "Select cpu, gpu, metal, vulkan or auto")
+    &command.option("steps", "--steps", "Number of training updates", default: .Some("150"), short: .Some("-n"))
+    &command.positional("A", "First binary input (0 or 1)", required: false)
+    &command.positional("B", "Second binary input (0 or 1)", required: false)
+    let args = env.args()
+    defer let matches = command.parse_args(args) else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if matches.is_help() {
+        return .Ok(command.print_help(borrow matches))
+    }
+    let use_gpu = matches.flag("gpu")
+    if use_gpu && matches.flag("cpu") {
+        return .Ok(command.usage_error(args, "Select either --cpu or --gpu."))
+    }
+    if matches.is_supplied("device") && (use_gpu || matches.flag("cpu")) {
+        return .Ok(command.usage_error(args, "--device conflicts with --cpu and --gpu."))
+    }
+    let requested = matches.get_optional[gpu.DeviceRequest]("device") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    let steps = matches.get[UInt64]("steps") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if steps == 0 {
+        return .Ok(command.usage_error(args, "--steps must be positive."))
+    }
+    let a = matches.get_optional_positional[Bit]("A") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    let b = matches.get_optional_positional[Bit]("B") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    let selected: Option[(Bit, Bit)] = match (a, b) {
+        (Some(left), Some(right)) => .Some((left, right)),
+        (None, None) => .None,
+        _ => return .Ok(command.usage_error(args, "Supply either zero or two binary inputs.")),
+    }
+    let request = if use_gpu {
+        gpu.DeviceRequest.Gpu
+    } else {
+        requested.unwrap_or(.Cpu)
+    }
+    defer let session = classifier(request)?
+    let initial = session.evaluate(examples(), classes, ties: .Last)?
+    defer let model = session.fit(examples(), classes, updates: steps)?
+    let trained = model.evaluate(examples(), classes, ties: .Last)?
+    io.println("Training loss: {initial.loss:.4} -> {trained.loss:.4}")?
+    io.println("A B | Expected Predicted | Class scores (0, 1)")?
+    for row in UInt64(0)..4 {
+        let a = row / 2
+        let b = row % 2
+        let prediction = trained.predictions[row]
+        io.println("{a} {b} | {classes[row]}        {prediction}         | {trained.logits[row][0]:.3}, {trained.logits[row][1]:.3}")?
+    }
+    if !trained.all_correct() {
+        return .Err(.Incorrect)
+    }
+    io.println("All four XOR examples classified correctly.")?
+    match selected {
+        Some((a, b)) => {
+            let Bit(left) = a
+            let Bit(right) = b
+            let prediction = model.predict([Float32(left), Float32(right)], ties: .Last)?
+            io.println("XOR({left}, {right}) = {prediction}")?
+        },
+        None => (),
+    }
+    .Ok(0)
+}
+
+test "XOR bit parser accepts exactly binary tokens" {
+    for value in ["0", "1"] {
+        testing.assert(value.parse[Bit]().is_ok(), "legal binary token rejected")?
+    }
+    for value in ["", "2", "-1", "+1", "01"] {
+        testing.assert(value.parse[Bit]().is_err(), "invalid binary token accepted")?
+    }
+    .Ok(())
+}
+
+test "one persistent classifier records and trains on CPU and GPU" {
+    defer let cpu = classifier(.Cpu).unwrap().fit(examples(), classes, updates: 150).unwrap()
+    let cpu_result = cpu.evaluate(examples(), classes, ties: .Last)
+    testing.assert(cpu_result.unwrap().all_correct(), "CPU classifier did not learn XOR")?
+    let selected = match classifier(.Gpu) {
+        Ok(value) => value,
+        Err(Training(Device(Unavailable))) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU classifier opening failed"),
+    }
+    defer let resident = selected.fit(examples(), classes, updates: 150).unwrap()
+    let gpu_result = resident.evaluate(examples(), classes, ties: .Last)
+    testing.assert(gpu_result.unwrap().all_correct(), "GPU classifier did not learn XOR")?
+    testing.assert_eq(resident.predict([Float32(1.0), 0.0], ties: .Last).unwrap(), UInt32(1), "resident query changed")?
+    defer let bytes = resident.save_weights().unwrap()
+    defer var restored = classifier(.Cpu).unwrap()
+    &restored.load_weights(bytes.as_slice()).unwrap()
+    for index in UInt64(0)..restored.parameters().length() {
+        testing.assert_eq(restored.parameters().values(index).unwrap(), resident.parameters().values(index).unwrap(), "named model weight changed on restore")?
+    }
+    let assessment = restored.evaluate(examples(), classes, ties: .Last).unwrap()
+    testing.assert(assessment.all_correct(), "restored GPU weights did not run on CPU")
+}

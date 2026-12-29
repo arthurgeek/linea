@@ -59,7 +59,7 @@ fn check_compiled_deferred(device: gpu.Device) -> Result[UInt8, gpu.GpuError] {
     let right = right_arena.handle().upload([UInt32(1065353216), 1065353216, 1056964608].as_slice(), shape)?
     defer let first = gpu.prepare_map(left, halve)?
     let second = gpu.prepare_map(right, keep_scale)?
-    let joined = gpu.zip_deferred_compiled(first, second, plan)?.then_map(replace_zero)?
+    let joined = gpu.zip_deferred_compiled(first, second, plan)?.map(replace_zero)?
     defer let pending = joined.submit()?
     &right_arena.reset()?
     let result = pending.wait()?
@@ -109,7 +109,7 @@ fn check_compiled_join(device: gpu.Device, trace_only: Bool) -> Result[UInt8, gp
     let right = right_arena.handle().upload([UInt32(1065353216), 1056964608].as_slice(), shape)?
     defer let first = gpu.submit_map(left, halve)?
     let second = gpu.submit_map(right, keep_scale)?
-    let pending = gpu.zip_pending_compiled(first, second, plan)?
+    let pending = first.zip_compiled(second, plan)?
     let result = pending.wait()?
     &right_arena.reset()?
     defer let host = gpu.download(result)?
@@ -122,7 +122,7 @@ fn check_compiled_join(device: gpu.Device, trace_only: Bool) -> Result[UInt8, gp
     defer let first = gpu.submit_map(left, halve)?
     let wrong = right_arena.handle().upload([UInt32(1065353216), 1056964608].as_slice(), [UInt64(2), 1])?
     let second = gpu.submit_map(wrong, keep_scale)?
-    match gpu.zip_pending_compiled(first, second, plan) {
+    match first.zip_compiled(second, plan) {
         Err(Shape) => (),
         Err(error) => return .Err(error),
         Ok(unexpected) => {

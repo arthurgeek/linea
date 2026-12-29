@@ -879,6 +879,10 @@ pub fn resumableLibraryOfMemory(gpa: std.mem.Allocator, entry: []const u8, files
 /// The library modules `program`, loaded without the checked library, holds,
 /// sorted, or null where its own files keep it from resuming.
 fn resumableLibraryIn(gpa: std.mem.Allocator, program: *const Program) !?[]const []const u8 {
+    // The standard library compiled as itself has no application to
+    // continue. Its primary belongs to the library, so canResume cannot
+    // use a prefix even if all of the requested modules are present.
+    if (program.root().library) return null;
     if (!@import("../sema/resolve.zig").applicationMayResume(program)) return null;
     var dirs: std.ArrayList([]const u8) = .empty;
     for (program.modules) |module| {
@@ -890,6 +894,28 @@ fn resumableLibraryIn(gpa: std.mem.Allocator, program: *const Program) !?[]const
         }
     }.lessThan);
     return try dirs.toOwnedSlice(gpa);
+}
+
+test "the standard library as its own root never requests a checked prefix" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const files = [_]InMemoryFile{
+        .{ .path = "unit/linea.json", .text = "{\"kind\":\"library\",\"name\":\"std\"}" },
+        .{ .path = "unit/root.lin", .text = "pub fn answer() -> UInt8 { 42 }" },
+        .{ .path = "unit/cli/check.lin", .text = "test \"example\" { .Ok(()) }" },
+    };
+    for ([_]Purpose{ .program, .tests }) |purpose| {
+        try testing.expect((try resumableLibraryOfMemory(gpa, "unit", &files, purpose)) == null);
+    }
+
+    // The manifest decides this property, not the directory's spelling or
+    // the fact that the primary is a library.
+    const ordinary = [_]InMemoryFile{
+        .{ .path = "std/linea.json", .text = "{\"kind\":\"library\",\"name\":\"local\"}" },
+        .{ .path = "std/root.lin", .text = "pub fn answer() -> UInt8 { 42 }" },
+    };
+    try testing.expect((try resumableLibraryOfMemory(gpa, "std", &ordinary, .program)) != null);
 }
 
 /// Whether the embedded library holds a module in `dir`.
@@ -3753,8 +3779,90 @@ fn checkWholeInternal(
 ) !Semantics {
     var semantics = try checkProgramInternal(gpa, scratch, program, source_interner, sink, purpose, resumed_from, false);
     errdefer semantics.deinit(gpa);
-    try checkInstantiations(gpa, &semantics, sink);
+    // Discovery publishes diagnostics only. Its tables and reopened pool
+    // are deinitialized before returning, while the semantic tables and
+    // diagnostic text belong to the caller's retained arena.
+    try checkInstantiations(scratch, &semantics, sink);
     return semantics;
+}
+
+test "whole checks release instance scratch without losing semantic results" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    var sink = Sink.init(gpa);
+    const text =
+        \\fn relay(values: [Float32; 4]) -> [Float32; 4] { values + values }
+        \\fn forward(values: [Float32; 4]) -> [Float32; 4] { relay(values) }
+        \\fn main() -> UInt8 {
+        \\    let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let result = forward(values)
+        \\    UInt8(result[0])
+        \\}
+    ;
+    const files = [_]InMemoryFile{.{ .path = "main.lin", .text = text }};
+    const program = try loadFromMemory(gpa, &table, &sink, &names, "main.lin", &files, .program, false, .borrow);
+    var counted = testing.FailingAllocator.init(testing.allocator, .{});
+    var semantics = try checkWhole(gpa, counted.allocator(), &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(semantics.res.entry != .none);
+    try testing.expectEqual(@import("../sema/types.zig").TypeId.u8, semantics.typing.declReturn(semantics.res.entry));
+
+    const Probe = struct {
+        fn run(scratch: std.mem.Allocator, retained: std.mem.Allocator, checked: *const Semantics) !void {
+            var diagnostics = Sink.init(retained);
+            try checkInstantiations(scratch, checked, &diagnostics);
+            try testing.expect(!diagnostics.hasErrors());
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{ gpa, &semantics });
+}
+
+test "whole checks retain layout diagnostics after discovery scratch is released" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    var sink = Sink.init(gpa);
+    const text =
+        \\import std.mem
+        \\@(copyable)
+        \\struct Particle { id: UInt8 }
+        \\fn read_id[let n: UInt64](particles: [Particle; n]) -> UInt8 {
+        \\    particles.as_slice()[0].id
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let first = read_id([Particle { id = 7 }])
+        \\    let particles = mem.to_soa([Particle { id = 7 }])
+        \\    if read_id(particles) == first { 0 } else { 1 }
+        \\}
+    ;
+    const files = [_]InMemoryFile{.{ .path = "main.lin", .text = text }};
+    const program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &files, .program, .borrow);
+    var semantics = checked: {
+        var temporary = std.heap.ArenaAllocator.init(testing.allocator);
+        defer temporary.deinit();
+        var counted = testing.FailingAllocator.init(temporary.allocator(), .{});
+        var result = try checkWhole(gpa, counted.allocator(), &program, &names, &sink, .program);
+        errdefer result.deinit(gpa);
+        try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+        break :checked result;
+    };
+    defer semantics.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    const diagnostic = sink.items()[0];
+    try testing.expectEqual(.t_soa_layout, diagnostic.code);
+    const label = diagnostic.primaryLabel() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("particles.as_slice()", label.span.slice(text));
+    try testing.expectEqualStrings(@import("../sema/typecheck.zig").columnar_row_slice_message, diagnostic.message);
+    try testing.expectEqualStrings(@import("../sema/typecheck.zig").columnar_row_slice_help, label.message);
 }
 
 /// The rules only instance discovery can settle, reported.
@@ -10159,6 +10267,7 @@ test "slow: GPU selector declarations have their certified signatures" {
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(sink body: fn(value: Float32) -> Float32)" },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(inout value: Float32) -> Float32)" },
         .{ .before = "linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32)", .after = "linea_gpu_reduce_function(body: fn(left: Float32, sink right: Float32) -> Float32)" },
+        .{ .before = "linea_gpu_zip_uniform_function(body: fn(left: Float32, right: Float32, scalar: Float32) -> Float32)", .after = "linea_gpu_zip_uniform_function(body: fn(left: Float32, right: Float32, scalar: UInt32) -> Float32)" },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: inout fn(value: Float32) -> Float32)" },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(value: Float32) -> Float32 where carries(value))", .refusal = null },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32) -> UInt64", .after = "linea_gpu_function(body: fn(value: Float32) -> Float32) -> UInt64 where carries(body)", .refusal = null },
@@ -10198,7 +10307,11 @@ test "slow: GPU selector declarations have their certified signatures" {
             const raw = held.typing.raw_accesses;
             for ([_]struct { decl: DeclId, kind: @import("../sema/types.zig").GpuSelectorKind }{
                 .{ .decl = raw.gpu_function, .kind = .map },
+                .{ .decl = raw.gpu_scan_words, .kind = .scan_words },
                 .{ .decl = raw.gpu_reduce_function, .kind = .reduce },
+                .{ .decl = raw.gpu_zip_uniform_function, .kind = .zip_uniform },
+                .{ .decl = raw.gpu_zip_uniform_pair_function, .kind = .zip_uniform_pair },
+                .{ .decl = raw.gpu_zip_uniform_triple_function, .kind = .zip_uniform_triple },
                 .{ .decl = raw.gpu_matmul_function, .kind = .matmul },
             }) |selector| {
                 try testing.expect(selector.decl != .none);

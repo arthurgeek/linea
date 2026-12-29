@@ -1,0 +1,15 @@
+import std.tensor
+
+fn escaped() -> tensor.TensorView[UInt32, 2] {
+    let rows = [[UInt32(1), 2], [UInt32(3), 4]]
+    tensor.matrix_view(rows.as_slice()).unwrap()
+}
+
+fn main() -> UInt8 {
+    let view = escaped()
+    if view.length() == 4 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,22 @@
+import std.env
+import std.io
+import std.mem
+import std.text
+
+use io.Reader
+
+fn main() -> UInt8 {
+    if env.args().at(1) == .Some("--wait") {
+        io.println("ready").unwrap()
+        defer var bytes = mem.system().acquire(1).unwrap()
+        var input = io.stdin()
+        if (&input.read_some(&bytes, offset: 0, count: 1)).unwrap() != 1 {
+            return 3
+        }
+    }
+    let digest = env.executable_identity() else |_| {
+        return 2
+    }
+    io.println("{text.hex_encoded(digest.as_slice())}").unwrap()
+    0
+}

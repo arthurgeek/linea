@@ -1,0 +1,5 @@
+error[T-Derive]: this derive entry is not supported
+  --> tests/construction_derive/a_product_type_fold_refuses_an_empty_struct.lin:11:9
+   |
+11 | @derive(Packed)
+   |         ^^^^^^ a structural type fold needs a nonempty product within the compiler's type nesting limit

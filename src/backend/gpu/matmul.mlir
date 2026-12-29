@@ -37,9 +37,7 @@ $initialize$
         %more = spirv.ULessThan %k, %inner : i32
         spirv.BranchConditional %more, ^body, ^done
       ^body:
-        %ai = spirv.IAdd %base, %k : i32
-        %bbase = spirv.IMul %k, %columns : i32
-$right_index$        %ap = spirv.AccessChain %in[%z, %ai] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
+$left_index$$right_index$        %ap = spirv.AccessChain %in[%z, %ai] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
         %bp = spirv.AccessChain %right[%z, %bi] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
         %a = spirv.Load "StorageBuffer" %ap : [[word]]
         %b = spirv.Load "StorageBuffer" %bp : [[word]]

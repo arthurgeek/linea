@@ -62,3 +62,32 @@ arithmetic everywhere else on that device would lose observable results.
 **Use a successful device probe as a precision guarantee.** A finite set of
 quotients or cancellation cases can detect regressions. It cannot establish
 correct rounding for every operand pair a program may supply.
+
+## Native Metal guarded profile
+
+The standalone Metal provider can translate the same validated guarded
+SPIR-V images, preferring the explicit-FMA encoding when present. Each
+alternate carries its own checked binding layout alongside the software
+entry. The runtime uses it only after qualifying the precise arithmetic
+mode on the device. Metal's precise arithmetic contract and permitted
+rounding modes are described in sections 1.6.3 and 8.1–8.5 of the
+[Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
+
+Native pipeline compilation disables fast math. The Apple-family-7-or-newer
+capability check dispatches dynamic operand words through an explicit FMA
+and comparisons, distinguishes nearest-even from truncation with halfway
+results and checks signed zero, overflow and exceptional operands. The
+probe identifies the implemented rounding mode under the precise contract.
+It does not establish a new error bound from sampled results or qualify
+subnormal preservation. The existing operand proofs and integer fallback
+remain necessary. The qualification is repeated on each opened device.
+
+The runtime uses software entries if the capability probe or alternate
+pipeline preparation refuses them. `LINEA_GPU_NATIVE_FLOAT_MODE=software`
+selects the same binary's software control. `guarded` requires a successful
+capability probe; `auto` (the default) selects the qualified profile where
+an alternate entry exists. This is a backend diagnostic, independent of the
+matrix arithmetic policy. The generated image hash identifies the actual
+entry in runtime traces. A failed command follows the ordinary error and
+retirement path. Matrix admission and ordered matrix alternatives retain
+their existing contracts. Division remains software.

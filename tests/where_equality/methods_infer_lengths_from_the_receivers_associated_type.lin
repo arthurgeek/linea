@@ -1,0 +1,59 @@
+// An inherent generic method can infer its own length from a receiver
+// whose associated type contains that length, in either equality direction.
+trait Source {
+    type Item
+}
+
+@copyable
+struct Shape[phantom let width: UInt64] {}
+
+impl[let width: UInt64] Shape[width] {
+    fn size(_self: Self) -> UInt64 {
+        width
+    }
+}
+
+@copyable
+struct Concrete {}
+
+impl Source for Concrete {
+    type Item = Shape[3]
+}
+
+@copyable
+struct Container[T: Source] {
+    source: T,
+}
+
+impl[T: Source] Container[T] {
+    fn result[let width: UInt64](_self: Self) -> Shape[width] where T.Item == Shape[width] {
+        Shape[width] {}
+    }
+
+    fn reverse[let width: UInt64](_self: Self) -> Shape[width] where Shape[width] == T.Item {
+        Shape[width] {}
+    }
+}
+
+fn infer_symbolic[T: Source, let width: UInt64](holder: Container[T]) -> Shape[width] where T.Item == Shape[width] {
+    let result = holder.result()
+    result
+}
+
+fn width_of_three(_shape: Shape[3]) -> UInt8 {
+    7
+}
+
+fn main() -> UInt8 {
+    let holder = Container[Concrete] { source = Concrete {} }
+    let inferred = holder.result()
+    let reversed = holder.reverse()
+    let symbolic = infer_symbolic(holder)
+    if inferred.size() != 3 || reversed.size() != 3 {
+        return 1
+    }
+    if width_of_three(inferred) != 7 || width_of_three(reversed) != 7 || width_of_three(symbolic) != 7 {
+        return 1
+    }
+    0
+}

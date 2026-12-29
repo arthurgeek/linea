@@ -1,0 +1,14 @@
+import std.nn
+import std.mem
+
+pub fn replace_scope(inout scope: nn.ParameterScope, sink replacement: nn.ParameterScope) -> nn.ParameterScope where carries(scope), retains(scope: replacement) {
+    mem.replace(&scope, replacement)
+}
+
+pub fn replace_builder(inout scope: nn.ParameterBuilderScope[nn.ZeroParameterSource], sink replacement: nn.ParameterBuilderScope[nn.ZeroParameterSource]) -> nn.ParameterBuilderScope[nn.ZeroParameterSource] where carries(scope), retains(scope: replacement) {
+    mem.replace(&scope, replacement)
+}
+
+fn main() -> UInt8 {
+    0
+}

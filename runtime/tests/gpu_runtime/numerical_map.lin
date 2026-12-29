@@ -13,6 +13,29 @@ fn rounded_product_minus_one(value: Float32) -> Float32 {
     value * 0.999999940395355224609375 + (-1.0)
 }
 
+fn gelu(value: Float32) -> Float32 {
+    tensor.gelu(value)
+}
+
+fn gelu_slope(value: Float32) -> Float32 {
+    tensor.gelu_slope(value)
+}
+
+fn gelu_matches_host(device: gpu.Device) -> Bool {
+    let values = [Float32(-16.0), -14.5, -2.0, -0.0, 0.0, 0.75, 2.0, 16.0, Float32.from_bits(1), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289345)]
+    defer let input = device.upload(values.as_slice(), [values.length()]).unwrap()
+    defer let activation = gpu.submit_map(input, gelu).unwrap().wait().unwrap()
+    defer let slope = gpu.submit_map(input, gelu_slope).unwrap().wait().unwrap()
+    defer let actual = gpu.download(activation).unwrap()
+    defer let derivative = gpu.download(slope).unwrap()
+    for i in UInt64(0)..values.length() {
+        if actual[i].to_bits() != gelu(values[i]).to_bits() || derivative[i].to_bits() != gelu_slope(values[i]).to_bits() {
+            return false
+        }
+    }
+    true
+}
+
 fn main() -> UInt8 {
     let values = [
         Float32.from_bits(1),
@@ -23,6 +46,10 @@ fn main() -> UInt8 {
         Float32.from_bits(2147483648),
     ]
     let device = gpu.Device.open().unwrap()
+    if !gelu_matches_host(device) {
+        device.release()
+        return 3
+    }
     let input: tensor.Vector[Float32, gpu.Storage] = tensor.from_slice_in(device, values.as_slice(), [UInt64(6)]).unwrap()
     let rows = [[values[0], values[1], values[2]], [values[3], values[4], values[5]]]
     defer let matrix: tensor.Matrix[Float32, gpu.Storage] = tensor.matrix_in(device, rows).unwrap()

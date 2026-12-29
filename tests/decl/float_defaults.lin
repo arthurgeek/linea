@@ -1,0 +1,49 @@
+@(copyable, derive(Release))
+struct Rate {
+    peak: Float32,
+    floor: Float64,
+}
+
+let group = Rate { peak = 0.1, floor = -0.0 }
+
+let levels: [Float32; 3] = [0.1, -0.0, 1.0]
+
+fn read_rate(rate: Rate = group) -> Float64 {
+    rate.floor
+}
+
+let default_weight: Float32 = 0.1
+
+let signed_zero: Float64 = -0.0
+
+fn scalar(value: Float32 = default_weight) -> Float32 {
+    value
+}
+
+fn wide(value: Float64 = signed_zero) -> Float64 {
+    value
+}
+
+fn midpoint(value: Float32 = 1.0000000596046447753906250000000001) -> Float32 {
+    value
+}
+
+fn main() -> UInt8 {
+    let call: fn(value: Float64 = signed_zero) -> Float64 = wide
+    if scalar().to_bits() != Float32(0.1).to_bits() || scalar(value: 1.0).to_bits() != Float32(1.0).to_bits() {
+        return 1
+    }
+    if call().to_bits() != Float64(-0.0).to_bits() || call(value: 0.0).to_bits() != Float64(0.0).to_bits() {
+        return 2
+    }
+    if read_rate().to_bits() != Float64(-0.0).to_bits() {
+        return 3
+    }
+    if group.peak.to_bits() != Float32(0.1).to_bits() || levels[0].to_bits() != Float32(0.1).to_bits() || levels[1].to_bits() != Float32(-0.0).to_bits() {
+        return 4
+    }
+    if midpoint().to_bits() != 1065353217 {
+        return 5
+    }
+    0
+}

@@ -1,0 +1,113 @@
+import std.mem
+import std.testing
+
+fn scalar_binary_bits(left: Float32, right: Float32, operation: GradientBinary) -> UInt32 {
+    let expected = match operation {
+        Add => left + right,
+        Subtract => left - right,
+        Multiply => left * right,
+        Divide => left / right,
+    }
+    expected.to_bits()
+}
+
+fn assert_host_binary_bits(left: HostMatrix, right: HostMatrix) -> Result[(), testing.Failure] {
+    let a = left.dimensions()
+    let b = right.dimensions()
+    let shape = broadcast_shape[2, 2, 2](a, b).unwrap()
+    for operation in [GradientBinary.Add, .Subtract, .Multiply, .Divide] {
+        defer let result = host_binary(left, right, operation, .Threads(3)).unwrap()
+        for row in UInt64(0)..shape[0] {
+            let left_row = row % a[0]
+            let right_row = row % b[0]
+            for column in UInt64(0)..shape[1] {
+                let l = left.values()[left_row * a[1] + column % a[1]]
+                let r = right.values()[right_row * b[1] + column % b[1]]
+                testing.assert_eq(result.values()[row * shape[1] + column].to_bits(), scalar_binary_bits(l, r, operation), "pointwise replay changed scalar arithmetic bits")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+// Exercise the SIMD primitive directly so the scalar fallback cannot mask
+// a vector-tail error below the dispatch threshold.
+fn assert_simd_binary_bits(left: mem.Slice[Float32], right: mem.Slice[Float32]) -> Result[(), testing.Failure] where carries() {
+    for operation in [GradientBinary.Add, .Subtract, .Multiply, .Divide] {
+        defer var result = mem.Vec.filled(left.length(), Float32(0.0)).unwrap()
+        var apply = [left, right, operation] |inout lanes: mem.View[Float32], inout _: mem.View[Float32]| {
+            host_zip_views(left, right, operation, &lanes)
+        }
+        &result.split(left.length(), &apply)
+        for i in UInt64(0)..left.length() {
+            testing.assert_eq(result[i].to_bits(), scalar_binary_bits(left[i], right[i], operation), "SIMD changed scalar arithmetic bits")?
+        }
+        // These distinct NaN payloads must produce the canonical arithmetic
+        // NaN, even when the optimized multiplication swaps its operands.
+        testing.assert_eq(result[12].to_bits(), UInt32(2143289344), "noncanonical computed NaN")?
+        testing.assert_eq(result[13].to_bits(), UInt32(2143289344), "noncanonical computed NaN after reversal")?
+    }
+    .Ok(())
+}
+
+test "CPU pointwise SIMD preserves exceptional arithmetic and broadcast operand order" {
+    // Pair signed zeros, extrema, subnormals, infinities and distinct NaNs
+    // before applying the scalar arithmetic contract to each written operand.
+    let left_bits = [
+        UInt32(0),
+        2147483648,
+        2139095039,
+        2139095039,
+        2139095039,
+        1,
+        8388608,
+        1065353216,
+        1065353216,
+        0,
+        2139095040,
+        4286578688,
+        2143289345,
+        4286578691,
+        2147483649,
+        1099431936,
+    ]
+    let right_bits = [
+        UInt32(2147483648),
+        0,
+        2139095039,
+        4286578687,
+        1073741824,
+        1056964608,
+        1056964608,
+        0,
+        2147483648,
+        0,
+        4286578688,
+        2139095040,
+        4286578691,
+        2143289345,
+        2139095040,
+        1077936128,
+    ]
+    for count in [UInt64(8191), 8192, 8193] {
+        let shape = [UInt64(1), count]
+        defer let left = cpu_matrix_from_vec(mem.Vec.from_fn(count, [left_bits] |i| Float32.from_bits(left_bits[i % left_bits.length()])).unwrap(), shape).unwrap()
+        defer let right = cpu_matrix_from_vec(mem.Vec.from_fn(count, [right_bits] |i| Float32.from_bits(right_bits[i % right_bits.length()])).unwrap(), shape).unwrap()
+        assert_simd_binary_bits(left.values(), right.values())?
+        assert_simd_binary_bits(right.values(), left.values())?
+        assert_host_binary_bits(left, right)?
+    }
+    for width in [UInt64(127), 128, 129] {
+        let rows = UInt64(64)
+        defer let matrix = cpu_matrix_from_vec(mem.Vec.from_fn(rows * width, [left_bits, width] |i| Float32.from_bits(left_bits[(i % width) % left_bits.length()])).unwrap(), [rows, width]).unwrap()
+        defer let row = cpu_matrix_from_vec(mem.Vec.from_fn(width, [right_bits] |i| Float32.from_bits(right_bits[i % right_bits.length()])).unwrap(), [UInt64(1), width]).unwrap()
+        assert_host_binary_bits(matrix, row)?
+        assert_host_binary_bits(row, matrix)?
+        for bits in [UInt32(2147483648), 2139095039, 2143289347] {
+            defer let scalar = from_slice([Float32.from_bits(bits)].as_slice(), [UInt64(1), 1]).unwrap()
+            assert_host_binary_bits(matrix, scalar)?
+            assert_host_binary_bits(scalar, matrix)?
+        }
+    }
+    .Ok(())
+}

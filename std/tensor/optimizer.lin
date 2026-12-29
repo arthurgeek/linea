@@ -1,0 +1,1487 @@
+import std.mem
+import std.task
+import std.testing
+
+/// Combine equally sized rows in place without allocating a temporary.
+/// For a mean over n microbatches use 1/n for each incoming row, and
+/// scale the first row by 1/n only when combining it with the second.
+pub fn combine_rows[let width: UInt64](inout total: [Float32; width], previous: Float32, incoming: [Float32; width], scale: Float32) {
+    for i in UInt64(0)..width {
+        total[i] = previous * total[i] + scale * incoming[i]
+    }
+}
+
+test "combine rows accumulates weighted microbatches without changing the inputs" {
+    var result = [Float32(8.0), -4.0]
+    let next = [Float32(-4.0), 2.0]
+    combine_rows(&result, 0.25, next, 0.25)
+    combine_rows(&result, 1.0, [Float32(6.0), 9.0], 0.5)
+    testing.assert_eq(result, [Float32(4.0), 4.0], "weighted sum")?
+    testing.assert_eq(next, [Float32(-4.0), 2.0], "source changed")?
+    var empty: [Float32; 0] = []
+    combine_rows(&empty, 1.0, [], 0.0)
+    testing.assert_eq(empty.length(), UInt64(0), "empty row")
+}
+
+/// One strict Float32 update. Also usable in an admitted GPU zip body.
+pub fn sgd(weight: Float32, gradient: Float32, rate: Float32) -> Float32 {
+    weight - rate * gradient
+}
+
+test "SGD uses the signed gradient without changing a zero gradient weight" {
+    testing.assert_eq(sgd(2.0, -4.0, 0.125), Float32(2.5), "negative gradient")?
+    testing.assert_eq(sgd(-2.0, 0.0, 0.125), Float32(-2.0), "zero gradient")?
+}
+
+@(copyable, derive(Equatable, Release))
+pub struct Adam {
+    beta1: Float32,
+    beta2: Float32,
+    epsilon: Float32,
+}
+
+@(copyable, derive(Equatable, Release))
+pub struct AdamW {
+    moments: Adam,
+    decay: Float32,
+}
+
+@(copyable, derive(Equatable, Release))
+pub struct RmsProp {
+    alpha: Float32,
+    epsilon: Float32,
+}
+
+@(copyable, derive(Equatable, Release))
+pub enum Optimizer {
+    Sgd,
+    Momentum(Float32),
+    Nesterov(Float32),
+    Adam(Adam),
+    AdamW(AdamW),
+    RmsProp(RmsProp),
+}
+
+@derive(Release, Debug, Display, Equatable)
+pub enum OptimizerError {
+    Configuration,
+    Shape,
+    StepOverflow,
+    NonFiniteGradient,
+    InvalidState,
+    Allocation(mem.Oom),
+}
+
+/// Accumulate one global L2 norm before modifying any parameter gradients.
+@(opaque, copyable)
+struct GradientNorm {
+    total: Float64,
+    correction: Float64,
+}
+
+@(opaque, copyable)
+struct GradientClip {
+    scale: Float64,
+}
+
+impl GradientNorm {
+    internal fn from_scaled_squares(maximum: Float32, squares: Float32) -> Self {
+        let peak = Float64(maximum)
+        .{ total = peak * peak * Float64(squares), correction = 0.0 }
+    }
+
+    pub fn new() -> Self {
+        .{ total = 0.0, correction = 0.0 }
+    }
+
+    /// Append one tensor in storage order. Reject the entire slice on error.
+    pub fn include(inout self: Self, values: mem.Slice[Float32]) -> Result[(), OptimizerError] {
+        var total = self.total
+        var correction = self.correction
+        match mem.cpu_squared_sum(values, &total, &correction) {
+            Some(true) => {
+                self.total = total
+                self.correction = correction
+                return .Ok(())
+            },
+            Some(false) => return .Err(.NonFiniteGradient),
+            None => (),
+        }
+        for i in UInt64(0)..values.length() {
+            if !values[i].is_finite() {
+                return .Err(.NonFiniteGradient)
+            }
+            // Every finite Float32 square, including the least subnormal's,
+            // is representable in Float64. Carry compensation across slices.
+            let x = Float64(values[i])
+            let (next, lost) = compensated_add(total, correction, x * x, add_gradient[Float64], subtract_gradient[Float64])
+            total = next
+            correction = lost
+        }
+        self.total = total
+        self.correction = correction
+        .Ok(())
+    }
+
+    pub fn value(self: Self) -> Float64 {
+        self.total.sqrt()
+    }
+
+    /// Freeze a common factor for all tensors included in this update.
+    pub fn clip(self: Self, limit: Float32) -> Result[GradientClip, OptimizerError] {
+        if !limit.is_finite() || limit < 0.0 {
+            return .Err(.Configuration)
+        }
+        let norm = self.value()
+        if norm <= Float64(limit) {
+            return .Ok(.{ scale = 1.0 })
+        }
+        .Ok(.{ scale = Float64(limit.abs()) / norm })
+    }
+}
+
+impl GradientClip {
+    /// Factor applied to every gradient, equal to one when clipping is inactive.
+    pub fn multiplier(self: Self) -> Float64 {
+        self.scale
+    }
+
+    pub fn apply(self: Self, gradient: Float32) -> Float32 {
+        if self.scale == 1.0 {
+            return gradient
+        }
+        Float32(Float64(gradient) * self.scale)
+    }
+
+    /// Scale a writable CPU tensor in place before updating optimizer state.
+    pub fn apply_to[let rank: UInt64, A: Allocator](self: Self, inout gradient: Tensor[Float32, rank, Cpu[A]]) {
+        if self.scale == 1.0 {
+            return
+        }
+        for i in UInt64(0)..gradient.data.values.length() {
+            gradient.data.values[i] = self.apply(gradient.data.values[i])
+        }
+    }
+}
+
+test "global gradient clipping preserves direction across ranks before momentum" {
+    defer var slope = matrix([[Float32(3.0)]]).unwrap()
+    defer var bias = from_slice([Float32(-4.0)].as_slice(), [UInt64(1)]).unwrap()
+    var norm = GradientNorm.new()
+    &norm.include(slope.values()).unwrap()
+    &norm.include(bias.values()).unwrap()
+    testing.assert_eq(norm.value(), Float64(5.0), "combined length")?
+    let clip = norm.clip(2.5).unwrap()
+    clip.apply_to(&slope)
+    clip.apply_to(&bias)
+    testing.assert_eq(slope.values()[0], Float32(1.5), "slope")?
+    testing.assert_eq(bias.values()[0], Float32(-2.0), "bias")?
+    defer var weights = matrix([[Float32(1.0)]]).unwrap()
+    defer var state = OptimizerState.new_in(mem.system(), weights.dimensions(), .Momentum(0.5)).unwrap()
+    &state.step(&weights, slope, 0.5).unwrap()
+    testing.assert_eq(state.first_moment()[0], Float32(1.5), "moment used unclipped gradient")?
+    testing.assert_eq(weights.values()[0], Float32(0.25), "weight")
+}
+
+test "global gradient clipping widens before squaring and scaling" {
+    let tiny = Float32.from_bits(1)
+    let huge = Float32.from_bits(2139095039)
+    var norm = GradientNorm.new()
+    &norm.include([tiny].as_slice()).unwrap()
+    testing.assert_eq(norm.value(), Float64(tiny), "underflowed square")?
+    &norm.include([huge].as_slice()).unwrap()
+    testing.assert_eq(norm.value(), Float64(huge), "overflowed square")?
+    testing.assert_eq(norm.clip(tiny).unwrap().apply(huge), tiny, "underflowed scale")?
+    &norm.include([huge, huge, huge].as_slice()).unwrap()
+    testing.assert_eq(norm.value(), 2.0 * Float64(huge), "norm over Float32 range")?
+    testing.assert_eq(norm.clip(1.0).unwrap().apply(huge), Float32(0.5), "large vector")
+}
+
+test "global gradient clipping carries compensation across tensor boundaries" {
+    // At 2^54 the spacing is four. Adding individual unit squares
+    // without carrying the rounding error would lose all sixteen.
+    var norm = GradientNorm.new()
+    &norm.include([Float32(134217728.0)].as_slice()).unwrap()
+    for _ in UInt64(0)..16 {
+        &norm.include([Float32(1.0)].as_slice()).unwrap()
+    }
+    testing.assert_eq(norm.value(), Float64(134217728.0) + 0.000000059604644775390625, "lost small gradients")
+}
+
+test "global gradient clipping handles empty zero and already bounded gradients" {
+    var norm = GradientNorm.new()
+    let empty: [Float32; 0] = []
+    &norm.include(empty.as_slice()).unwrap()
+    let zero = Float32.from_bits(2147483648)
+    &norm.include([zero].as_slice()).unwrap()
+    testing.assert_eq(norm.value(), Float64(0.0), "empty and zero")?
+    testing.assert_eq(norm.clip(0.0).unwrap().apply(zero).to_bits(), zero.to_bits(), "signed zero")?
+    defer var small = matrix([[Float32(2.0)]]).unwrap()
+    &norm.include(small.values()).unwrap()
+    norm.clip(3.0).unwrap().apply_to(&small)
+    testing.assert_eq(small.values()[0], Float32(2.0), "expanded small gradient")?
+    testing.assert_eq(norm.clip(2.0).unwrap().apply(2.0), Float32(2.0), "boundary")?
+    testing.assert_eq(norm.clip(zero).unwrap().apply(2.0).to_bits(), UInt32(0), "zero limit")
+}
+
+test "global gradient clipping rejects nonfinite slices without a partial contribution" {
+    var norm = GradientNorm.new()
+    &norm.include([Float32(3.0)].as_slice()).unwrap()
+    for bad in [Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289344)] {
+        testing.assert((&norm.include([Float32(8.0), bad].as_slice())).is_err(), "accepted nonfinite gradient")?
+        testing.assert(norm.clip(bad).is_err(), "accepted nonfinite limit")?
+    }
+    testing.assert(norm.clip(-1.0).is_err(), "accepted negative limit")?
+    &norm.include([Float32(4.0)].as_slice()).unwrap()
+    testing.assert_eq(norm.value(), Float64(5.0), "failed slice contributed")
+}
+
+test "global gradient clipping preserves ordered compensated state bitwise" {
+    var norm = GradientNorm.new()
+    var total = Float64(0.0)
+    var correction = Float64(0.0)
+    let cases = [UInt32(0), 2147483648, 1, 2147483649, 8388607, 8388608, 1065353216, 3204448256, 1291845632, 2139095039]
+    for batch in UInt64(0)..17 {
+        var values: [Float32; 37] = mem.filled(0.0)
+        for i in UInt64(0)..values.length() {
+            let word = if batch == 0 {
+                cases[i % cases.length()]
+            } else {
+                UInt32(((batch * 374761393 + i * 668265263) % 4294967296)) & UInt32(4286578687)
+            }
+            values[i] = Float32.from_bits(word)
+            let x = Float64(values[i])
+            let (next, lost) = compensated_add(total, correction, x * x, add_gradient[Float64], subtract_gradient[Float64])
+            total = next
+            correction = lost
+        }
+        &norm.include(values.as_slice()).unwrap()
+        testing.assert_eq(norm.total.to_bits(), total.to_bits(), "ordered square sum changed")?
+        testing.assert_eq(norm.correction.to_bits(), correction.to_bits(), "compensation changed")?
+    }
+    let before_total = norm.total.to_bits()
+    let before_correction = norm.correction.to_bits()
+    testing.assert((&norm.include([Float32(1.0), Float32.from_bits(2147483647)].as_slice())).is_err(), "accepted NaN payload")?
+    testing.assert_eq(norm.total.to_bits(), before_total, "failed slice changed sum")?
+    testing.assert_eq(norm.correction.to_bits(), before_correction, "failed slice changed compensation")
+}
+
+/// A stateless learning-rate schedule indexed by completed optimizer updates.
+@(opaque, copyable, derive(Equatable, Release))
+struct LearningRate {
+    peak: Float32,
+    minimum: Float32,
+    warmup: UInt64,
+    decay: UInt64,
+}
+
+impl LearningRate {
+    /// The exact peak, floor, warmup and decay of this schedule.
+    pub fn parameters(self: Self) -> (Float32, Float32, UInt64, UInt64) {
+        (self.peak, self.minimum, self.warmup, self.decay)
+    }
+
+    /// Hold the peak after an optional linear warmup.
+    pub fn constant(peak: Float32, warmup: UInt64 = 0) -> Result[Self, OptimizerError] {
+        if !peak.is_finite() || peak < 0.0 {
+            return .Err(.Configuration)
+        }
+        .Ok(.{ peak, minimum = peak, warmup, decay = 0 })
+    }
+
+    /// Warm up linearly to peak, then decay to minimum over decay updates.
+    pub fn cosine(peak: Float32, minimum: Float32, decay: UInt64, warmup: UInt64 = 0) -> Result[Self, OptimizerError] {
+        if !peak.is_finite() || !minimum.is_finite() || minimum < 0.0 || minimum > peak || decay == 0 {
+            return .Err(.Configuration)
+        }
+        .Ok(.{ peak, minimum, warmup, decay })
+    }
+
+    /// Call before the update, using the counter saved with its moments.
+    pub fn at(self: Self, completed: UInt64) -> Float32 {
+        // The peak is the last warmup update, or the first update when
+        // warmup is disabled. Never add the two durations to form an end.
+        let crest = if self.warmup == 0 {
+            UInt64(0)
+        } else {
+            self.warmup - 1
+        }
+        if completed < crest {
+            return Float32(Float64(self.peak) * Float64(completed + 1) / Float64(self.warmup))
+        }
+        if self.decay == 0 || completed == crest {
+            return self.peak
+        }
+        let elapsed = completed - crest
+        if elapsed >= self.decay {
+            return self.minimum
+        }
+        // sin² of the remaining half-angle avoids cancellation near zero.
+        // Subtract the integer counts before conversion to preserve the tail.
+        let remaining = Float64(self.decay - elapsed) / Float64(self.decay)
+        let sine = (1.5707963267948966 * remaining).sin()
+        let floor = Float64(self.minimum)
+        Float32(floor + (Float64(self.peak) - floor) * (sine * sine))
+    }
+}
+
+test "learning rate accepts constant and warmup only schedules and rejects invalid rates" {
+    let fixed = LearningRate.constant(0.125).unwrap()
+    testing.assert_eq(fixed.at(0), Float32(0.125), "first update")?
+    testing.assert_eq(fixed.at(UInt64.max), Float32(0.125), "constant rate drifted")?
+    let rise = LearningRate.constant(1.0, warmup: 4).unwrap()
+    testing.assert_eq(rise.at(0), Float32(0.25), "first warmup update")?
+    testing.assert_eq(rise.at(2), Float32(0.75), "last update before peak")?
+    testing.assert_eq(rise.at(UInt64.max), Float32(1.0), "warmup did not hold")?
+    for bad in [Float32(-1.0), Float32.from_bits(2139095040), Float32.from_bits(2143289344)] {
+        testing.assert(LearningRate.constant(bad).is_err(), "invalid peak")?
+        testing.assert(LearningRate.cosine(bad, 0.0, 2).is_err(), "invalid cosine peak")?
+        testing.assert(LearningRate.cosine(1.0, bad, 2).is_err(), "invalid floor")?
+    }
+    testing.assert(LearningRate.cosine(0.5, 0.75, 2).is_err(), "increasing cosine")?
+    testing.assert(LearningRate.cosine(1.0, 0.25, 0).is_err(), "zero duration")
+}
+
+test "learning rate reaches the peak once and clamps after cosine decay" {
+    let schedule = LearningRate.cosine(1.0, 0.25, 4, warmup: 2).unwrap()
+    let expected = [0.5, 1.0, 0.8901650429449552, 0.625, 0.3598349570550447, 0.25, 0.25]
+    for i in UInt64(0)..expected.length() {
+        testing.assert((Float64(schedule.at(i)) - expected[i]).abs() < 0.00000004, "wrong cosine phase")?
+    }
+    let short = LearningRate.cosine(0.5, 0.0, 1).unwrap()
+    testing.assert_eq(short.at(0), Float32(0.5), "missing initial peak")?
+    testing.assert_eq(short.at(1), Float32(0.0), "one update decay")?
+    testing.assert_eq(schedule.at(UInt64.max), Float32(0.25), "floor not retained")
+}
+
+test "learning rate preserves the final nonzero cosine sample at large counts" {
+    let schedule = LearningRate.cosine(1.0, 0.0, UInt64.max).unwrap()
+    let last = Float64(schedule.at(UInt64.max - 1))
+    testing.assert(last > 7.24e-39 && last < 7.26e-39, "small cosine tail lost")?
+    testing.assert_eq(schedule.at(UInt64.max), Float32(0.0), "last sample")?
+    let long = LearningRate.cosine(1.0, 0.0, 2, warmup: UInt64.max).unwrap()
+    testing.assert_eq(long.at(UInt64.max), Float32(0.5), "wrapped schedule end")
+}
+
+test "learning rate follows restored steps when minimizing a scalar quadratic" {
+    let plan = LearningRate.cosine(0.5, 0.0, 2, warmup: 2).unwrap()
+    defer var state = OptimizerState.new_in(mem.system(), [UInt64(1), 1], .Sgd).unwrap()
+    defer var x = matrix([[4.0]]).unwrap()
+    // The derivative of x²/2 is x. The first step uses 1/4.
+    defer let initial = matrix([[4.0]]).unwrap()
+    let first = plan.at(state.steps())
+    &state.step(&x, initial, first).unwrap()
+    testing.assert_eq(x.values()[0], Float32(3.0), "first iterate")?
+    defer var resumed = OptimizerState.new_in(mem.system(), x.dimensions(), .Sgd).unwrap()
+    &resumed.restore(state.steps(), state.first_moment(), state.second_moment()).unwrap()
+    for expected in [Float32(1.5), 1.125, 1.125] {
+        defer let derivative = matrix([[x.values()[0]]]).unwrap()
+        let rate = plan.at(resumed.steps())
+        &resumed.step(&x, derivative, rate).unwrap()
+        testing.assert_eq(x.values()[0], expected, "wrong resumed iterate")?
+    }
+    testing.assert_eq(resumed.steps(), UInt64(4), "zero rate lost an update")
+}
+
+fn fraction(value: Float32) -> Bool {
+    value.is_finite() && value >= 0.0 && value < 1.0
+}
+
+fn valid_adam(params: Adam) -> Bool {
+    fraction(params.beta1) && fraction(params.beta2) && params.epsilon.is_finite() && params.epsilon > 0.0
+}
+
+// The first buffer holds velocity or the first moment. The second holds
+// the running mean of squares. Unused buffers have length zero.
+internal fn moment_counts(rule: Optimizer, count: UInt64) -> Option[(UInt64, UInt64)] {
+    match copy(rule) {
+        Sgd => .Some((0, 0)),
+        Momentum(mu) => if fraction(mu) {
+            .Some((count, 0))
+        } else {
+            .None
+        },
+        Nesterov(mu) => if fraction(mu) {
+            .Some((count, 0))
+        } else {
+            .None
+        },
+        Adam(params) => if valid_adam(params) {
+            .Some((count, count))
+        } else {
+            .None
+        },
+        AdamW(params) => if valid_adam_update(params, 0.0) {
+            .Some((count, count))
+        } else {
+            .None
+        },
+        RmsProp(params) => if fraction(params.alpha) && params.epsilon.is_finite() && params.epsilon > 0.0 {
+            .Some((0, count))
+        } else {
+            .None
+        },
+    }
+}
+
+// Higher-level constructors validate Float64 settings before narrowing.
+// The Float32 defaults below must produce the same checkpoint words.
+pub let adamw_beta1: Float64 = 0.9
+
+pub let adamw_beta2: Float64 = 0.999
+
+pub let adamw_epsilon: Float64 = 1e-8
+
+pub let adamw_weight_decay: Float64 = 0.01
+
+let beta1_default: Float32 = 0.9
+
+let beta2_default: Float32 = 0.999
+
+let epsilon_default: Float32 = 1e-8
+
+let weight_decay_default: Float32 = 0.01
+
+/// A shared update policy. Every parameter owns its own counter and moments.
+@copyable
+pub struct ParameterGroup {
+    rule: Optimizer,
+    schedule: LearningRate,
+}
+
+impl ParameterGroup {
+    /// AdamW with common defaults and a constant or warmup-only rate.
+    pub fn adamw(learning_rate: Float32, beta1: Float32 = beta1_default, beta2: Float32 = beta2_default, epsilon: Float32 = epsilon_default, weight_decay: Float32 = weight_decay_default, warmup: UInt64 = 0) -> Result[Self, OptimizerError] {
+        ParameterGroup.scheduled_adamw(LearningRate.constant(learning_rate, warmup: warmup)?, beta1: beta1, beta2: beta2, epsilon: epsilon, weight_decay: weight_decay)
+    }
+
+    /// Use a validated schedule with the same AdamW moment defaults.
+    pub fn scheduled_adamw(schedule: LearningRate, beta1: Float32 = beta1_default, beta2: Float32 = beta2_default, epsilon: Float32 = epsilon_default, weight_decay: Float32 = weight_decay_default) -> Result[Self, OptimizerError] {
+        let settings = AdamW { moments = .{ beta1, beta2, epsilon }, decay = weight_decay }
+        if !valid_adam_update(settings, 0.0) {
+            return .Err(.Configuration)
+        }
+        .Ok(.{ rule = .AdamW(settings), schedule = copy(schedule) })
+    }
+
+    // Versioned checkpoint encoding of the whole update contract. Float32
+    // fields use their exact bits; schedules use the original durations.
+    internal fn checkpoint_words(self: Self) -> [UInt64; 9] {
+        let rule: [UInt64; 5] = match copy(self.rule) {
+            Sgd => [UInt64(0), 0, 0, 0, 0],
+            Momentum(mu) => [UInt64(1), UInt64(mu.to_bits()), 0, 0, 0],
+            Nesterov(mu) => [UInt64(2), UInt64(mu.to_bits()), 0, 0, 0],
+            Adam(params) => [UInt64(3), UInt64(params.beta1.to_bits()), UInt64(params.beta2.to_bits()), UInt64(params.epsilon.to_bits()), 0],
+            AdamW(params) => [UInt64(4), UInt64(params.moments.beta1.to_bits()), UInt64(params.moments.beta2.to_bits()), UInt64(params.moments.epsilon.to_bits()), UInt64(params.decay.to_bits())],
+            RmsProp(params) => [UInt64(5), UInt64(params.alpha.to_bits()), UInt64(params.epsilon.to_bits()), 0, 0],
+        }
+        [rule[0], rule[1], rule[2], rule[3], rule[4], UInt64(self.schedule.peak.to_bits()), UInt64(self.schedule.minimum.to_bits()), self.schedule.warmup, self.schedule.decay]
+    }
+
+    pub fn state_in[let rank: UInt64, A: Allocator](self: Self, allocator: A, shape: [UInt64; rank]) -> Result[OptimizerState[rank, A], OptimizerError] where carries(.Ok: allocator) {
+        var state = OptimizerState.new_in(allocator, shape, self.rule)?
+        state.schedule = .Some(copy(self.schedule))
+        .Ok(state)
+    }
+}
+
+test "AdamW parameter group constructors validate defaults and explicit schedules" {
+    let group = ParameterGroup.adamw(0.001).unwrap()
+    let explicit = ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8 }, decay = 0.01 }), schedule = LearningRate.constant(0.001).unwrap() }
+    testing.assert_eq(group.checkpoint_words(), explicit.checkpoint_words(), "AdamW defaults")?
+    let scheduled = ParameterGroup.scheduled_adamw(group.schedule).unwrap()
+    testing.assert_eq(scheduled.checkpoint_words(), explicit.checkpoint_words(), "scheduled AdamW defaults")?
+    let schedule = LearningRate.cosine(0.05, 0.001, 10, warmup: 3).unwrap()
+    let configured = ParameterGroup.scheduled_adamw(schedule, beta2: 0.99, weight_decay: 0.0).unwrap()
+    defer let state = configured.state_in(mem.system(), [UInt64(1), 2]).unwrap()
+    testing.assert(state.matches_group(configured), "scheduled group identity")?
+    testing.assert(ParameterGroup.adamw(-0.01).is_err(), "negative rate")?
+    testing.assert(ParameterGroup.adamw(0.001, beta1: 1.0).is_err(), "invalid moment decay")?
+    testing.assert(ParameterGroup.adamw(0.001, weight_decay: -0.1).is_err(), "invalid weight decay")?
+    testing.assert(ParameterGroup.adamw(0.001, epsilon: 0.0).is_err(), "invalid epsilon")
+}
+
+test "parameter groups separate weight decay and rates without sharing moments" {
+    let moments: Adam = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 1.0 }
+    let matrices: ParameterGroup = .{
+        rule = .AdamW(.{ moments = copy(moments), decay = 0.25 }),
+        schedule = LearningRate.constant(0.5, warmup: 2).unwrap(),
+    }
+    let biases: ParameterGroup = .{ rule = .Adam(moments), schedule = LearningRate.constant(0.125).unwrap() }
+    let shape = [UInt64(1), 1]
+    defer var weight = matrices.state_in(mem.system(), shape).unwrap()
+    defer var sibling = matrices.state_in(mem.system(), shape).unwrap()
+    defer var bias = biases.state_in(mem.system(), shape).unwrap()
+    defer var w = matrix([[Float32(4.0)]]).unwrap()
+    defer var b = matrix([[Float32(4.0)]]).unwrap()
+    defer let g = matrix([[Float32(1.0)]]).unwrap()
+    &weight.step_scheduled(&w, g).unwrap()
+    &bias.step_scheduled(&b, g).unwrap()
+    testing.assert(weight.matches_group(matrices), "update changed group identity")?
+    var changed = copy(matrices)
+    changed.schedule = LearningRate.cosine(0.5, 0.125, 50, warmup: 2).unwrap()
+    testing.assert(!weight.matches_group(changed), "same current rate concealed a different schedule")?
+    changed.schedule = copy(matrices.schedule)
+    changed.rule = .AdamW(.{ moments = .{ beta1 = 0.5, beta2 = 0.99, epsilon = 1.0 }, decay = 0.25 })
+    testing.assert(!weight.matches_group(changed), "different beta2")?
+    changed.rule = .AdamW(.{ moments = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 1.0 }, decay = 0.1 })
+    testing.assert(!weight.matches_group(changed), "different decay")?
+    changed.rule = .Adam(.{ beta1 = 0.5, beta2 = 0.75, epsilon = 1.0 })
+    testing.assert(!weight.matches_group(changed), "different rule")?
+    testing.assert_eq(w.values()[0], Float32(3.625), "warmup and decoupled decay")?
+    testing.assert_eq(b.values()[0], Float32(3.9375), "bias rate or decay")?
+    testing.assert_eq(sibling.steps(), UInt64(0), "shared clock")?
+    testing.assert_eq(sibling.first_moment()[0], Float32(0.0), "shared momentum")?
+    &sibling.restore(weight.steps(), weight.first_moment(), weight.second_moment()).unwrap()
+    &sibling.step_scheduled(&w, g).unwrap()
+    testing.assert_eq(w.values()[0], Float32(2.921875), "schedule restarted")?
+    &sibling.reset()
+    &sibling.step_scheduled(&w, g).unwrap()
+    testing.assert_eq(w.values()[0], Float32(2.6142578125), "reset did not restart warmup")
+}
+
+test "parameter groups reject invalid rules and missing schedules" {
+    let group: ParameterGroup = .{ rule = .Momentum(1.0), schedule = LearningRate.constant(0.5).unwrap() }
+    defer let invalid = group.state_in(mem.system(), [UInt64(1)])
+    testing.assert(invalid.is_err(), "accepted unit momentum")?
+    defer var manual = OptimizerState.new_in(mem.system(), [UInt64(1), 1], .Sgd).unwrap()
+    defer var w = matrix([[Float32(2.0)]]).unwrap()
+    defer let g = matrix([[Float32(1.0)]]).unwrap()
+    testing.assert(!manual.matches_group(.{ rule = .Sgd, schedule = LearningRate.constant(0.5).unwrap() }), "manual state claimed a schedule")?
+    testing.assert((&manual.step_scheduled(&w, g)).is_err(), "invented a rate")?
+    testing.assert_eq(w.values()[0], Float32(2.0), "changed weight")?
+    testing.assert_eq(manual.steps(), UInt64(0), "advanced the clock")
+}
+
+@(opaque, linear, derive(Release))
+struct OptimizerState[let rank: UInt64, A: Allocator = mem.SystemAllocator] {
+    shape: [UInt64; rank],
+    rule: Optimizer,
+    schedule: Option[LearningRate],
+    updates: UInt64,
+    first: mem.Vec[Float32, A],
+    second: mem.Vec[Float32, A],
+}
+
+fn optimizer_lengths[let rank: UInt64](shape: [UInt64; rank], rule: Optimizer) -> Result[(UInt64, UInt64), OptimizerError] {
+    let count = element_count(shape) else {
+        return .Err(.Shape)
+    }
+    let (m, v) = moment_counts(rule, count) else {
+        return .Err(.Configuration)
+    }
+    if count > UInt64.max / 4 {
+        return .Err(.Shape)
+    }
+    .Ok((m, v))
+}
+
+internal fn valid_moment(value: Float32, square: Bool) -> Bool {
+    value.is_finite() && (!square || value >= 0.0)
+}
+
+fn check_buffers(m: UInt64, v: UInt64, first: mem.Slice[Float32], second: mem.Slice[Float32]) -> Result[(), OptimizerError] {
+    if m != first.length() || v != second.length() {
+        return .Err(.Shape)
+    }
+    for i in UInt64(0)..m {
+        if !valid_moment(first[i], false) {
+            return .Err(.InvalidState)
+        }
+    }
+    for i in UInt64(0)..v {
+        if !valid_moment(second[i], true) {
+            return .Err(.InvalidState)
+        }
+    }
+    .Ok(())
+}
+
+impl[let rank: UInt64, A: Allocator] OptimizerState[rank, A] {
+    pub fn new_in(allocator: A, shape: [UInt64; rank], rule: Optimizer) -> Result[Self, OptimizerError] where carries(.Ok: allocator) {
+        let (m, v) = optimizer_lengths(shape, rule)?
+        defer let first: mem.Vec[Float32, A] = mem.Vec.filled_in(allocator, m, Float32(0.0)) else |reason| {
+            return .Err(.Allocation(reason))
+        }
+        let second: mem.Vec[Float32, A] = mem.Vec.filled_in(allocator, v, Float32(0.0)) else |reason| {
+            return .Err(.Allocation(reason))
+        }
+        .Ok(.{ shape = copy(shape), rule = copy(rule), schedule = .None, updates = 0, first, second })
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.shape)
+    }
+
+    internal fn settings(self: Self) -> Optimizer {
+        copy(self.rule)
+    }
+
+    /// Adam and AdamW share the same moments. Plain Adam has zero decay.
+    pub fn adam_settings(self: Self) -> Option[AdamW] {
+        adam_rule(self.rule)
+    }
+
+    pub fn steps(self: Self) -> UInt64 {
+        self.updates
+    }
+
+    pub fn first_moment(self: Self) -> mem.Slice[Float32] where borrows(self) {
+        self.first.as_slice()
+    }
+
+    pub fn second_moment(self: Self) -> mem.Slice[Float32] where borrows(self) {
+        self.second.as_slice()
+    }
+
+    pub fn reset(inout self: Self) {
+        for i in UInt64(0)..self.first.length() {
+            self.first[i] = 0.0
+        }
+        for i in UInt64(0)..self.second.length() {
+            self.second[i] = 0.0
+        }
+        self.updates = 0
+    }
+
+    internal fn adopt(shape: [UInt64; rank], rule: Optimizer, schedule: Option[LearningRate], updates: UInt64, sink first: mem.Vec[Float32, A], sink second: mem.Vec[Float32, A]) -> Result[Self, OptimizerError] where carries(.Ok: first, second) {
+        defer let m = first
+        defer let v = second
+        let (expected_m, expected_v) = optimizer_lengths(shape, rule)?
+        check_buffers(expected_m, expected_v, m.as_slice(), v.as_slice())?
+        .Ok(.{ shape = copy(shape), rule = copy(rule), schedule = copy(schedule), updates, first = m, second = v })
+    }
+
+    internal fn check_moments(self: Self) -> Result[(), OptimizerError] {
+        let (m, v) = optimizer_lengths(self.shape, self.rule)?
+        check_buffers(m, v, self.first.as_slice(), self.second.as_slice())
+    }
+
+    /// Adopt already downloaded buffers without copying the whole group again.
+    internal fn with_moments(self: Self, updates: UInt64, sink first: mem.Vec[Float32, A], sink second: mem.Vec[Float32, A]) -> Result[Self, OptimizerError] where carries(.Ok: first, second) {
+        OptimizerState.adopt(self.shape, self.rule, self.schedule, updates, first, second)
+    }
+
+    /// Restore the buffers in row-major order. Check both lengths before writing either.
+    pub fn restore(inout self: Self, updates: UInt64, first: mem.Slice[Float32], second: mem.Slice[Float32]) -> Result[(), OptimizerError] {
+        check_buffers(self.first.length(), self.second.length(), first, second)?
+        for i in UInt64(0)..first.length() {
+            self.first[i] = first[i]
+        }
+        for i in UInt64(0)..second.length() {
+            self.second[i] = second[i]
+        }
+        self.updates = updates
+        .Ok(())
+    }
+
+    /// Compare the complete update rule and schedule independently of
+    /// moments and progress. A manually supplied rate has no group.
+    pub fn matches_group(self: Self, group: ParameterGroup) -> Bool {
+        let plan = self.group_schedule() else {
+            return false
+        }
+        self.rule == group.rule && plan == group.schedule
+    }
+
+    internal fn group_schedule(self: Self) -> Option[LearningRate] {
+        copy(self.schedule)
+    }
+
+    /// Use the group's rate at this parameter's completed update count.
+    pub fn step_scheduled[B: Allocator, S: CpuValues[Float32]](inout self: Self, inout weights: Tensor[Float32, rank, Cpu[B]], gradient: Tensor[Float32, rank, S]) -> Result[(), OptimizerError] {
+        let plan = self.group_schedule() else {
+            return .Err(.Configuration)
+        }
+        let rate = plan.at(self.updates)
+        &self.step(&weights, gradient, rate)
+    }
+
+    /// A successful call advances one tensor by one step, even at rate zero.
+    /// Shape, rate and counter errors leave the weights and moments unchanged.
+    pub fn step[B: Allocator, S: CpuValues[Float32]](inout self: Self, inout weights: Tensor[Float32, rank, Cpu[B]], gradient: Tensor[Float32, rank, S], rate: Float32) -> Result[(), OptimizerError] {
+        if weights.shape != self.shape || gradient.shape != self.shape {
+            return .Err(.Shape)
+        }
+        let update = self.prepare_update(rate)?
+        let values = gradient.values()
+        for i in UInt64(0)..values.length() {
+            self.candidate(i, weights.data.values[i], values[i], update).check(values[i])?
+        }
+        for i in UInt64(0)..values.length() {
+            weights.data.values[i] = &self.update_element(i, weights.data.values[i], values[i], update)
+        }
+        self.updates += 1
+        .Ok(())
+    }
+
+    /// Reuse temporary candidate storage across parameters and updates. All
+    /// workers finish validation before any weight or moment is published.
+    pub fn step_scheduled_with_workspace[B: Allocator, S: CpuValues[Float32], W: Allocator](inout self: Self, inout weights: Tensor[Float32, rank, Cpu[B]], gradient: Tensor[Float32, rank, S], inout workspace: OptimizerWorkspace[W], policy: task.Policy = .Automatic) -> Result[(), OptimizerError] {
+        let plan = self.group_schedule() else {
+            return .Err(.Configuration)
+        }
+        let rate = plan.at(self.updates)
+        &self.step_with_workspace(&weights, gradient, rate, &workspace, policy)
+    }
+
+    pub fn step_with_workspace[B: Allocator, S: CpuValues[Float32], W: Allocator](inout self: Self, inout weights: Tensor[Float32, rank, Cpu[B]], gradient: Tensor[Float32, rank, S], rate: Float32, inout workspace: OptimizerWorkspace[W], policy: task.Policy = .Automatic) -> Result[(), OptimizerError] {
+        if weights.shape != self.shape || gradient.shape != self.shape {
+            return .Err(.Shape)
+        }
+        let update = self.prepare_update(rate)?
+        if policy.worker_limit() == 0 {
+            return .Err(.Configuration)
+        }
+        let values = gradient.values()
+        if &workspace.ensure(values.length()).is_err() {
+            return &self.step(&weights, gradient, rate)
+        }
+        &workspace.calculate(weights.values(), values, self.first.as_slice(), self.second.as_slice(), self.rule, update, policy)?
+        &self.publish_candidates(&weights.data.values, workspace)
+        .Ok(())
+    }
+
+    // Stage one scheduled update without modifying the parameter or its
+    // moments. Group trainers retain one workspace per parameter and
+    // validate every candidate before publishing any of them.
+    internal fn stage_scheduled[S: CpuValues[Float32], W: Allocator](self: Self, weights: mem.Slice[Float32], gradient: Tensor[Float32, rank, S], inout workspace: OptimizerWorkspace[W], policy: task.Policy) -> Result[(), OptimizerError] {
+        if gradient.shape != self.shape || element_count(self.shape) != .Some(weights.length()) {
+            return .Err(.Shape)
+        }
+        let plan = self.group_schedule() else {
+            return .Err(.Configuration)
+        }
+        let update = self.prepare_update(plan.at(self.updates))?
+        if policy.worker_limit() == 0 {
+            return .Err(.Configuration)
+        }
+        let values = gradient.values()
+        match &workspace.ensure(values.length()) {
+            Ok(_) => (),
+            Err(reason) => return .Err(.Allocation(reason)),
+        }
+        if policy.worker_limit() == 1 {
+            for i in UInt64(0)..values.length() {
+                let candidate = self.candidate(i, weights[i], values[i], update)
+                candidate.check(values[i])?
+                workspace.candidates[i] = candidate
+            }
+            .Ok(())
+        } else {
+            &workspace.calculate(weights, values, self.first.as_slice(), self.second.as_slice(), self.rule, update, policy)
+        }
+    }
+
+    // This infallible publication is used only after the same state and
+    // weights have been validated and staged. No allocation or arithmetic
+    // that can refuse a candidate remains in this phase.
+    internal fn publish_candidates[B: Allocator, W: Allocator](inout self: Self, inout weights: mem.Vec[Float32, B], workspace: OptimizerWorkspace[W]) {
+        for i in UInt64(0)..weights.length() {
+            let next = copy(workspace.candidates[i])
+            weights[i] = next.weight
+            if self.first.length() != 0 {
+                self.first[i] = next.first
+            }
+            if self.second.length() != 0 {
+                self.second[i] = next.second
+            }
+        }
+        self.updates += 1
+    }
+
+    fn prepare_update(self: Self, rate: Float32) -> Result[ParameterUpdate, OptimizerError] {
+        if !valid_update_rate(rate) {
+            return .Err(.Configuration)
+        }
+        if self.updates == UInt64.max {
+            return .Err(.StepOverflow)
+        }
+        let (first, second) = match self.adam_settings() {
+            Some(rule) => adam_corrections(rule.moments, self.updates + 1),
+            None => (Float32(1.0), Float32(1.0)),
+        }
+        .Ok(.{ rate, first, second })
+    }
+
+    // Preflight the same scalar equations before committing any element.
+    // Recompute to keep both storage paths allocation-free.
+    fn candidate(self: Self, index: UInt64, weight: Float32, gradient: Float32, update: ParameterUpdate) -> Candidate {
+        let first = if self.first.length() == 0 {
+            Float32(0.0)
+        } else {
+            self.first[index]
+        }
+        let second = if self.second.length() == 0 {
+            Float32(0.0)
+        } else {
+            self.second[index]
+        }
+        candidate_values(self.rule, weight, gradient, first, second, update)
+    }
+
+    fn update_element(inout self: Self, index: UInt64, weight: Float32, gradient: Float32, update: ParameterUpdate) -> Float32 {
+        let next = self.candidate(index, weight, gradient, update)
+        if self.first.length() != 0 {
+            self.first[index] = next.first
+        }
+        if self.second.length() != 0 {
+            self.second[index] = next.second
+        }
+        next.weight
+    }
+}
+
+// One scalar update equation shared by both allocation-free and staged paths.
+fn candidate_values(rule: Optimizer, weight: Float32, gradient: Float32, initial_first: Float32, initial_second: Float32, update: ParameterUpdate) -> Candidate {
+    var first = initial_first
+    var second = initial_second
+    let value = match copy(rule) {
+        Sgd => sgd(weight, gradient, update.rate),
+        Momentum(mu) => momentum(weight, gradient, &first, update.rate, mu, false),
+        Nesterov(mu) => momentum(weight, gradient, &first, update.rate, mu, true),
+        Adam(params) => adam_step(weight, gradient, &first, &second, update, params, 0.0),
+        AdamW(params) => adam_step(weight, gradient, &first, &second, update, params.moments, params.decay),
+        RmsProp(params) => {
+            let square = moving_square(second, gradient, params.alpha)
+            second = square
+            let direction = gradient / (square.gradient_sqrt() + params.epsilon)
+            sgd(weight, direction, update.rate)
+        },
+    }
+    .{ weight = value, first, second }
+}
+
+/// Retains the largest candidate array needed by a sequence of CPU updates.
+@(opaque, linear, derive(Release))
+struct OptimizerWorkspace[A: Allocator = mem.SystemAllocator] {
+    candidates: mem.Vec[Candidate, A],
+}
+
+impl OptimizerWorkspace[mem.SystemAllocator] {
+    pub fn new() -> Self {
+        OptimizerWorkspace.new_in(mem.system())
+    }
+}
+
+impl[A: Allocator] OptimizerWorkspace[A] {
+    pub fn new_in(allocator: A) -> Self where carries(allocator) {
+        .{ candidates = mem.Vec.new_in(allocator) }
+    }
+
+    fn ensure(inout self: Self, count: UInt64) -> Result[(), mem.Oom] {
+        if count > self.candidates.length() {
+            let additional = count - self.candidates.length()
+            &self.candidates.reserve(additional)?
+            while self.candidates.length() < count {
+                &self.candidates.push(.{ weight = 0.0, first = 0.0, second = 0.0 }).unwrap()
+            }
+        }
+        .Ok(())
+    }
+
+    fn calculate(inout self: Self, weights: mem.Slice[Float32], gradients: mem.Slice[Float32], first: mem.Slice[Float32], second: mem.Slice[Float32], rule: Optimizer, update: ParameterUpdate, policy: task.Policy) -> Result[(), OptimizerError] {
+        var answer: Result[(), OptimizerError] = .Ok(())
+        var fill = inout [read weights, read gradients, read first, read second, rule, update, policy, inout answer] |inout output: mem.View[Candidate], inout _: mem.View[Candidate]| {
+            let work = [read weights, read gradients, read first, read second, rule, update] |inout part: mem.View[Candidate], start: UInt64| -> Result[(), OptimizerError] {
+                match copy(rule) {
+                    Adam(params) => return adam_candidates(&part, start, weights, gradients, first, second, update, params, 0.0),
+                    AdamW(params) => return adam_candidates(&part, start, weights, gradients, first, second, update, params.moments, params.decay),
+                    _ => (),
+                }
+                for i in UInt64(0)..part.length() {
+                    let index = start + i
+                    let m = if first.length() == 0 {
+                        Float32(0.0)
+                    } else {
+                        first[index]
+                    }
+                    let v = if second.length() == 0 {
+                        Float32(0.0)
+                    } else {
+                        second[index]
+                    }
+                    let candidate = candidate_values(rule, weights[index], gradients[index], m, v, update)
+                    candidate.check(gradients[index])?
+                    part[i] = candidate
+                }
+                .Ok(())
+            }
+            // reduce_view combines adjacent ranges in original index order.
+            let combine = |sink left: Result[(), OptimizerError], sink right: Result[(), OptimizerError]| -> Result[(), OptimizerError] {
+                match left {
+                    Ok(_) => right,
+                    Err(error) => {
+                        right.release()
+                        .Err(error)
+                    },
+                }
+            }
+            mem.replace(&answer, task.reduce_view(&output, 1, work, combine, minimum_units_per_worker: 4096, policy: policy).unwrap_or(.Ok(()))).release()
+        }
+        &self.candidates.split(weights.length(), &fill)
+        answer
+    }
+}
+
+@(copyable, derive(Release))
+struct Candidate {
+    weight: Float32,
+    first: Float32,
+    second: Float32,
+}
+
+impl Candidate {
+    fn check(self: Self, gradient: Float32) -> Result[(), OptimizerError] {
+        if !gradient.is_finite() {
+            return .Err(.NonFiniteGradient)
+        }
+        if !self.weight.is_finite() || !self.first.is_finite() || !self.second.is_finite() {
+            return .Err(.InvalidState)
+        }
+        .Ok(())
+    }
+}
+
+// Compute bias corrections once per tensor, including when iterating over
+// fixed rows whose physical orientation differs from the saved moments.
+@copyable
+struct ParameterUpdate {
+    rate: Float32,
+    first: Float32,
+    second: Float32,
+}
+
+impl[A: Allocator] OptimizerState[2, A] {
+    /// Transpose a matrix parameter's moments and preserve its rule, schedule
+    /// and clock. This is intended for explicit storage-layout conversion at
+    /// persistence boundaries, not for the optimizer's per-update path.
+    pub fn transposed(self: Self) -> Result[Self, OptimizerError] where carries(.Ok: self) {
+        let allocator = self.first.allocator()
+        defer var first: mem.Vec[Float32, A] = mem.Vec.filled_in(allocator, self.first.length(), Float32(0.0)) else |reason| {
+            return .Err(.Allocation(reason))
+        }
+        var second: mem.Vec[Float32, A] = mem.Vec.filled_in(allocator, self.second.length(), Float32(0.0)) else |reason| {
+            return .Err(.Allocation(reason))
+        }
+        let rows = self.shape[0]
+        let columns = self.shape[1]
+        if first.length() != 0 || second.length() != 0 {
+            for row in UInt64(0)..rows {
+                for column in UInt64(0)..columns {
+                    let source = row * columns + column
+                    let target = column * rows + row
+                    if first.length() != 0 {
+                        first[target] = self.first[source]
+                    }
+                    if second.length() != 0 {
+                        second[target] = self.second[source]
+                    }
+                }
+            }
+        }
+        OptimizerState.adopt([columns, rows], self.rule, self.schedule, self.updates, first, second)
+    }
+
+    fn moment_index(self: Self, i: UInt64, j: UInt64, transposed: Bool) -> UInt64 {
+        if transposed {
+            j * self.shape[1] + i
+        } else {
+            i * self.shape[1] + j
+        }
+    }
+
+    /// Update a fixed matrix in place. Transposed state stores the moment
+    /// for weights[i][j] at [j][i], including for square matrices.
+    /// Apply a shared global clip before computing either moment.
+    pub fn step_fixed[let rows: UInt64, let columns: UInt64](inout self: Self, inout weights: [[Float32; columns]; rows], gradient: [[Float32; columns]; rows], rate: Float32, transposed_state: Bool = false, clip: Option[GradientClip] = .None) -> Result[(), OptimizerError] {
+        let expected = if transposed_state {
+            [columns, rows]
+        } else {
+            [rows, columns]
+        }
+        if self.shape != expected {
+            return .Err(.Shape)
+        }
+        let update = self.prepare_update(rate)?
+        let factor = match copy(clip) {
+            Some(value) => value,
+            None => GradientClip { scale = 1.0 },
+        }
+        for i in UInt64(0)..rows {
+            for j in UInt64(0)..columns {
+                let index = self.moment_index(i, j, transposed_state)
+                let g = factor.apply(gradient[i][j])
+                self.candidate(index, weights[i][j], g, update).check(g)?
+            }
+        }
+        for i in UInt64(0)..rows {
+            for j in UInt64(0)..columns {
+                let index = self.moment_index(i, j, transposed_state)
+                weights[i][j] = &self.update_element(index, weights[i][j], factor.apply(gradient[i][j]), update)
+            }
+        }
+        self.updates += 1
+        .Ok(())
+    }
+
+    /// Read the rate from the same schedule and counter as a CPU tensor.
+    pub fn step_fixed_scheduled[let rows: UInt64, let columns: UInt64](inout self: Self, inout weights: [[Float32; columns]; rows], gradient: [[Float32; columns]; rows], transposed_state: Bool = false, clip: Option[GradientClip] = .None) -> Result[(), OptimizerError] {
+        let plan = self.group_schedule() else {
+            return .Err(.Configuration)
+        }
+        let rate = plan.at(self.updates)
+        &self.step_fixed(&weights, gradient, rate, transposed_state: transposed_state, clip: clip)
+    }
+}
+
+internal fn adam_rule(rule: Optimizer) -> Option[AdamW] {
+    match copy(rule) {
+        Adam(params) => .Some(.{ moments = params, decay = 0.0 }),
+        AdamW(params) => .Some(params),
+        _ => .None,
+    }
+}
+
+internal fn valid_update_rate(rate: Float32) -> Bool {
+    rate.is_finite() && rate >= 0.0
+}
+
+internal fn momentum_velocity(velocity: Float32, gradient: Float32, mu: Float32) -> Float32 {
+    mu * velocity + gradient
+}
+
+internal fn nesterov_direction(gradient: Float32, next: Float32, mu: Float32) -> Float32 {
+    gradient + mu * next
+}
+
+fn momentum(weight: Float32, gradient: Float32, inout velocity: Float32, rate: Float32, mu: Float32, nesterov: Bool) -> Float32 {
+    let next = momentum_velocity(velocity, gradient, mu)
+    velocity = next
+    let direction = if nesterov {
+        nesterov_direction(gradient, next, mu)
+    } else {
+        next
+    }
+    sgd(weight, direction, rate)
+}
+
+// Apply the scale before squaring. A raw gradient square can overflow
+// even when its contribution to the second moment is representable.
+fn scaled_square(gradient: Float32, scale: Float32) -> Float32 {
+    (scale * gradient) * gradient
+}
+
+internal fn moving_mean(previous: Float32, gradient: Float32, beta: Float32) -> Float32 {
+    beta * previous + (1.0 - beta) * gradient
+}
+
+internal fn moving_square(previous: Float32, gradient: Float32, beta: Float32) -> Float32 {
+    beta * previous + scaled_square(gradient, 1.0 - beta)
+}
+
+internal fn adam_corrections(params: Adam, step: UInt64) -> (Float32, Float32) {
+    (Float32(1.0 - Float64(params.beta1).pow(Float64(step))), Float32(1.0 - Float64(params.beta2).pow(Float64(step))))
+}
+
+internal fn valid_adam_update(rule: AdamW, rate: Float32) -> Bool {
+    valid_adam(rule.moments) && rule.decay.is_finite() && rule.decay >= 0.0 && valid_update_rate(rate)
+}
+
+fn adam_root_input(v: Float32, correction: Float32) -> Float64 {
+    let corrected = v / correction
+    // A finite moment can overflow only during bias correction.
+    // Keep the usual rounding for representable quotients.
+    if corrected == Float32.from_bits(2139095040) && v.is_finite() {
+        Float64(v) / Float64(correction)
+    } else {
+        Float64(corrected)
+    }
+}
+
+fn adam_weight(weight: Float32, m: Float32, root: Float32, update: ParameterUpdate, params: Adam, decay: Float32) -> Float32 {
+    let direction = (m / update.first) / (root + params.epsilon)
+    sgd(weight * (1.0 - update.rate * decay), direction, update.rate)
+}
+
+fn adam_step(weight: Float32, gradient: Float32, inout first: Float32, inout second: Float32, update: ParameterUpdate, params: Adam, decay: Float32) -> Float32 {
+    let m = moving_mean(first, gradient, params.beta1)
+    let v = moving_square(second, gradient, params.beta2)
+    first = m
+    second = v
+    adam_weight(weight, m, Float32(adam_root_input(v, update.second).sqrt()), update, params, decay)
+}
+
+fn adam_block_roots(input: [Float64; 128], inout roots: [Float64; 128]) {
+    for i in UInt64(0)..128 {
+        roots[i] = input[i].sqrt()
+    }
+}
+
+fn adam_block_roots_requested(input: @simd [Float64; 128], inout roots: [Float64; 128]) {
+    adam_block_roots(input, &roots)
+}
+
+// All moments and weights remain in the unpublished candidate range.
+// Validate in original order even when the roots are computed in a packet.
+fn adam_candidates(inout part: mem.View[Candidate], start: UInt64, weights: mem.Slice[Float32], gradients: mem.Slice[Float32], first: mem.Slice[Float32], second: mem.Slice[Float32], update: ParameterUpdate, params: Adam, decay: Float32) -> Result[(), OptimizerError] {
+    var input: [Float64; 128] = mem.filled(0.0)
+    var roots: [Float64; 128] = mem.filled(0.0)
+    let blocks = part.length() / 128
+    for block in UInt64(0)..blocks {
+        let base = block * 128
+        for i in UInt64(0)..128 {
+            let index = start + base + i
+            let m = moving_mean(first[index], gradients[index], params.beta1)
+            let v = moving_square(second[index], gradients[index], params.beta2)
+            part[base + i] = .{ weight = weights[index], first = m, second = v }
+            input[i] = adam_root_input(v, update.second)
+        }
+        adam_block_roots_requested(input, &roots)
+        for i in UInt64(0)..128 {
+            let index = base + i
+            var candidate = copy(part[index])
+            candidate.weight = adam_weight(candidate.weight, candidate.first, Float32(roots[i]), update, params, decay)
+            candidate.check(gradients[start + index])?
+            part[index] = candidate
+        }
+    }
+    for i in (blocks * 128)..part.length() {
+        let index = start + i
+        var m = first[index]
+        var v = second[index]
+        let value = adam_step(weights[index], gradients[index], &m, &v, update, params, decay)
+        let candidate: Candidate = .{ weight = value, first = m, second = v }
+        candidate.check(gradients[index])?
+        part[i] = candidate
+    }
+    .Ok(())
+}
+
+test "optimizer fixed clipping shares one multiplier across scheduled and explicit updates" {
+    let left = [[Float32(0.0), 3.0], [Float32(0.0), 0.0]]
+    let right = [[Float32(-4.0)]]
+    var norm = GradientNorm.new()
+    &norm.include(left[0].as_slice()).unwrap()
+    &norm.include(left[1].as_slice()).unwrap()
+    &norm.include(right[0].as_slice()).unwrap()
+    let clip = norm.clip(2.5).unwrap()
+    testing.assert_eq(clip.multiplier(), Float64(0.5), "global multiplier")?
+    let group: ParameterGroup = .{ rule = .Adam(test_moments()), schedule = LearningRate.constant(0.25).unwrap() }
+    defer var a = group.state_in(mem.system(), [UInt64(2), 2]).unwrap()
+    defer var b = OptimizerState.new_in(mem.system(), [UInt64(1), 1], .Sgd).unwrap()
+    var x = [[Float32(0.0), 0.0], [Float32(0.0), 0.0]]
+    var y = [[Float32(0.0)]]
+    &a.step_fixed_scheduled(&x, left, transposed_state: true, clip: .Some(copy(clip))).unwrap()
+    &b.step_fixed(&y, right, 0.25, clip: .Some(clip)).unwrap()
+    testing.assert_eq(a.first_moment()[2], Float32(0.75), "transposed mean")?
+    testing.assert_eq(a.second_moment()[2], Float32(0.5625), "transposed variance")?
+    testing.assert_eq(y[0][0], Float32(0.5), "SGD direction")?
+    testing.assert_eq(left[0][1], Float32(3.0), "borrowed gradient")
+}
+
+test "optimizer fixed clipping validates scaled candidates before committing" {
+    let g = [[Float32(0.0), 1e21]]
+    var norm = GradientNorm.new()
+    &norm.include(g[0].as_slice()).unwrap()
+    let clip = norm.clip(1.0).unwrap()
+    defer var state = OptimizerState.new_in(mem.system(), [UInt64(1), 2], .Adam(test_moments())).unwrap()
+    var w = [[Float32(1.0), 0.0]]
+    &state.step_fixed(&w, g, 0.25, clip: .Some(copy(clip))).unwrap()
+    testing.assert_eq(state.second_moment()[1], Float32(0.25), "overflow before clipping")?
+    let bad = [[Float32(1e21), Float32.from_bits(2139095040)]]
+    testing.assert_eq(&state.step_fixed(&w, bad, 0.25, clip: .Some(clip)), .Err(.NonFiniteGradient), "invalid input")?
+    testing.assert_eq(state.steps(), UInt64(1), "advanced counter")?
+    testing.assert_eq(w[0][0], Float32(1.0), "partial update")?
+    testing.assert_eq(state.first_moment()[0], Float32(0.0), "partial moment")
+}
+
+test "optimizer fixed matrices share every rule with CPU tensors across two steps" {
+    let rules: [Optimizer; 6] = [.Sgd, .Momentum(0.5), .Nesterov(0.5), .Adam(test_moments()), .AdamW(.{ moments = test_moments(), decay = 0.25 }), .RmsProp(.{ alpha = 0.75, epsilon = 0.125 })]
+    let initial = [[Float32(1.0), 2.0, 3.0], [Float32(4.0), 5.0, 6.0]]
+    let gradients = [[Float32(-3.0), 0.0, 2.0], [Float32(-1.0), 4.0, 8.0]]
+    defer let change = matrix(gradients).unwrap()
+    for i in UInt64(0)..rules.length() {
+        var weights = copy(initial)
+        defer var dynamic = matrix(initial).unwrap()
+        defer var state = OptimizerState.new_in(mem.system(), [UInt64(2), 3], rules[i]).unwrap()
+        defer var other = OptimizerState.new_in(mem.system(), [UInt64(2), 3], rules[i]).unwrap()
+        for rate in [Float32(0.0), 0.25] {
+            &state.step_fixed(&weights, gradients, rate).unwrap()
+            &other.step(&dynamic, change, rate).unwrap()
+            testing.assert_eq(weights, fixed_matrix[2, 3, Float32](dynamic.values()).unwrap(), "matrix changed with storage")?
+            testing.assert_eq(state.steps(), other.steps(), "counter")?
+        }
+    }
+}
+
+test "optimizer moment transpose preserves rectangular state and clock" {
+    let group = ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = LearningRate.constant(0.001).unwrap() }
+    defer var original = group.state_in(mem.system(), [UInt64(2), 3]).unwrap()
+    let first = [Float32(1.0), -2.0, 3.0, 4.0, -5.0, 6.0]
+    let second = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    &original.restore(7, first.as_slice(), second.as_slice()).unwrap()
+    defer let transposed = original.transposed().unwrap()
+    testing.assert_eq(transposed.dimensions(), [UInt64(3), 2], "moment shape")?
+    testing.assert_eq(transposed.first_moment(), [Float32(1.0), 4.0, -2.0, -5.0, 3.0, 6.0].as_slice(), "first moment layout")?
+    testing.assert_eq(transposed.steps(), UInt64(7), "optimizer clock")?
+    testing.assert(transposed.matches_group(group), "optimizer group changed")?
+    defer let restored = transposed.transposed().unwrap()
+    testing.assert_eq(restored.first_moment(), first.as_slice(), "first moment round trip")?
+    testing.assert_eq(restored.second_moment(), second.as_slice(), "second moment round trip")
+}
+
+test "optimizer fixed scheduled updates honor rectangular and square transposed moments" {
+    let group: ParameterGroup = .{ rule = .Momentum(0.5), schedule = LearningRate.constant(0.5, warmup: 2).unwrap() }
+    defer var state = group.state_in(mem.system(), [UInt64(3), 2]).unwrap()
+    var weights: [[Float32; 3]; 2] = mem.filled([Float32(0.0), 0.0, 0.0])
+    let g = [[Float32(1.0), 2.0, 3.0], [Float32(4.0), 5.0, 6.0]]
+    &state.step_fixed_scheduled(&weights, g, transposed_state: true).unwrap()
+    let expected = [Float32(1.0), 4.0, 2.0, 5.0, 3.0, 6.0]
+    for i in UInt64(0)..6 {
+        testing.assert_eq(state.first_moment()[i], expected[i], "checkpoint order")?
+    }
+    testing.assert_eq(weights[1][2], Float32(-1.5), "warmup")?
+    &state.step_fixed_scheduled(&weights, g, transposed_state: true).unwrap()
+    testing.assert_eq(weights[1][2], Float32(-6.0), "second step")?
+    defer var square = group.state_in(mem.system(), [UInt64(2), 2]).unwrap()
+    let empty: [Float32; 0] = []
+    &square.restore(1, [Float32(0.0), 8.0, 4.0, 0.0].as_slice(), empty.as_slice()).unwrap()
+    var w = [[Float32(0.0), 0.0], [Float32(0.0), 0.0]]
+    let zero = copy(w)
+    &square.step_fixed_scheduled(&w, zero, transposed_state: true).unwrap()
+    testing.assert_eq(w[0][1], Float32(-1.0), "upper entry")?
+    testing.assert_eq(w[1][0], Float32(-2.0), "lower entry")
+}
+
+test "optimizer fixed failures preserve weights moments and counter" {
+    var weights = [[Float32(3.0), 4.0]]
+    let gradient = [[Float32(1.0), 2.0]]
+    defer var state = OptimizerState.new_in(mem.system(), [UInt64(1), 2], .Momentum(0.5)).unwrap()
+    testing.assert((&state.step_fixed(&weights, gradient, 0.5, transposed_state: true)).is_err(), "shape")?
+    testing.assert((&state.step_fixed(&weights, gradient, -1.0)).is_err(), "rate")?
+    testing.assert((&state.step_fixed_scheduled(&weights, gradient)).is_err(), "no schedule")?
+    testing.assert_eq(state.steps(), UInt64(0), "advanced")?
+    let empty: [Float32; 0] = []
+    &state.restore(UInt64.max, [Float32(2.0), 3.0].as_slice(), empty.as_slice()).unwrap()
+    testing.assert((&state.step_fixed(&weights, gradient, 0.5)).is_err(), "counter overflow")?
+    testing.assert_eq(state.steps(), UInt64.max, "clock changed")?
+    testing.assert_eq(state.first_moment()[0], Float32(2.0), "moment changed")?
+    testing.assert_eq(weights, [[Float32(3.0), 4.0]], "weight changed")?
+    var none: [[Float32; 2]; 0] = []
+    defer var blank = OptimizerState.new_in(mem.system(), [UInt64(0), 2], .Sgd).unwrap()
+    &blank.step_fixed(&none, [], 0.5).unwrap()
+    testing.assert_eq(blank.steps(), UInt64(1), "empty update")
+}
+
+fn test_moments() -> Adam {
+    .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }
+}
+
+test "optimizer dimensions and Adam settings survive reset independently of the buffers" {
+    let params: Adam = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }
+    let shape = [UInt64(2), 3]
+    defer var state = OptimizerState.new_in(mem.system(), shape, .Adam(copy(params))).unwrap()
+    &state.reset()
+    testing.assert_eq(state.dimensions(), shape, "lost the parameter shape")?
+    testing.assert(state.adam_settings().unwrap() == AdamW { moments = copy(params), decay = 0.0 }, "plain Adam should have no decay")?
+    let rule: AdamW = .{ moments = params, decay = 0.25 }
+    defer let decayed = OptimizerState.new_in(mem.system(), shape, .AdamW(copy(rule))).unwrap()
+    testing.assert(decayed.adam_settings().unwrap() == rule, "lost weight decay")?
+    defer let other = OptimizerState.new_in(mem.system(), shape, .Sgd).unwrap()
+    testing.assert(other.adam_settings().is_none(), "SGD claimed Adam settings")?
+}
+
+test "optimizer distinguishes momentum Nesterov and plain descent across steps" {
+    let rules: [Optimizer; 3] = [.Sgd, .Momentum(0.5), .Nesterov(0.5)]
+    // From weight 2, gradients 4 then -2, the second velocity is zero.
+    let expected: [Float32; 3] = [1.5, 1.0, 1.0]
+    let first: [Float32; 3] = [1.0, 1.0, 0.5]
+    defer let positive = matrix([[4.0]]).unwrap()
+    defer let negative = matrix([[-2.0]]).unwrap()
+    for i in UInt64(0)..3 {
+        defer var weights = matrix([[2.0]]).unwrap()
+        defer var state = OptimizerState.new_in(mem.system(), weights.dimensions(), rules[i]).unwrap()
+        &state.step(&weights, positive, 0.25).unwrap()
+        testing.assert_eq(weights.values()[0], first[i], "first update")?
+        &state.step(&weights, negative, 0.25).unwrap()
+        testing.assert_eq(weights.values()[0], expected[i], "second update")?
+        testing.assert_eq(state.steps(), UInt64(2), "lost step")?
+        testing.assert_eq(state.second_moment().length(), UInt64(0), "unexpected squares")?
+    }
+}
+
+test "optimizer Adam and decoupled decay match a two step Float64 reference" {
+    let rules: [Optimizer; 2] = [.Adam(test_moments()), .AdamW(.{ moments = test_moments(), decay = 0.25 })]
+    defer let g1 = matrix([[4.0, 0.0]]).unwrap()
+    defer let g2 = matrix([[-2.0, 0.0]]).unwrap()
+    for i in UInt64(0)..2 {
+        defer var weights = matrix([[2.0, -1.0]]).unwrap()
+        defer var state = OptimizerState.new_in(mem.system(), weights.dimensions(), rules[i]).unwrap()
+        &state.step(&weights, g1, 0.25).unwrap()
+        &state.step(&weights, g2, 0.25).unwrap()
+        let scale = if i == 0 {
+            Float64(1.0)
+        } else {
+            Float64(0.9375)
+        }
+        // The second first moment cancels. Only weight decay acts on step two.
+        let expected = (2.0 * scale - 1.0 / 4.125) * scale
+        testing.assert((Float64(weights.values()[0]) - expected).abs() < 0.000001, "bias correction or decay ordering")?
+        testing.assert_eq(weights.values()[1], Float32(-scale * scale), "zero gradient decay")?
+        testing.assert_eq(state.first_moment()[0], Float32(0.0), "decay affected first moment")?
+        testing.assert_eq(state.second_moment()[0], Float32(4.0), "decay affected second moment")?
+    }
+}
+
+test "optimizer refuses an overflowing stored AdamW moment before publishing any element" {
+    let moments: Adam = .{ beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8 }
+    let rule: Optimizer = .AdamW(.{ moments, decay = 0.01 })
+    var fixed = [[Float32(1.0), 0.0]]
+    let gradients = [[Float32(1.0), 1e21]]
+    defer var weights = matrix(fixed).unwrap()
+    defer let gradient = matrix(gradients).unwrap()
+    defer var state = OptimizerState.new_in(mem.system(), weights.dimensions(), rule).unwrap()
+    testing.assert_eq(&state.step(&weights, gradient, 0.001), .Err(.InvalidState), "infinite variance")?
+    testing.assert_eq(weights.values()[0], Float32(1.0), "partial weight update")?
+    testing.assert_eq(state.steps(), UInt64(0), "advanced clock")?
+    testing.assert_eq(state.first_moment()[0], Float32(0.0), "partial mean")?
+    testing.assert_eq(state.second_moment()[1], Float32(0.0), "retained infinity")?
+    defer var other = OptimizerState.new_in(mem.system(), [UInt64(2), 1], rule).unwrap()
+    testing.assert_eq(&other.step_fixed(&fixed, gradients, 0.0, transposed_state: true), .Err(.InvalidState), "zero rate still updates moments")?
+    testing.assert_eq(fixed[0][0], Float32(1.0), "fixed weight")?
+    testing.assert_eq(other.second_moment()[0], Float32(0.0), "partial fixed variance")?
+    testing.assert_eq(other.steps(), UInt64(0), "fixed clock")?
+}
+
+test "optimizer refuses nonfinite gradients and invalid restored moments without mutation" {
+    defer var state = OptimizerState.new_in(mem.system(), [UInt64(1), 2], .Adam(test_moments())).unwrap()
+    let valid = [Float32(1.0), 2.0]
+    &state.restore(5, valid.as_slice(), valid.as_slice()).unwrap()
+    var weights = [[Float32(3.0), 4.0]]
+    for bad in [Float32.from_bits(2139095040), Float32.from_bits(2143289344)] {
+        let invalid = [Float32(9.0), bad]
+        testing.assert_eq(&state.step_fixed(&weights, [copy(invalid)], 0.1), .Err(.NonFiniteGradient), "bad gradient")?
+        testing.assert((&state.restore(6, invalid.as_slice(), valid.as_slice())).is_err(), "bad first moment")?
+        testing.assert((&state.restore(6, valid.as_slice(), invalid.as_slice())).is_err(), "bad second moment")?
+    }
+    testing.assert((&state.restore(6, valid.as_slice(), [Float32(0.0), -1.0].as_slice())).is_err(), "negative variance")?
+    testing.assert_eq(state.steps(), UInt64(5), "restored clock")?
+    testing.assert_eq(state.first_moment()[0], Float32(1.0), "partial mean")?
+    testing.assert_eq(state.second_moment()[0], Float32(1.0), "partial variance")?
+    testing.assert_eq(weights[0][0], Float32(3.0), "partial weight")?
+}
+
+test "optimizer Adam preserves updates when only the corrected square overflows" {
+    let moments: Adam = .{ beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8 }
+    defer var weights = matrix([[0.0, 0.0]]).unwrap()
+    defer let gradient = matrix([[2e19, -2e19]]).unwrap()
+    defer var state = OptimizerState.new_in(mem.system(), weights.dimensions(), .AdamW(.{ moments, decay = 0.01 })).unwrap()
+    &state.step(&weights, gradient, 0.25).unwrap()
+    for i in UInt64(0)..2 {
+        let g = Float64(gradient.values()[i])
+        let expected = -0.25 * g / ((g * g).sqrt() + 1e-8)
+        testing.assert(state.second_moment()[i].is_finite(), "stored moment overflowed")?
+        testing.assert((Float64(weights.values()[i]) - expected).abs() < 1e-6, "lost finite update")?
+    }
+}
+
+test "optimizer RMSProp keeps squares and places epsilon outside the root" {
+    defer var weights = matrix([[3.0]]).unwrap()
+    defer let gradient = matrix([[-4.0]]).unwrap()
+    defer var state = OptimizerState.new_in(mem.system(), weights.dimensions(), .RmsProp(.{ alpha = 0.75, epsilon = 0.5 })).unwrap()
+    &state.step(&weights, gradient, 0.5).unwrap()
+    testing.assert_eq(state.first_moment().length(), UInt64(0), "unused velocity")?
+    testing.assert_eq(state.second_moment()[0], Float32(4.0), "running square")?
+    testing.assert_eq(weights.values()[0], Float32(3.8), "scaled step")?
+}
+
+test "optimizer restores both moments and reset starts a fresh bias correction" {
+    defer var state = OptimizerState.new_in(mem.system(), [UInt64(1), 1], .Adam(test_moments())).unwrap()
+    defer var weights = matrix([[1.0]]).unwrap()
+    defer let gradient = matrix([[2.0]]).unwrap()
+    &state.restore(1, [Float32(2.0)].as_slice(), [Float32(4.0)].as_slice()).unwrap()
+    &state.step(&weights, gradient, 0.25).unwrap()
+    let expected = 1.0 - 0.25 * (2.0 / 0.75) / ((Float64(64.0) / 7.0).sqrt() + 0.125)
+    testing.assert((Float64(weights.values()[0]) - expected).abs() < 0.000001, "second step correction")?
+    &state.reset()
+    testing.assert_eq(state.steps(), UInt64(0), "stale counter")?
+    testing.assert_eq(state.first_moment()[0], Float32(0.0), "stale momentum")?
+    testing.assert_eq(state.second_moment()[0], Float32(0.0), "stale squares")?
+}
+
+test "optimizer refuses invalid settings mismatched shapes and overflowing counters before mutation" {
+    let shape = [UInt64(1), 2]
+    defer let invalid = OptimizerState.new_in(mem.system(), shape, .Momentum(1.0))
+    testing.assert(invalid.is_err(), "unit momentum accepted")?
+    defer var state = OptimizerState.new_in(mem.system(), shape, .Adam(test_moments())).unwrap()
+    defer var weights = matrix([[2.0, 3.0]]).unwrap()
+    defer let gradient = matrix([[1.0, -1.0]]).unwrap()
+    defer let wrong = matrix([[1.0], [-1.0]]).unwrap()
+    testing.assert((&state.step(&weights, wrong, 0.5)).is_err(), "equal count mismatched shape")?
+    testing.assert((&state.step(&weights, gradient, Float32(0.0) / 0.0)).is_err(), "NaN rate")?
+    let data = [Float32(1.0), 2.0]
+    testing.assert((&state.restore(9, data.as_slice(), [Float32(1.0)].as_slice())).is_err(), "short restore")?
+    testing.assert_eq(state.steps(), UInt64(0), "failed calls advanced")?
+    testing.assert_eq(state.first_moment()[0], Float32(0.0), "partial restore")?
+    &state.restore(UInt64.max, data.as_slice(), data.as_slice()).unwrap()
+    testing.assert((&state.step(&weights, gradient, 0.25)).is_err(), "wrapped counter")?
+    testing.assert_eq(weights.values()[0], Float32(2.0), "changed weight")?
+    testing.assert_eq(state.first_moment()[0], Float32(1.0), "changed state")?
+}
+
+test "optimizer workspace preserves all rules and ordered failure across workers" {
+    defer var workspace = OptimizerWorkspace.new()
+    let rules: [Optimizer; 6] = [.Sgd, .Momentum(0.5), .Nesterov(0.5), .Adam(test_moments()), .AdamW(.{ moments = test_moments(), decay = 0.25 }), .RmsProp(.{ alpha = 0.75, epsilon = 0.125 })]
+    let count = UInt64(8193)
+    defer let initial = mem.Vec.from_fn(count, |i| Float32(Int64(i % 17) - 8) / 16.0).unwrap()
+    defer var changes = mem.Vec.from_fn(count, |i| Float32(Int64(i % 13) - 6) / 32.0).unwrap()
+    for i in UInt64(0)..rules.length() {
+        defer var a = from_slice(initial.as_slice(), [count]).unwrap()
+        defer var b = from_slice(initial.as_slice(), [count]).unwrap()
+        defer let g = from_slice(changes.as_slice(), [count]).unwrap()
+        defer var serial = OptimizerState.new_in(mem.system(), [count], rules[i]).unwrap()
+        defer var parallel = OptimizerState.new_in(mem.system(), [count], rules[i]).unwrap()
+        for rate in [Float32(0.0), 0.25] {
+            &serial.step(&a, g, rate).unwrap()
+            &parallel.step_with_workspace(&b, g, rate, &workspace, .Threads(3)).unwrap()
+            for j in UInt64(0)..count {
+                testing.assert_eq(a.values()[j].to_bits(), b.values()[j].to_bits(), "weight bits")?
+            }
+            testing.assert_eq(serial.first_moment(), parallel.first_moment(), "first moment")?
+            testing.assert_eq(serial.second_moment(), parallel.second_moment(), "second moment")?
+            testing.assert_eq(serial.steps(), parallel.steps(), "step count")?
+        }
+    }
+    // Finite restored moments can overflow in Float32 bias correction.
+    // Exercise the wide correction and the trailing partial block.
+    let wide_rule: Optimizer = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.1 })
+    defer var wide_serial = OptimizerState.new_in(mem.system(), [count], wide_rule).unwrap()
+    defer var wide_parallel = OptimizerState.new_in(mem.system(), [count], wide_rule).unwrap()
+    defer let saved_first = mem.Vec.filled(count, Float32(0.125)).unwrap()
+    defer let saved_second = mem.Vec.filled(count, Float32(1e38)).unwrap()
+    &wide_serial.restore(0, saved_first.as_slice(), saved_second.as_slice()).unwrap()
+    &wide_parallel.restore(0, saved_first.as_slice(), saved_second.as_slice()).unwrap()
+    defer var wide_a = from_slice(initial.as_slice(), [count]).unwrap()
+    defer var wide_b = from_slice(initial.as_slice(), [count]).unwrap()
+    defer let wide_g = from_slice(changes.as_slice(), [count]).unwrap()
+    &wide_serial.step(&wide_a, wide_g, 0.25).unwrap()
+    &wide_parallel.step_with_workspace(&wide_b, wide_g, 0.25, &workspace, .Threads(3)).unwrap()
+    for i in UInt64(0)..count {
+        testing.assert_eq(wide_a.values()[i].to_bits(), wide_b.values()[i].to_bits(), "wide correction weight bits")?
+        testing.assert_eq(wide_serial.first_moment()[i].to_bits(), wide_parallel.first_moment()[i].to_bits(), "wide correction first moment")?
+        testing.assert_eq(wide_serial.second_moment()[i].to_bits(), wide_parallel.second_moment()[i].to_bits(), "wide correction second moment")?
+    }
+    changes[1] = 1e21
+    changes[count - 1] = Float32.from_bits(2143289344)
+    defer let g = from_slice(changes.as_slice(), [count]).unwrap()
+    defer var w = from_slice(initial.as_slice(), [count]).unwrap()
+    defer var state = OptimizerState.new_in(mem.system(), [count], .Adam(test_moments())).unwrap()
+    testing.assert_eq(&state.step_with_workspace(&w, g, 0.1, &workspace, .Threads(3)), .Err(.InvalidState), "first failing element")?
+    testing.assert_eq(w.values(), initial.as_slice(), "unchanged weights")?
+    testing.assert_eq(state.steps(), UInt64(0), "unchanged counter")?
+    for i in UInt64(0)..count {
+        testing.assert_eq(state.first_moment()[i], Float32(0.0), "unchanged first moment")?
+        testing.assert_eq(state.second_moment()[i], Float32(0.0), "unchanged second moment")?
+    }
+}

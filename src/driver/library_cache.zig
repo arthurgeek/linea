@@ -398,10 +398,17 @@ test "slow: checked library cache: a missing, damaged or foreign entry is checke
     // Under another compiler's key the entry is not this compiler's.
     try testing.expect(payloadOf(written, @splat(8)) == null);
 
+    // The same compiler and payload under an older format must also miss.
+    // In particular, an old encoding cannot supply the new floating defaults.
+    const previous = try testing.allocator.dupe(u8, written);
+    defer testing.allocator.free(previous);
+    std.mem.writeInt(u32, previous[magic.len..][0..4], encoding.format_version - 1, .little);
+    try testing.expect(payloadOf(previous, key) == null);
+
     const damaged = try testing.allocator.dupe(u8, written);
     defer testing.allocator.free(damaged);
     damaged[damaged.len / 2] ^= 1;
-    for ([_][]const u8{ written[0 .. written.len - 1], damaged, written[0..10], "" }) |broken| {
+    for ([_][]const u8{ previous, written[0 .. written.len - 1], damaged, written[0..10], "" }) |broken| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = broken });
         const library = (try openKeyed(testing.allocator, testing.io, dir, key, &.{})).?;
         library.deinit();

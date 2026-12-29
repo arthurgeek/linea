@@ -67,6 +67,7 @@ comptime {
     _ = @import("backend/lane_functions.zig");
     _ = @import("backend/lane_vector.zig");
     _ = @import("backend/floating.zig");
+    _ = @import("backend/scalar_recording.zig");
     _ = @import("backend/address_bounds.zig");
     _ = @import("backend/state_transfer.zig");
     _ = @import("backend/lane_induction.zig");
@@ -75,7 +76,15 @@ comptime {
     _ = @import("backend/text.zig");
     _ = @import("backend/gpu.zig");
     _ = @import("backend/gpu/arithmetic.zig");
+    _ = @import("backend/gpu/matmul.zig");
     _ = @import("backend/gpu/entry_ranges.zig");
+    _ = @import("backend/gpu/spirv_binary.zig");
+    _ = @import("backend/gpu/metal_image.zig");
+    _ = @import("backend/gpu/gelu_pair.zig");
+    _ = @import("backend/gpu/layer_norm.zig");
+    _ = @import("backend/gpu/softmax_adjoint.zig");
+    _ = @import("backend/gpu/softmax_forward.zig");
+    _ = @import("backend/gpu/compensated_sum.zig");
     _ = @import("backend/gpu_ranges.zig");
     _ = @import("backend/integer_intervals.zig");
     _ = @import("driver/toolchain.zig");

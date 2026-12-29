@@ -1,0 +1,104 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    let shape = [UInt64(2), 4]
+    let values = [Float32(-1.0), 3.0, Float32.from_bits(1), -0.0, -3.0, Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289344)]
+    let bias = [Float32(1.0), -1.0, 0.0, -0.0]
+    let seeds = [Float32(-0.0), -1.0, 3.0, Float32.from_bits(2139095040), Float32.from_bits(4286578688), 2.0, -2.0, Float32.from_bits(2143289344)]
+    defer let primal = device.upload(values.as_slice(), shape).unwrap()
+    defer let offset = device.upload(bias.as_slice(), [UInt64(1), 4]).unwrap()
+    defer let upstream = device.upload(seeds.as_slice(), shape).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let input = &tape.input_slice(values.as_slice(), shape).unwrap()
+    let bias_node = &tape.input_slice(bias.as_slice(), [UInt64(1), 4]).unwrap()
+    let added = &tape.binary_broadcast(input, bias_node, .Add).unwrap()
+    let activated = &tape.activate(added, .Relu).unwrap()
+    let indices: [UInt32; 0] = []
+    for pinned in [false, true] {
+        defer let program = tape.matrix_program(activated).unwrap()
+        let output = program.output()
+        let gradient = program.gradient(input).unwrap()
+        let source = match copy(program.steps()[output].operation) {
+            Activate((_, slot)) => slot,
+            _ => return 2,
+        }
+        let retained = [output, gradient, source]
+        let count = if pinned {
+            UInt64(3)
+        } else {
+            UInt64(2)
+        }
+        let requested = retained.as_slice().subspan(0, count).unwrap()
+        defer let layout = program.selected_product_layouts(requested).unwrap()
+        if layout.relu_bias_sources[source] == pinned || layout.relu_aliases[output] == pinned {
+            return 3
+        }
+        let slope = match copy(program.steps()[gradient].operation) {
+            Multiply(pair) => pair[1],
+            _ => return 7,
+        }
+        if layout.relu_gradient_sources[gradient] != .Some(source) || !layout.omitted[slope] || layout.last[source] < gradient {
+            return 7
+        }
+        defer let pinned_slope = program.selected_product_layouts([output, gradient, slope].as_slice()).unwrap()
+        if pinned_slope.omitted[slope] || pinned_slope.relu_gradient_sources[gradient].is_some() {
+            return 8
+        }
+        defer let selection = gpu.MatrixSelection.compile(program, requested).unwrap()
+        var inputs: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+        &inputs.push(gpu.ready(primal).unwrap()).unwrap()
+        &inputs.push(gpu.ready(offset).unwrap()).unwrap()
+        var replay = selection.queue(inputs, gpu.ready(upstream).unwrap(), .None, indices.as_slice(), .None).unwrap()
+        defer let result = (&replay.take(output)).unwrap().wait().unwrap()
+        defer let adjoint = (&replay.take(gradient)).unwrap().wait().unwrap()
+        defer let pinned_pending = &replay.take(source)
+        // The bias-gradient reduction can still read the input adjoint.
+        // Settle all replay consumers before observing retained storage.
+        replay.complete().unwrap()
+        defer let actual = gpu.download(result).unwrap()
+        defer let derivative = gpu.download(adjoint).unwrap()
+        for i in UInt64(0)..values.length() {
+            let preactivation = values[i] + bias[i % 4]
+            if actual[i].to_bits() != tensor.relu(preactivation).to_bits() || derivative[i].to_bits() != (seeds[i] * tensor.relu_slope(preactivation)).to_bits() {
+                return 4
+            }
+        }
+        if pinned != pinned_pending.is_some() {
+            return 5
+        }
+        match pinned_pending {
+            Some(job) => {
+                defer let kept = job.wait().unwrap()
+                defer let original = gpu.download(kept).unwrap()
+                for i in UInt64(0)..values.length() {
+                    if original[i].to_bits() != (values[i] + bias[i % 4]).to_bits() {
+                        return 5
+                    }
+                }
+            },
+            None => (),
+        }
+    }
+    let shared = &tape.binary(activated, added, .Add).unwrap()
+    defer let shared_program = tape.matrix_program(shared).unwrap()
+    defer let shared_layout = shared_program.selected_product_layouts([shared_program.output(), shared_program.gradient(input).unwrap()].as_slice()).unwrap()
+    for i in UInt64(0)..shared_layout.relu_bias_sources.length() {
+        if shared_layout.relu_bias_sources[i] || shared_layout.relu_aliases[i] {
+            return 9
+        }
+    }
+    0
+}

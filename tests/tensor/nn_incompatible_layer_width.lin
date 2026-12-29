@@ -1,0 +1,14 @@
+import std.nn
+import std.tensor
+
+use nn.Module
+
+fn main() -> UInt8 {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var parameters = nn.Parameters.new()
+    let first = nn.Dense.from_rows(&parameters, "first", [[Float32(1.0), 0.0], [-1.0, 0.0], [0.0, 2.0]], [Float32(0.0), 0.0, 0.0], group).unwrap()
+    let second = nn.Dense.from_rows(&parameters, "second", [[Float32(2.0), 3.0, 4.0, 5.0]], [Float32(0.0)], group).unwrap()
+    defer let model = first.relu().then(second)
+    let _ = borrow model
+    0
+}

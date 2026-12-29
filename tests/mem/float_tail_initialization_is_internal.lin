@@ -1,0 +1,13 @@
+import std.mem
+
+fn main() -> UInt8 {
+    defer var values: mem.Vec[Float32] = mem.Vec.new()
+    var fill = inout [] |_: mem.Slice[Float32], inout tail: mem.View[Float32]| -> Result[(), mem.Oom] {
+        if tail.length() > 0 {
+            tail[0] = 1.0
+        }
+        .Ok(())
+    }
+    let _ = &values.initialize_reserved_tail(1, &fill)
+    0
+}

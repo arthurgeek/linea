@@ -1,0 +1,184 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct GlobalArguments {
+    /// cpu, gpu, metal, vulkan or auto
+    @cli.option("--device", global: true)
+    device: Option[String],
+    /// accelerated or strict
+    @cli.option("--numerics", global: true)
+    numerics: Option[String],
+    /// accelerated or strict
+    @cli.option("--matrix-arithmetic", global: true)
+    matrix: Option[String],
+}
+
+@derive(Release, cli.Arguments)
+struct TrainArguments {
+    /// corpus path
+    @cli.positional("corpus")
+    corpus: String,
+    /// output checkpoint
+    @cli.positional("checkpoint")
+    checkpoint: String,
+    /// restore a complete checkpoint
+    @cli.option("--resume")
+    resume: Option[String],
+    /// import weights with a fresh optimizer and sampling cursor
+    @cli.option("--init-from")
+    init_from: Option[String],
+    /// also create a new weights-only archive
+    @cli.option("--export")
+    export_path: Option[String],
+    /// explicitly allow a changed execution policy on resume
+    @cli.option("--numerical-continuation")
+    continue_run: Bool,
+    /// characters or bytes
+    @cli.option("--vocabulary")
+    vocabulary: Option[String],
+    /// matched or upstream
+    @cli.option("--split")
+    split: Option[String],
+    /// maximum sequence length
+    @cli.option("--context")
+    context: Option[String],
+    /// Transformer blocks
+    @cli.option("--depth")
+    depth: Option[String],
+    /// embedding width
+    @cli.option("--width")
+    width: Option[String],
+    /// attention heads
+    @cli.option("--heads")
+    heads: Option[String],
+    /// feed-forward width
+    @cli.option("--feed")
+    feed: Option[String],
+    /// use a separate vocabulary projection
+    @cli.option("--untied")
+    untied: Bool,
+    /// share token and output weights
+    @cli.option("--tied")
+    tied: Bool,
+    /// physical windows per microbatch
+    @cli.option("--batch")
+    physical: Option[String],
+    /// windows per optimizer update
+    @cli.option("--effective-batch")
+    effective: Option[String],
+    /// number of additional updates
+    @cli.option("--steps")
+    steps: String = "5000",
+    /// progress interval, zero disables progress
+    @cli.option("--report-every")
+    report: String = "250",
+    /// time completed updates after this many warmup updates; requires --report-every 0
+    @cli.option("--measure-from")
+    measure_from: Option[String],
+    /// dropout probability
+    @cli.option("--dropout")
+    dropout: Option[String],
+    /// global gradient norm, zero disables clipping
+    @cli.option("--clip-norm")
+    clip: Option[String],
+    /// auto, sequential or positive worker count
+    @cli.option("--workers")
+    workers: Option[String],
+    /// device replay depth (1 or 2)
+    @cli.option("--replay-depth")
+    replay: Option[String],
+    /// parameter initialization seed
+    @cli.option("--initialization-seed")
+    initialization_seed: Option[String],
+    /// training window seed
+    @cli.option("--sampling-seed")
+    sampling_seed: Option[String],
+    /// dropout seed
+    @cli.option("--dropout-seed")
+    dropout_seed: Option[String],
+}
+
+@derive(Release, cli.Arguments)
+struct EvaluationArguments {
+    @cli.positional("checkpoint")
+    checkpoint: String,
+    @cli.positional("corpus")
+    corpus: String,
+    /// evaluation context (default: archived context)
+    @cli.option("--context")
+    context: Option[String],
+    /// sampled windows, zero for full evaluation
+    @cli.option("--samples")
+    samples: String = "0",
+    /// validation sample seed
+    @cli.option("--seed")
+    seed: String = "17",
+    /// report the first validation window's layer statistics
+    @cli.option("--profile")
+    profile: Bool,
+    /// compare with training windows at matched query positions
+    @cli.option("--training-probe")
+    probe: Bool,
+    /// training probe seed (default: 23)
+    @cli.option("--training-seed")
+    training_seed: Option[String],
+    /// write a new JSON evaluation receipt
+    @cli.option("--provenance")
+    provenance: Option[String],
+    /// measure validation and write a JSON receipt to stderr for this protocol SHA-256
+    @cli.option("--timings")
+    timings: Option[String],
+}
+
+@derive(Release, cli.Arguments)
+struct GenerationArguments {
+    @cli.positional("checkpoint")
+    checkpoint: String,
+    @cli.positional("prompt")
+    prompt: String,
+    /// new tokens
+    @cli.option("--tokens")
+    tokens: String = "500",
+    /// generation seed
+    @cli.option("--seed")
+    seed: String = "1337",
+    /// maximum sampled candidates
+    @cli.option("--top-k")
+    top_k: String = "200",
+    /// cumulative sample probability
+    @cli.option("--top-p")
+    top_p: String = "1.0",
+    /// sampling temperature
+    @cli.option("--temperature")
+    temperature: String = "0.8",
+    /// measure cached or sustained rolling generation for this protocol SHA-256
+    @cli.option("--timings")
+    timings: Option[String],
+}
+
+@derive(Release, cli.Arguments)
+struct DescriptionArguments {
+    @cli.positional("checkpoint")
+    checkpoint: String,
+}
+
+@derive(Release, cli.Commands)
+enum DecoderCommands {
+    /// Train or continue a model and save its checkpoint.
+    Train(TrainArguments),
+    /// Evaluate an archive against its corpus.
+    Evaluate(EvaluationArguments),
+    /// Generate a continuation from a checkpoint.
+    Generate(GenerationArguments),
+    /// Inspect archived architecture and execution identity.
+    Describe(DescriptionArguments),
+}
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "mini-gpt", about: "Train, evaluate and generate with one configurable causal decoder.")
+struct DecoderArguments {
+    @cli.flatten
+    globals: GlobalArguments,
+    @cli.subcommand
+    command: Option[DecoderCommands],
+}

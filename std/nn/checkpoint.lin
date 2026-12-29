@@ -1,0 +1,826 @@
+// A portable, checked supervised training checkpoint, including sampling state.
+import std.fmt
+import std.fs
+import std.gpu
+import std.json
+import std.mem
+import std.num
+import std.safetensors
+import std.tensor
+import std.testing
+
+use json.MaxMembers
+
+@derive(Display, Debug, Release, From[safetensors.ArchiveError], From[TrainingError], From[tensor.OptimizerError], From[tensor.GradientError], From[num.EpochError], From[mem.Oom], From[fs.ReadFileReason], From[fs.FsFailure])
+pub enum CheckpointError {
+    Archive(safetensors.ArchiveError),
+    Training(TrainingError),
+    Optimizer(tensor.OptimizerError),
+    Graph(tensor.GradientError),
+    Sampling(num.EpochError),
+    Allocation(mem.Oom),
+    Read(fs.ReadFileReason),
+    Write(fs.FsFailure),
+    Contract,
+}
+
+fn numerical_contract(numerics: Numerics) -> Str {
+    match numerics {
+        Strict => "strict-v1",
+        Accelerated => "accelerated-v1",
+    }
+}
+
+fn optimizer_key(name: Str, field: Str) -> Result[String, mem.Oom] {
+    fmt.render_owned("optimizer.{name}.{field}")
+}
+
+fn encode_checkpoint_state[T: json.Encode](state: T) -> Result[String, CheckpointError] {
+    defer var encoded = String.new()
+    let _ = json.encode(&encoded, state) else |error| {
+        return match error {
+            Writer(reason) => .Err(.Allocation(reason)),
+            _ => .Err(.Contract),
+        }
+    }
+    .Ok(encoded)
+}
+
+fn decode_checkpoint_state[T: Owned + json.Decode[mem.SystemAllocator]](text: Str) -> Result[T, CheckpointError] {
+    json.decode[T](text).map_err(
+        |sink error| {
+            match error {
+                Allocation => CheckpointError.Allocation(.Exhausted),
+                Parse(reason) => if reason.kind == .Allocation {
+                    .Allocation(.Exhausted)
+                } else {
+                    .Contract
+                },
+                Value(reason) => {
+                    reason.release()
+                    .Contract
+                },
+            }
+        },
+    )
+}
+
+/// Check that a complete indexed checkpoint remains readable under the
+/// caller's byte limit. Reserve the largest admissible JSON header, including
+/// metadata, aliases, tensor descriptors and padding, before allocating
+/// any tensors. Three Float32 arrays per unique element hold the weight and
+/// both moments. Each slot also writes nine UInt64 optimizer group words.
+pub fn indexed_checkpoint_fits(parameters: UInt64, elements: UInt64, limit: UInt64) -> Bool {
+    let limits = json.ParseLimits.default()
+    let MaxMembers(members) = copy(limits.max_object_members)
+    // Four records per slot, progress and digest, plus __metadata__.
+    if parameters == 0 || parameters > (members - 3) / 4 || elements < parameters {
+        return false
+    }
+    let fixed = 8 + limits.max_input_bytes + 96 + parameters * 72
+    limit >= fixed && elements <= (limit - fixed) / 12
+}
+
+// Count only the exact metadata namespace reserved by a current format.
+fn checkpoint_alias_count(archive: safetensors.Archive, fixed_metadata: UInt64) -> Result[UInt64, CheckpointError] {
+    if archive.metadata("nn.state_dict.version") != .Some("1") {
+        return .Err(.Contract)
+    }
+    let text = archive.metadata("nn.state_dict.alias_count") else {
+        return .Err(.Contract)
+    }
+    let aliases = text.parse[UInt64]() else |_| {
+        return .Err(.Contract)
+    }
+    if aliases > UInt64.max - fixed_metadata || archive.metadata_count() != aliases + fixed_metadata || archive.metadata_count(prefix: "nn.state_dict.alias.") != aliases {
+        return .Err(.Contract)
+    }
+    .Ok(aliases)
+}
+
+/// The stable data and execution contract shared by indexed training
+/// checkpoints. Application schema and source identity are versioned text,
+/// chosen by the application. Geometry describes one sampled update.
+@copyable
+pub struct IndexedCheckpointContract {
+    application_schema: Str,
+    execution_identity: Str,
+    data_identity: [UInt8; 32],
+    index_count: UInt64,
+    label_count: UInt64,
+    batch: BatchGeometry,
+    numerics: Numerics,
+    matrix_arithmetic: tensor.MatrixArithmetic,
+    clipping: GradientClipping,
+}
+
+impl IndexedCheckpointContract {
+    fn valid(self: Self) -> Bool {
+        self.application_schema.length() > 0 && self.execution_identity.length() > 0 && self.index_count > 0 && self.label_count > 0 && self.clipping.valid()
+    }
+
+    fn words(self: Self, updates: UInt64) -> [UInt64; 8] {
+        let matrix = if self.matrix_arithmetic == .Strict {
+            UInt64(0)
+        } else {
+            UInt64(1)
+        }
+        let (mode, limit) = match copy(self.clipping) {
+            Disabled => (UInt64(0), UInt64(0)),
+            GlobalNorm(value) => (UInt64(1), UInt64(value.to_bits())),
+        }
+        [updates, self.index_count, self.label_count, self.batch.physical(), matrix, mode, limit, self.batch.effective()]
+    }
+}
+
+/// An inspected declaration from an indexed archive. The strings and
+/// application state are owned, and can outlive the archive. Inspecting
+/// metadata does not prove weights, aliases, groups or moment compatibility;
+/// only restoration against the constructed model makes that determination.
+pub struct IndexedCheckpointHeader[T: Owned + Release] {
+    application_schema: String[mem.SystemAllocator],
+    execution_identity: String[mem.SystemAllocator],
+    data_identity: [UInt8; 32],
+    index_count: UInt64,
+    label_count: UInt64,
+    batch: BatchGeometry,
+    numerics: Numerics,
+    matrix_arithmetic: tensor.MatrixArithmetic,
+    clipping: GradientClipping,
+    updates: UInt64,
+    parameter_count: UInt64,
+    alias_count: UInt64,
+    state: T,
+}
+
+impl[T: Owned + Release] IndexedCheckpointHeader[T] {
+    pub fn contract(self: Self) -> IndexedCheckpointContract where borrows(self) {
+        .{
+            application_schema = self.application_schema.view(),
+            execution_identity = self.execution_identity.view(),
+            data_identity = copy(self.data_identity),
+            index_count = self.index_count,
+            label_count = self.label_count,
+            batch = copy(self.batch),
+            numerics = self.numerics,
+            matrix_arithmetic = self.matrix_arithmetic,
+            clipping = copy(self.clipping),
+        }
+    }
+
+    fn matches_model(self: Self, model: Parameters) -> Bool {
+        self.parameter_count == model.length() && self.alias_count == model.aliases.length()
+    }
+
+    pub fn into_state(sink self: Self) -> T {
+        let IndexedCheckpointHeader {
+            application_schema,
+            execution_identity,
+            data_identity: _,
+            index_count: _,
+            label_count: _,
+            batch: _,
+            numerics: _,
+            matrix_arithmetic: _,
+            clipping: _,
+            updates: _,
+            parameter_count: _,
+            alias_count: _,
+            state,
+        } = self
+        application_schema.release()
+        execution_identity.release()
+        state
+    }
+}
+
+impl[T: Owned + Release] Release for IndexedCheckpointHeader[T] {
+    fn release(sink self: Self) {
+        self.into_state().release()
+    }
+}
+
+/// Checked progress records shared by admission and offline conversion.
+/// Seven-word archives require a caller-provided historical effective batch.
+@(copyable, derive(Release))
+pub struct IndexedProgress {
+    updates: UInt64,
+    index_count: UInt64,
+    label_count: UInt64,
+    batch: BatchGeometry,
+    matrix_arithmetic: tensor.MatrixArithmetic,
+    clipping: GradientClipping,
+}
+
+pub fn inspect_indexed_progress(archive: safetensors.Archive, legacy_effective: Option[UInt64] = .None) -> Result[IndexedProgress, CheckpointError] {
+    let version = archive.metadata("nn.training_checkpoint.version")
+    var words: [UInt64; 8] = mem.filled(0)
+    if version == .Some("2-indexed") {
+        let effective = copy(legacy_effective) else {
+            return .Err(.Contract)
+        }
+        let source = archive.elements[UInt64, 1]("training.progress", [UInt64(7)])?
+        for i in UInt64(0)..7 {
+            words[i] = source.at(i).unwrap()
+        }
+        words[7] = effective
+    } else if version == .Some("3-indexed") {
+        let source = archive.elements[UInt64, 1]("training.progress", [UInt64(8)])?
+        for i in UInt64(0)..8 {
+            words[i] = source.at(i).unwrap()
+        }
+    } else {
+        return .Err(.Contract)
+    }
+    if words[1] == 0 || words[2] == 0 {
+        return .Err(.Contract)
+    }
+    let batch = BatchGeometry.new(words[3], words[7]) else {
+        return .Err(.Contract)
+    }
+    let arithmetic: tensor.MatrixArithmetic = match words[4] {
+        0 => .Strict,
+        1 => .Accelerated,
+        _ => return .Err(.Contract),
+    }
+    let clipping: GradientClipping = if words[5] == 0 && words[6] == 0 {
+        .Disabled
+    } else if words[5] == 1 && words[6] <= UInt64(UInt32.max) {
+        .GlobalNorm(Float32.from_bits(UInt32(words[6])))
+    } else {
+        return .Err(.Contract)
+    }
+    if !clipping.valid() {
+        return .Err(.Contract)
+    }
+    .Ok(.{ updates = words[0], index_count = words[1], label_count = words[2], batch, matrix_arithmetic = arithmetic, clipping })
+}
+
+/// Decode a current indexed checkpoint's declared architecture/application
+/// state and source execution policy before a model is constructed. Require
+/// an explicit application schema. The result is informational until the
+/// model and state validator pass full restore.
+pub fn inspect_indexed_checkpoint[T: Owned + json.Decode[mem.SystemAllocator]](archive: safetensors.Archive, application_schema: Str) -> Result[IndexedCheckpointHeader[T], CheckpointError] where carries() {
+    let records = archive.tensor_count()
+    if application_schema.length() == 0 || records < 6 || (records - 2) % 4 != 0 || archive.metadata("nn.training_checkpoint.version") != .Some("3-indexed") || archive.metadata("nn.training_checkpoint.application_schema") != .Some(copy(application_schema)) {
+        return .Err(.Contract)
+    }
+    let aliases = checkpoint_alias_count(archive, 7)?
+    let policy = archive.metadata("nn.training_checkpoint.numerics") else {
+        return .Err(.Contract)
+    }
+    let numerics: Numerics = if policy == numerical_contract(.Strict) {
+        .Strict
+    } else if policy == numerical_contract(.Accelerated) {
+        .Accelerated
+    } else {
+        return .Err(.Contract)
+    }
+    let identity = archive.metadata("nn.training_checkpoint.execution_identity") else {
+        return .Err(.Contract)
+    }
+    if identity.length() == 0 {
+        return .Err(.Contract)
+    }
+    let progress = inspect_indexed_progress(archive)?
+    let digest = archive.bytes("training.data_sha256", "U8", [UInt64(32)])?
+    var data_identity: [UInt8; 32] = mem.filled(0)
+    for index in UInt64(0)..32 {
+        data_identity[index] = digest[index]
+    }
+    let text = archive.metadata("nn.training_checkpoint.application_state") else {
+        return .Err(.Contract)
+    }
+    defer let state = decode_checkpoint_state[T](text)?
+    defer let schema = application_schema.to_owned()?
+    let execution = identity.to_owned()?
+    .Ok(.{
+        application_schema = schema,
+        execution_identity = execution,
+        data_identity,
+        index_count = progress.index_count,
+        label_count = progress.label_count,
+        batch = copy(progress.batch),
+        numerics,
+        matrix_arithmetic = progress.matrix_arithmetic,
+        clipping = copy(progress.clipping),
+        updates = progress.updates,
+        parameter_count = (records - 2) / 4,
+        alias_count = aliases,
+        state,
+    })
+}
+
+impl SupervisedTrainer {
+    /// Capture canonical weights, every optimizer moment and schedule, the
+    /// synchronized update clock, and the exact next shuffled batch. Data
+    /// identity must cover the sample values, labels, order and geometry.
+    /// Backend selection is external; a cross-backend resume is a numerical
+    /// continuation under the matching arithmetic contract.
+    pub fn checkpoint(self: Self, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64, numerics: Numerics = .Accelerated) -> Result[safetensors.Encoded, CheckpointError] {
+        let count = sampler.permutation().length()
+        if self.model.length() == 0 || !self.optimizer.matches_model(self.model) || batch_size == 0 || batch_size > count {
+            return .Err(.Contract)
+        }
+        if count > (UInt64.max - 72) / 8 {
+            return .Err(.Contract)
+        }
+        let payload = self.checkpoint_payload(count * 8 + 72)?
+        defer var archive = safetensors.Builder.new()
+        &archive.reserve_payload(payload)?
+        &archive.set_metadata("nn.training_checkpoint.version", "1")?
+        &archive.set_metadata("nn.training_checkpoint.numerics", numerical_contract(numerics))?
+        self.write_checkpoint_parameters(&archive)?
+        let state = [count, sampler.position(), sampler.random_state(), self.optimizer.states()[0].steps(), batch_size]
+        &archive.add("sampling.state", [UInt64(5)], state.as_slice())?
+        &archive.add("sampling.order", [count], sampler.permutation())?
+        &archive.add("sampling.data_sha256", [UInt64(32)], data_identity.as_slice())?
+        .Ok(archive.finish_parts()?)
+    }
+
+    /// Restore against a declared model, expected data digest and geometry.
+    /// Every weight, optimizer group and shuffled index must validate before
+    /// the owned session is returned. A refused archive settles the model.
+    pub fn restore_checkpoint(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics = .Accelerated) -> Result[(Self, num.EpochSampler), CheckpointError] {
+        defer let parameters = model
+        let count = parameters.length()
+        if parameters.constructing || count == 0 || count > (UInt64.max - 3) / 4 || archive.tensor_count() != count * 4 + 3 || archive.metadata("nn.training_checkpoint.version") != .Some("1") || archive.metadata("nn.training_checkpoint.numerics") != .Some(numerical_contract(numerics)) || batch_size == 0 || batch_size > sample_count {
+            return .Err(.Contract)
+        }
+        defer let identity = archive.values[UInt8, 1]("sampling.data_sha256", [UInt64(32)])?
+        if identity.as_slice() != data_identity.as_slice() {
+            return .Err(.Contract)
+        }
+        defer let saved = archive.values[UInt64, 1]("sampling.state", [UInt64(5)])?
+        if saved[0] != sample_count || saved[4] != batch_size {
+            return .Err(.Contract)
+        }
+        let permutation = archive.values[UInt64, 1]("sampling.order", [sample_count])?
+        defer let sampler = num.EpochSampler.restore(permutation, saved[1], saved[2])?
+        let session = SupervisedTrainer.restore_checkpoint_parameters(parameters, archive, saved[3])?
+        .Ok((session, sampler))
+    }
+
+    // Calculate the complete weight/moment/group payload before encoding.
+    fn checkpoint_payload(self: Self, additional: UInt64) -> Result[UInt64, CheckpointError] {
+        var payload = additional
+        for slot in UInt64(0)..self.model.length() {
+            let state = borrow self.optimizer.states()[slot]
+            state.check_moments()?
+            for length in [self.model.values(slot).unwrap().length(), state.first_moment().length(), state.second_moment().length()] {
+                if length > (UInt64.max - payload) / 4 {
+                    return .Err(.Contract)
+                }
+                payload += length * 4
+            }
+            if payload > UInt64.max - 72 {
+                return .Err(.Contract)
+            }
+            payload += 72
+        }
+        .Ok(payload)
+    }
+
+    // Both checkpoint formats share canonical names, group words and moments.
+    fn write_checkpoint_parameters(self: Self, inout archive: safetensors.Builder) -> Result[(), CheckpointError] {
+        self.model.write_state(&archive, "model.")?
+        for slot in UInt64(0)..self.model.length() {
+            let parameter = self.model.at(slot).unwrap()
+            let state = borrow self.optimizer.states()[slot]
+            defer let group_name = optimizer_key(parameter.name(), "group")?
+            defer let first_name = optimizer_key(parameter.name(), "first")?
+            defer let second_name = optimizer_key(parameter.name(), "second")?
+            let words = parameter.group().checkpoint_words()
+            &archive.add(group_name.view(), [UInt64(9)], words.as_slice())?
+            &archive.add(first_name.view(), [state.first_moment().length()], state.first_moment())?
+            &archive.add(second_name.view(), [state.second_moment().length()], state.second_moment())?
+        }
+        .Ok(())
+    }
+
+    // Stage weights and all named optimizer entries before publishing any owner.
+    fn restore_checkpoint_parameters(sink model: Parameters, archive: safetensors.Archive, updates: UInt64) -> Result[Self, CheckpointError] {
+        defer var parameters = model
+        defer let weights = parameters.stage_state(archive, "model.")?
+        defer var entries: mem.Vec[NamedOptimizerState] = mem.Vec.new()
+        &entries.reserve(parameters.length())?
+        for slot in UInt64(0)..parameters.length() {
+            let parameter = parameters.at(slot).unwrap()
+            defer let group_name = optimizer_key(parameter.name(), "group")?
+            defer let first_name = optimizer_key(parameter.name(), "first")?
+            defer let second_name = optimizer_key(parameter.name(), "second")?
+            let group = parameter.group()
+            defer let words = archive.values[UInt64, 1](group_name.view(), [UInt64(9)])?
+            if words.as_slice() != group.checkpoint_words().as_slice() {
+                return .Err(.Contract)
+            }
+            defer var state = group.state_in(mem.system(), parameter.shape())?
+            defer let first = archive.values[Float32, 1](first_name.view(), [state.first_moment().length()])?
+            defer let second = archive.values[Float32, 1](second_name.view(), [state.second_moment().length()])?
+            &state.restore(updates, first.as_slice(), second.as_slice())?
+            &entries.push(NamedOptimizerState.new(parameter.duplicate()?, state)?).unwrap()
+        }
+        let optimizer = ModelOptimizer.restore(parameters, entries)?
+        mem.replace(&parameters.weights, weights).release()
+        .Ok(.{ model = parameters, optimizer })
+    }
+
+    // A checkpoint's application state describes the same clock as the
+    // model. Validate before writing even the metadata or allocating payload.
+    fn write_indexed_header[T: json.Encode, V: fn(state: T, updates: UInt64) -> Bool](self: Self, inout archive: safetensors.Builder, contract: IndexedCheckpointContract, state: T, validate: V) -> Result[(), CheckpointError] {
+        if self.model.constructing || self.model.length() == 0 || !self.optimizer.matches_model(self.model) || !contract.valid() {
+            return .Err(.Contract)
+        }
+        if !validate(state, self.optimizer.states()[0].steps()) {
+            return .Err(.Contract)
+        }
+        let payload = self.checkpoint_payload(96)?
+        defer let application = encode_checkpoint_state(state)?
+        &archive.reserve_payload(payload)?
+        &archive.set_metadata("nn.training_checkpoint.version", "3-indexed")?
+        &archive.set_metadata("nn.training_checkpoint.numerics", numerical_contract(contract.numerics))?
+        &archive.set_metadata("nn.training_checkpoint.application_schema", contract.application_schema)?
+        &archive.set_metadata("nn.training_checkpoint.execution_identity", contract.execution_identity)?
+        &archive.set_metadata("nn.training_checkpoint.application_state", application.view())?
+        .Ok(())
+    }
+
+    fn write_indexed_progress(self: Self, inout archive: safetensors.Builder, contract: IndexedCheckpointContract) -> Result[(), CheckpointError] {
+        let progress = contract.words(self.optimizer.states()[0].steps())
+        &archive.add("training.progress", [UInt64(8)], progress.as_slice())?
+        &archive.add("training.data_sha256", [UInt64(32)], contract.data_identity.as_slice())?
+        .Ok(())
+    }
+
+    /// Checkpoint an arbitrary indexed training session. The application owns
+    /// its sampler and other domain state; the typed metadata and validator
+    /// describe the state immediately after this synchronized update clock.
+    pub fn indexed_checkpoint[T: json.Encode, V: fn(state: T, updates: UInt64) -> Bool](self: Self, contract: IndexedCheckpointContract, state: T, validate: V) -> Result[safetensors.Encoded, CheckpointError] {
+        defer var archive = safetensors.Builder.new()
+        self.write_indexed_header(&archive, contract, state, validate)?
+        self.write_checkpoint_parameters(&archive)?
+        self.write_indexed_progress(&archive, contract)?
+        .Ok(archive.finish_parts()?)
+    }
+
+    /// Restore a current indexed checkpoint. The caller specifies the saved
+    /// source execution identity, never a guessed target; opening an execution
+    /// device and authorizing any migration are application decisions. The
+    /// domain validator receives the typed application state and update clock
+    /// before the model or optimizer is published.
+    pub fn restore_indexed_checkpoint[T: Owned + json.Decode[mem.SystemAllocator], V: fn(state: T, updates: UInt64) -> Bool](sink model: Parameters, archive: safetensors.Archive, contract: IndexedCheckpointContract, validate: V) -> Result[(Self, T), CheckpointError] {
+        defer let parameters = model
+        if parameters.constructing || parameters.length() == 0 || !contract.valid() {
+            return .Err(.Contract)
+        }
+        defer let header = inspect_indexed_checkpoint[T](archive, contract.application_schema)?
+        let saved = header.contract()
+        if !header.matches_model(parameters) || saved.execution_identity != contract.execution_identity || saved.data_identity != contract.data_identity || saved.numerics != contract.numerics || saved.words(header.updates) != contract.words(header.updates) {
+            return .Err(.Contract)
+        }
+        if !validate(header.state, header.updates) {
+            return .Err(.Contract)
+        }
+        let session = SupervisedTrainer.restore_checkpoint_parameters(parameters, archive, header.updates)?
+        .Ok((session, header.into_state()))
+    }
+
+    /// Atomically save a complete indexed checkpoint with private permissions.
+    pub fn save_indexed_checkpoint[T: json.Encode, V: fn(state: T, updates: UInt64) -> Bool](self: Self, path: fs.Path, contract: IndexedCheckpointContract, state: T, validate: V, policy: fs.WritePolicy = .Replace) -> Result[(), CheckpointError] {
+        defer let encoded = self.indexed_checkpoint(contract, state, validate)?
+        fs.save_atomic_parts(path, encoded.parts().as_slice(), policy: policy, permissions: .Exact(384))?
+        .Ok(())
+    }
+
+    /// Bound file reads and validate the complete indexed archive before
+    /// handing ownership of model, optimizer and application state back.
+    pub fn load_indexed_checkpoint[T: Owned + json.Decode[mem.SystemAllocator], V: fn(state: T, updates: UInt64) -> Bool](sink model: Parameters, path: fs.Path, max_bytes: UInt64, contract: IndexedCheckpointContract, validate: V) -> Result[(Self, T), CheckpointError] {
+        defer let parameters = model
+        defer let bytes = fs.read_file(path, max_bytes: max_bytes).settled()?
+        defer let archive = safetensors.Archive.open(bytes.as_slice())?
+        SupervisedTrainer.restore_indexed_checkpoint[T, V](parameters, archive, contract, validate)
+    }
+}
+
+/// Inspect typed weights-only application metadata. This is suitable for
+/// constructing an inference model, not proof that its parameter names and
+/// dimensions agree. Training checkpoint formats are refused.
+pub fn inspect_state_dict_metadata[T: Owned + json.Decode[mem.SystemAllocator]](archive: safetensors.Archive, application_schema: Str) -> Result[T, CheckpointError] where carries() {
+    if application_schema.length() == 0 || archive.tensor_count() == 0 || archive.metadata("nn.state_dict.application_schema") != .Some(copy(application_schema)) {
+        return .Err(.Contract)
+    }
+    let _ = checkpoint_alias_count(archive, 4)?
+    let text = archive.metadata("nn.state_dict.application_state") else {
+        return .Err(.Contract)
+    }
+    decode_checkpoint_state[T](text)
+}
+
+impl Parameters {
+    /// Export canonical model weights and typed application metadata only.
+    /// Domain metadata describes the architecture/provenance needed for
+    /// inference; optimizer moments and sampling progress are not written.
+    pub fn state_dict_with_metadata[T: json.Encode, V: fn(state: T) -> Bool](self: Self, application_schema: Str, state: T, validate: V) -> Result[safetensors.Encoded, CheckpointError] {
+        if self.constructing || self.length() == 0 || application_schema.length() == 0 || !validate(state) {
+            return .Err(.Contract)
+        }
+        defer let metadata = encode_checkpoint_state(state)?
+        defer var builder = safetensors.Builder.new()
+        &builder.set_metadata("nn.state_dict.application_schema", application_schema)?
+        &builder.set_metadata("nn.state_dict.application_state", metadata.view())?
+        self.write_state(&builder, "")?
+        .Ok(builder.finish_parts()?)
+    }
+
+    /// Validate domain state and the complete weight dictionary before
+    /// replacing any parameters.
+    pub fn load_state_dict_with_metadata[T: Owned + json.Decode[mem.SystemAllocator], V: fn(state: T) -> Bool](inout self: Self, archive: safetensors.Archive, application_schema: Str, validate: V) -> Result[T, CheckpointError] {
+        defer let state = inspect_state_dict_metadata[T](archive, application_schema)?
+        if !validate(state) {
+            return .Err(.Contract)
+        }
+        &self.load_state_dict(archive)?
+        .Ok(state)
+    }
+
+    /// Import only canonical weights from a current indexed training
+    /// checkpoint. The caller validates application state against its
+    /// declared clock. Check the complete named record set before staging
+    /// weights, but do not decode optimizer groups or moment payloads.
+    /// This neither restores an optimizer nor authorizes exact continuation.
+    pub fn load_indexed_checkpoint_weights[T: Owned + json.Decode[mem.SystemAllocator], V: fn(state: T, updates: UInt64) -> Bool](inout self: Self, archive: safetensors.Archive, application_schema: Str, validate: V) -> Result[T, CheckpointError] {
+        if self.constructing || self.length() == 0 {
+            return .Err(.Contract)
+        }
+        defer let header = inspect_indexed_checkpoint[T](archive, application_schema)?
+        if !header.matches_model(self) || !validate(header.state, header.updates) {
+            return .Err(.Contract)
+        }
+        // The inspected count is exact. Requiring the remaining named
+        // optimizer records prevents an unrelated tensor replacing one,
+        // without allocating or reading moments for inference.
+        for slot in UInt64(0)..self.length() {
+            let parameter = self.at(slot).unwrap()
+            defer let group = optimizer_key(parameter.name(), "group")?
+            defer let first = optimizer_key(parameter.name(), "first")?
+            defer let second = optimizer_key(parameter.name(), "second")?
+            if !archive.has_tensor(group.view()) || !archive.has_tensor(first.view()) || !archive.has_tensor(second.view()) {
+                return .Err(.Contract)
+            }
+        }
+        let staged = self.stage_state(archive, "model.")?
+        mem.replace(&self.weights, staged).release()
+        .Ok(header.into_state())
+    }
+
+    pub fn save_file_with_metadata[T: json.Encode, V: fn(state: T) -> Bool](self: Self, path: fs.Path, application_schema: Str, state: T, validate: V, policy: fs.WritePolicy = .Replace) -> Result[(), CheckpointError] {
+        defer let encoded = self.state_dict_with_metadata(application_schema, state, validate)?
+        fs.save_atomic_parts(path, encoded.parts().as_slice(), policy: policy, permissions: .Exact(384))?
+        .Ok(())
+    }
+
+    pub fn load_file_with_metadata[T: Owned + json.Decode[mem.SystemAllocator], V: fn(state: T) -> Bool](inout self: Self, path: fs.Path, max_bytes: UInt64, application_schema: Str, validate: V) -> Result[T, CheckpointError] {
+        defer let bytes = fs.read_file(path, max_bytes: max_bytes).settled()?
+        defer let archive = safetensors.Archive.open(bytes.as_slice())?
+        &self.load_state_dict_with_metadata[T, V](archive, application_schema, validate)
+    }
+}
+
+fn checkpoint_fixture(group: tensor.ParameterGroup) -> Parameters {
+    var model = Parameters.new()
+    &model.register_rows("weight", [[Float32(0.25)], [-0.5]], group).unwrap().release()
+    model
+}
+
+test "supervised checkpoint restores moments, sampling cursor and exact CPU continuation" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.02 }), schedule = tensor.LearningRate.constant(0.05, warmup: 2).unwrap() }
+    let model = checkpoint_fixture(group)
+    defer let layer = Linear.new(model.parameter("weight").unwrap())
+    let held = borrow layer
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        held.forward(&graph, bindings, input)
+    }
+    let rows = [[Float32(-1.0)], [1.0]]
+    let labels = [UInt32(0), 1]
+    defer let cpu: Option[gpu.Device] = .None
+    defer let first = SupervisedTrainer.new(model).unwrap().fit(rows, labels, &forward, updates: 1, device: cpu).unwrap()
+    defer var sampler = num.EpochSampler.new(5, 42).unwrap()
+    let _ = (&sampler.next[2]()).unwrap()
+    let digest: [UInt8; 32] = mem.filled(12)
+    defer let bytes = first.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    let (restored, sampling) = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), archive, digest, sample_count: 5, batch_size: 2).unwrap()
+    defer let continued = restored
+    defer var next = sampling
+    testing.assert_eq((&next.next[2]()).unwrap(), (&sampler.next[2]()).unwrap(), "sampling continuity")?
+    testing.assert_eq(continued.optimizer.states()[0].steps(), UInt64(1), "optimizer clock")?
+    testing.assert_eq(continued.optimizer.states()[0].first_moment(), first.optimizer.states()[0].first_moment(), "first moment")?
+    testing.assert_eq(continued.optimizer.states()[0].second_moment(), first.optimizer.states()[0].second_moment(), "second moment")?
+    testing.assert_eq(continued.parameters().values(0).unwrap(), first.parameters().values(0).unwrap(), "weight values")?
+    let wrong_digest: [UInt8; 32] = mem.filled(13)
+    defer let mismatch = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), archive, wrong_digest, sample_count: 5, batch_size: 2)
+    testing.assert(mismatch.is_err(), "different data identity")?
+    defer let wrong_geometry = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), archive, digest, sample_count: 5, batch_size: 1)
+    testing.assert(wrong_geometry.is_err(), "different batch geometry")?
+    defer let wrong_policy = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), archive, digest, sample_count: 5, batch_size: 2, numerics: .Strict)
+    testing.assert(wrong_policy.is_err(), "different arithmetic contract")?
+    let other_group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.01 }), schedule = tensor.LearningRate.constant(0.05, warmup: 2).unwrap() }
+    defer let wrong_optimizer = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(other_group), archive, digest, sample_count: 5, batch_size: 2)
+    testing.assert(wrong_optimizer.is_err(), "different optimizer contract")?
+    defer let actual = continued.fit(rows, labels, &forward, updates: 1, device: cpu).unwrap()
+    defer let expected = first.fit(rows, labels, &forward, updates: 1, device: cpu).unwrap()
+    testing.assert_eq(actual.parameters().values(0).unwrap(), expected.parameters().values(0).unwrap(), "resumed update")?
+    testing.assert_eq(actual.optimizer.states()[0].first_moment(), expected.optimizer.states()[0].first_moment(), "resumed update moment")
+}
+
+@(copyable, derive(Release, json.Encode, json.Decode[mem.SystemAllocator]))
+struct IndexedCheckpointFixture {
+    sampler_word: UInt64,
+    dropout_bits: UInt32,
+}
+
+fn indexed_checkpoint_fixture(group: tensor.ParameterGroup) -> Parameters {
+    var model = checkpoint_fixture(group)
+    let _ = &model.tie("shared.weight", "weight").unwrap()
+    model
+}
+
+test "indexed checkpoint validates typed application and execution state before restore" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05, weight_decay: 0.0).unwrap()
+    let model = indexed_checkpoint_fixture(group)
+    defer let layer = Linear.new(model.parameter("weight").unwrap())
+    let held = borrow layer
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        held.forward(&graph, bindings, input)
+    }
+    let rows = [[Float32(0.25)], [-0.5]]
+    let labels = [UInt32(0), 1]
+    defer let cpu: Option[gpu.Device] = .None
+    defer let original = SupervisedTrainer.new(model).unwrap().fit(rows, labels, &forward, updates: 1, device: cpu).unwrap()
+    let digest: [UInt8; 32] = mem.filled(17)
+    let contract = IndexedCheckpointContract {
+        application_schema = "indexed-fixture-v1",
+        execution_identity = "host-a/binary-a/cpu",
+        data_identity = copy(digest),
+        index_count = 2,
+        label_count = 2,
+        batch = BatchGeometry.new(2, 4).unwrap(),
+        numerics = .Accelerated,
+        matrix_arithmetic = .Accelerated,
+        clipping = .Disabled,
+    }
+    let state = IndexedCheckpointFixture { sampler_word = 42, dropout_bits = Float32(0.1).to_bits() }
+    let validate = |saved: IndexedCheckpointFixture, updates: UInt64| saved.sampler_word == 42 && saved.dropout_bits == Float32(0.1).to_bits() && updates == 1
+    let reject = |saved: IndexedCheckpointFixture, updates: UInt64| saved.sampler_word == 7 && updates == 1
+    defer let invalid_write = original.indexed_checkpoint(contract, state, reject)
+    testing.assert(invalid_write.is_err(), "invalid application state was encoded")?
+    defer let bytes = original.indexed_checkpoint(contract, state, validate).unwrap().into_bytes().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    defer let inspected = inspect_indexed_checkpoint[IndexedCheckpointFixture](archive, contract.application_schema).unwrap()
+    testing.assert_eq(inspected.updates, UInt64(1), "inspected clock changed")?
+    testing.assert_eq(inspected.parameter_count, UInt64(1), "inspected canonical parameter count changed")?
+    testing.assert_eq(inspected.alias_count, UInt64(1), "inspected alias count changed")?
+    testing.assert_eq(inspected.state.sampler_word, state.sampler_word, "inspected application state changed")?
+    testing.assert_eq(inspected.contract().words(inspected.updates), contract.words(inspected.updates), "inspected numerical geometry changed")?
+    testing.assert_eq(inspected.data_identity, contract.data_identity, "inspected digest changed")?
+    testing.assert_eq(inspected.execution_identity.view(), contract.execution_identity, "inspected execution identity changed")?
+    defer let wrong_schema = inspect_indexed_checkpoint[IndexedCheckpointFixture](archive, "wrong-schema")
+    testing.assert(wrong_schema.is_err(), "unknown indexed schema accepted")?
+    let (restored, application) = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, contract, validate).unwrap()
+    defer let continued = restored
+    testing.assert_eq(application.sampler_word, UInt64(42), "indexed sampler state changed")?
+    testing.assert_eq(continued.model.values(0).unwrap(), original.model.values(0).unwrap(), "indexed weights changed")?
+    testing.assert_eq(continued.optimizer.states()[0].steps(), UInt64(1), "indexed update clock changed")?
+    testing.assert_eq(continued.optimizer.states()[0].first_moment(), original.optimizer.states()[0].first_moment(), "indexed first moment changed")?
+    testing.assert_eq(continued.optimizer.states()[0].second_moment(), original.optimizer.states()[0].second_moment(), "indexed second moment changed")?
+    testing.assert_eq(continued.model.find("shared.weight"), .Some(UInt64(0)), "indexed alias changed")?
+    testing.assert_eq(archive.metadata_count(prefix: "nn.state_dict.alias."), UInt64(1), "indexed alias metadata count")?
+    defer let wrong_model = SupervisedTrainer.restore_indexed_checkpoint(checkpoint_fixture(group), archive, contract, validate)
+    testing.assert(wrong_model.is_err(), "indexed alias omission accepted")?
+    let rejected = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, contract, |saved: IndexedCheckpointFixture, updates: UInt64| saved.sampler_word == 7 && updates == 1)
+    defer let rejected_state = rejected
+    testing.assert(rejected_state.is_err(), "application validator was ignored")?
+    let different = IndexedCheckpointContract {
+        application_schema = "indexed-fixture-v1",
+        execution_identity = "host-b/binary-b/gpu",
+        data_identity = digest,
+        index_count = 2,
+        label_count = 2,
+        batch = BatchGeometry.new(2, 4).unwrap(),
+        numerics = .Accelerated,
+        matrix_arithmetic = .Accelerated,
+        clipping = .Disabled,
+    }
+    defer let identity = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, different, validate)
+    testing.assert(identity.is_err(), "different source execution identity accepted")?
+    var mismatch = copy(contract)
+    mismatch.data_identity = mem.filled(18)
+    defer let corpus = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, mismatch, validate)
+    testing.assert(corpus.is_err(), "different indexed corpus accepted")?
+    mismatch = copy(contract)
+    mismatch.matrix_arithmetic = .Strict
+    defer let matrix = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, mismatch, validate)
+    testing.assert(matrix.is_err(), "different matrix policy accepted")?
+    mismatch = copy(contract)
+    mismatch.clipping = .GlobalNorm(1.0)
+    defer let clipping = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, mismatch, validate)
+    testing.assert(clipping.is_err(), "different clipping policy accepted")?
+    mismatch = copy(contract)
+    mismatch.numerics = .Strict
+    defer let numerics = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, mismatch, validate)
+    testing.assert(numerics.is_err(), "different numeric policy accepted")?
+    mismatch = copy(contract)
+    mismatch.batch = BatchGeometry.new(4, 4).unwrap()
+    defer let geometry = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, mismatch, validate)
+    testing.assert(geometry.is_err(), "different indexed batch geometry accepted")?
+    mismatch.batch = BatchGeometry.new(2, 8).unwrap()
+    defer let accumulation = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, mismatch, validate)
+    testing.assert(accumulation.is_err(), "different accumulation with identical physical buffers accepted")?
+    let other_group = tensor.ParameterGroup.adamw(learning_rate: 0.05, weight_decay: 0.01).unwrap()
+    defer let optimizer = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(other_group), archive, contract, validate)
+    testing.assert(optimizer.is_err(), "different optimizer group accepted")?
+
+    // Use the real archive writer to introduce malformed extra records.
+    var extra = safetensors.Builder.new()
+    original.write_indexed_header(&extra, contract, state, validate).unwrap()
+    original.write_checkpoint_parameters(&extra).unwrap()
+    original.write_indexed_progress(&extra, contract).unwrap()
+    &extra.set_metadata("nn.state_dict.alias.extra", "weight").unwrap()
+    defer let extra_bytes = extra.finish_parts().unwrap().into_bytes().unwrap()
+    defer let extra_archive = safetensors.Archive.open(extra_bytes.as_slice()).unwrap()
+    defer let extra_alias = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), extra_archive, contract, validate)
+    testing.assert(extra_alias.is_err(), "unexpected alias metadata accepted")?
+
+    // Replace the required first moment with an unknown tensor of equal shape
+    // while retaining the correct total record count and all other metadata.
+    var partial = safetensors.Builder.new()
+    original.write_indexed_header(&partial, contract, state, validate).unwrap()
+    original.model.write_state(&partial, "model.").unwrap()
+    let words = group.checkpoint_words()
+    &partial.add("optimizer.weight.group", [UInt64(9)], words.as_slice()).unwrap()
+    let saved_optimizer = borrow original.optimizer.states()[0]
+    let first = saved_optimizer.first_moment()
+    let second = saved_optimizer.second_moment()
+    &partial.add("optimizer.weight.unexpected", [first.length()], first).unwrap()
+    &partial.add("optimizer.weight.second", [second.length()], second).unwrap()
+    original.write_indexed_progress(&partial, contract).unwrap()
+    defer let partial_bytes = partial.finish_parts().unwrap().into_bytes().unwrap()
+    defer let partial_archive = safetensors.Archive.open(partial_bytes.as_slice()).unwrap()
+    testing.assert_eq(partial_archive.tensor_count(), archive.tensor_count(), "partial fixture must preserve tensor count")?
+    defer let missing = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), partial_archive, contract, validate)
+    testing.assert(missing.is_err(), "unknown record replaced a required moment")?
+
+    // Inference imports only weights, even with different optimizer groups.
+    // It still requires the schema, canonical aliases and record namespace.
+    defer var inference = indexed_checkpoint_fixture(other_group)
+    let initial_weight = inference.values(0).unwrap()[0]
+    defer let weight_refusal = &inference.load_indexed_checkpoint_weights(archive, contract.application_schema, reject)
+    testing.assert(weight_refusal.is_err(), "refused indexed state published inference weights")?
+    testing.assert_eq(inference.values(0).unwrap()[0], initial_weight, "state refusal replaced weights")?
+    defer let unknown_record = &inference.load_indexed_checkpoint_weights(partial_archive, contract.application_schema, validate)
+    testing.assert(unknown_record.is_err(), "unknown moment name accepted for inference")?
+    testing.assert_eq(inference.values(0).unwrap()[0], initial_weight, "record refusal replaced weights")?
+    defer var missing_alias = checkpoint_fixture(other_group)
+    defer let alias_refusal = &missing_alias.load_indexed_checkpoint_weights(archive, contract.application_schema, validate)
+    testing.assert(alias_refusal.is_err(), "inference accepted omitted canonical alias")?
+    testing.assert_eq(missing_alias.values(0).unwrap()[0], initial_weight, "alias refusal replaced weights")?
+    let imported = &inference.load_indexed_checkpoint_weights(archive, contract.application_schema, validate).unwrap()
+    testing.assert_eq(imported.sampler_word, state.sampler_word, "indexed inference state changed")?
+    testing.assert_eq(inference.values(0).unwrap(), original.model.values(0).unwrap(), "indexed inference weights changed")?
+    testing.assert_eq(inference.find("shared.weight"), inference.find("weight"), "indexed inference lost tied alias")?
+
+    defer let owned_path = fs.scratch_path()
+    let path = fs.Path.from_str(owned_path.view()).unwrap()
+    defer fs.remove_scratch(path)
+    defer let invalid_file = original.save_indexed_checkpoint(path, contract, state, reject, policy: .CreateNew)
+    testing.assert(invalid_file.is_err(), "invalid state published a checkpoint")?
+    original.save_indexed_checkpoint(path, contract, state, validate, policy: .CreateNew).unwrap()
+    defer let existing = original.save_indexed_checkpoint(path, contract, state, validate, policy: .CreateNew)
+    testing.assert(existing.is_err(), "create-new overwrote an existing checkpoint")?
+    defer let written = fs.read_file(path, max_bytes: 1 << 20).unwrap()
+    testing.assert_eq(written.as_slice(), bytes.as_slice(), "atomic checkpoint changed encoded bytes")?
+    defer let refused = SupervisedTrainer.load_indexed_checkpoint(indexed_checkpoint_fixture(group), path, max_bytes: 1, contract: contract, validate: validate)
+    testing.assert(refused.is_err(), "bounded indexed read accepted a longer checkpoint")?
+    let (loaded, sampler) = SupervisedTrainer.load_indexed_checkpoint(indexed_checkpoint_fixture(group), path, max_bytes: 1 << 20, contract: contract, validate: validate).unwrap()
+    defer let loaded_session = loaded
+    testing.assert_eq(sampler.sampler_word, state.sampler_word, "indexed file sampler changed")?
+    testing.assert_eq(loaded_session.optimizer.states()[0].first_moment(), original.optimizer.states()[0].first_moment(), "indexed file moments changed")?
+
+    // The weights-only schema has separate metadata and no training records.
+    let accept_weights = |saved: IndexedCheckpointFixture| saved.sampler_word == 42
+    defer let weight_bytes = original.model.state_dict_with_metadata("weights-fixture-v1", state, accept_weights).unwrap().into_bytes().unwrap()
+    defer let weight_archive = safetensors.Archive.open(weight_bytes.as_slice()).unwrap()
+    testing.assert_eq(weight_archive.tensor_count(), UInt64(1), "weights archive contains training records")?
+    let weight_info = inspect_state_dict_metadata[IndexedCheckpointFixture](weight_archive, "weights-fixture-v1").unwrap()
+    testing.assert_eq(weight_info.sampler_word, state.sampler_word, "weights application metadata changed")?
+    defer let training_is_not_weights = inspect_state_dict_metadata[IndexedCheckpointFixture](archive, "weights-fixture-v1")
+    testing.assert(training_is_not_weights.is_err(), "training checkpoint accepted as weights-only")?
+    defer var weights = indexed_checkpoint_fixture(group)
+    let before = weights.values(0).unwrap()[0]
+    defer let denied = &weights.load_state_dict_with_metadata(weight_archive, "weights-fixture-v1", |saved: IndexedCheckpointFixture| saved.sampler_word == 7)
+    testing.assert(denied.is_err(), "invalid weights metadata was published")?
+    testing.assert_eq(weights.values(0).unwrap()[0], before, "invalid metadata replaced weights")?
+    let loaded_weights = &weights.load_state_dict_with_metadata(weight_archive, "weights-fixture-v1", accept_weights).unwrap()
+    testing.assert_eq(loaded_weights.sampler_word, state.sampler_word, "weights restored metadata changed")?
+    testing.assert_eq(weights.values(0).unwrap(), original.model.values(0).unwrap(), "weights-only state changed")
+}

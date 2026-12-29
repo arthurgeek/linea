@@ -1,0 +1,7 @@
+Training loss: 0.7293 -> 0.0008
+A B | Expected Predicted | Class scores (0, 1)
+0 0 | 0        0         | 3.495, -3.495
+0 1 | 1        1         | -3.672, 3.672
+1 0 | 1        1         | -3.530, 3.530
+1 1 | 0        0         | 3.632, -3.632
+All four XOR examples classified correctly.

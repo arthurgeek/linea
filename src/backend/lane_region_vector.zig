@@ -52,19 +52,18 @@ fn packetUnrollCount(selection: *const Selection, packets: u64) u32 {
     const region = selection.report.outcome.accepted;
     if (selection.packet_interleave < 2 or packets < 2 or region.runtime_bound != null or
         region.conditional or region.requiresReplay() or selection.stages != null or
-        region.calls.len != 0 or region.accesses.len != 2) return 1;
+        region.calls.len != 0 or region.accesses.len < 2 or region.accesses.len > 4) return 1;
 
-    // Limit forced unrolling to a contiguous load/store pair. More streams,
-    // indexed addressing and guarded slices need their own cost estimates.
-    const load, const store = if (region.accesses[0].writes)
-        .{ region.accesses[1], region.accesses[0] }
-    else
-        .{ region.accesses[0], region.accesses[1] };
-    if (load.writes or !store.writes) return 1;
-    for ([_]regions.Access{ load, store }) |access| {
+    // A few contiguous streams can use the target's packet interleave
+    // allowance. Keep one destination to bound the live packet state.
+    // Guarded and indexed accesses need separate cost estimates.
+    var writes: usize = 0;
+    for (region.accesses) |access| {
         if (access.stride != access.bytes or access.borrowed != null or
             access.indexed != null or access.guarded) return 1;
+        if (access.writes) writes += 1;
     }
+    if (writes != 1) return 1;
     return @intCast(@min(packets, selection.packet_interleave, std.math.maxInt(i32)));
 }
 
@@ -590,7 +589,7 @@ pub fn emitBorrowedDestination(gpa: Allocator, emitter: anytype, plan: BorrowedC
     const id = plan.destination.instruction.index();
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = w, .width = 1, .temporary = &temporary, .prefix = .at(n) };
-    const count = (try guardedBorrowedCount(gpa, null, &operations, &.{plan.destination}, 0, plan.count, null, n)).?;
+    const count = (try guardedIncomingCount(gpa, null, &operations, &.{plan.destination}, 0, plan.count, null, n)).?;
     try w.print(
         \\    %direct_first = arith.constant {d} : i64
         \\    %direct_target = llvm.getelementptr %l{d}_slice_base{d}[%direct_first] : (!llvm.ptr, i64) -> !llvm.ptr, i8
@@ -642,7 +641,7 @@ pub fn emitBorrowedCopy(gpa: Allocator, w: *std.Io.Writer, plan: BorrowedCopy) (
         const count = runtimeBoundValue(bound);
         break :interval .{ .end = count, .count = count };
     } else null;
-    const elements = (try guardedBorrowedCount(gpa, null, &operations, &.{plan.destination}, 0, plan.count, runtime, n)).?;
+    const elements = (try guardedIncomingCount(gpa, null, &operations, &.{plan.destination}, 0, plan.count, runtime, n)).?;
     try w.print(
         \\    %copy_empty{0d} = arith.constant 0 : i64
         \\    %copy_nonempty{0d} = arith.cmpi ne, {1s}, %copy_empty{0d} : i64
@@ -753,11 +752,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             const projection = f.fieldAddrOf(access.address);
             if (f.tagOf(projection.base) != .addr_of and f.tagOf(projection.base) != .load) return .{ .row = row, .reason = .access };
             if (f.localOf(projection.base) != access.storage) return .{ .row = row, .reason = .access };
-            switch (access.origin) {
-                .fresh_local => if (f.tagOf(projection.base) != .addr_of or access.storage.index() < f.param_count or f.slotRoleOf(access.storage) != .value) return .{ .row = row, .reason = .access },
-                .mutable_parameter => return .{ .row = row, .reason = .access },
-                .readonly_parameter => if (f.tagOf(projection.base) != .load or access.storage.index() >= f.param_count or f.slotRoleOf(access.storage) != .managed_address or access.writes) return .{ .row = row, .reason = .access },
-            }
+            if (regions.fixedArrayOrigin(module, f, projection.base, access.writes) != access.origin) return .{ .row = row, .reason = .access };
             if (access.writes) {
                 if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
             } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
@@ -1110,13 +1105,18 @@ fn guardDisjoint(operations: *vector.Operations, left: ByteRange, right: ByteRan
 
 /// A failed descriptor guard leaves the cursor untouched. The scalar loop
 /// keeps its original check and failure order in that case.
-fn guardedBorrowedCount(gpa: Allocator, context: anytype, operations: *vector.Operations, accesses: []const regions.Access, first_index: u64, iteration_count: u64, runtime: ?IterationInterval, header: u32) (Allocator.Error || std.Io.Writer.Error)!?vector.Value {
+fn guardedIncomingCount(gpa: Allocator, context: anytype, operations: *vector.Operations, accesses: []const regions.Access, first_index: u64, iteration_count: u64, runtime: ?IterationInterval, header: u32) (Allocator.Error || std.Io.Writer.Error)!?vector.Value {
     const w = operations.w;
     var interval = runtime;
     var all_fit: ?vector.Value = null;
-    var borrowed_writes = false;
-    for (accesses) |access| borrowed_writes = borrowed_writes or (access.origin == .mutable_parameter and access.borrowed != null);
-    const ranges = try gpa.alloc(?ByteRange, if (borrowed_writes) accesses.len else 0);
+    var incoming_writes = false;
+    for (accesses) |access| incoming_writes = incoming_writes or (access.origin == .mutable_parameter and (access.borrowed != null or !access.record_field));
+    if (incoming_writes and interval == null) {
+        const count = try guardConstant(operations, iteration_count);
+        const end = if (first_index == 0) count else try guardConstant(operations, first_index + iteration_count);
+        interval = .{ .end = end, .count = count };
+    }
+    const ranges = try gpa.alloc(?ByteRange, if (incoming_writes) accesses.len else 0);
     defer gpa.free(ranges);
     @memset(ranges, null);
     const descriptors = try gpa.alloc(?ByteRange, ranges.len);
@@ -1124,7 +1124,7 @@ fn guardedBorrowedCount(gpa: Allocator, context: anytype, operations: *vector.Op
     @memset(descriptors, null);
     for (accesses, 0..) |access, ordinal| {
         const fields = access.borrowed orelse {
-            if (borrowed_writes and access.origin == .readonly_parameter) {
+            if (incoming_writes and access.origin != .fresh_local) {
                 const start = operations.fresh(.u64, .uniform);
                 try w.print("    {s} = llvm.ptrtoint %l{d}_base{d} : !llvm.ptr to i64\n", .{ start.text(), header, access.storage.index() });
                 ranges[ordinal] = .{ .start = start, .size = try guardConstant(operations, access.extent) };
@@ -1204,7 +1204,7 @@ fn guardedBorrowedCount(gpa: Allocator, context: anytype, operations: *vector.Op
             break :address address;
         } else base;
         try w.print("    %l{d}_slice_base{d} = llvm.inttoptr {s} : i64 to !llvm.ptr\n", .{ header, id, shifted_base.text() });
-        if (borrowed_writes) {
+        if (incoming_writes) {
             const size = operations.fresh(.u64, .uniform);
             const descriptor_start = operations.fresh(.u64, .uniform);
             const start = if (first == 0) shifted_base else start: {
@@ -1219,8 +1219,8 @@ fn guardedBorrowedCount(gpa: Allocator, context: anytype, operations: *vector.Op
             descriptors[ordinal] = .{ .start = descriptor_start, .size = try guardConstant(operations, fields.descriptor_bytes) };
         }
     }
-    if (borrowed_writes) for (accesses, ranges) |writer, range| {
-        if (writer.origin != .mutable_parameter or writer.borrowed == null) continue;
+    if (incoming_writes) for (accesses, ranges) |writer, range| {
+        if (writer.origin != .mutable_parameter or range == null) continue;
         for (accesses, ranges, descriptors) |other, other_range, descriptor| {
             if (descriptor) |metadata| {
                 const disjoint = try guardDisjoint(operations, range.?, metadata);
@@ -1344,10 +1344,103 @@ fn emitStreamingOr(context: anytype, selection: *const Selection) std.Io.Writer.
     try resumeLoop(context, region);
 }
 
+const SqrtMap = struct {
+    source: regions.Access,
+    destination: regions.Access,
+    source_offset: u64,
+    destination_offset: u64,
+};
+
+/// Recognize the whole admitted computation, not the source spelling of a
+/// math method. A fresh, contiguous destination and a fixed readonly source
+/// admit one packet spanning the complete interval, without a scratch copy.
+/// All other region forms keep the general packet lowering.
+fn contiguousSqrtMap(module: *const mir.Module, selection: *const Selection) ?SqrtMap {
+    const region = selection.report.outcome.accepted;
+    if (region.runtime_bound != null or region.conditional or region.requiresReplay() or region.reduction != null or
+        selection.stages != null or region.calls.len != 1 or region.accesses.len != 2 or region.count < selection.width) return null;
+    const functions = if (selection.report.functions) |*report| report else return null;
+    const recipe = functions.recipes[functions.roots[0].index()];
+    const plan = &functions.plans[recipe.plan.index()];
+    const helper = module.functionOf(recipe.function);
+    if (helper.param_count != 1 or helper.return_type != .f64 or plan.counted != null or plan.divergent != null or plan.blocks.len != 1) return null;
+    const block = plan.blocks[0];
+    const terminal = helper.terminatorOf(block);
+    if (helper.tagOf(terminal) != .ret) return null;
+    const root = helper.unaryOf(terminal);
+    if (helper.tagOf(root) != .float_math or helper.floatMathOf(root).operation != .sqrt) return null;
+    const input = helper.floatMathOf(root).lhs;
+    if (helper.tagOf(input) != .load) return null;
+    const reaching = plan.loads[input.index()] orelse return null;
+    if (reaching != .parameter or reaching.parameter.index() != 0) return null;
+    for (helper.instsOf(block)) |id| {
+        if (plan.omits(id)) continue;
+        if (id != root and id != input) return null;
+    }
+
+    const source = if (!region.accesses[0].writes) region.accesses[0] else region.accesses[1];
+    const destination = if (region.accesses[0].writes) region.accesses[0] else region.accesses[1];
+    if (source.writes or !destination.writes or source.origin != .readonly_parameter or (destination.origin != .fresh_local and destination.origin != .mutable_parameter) or source.storage == destination.storage) return null;
+    for ([_]regions.Access{ source, destination }) |access| {
+        if (access.borrowed != null or access.indexed != null or access.record_field or access.guarded or access.bytes != 8 or access.stride != 8) return null;
+    }
+    const f = module.functionOf(selection.function);
+    const call = region.calls[0];
+    if (f.tagOf(call) != .call or f.typeOf(source.instruction) != .f64 or f.typeOf(call) != .f64 or
+        f.tagOf(destination.instruction) != .store_indirect or f.binaryOf(destination.instruction).rhs != call) return null;
+    const args = f.callOf(call).args;
+    if (args.len != 1 or args[0] != source.instruction) return null;
+    const bytes, const overflow = @mulWithOverflow(region.count, @as(u64, 8));
+    if (overflow != 0) return null;
+    const start: i128 = @as(i128, region.first) * 8;
+    const source_offset = std.math.cast(u64, source.offset + start) orelse return null;
+    const destination_offset = std.math.cast(u64, destination.offset + start) orelse return null;
+    if (source_offset > source.extent or bytes > source.extent - source_offset or
+        destination_offset > destination.extent or bytes > destination.extent - destination_offset) return null;
+    return .{ .source = source, .destination = destination, .source_offset = source_offset, .destination_offset = destination_offset };
+}
+
+fn emitSqrtMap(context: anytype, region: regions.Region, map: SqrtMap) std.Io.Writer.Error!void {
+    const w = context.w;
+    const n = region.header.index();
+    try w.print("    %l{0d}_sqrt_input_base = llvm.load %s{1d} : !llvm.ptr -> !llvm.ptr\n", .{ n, map.source.storage.index() });
+    try w.print("    %l{0d}_sqrt_source_offset = arith.constant {1d} : i64\n", .{ n, map.source_offset });
+    try w.print("    %l{0d}_sqrt_source = llvm.getelementptr %l{0d}_sqrt_input_base[%l{0d}_sqrt_source_offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{n});
+    try w.print("    %l{0d}_sqrt_destination_offset = arith.constant {1d} : i64\n", .{ n, map.destination_offset });
+    const incoming = map.destination.origin == .mutable_parameter;
+    if (incoming) try w.print("    %l{0d}_sqrt_output_base = llvm.load %s{1d} : !llvm.ptr -> !llvm.ptr\n", .{ n, map.destination.storage.index() });
+    try w.print("    %l{0d}_sqrt_destination = llvm.getelementptr ", .{n});
+    if (incoming) try w.print("%l{d}_sqrt_output_base", .{n}) else try context.writeValue(context.mir.fieldAddrOf(map.destination.address).base);
+    try w.print("[%l{0d}_sqrt_destination_offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{n});
+    try w.print("    %l{0d}_sqrt_count = arith.constant {1d} : i64\n", .{ n, region.count });
+    var temporary: u64 = 0;
+    var operations: vector.Operations = .{ .w = w, .width = 1, .temporary = &temporary, .prefix = region.header };
+    const fits = if (incoming) guard: {
+        const source = operations.fresh(.u64, .uniform);
+        const destination = operations.fresh(.u64, .uniform);
+        try w.print("    {s} = llvm.ptrtoint %l{d}_sqrt_source : !llvm.ptr to i64\n", .{ source.text(), n });
+        try w.print("    {s} = llvm.ptrtoint %l{d}_sqrt_destination : !llvm.ptr to i64\n", .{ destination.text(), n });
+        const size = try guardConstant(&operations, region.count * 8);
+        const disjoint = try guardDisjoint(&operations, .{ .start = source, .size = size }, .{ .start = destination, .size = size });
+        try w.print("    scf.if {s} {{\n", .{disjoint.text()});
+        break :guard disjoint;
+    } else null;
+    const symbol = @import("../support/runtime_symbols.zig").math_sqrt_packet_signature.symbol;
+    try w.print("    func.call @{s}(%l{d}_sqrt_source, %l{d}_sqrt_destination, %l{d}_sqrt_count) : (!llvm.ptr, !llvm.ptr, i64) -> ()\n", .{ symbol, n, n, n });
+    if (fits) |valid| {
+        try w.writeAll("    scf.yield\n    }\n");
+        const first = try guardConstant(&operations, region.first);
+        const end = try guardConstant(&operations, region.first + region.count);
+        try w.print("    %l{d}_cleanup = arith.select {s}, {s}, {s} : i64\n", .{ n, valid.text(), end.text(), first.text() });
+    } else try w.print("    %l{0d}_cleanup = arith.constant {1d} : i64\n", .{ n, @as(i64, @bitCast(region.first + region.count)) });
+    try resumeLoop(context, region);
+}
+
 pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
     const region = selection.report.outcome.accepted;
     std.debug.assert(region.entry.? == block);
     if (selection.or_packets != 1) return emitStreamingOr(context, selection);
+    if (contiguousSqrtMap(context.module, selection)) |map| return emitSqrtMap(context, region, map);
     const f = context.mir;
     const writer = context.w;
     const Value = vector.Value;
@@ -1378,7 +1471,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const loaded_slots = try gpa.alloc(bool, f.locals.len);
     defer gpa.free(loaded_slots);
     @memset(loaded_slots, false);
-    for (region.accesses) |access| if ((access.origin == .readonly_parameter or access.record_field) and access.borrowed == null and !loaded_slots[access.storage.index()]) {
+    for (region.accesses) |access| if ((access.origin != .fresh_local or access.record_field) and access.borrowed == null and !loaded_slots[access.storage.index()]) {
         loaded_slots[access.storage.index()] = true;
         try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
     };
@@ -1394,7 +1487,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         };
         break :interval .{ .end = end, .count = count };
     } else null;
-    const borrowed_count = try guardedBorrowedCount(gpa, context, &operations, region.accesses, region.first, region.count, runtime, n);
+    const borrowed_count = try guardedIncomingCount(gpa, context, &operations, region.accesses, region.first, region.count, runtime, n);
     const dynamic_count = borrowed_count orelse if (runtime) |interval| interval.count else null;
     if (dynamic_count) |count| {
         try writer.print("    %l{d}_packets = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });
@@ -1502,7 +1595,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
                     if (access.borrowed != null) {
                         try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
-                    } else if (access.origin == .readonly_parameter or access.record_field) {
+                    } else if (access.origin != .fresh_local or access.record_field) {
                         try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
                     } else {
                         try context.writeValue(f.fieldAddrOf(access.address).base);
@@ -1773,7 +1866,16 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             }
             try writer.writeAll("      scf.yield\n    }");
             const unroll = packetUnrollCount(selection, packets);
-            if (unroll > 1) try writer.print(" {{loop_annotation = #llvm.loop_annotation<unroll = <count = {d} : i32>>}}", .{unroll});
+            if (unroll > 1) {
+                // LLVM can unroll and schedule a short multi-stream loop
+                // as one region. A fixed count would force a residual loop
+                // even where LLVM can do better with the whole body.
+                if (region.accesses.len > 2 and packets <= 32) {
+                    try writer.writeAll(" {loop_annotation = #llvm.loop_annotation<unroll = <disable = false>>}");
+                } else {
+                    try writer.print(" {{loop_annotation = #llvm.loop_annotation<unroll = <count = {d} : i32>>}}", .{unroll});
+                }
+            }
             try writer.writeByte('\n');
         }
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");

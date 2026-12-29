@@ -17,6 +17,7 @@ pub const Tool = enum {
     target_plan,
     spirv_val,
     spirv_dis,
+    metal_shader_converter,
     cc,
 
     /// Only tools this compiler configuration may execute belong in its
@@ -24,6 +25,7 @@ pub const Tool = enum {
     pub fn enabled(self: Tool) bool {
         return switch (self) {
             .spirv_val, .spirv_dis => @import("build_options").gpu,
+            .metal_shader_converter => @import("build_options").gpu and builtin.os.tag == .macos,
             else => true,
         };
     }
@@ -40,6 +42,7 @@ pub const Tool = enum {
             .target_plan => "linea-target-plan",
             .spirv_val => "spirv-val",
             .spirv_dis => "spirv-dis",
+            .metal_shader_converter => @import("../backend/gpu/metal_image.zig").converter,
             .cc => "cc",
         };
     }
@@ -673,6 +676,36 @@ pub fn validateGpuImage(gpa: std.mem.Allocator, io: std.Io, image_path: []const 
     });
 }
 
+/// Prepare a single-entry image for a native shader translator. Unlike the
+/// Vulkan executable image, each translated shader selects one named kernel.
+pub fn selectGpuEntry(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bytes: []const u8,
+    entry: []const u8,
+    image_path: []const u8,
+) !?Failure {
+    const selected = try @import("../backend/gpu/spirv_binary.zig").selectComputeEntry(gpa, bytes, entry);
+    defer gpa.free(selected);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = image_path, .data = selected });
+    return validateGpuImage(gpa, io, image_path);
+}
+
+/// Translate the validated selected entry to the native macOS MSL deployment
+/// language. The selected SPIR-V and generated MSL remain separate artifacts.
+pub fn metalShader(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bytes: []const u8,
+    entry: []const u8,
+    selected_path: []const u8,
+    metal_path: []const u8,
+) !?Failure {
+    if (try selectGpuEntry(gpa, io, bytes, entry, selected_path)) |failure| return failure;
+    const args = @import("../backend/gpu/metal_image.zig").converterArgs(selected_path, metal_path);
+    return runTool(gpa, io, .metal_shader_converter, &args);
+}
+
 test "GPU images are serialized and checked against Vulkan" {
     if (!@import("build_options").gpu) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -694,6 +727,12 @@ test "GPU images are serialized and checked against Vulkan" {
         \\    spirv.FunctionCall @leaf() : () -> ()
         \\    spirv.Return
         \\  }
+        \\  spirv.func @linea_map_other() "None" {
+        \\    spirv.FunctionCall @leaf() : () -> ()
+        \\    spirv.Return
+        \\  }
+        \\  spirv.EntryPoint "GLCompute" @linea_map_other
+        \\  spirv.ExecutionMode @linea_map_other "LocalSize", 32, 1, 1
         \\  spirv.EntryPoint "GLCompute" @linea_map
         \\  spirv.ExecutionMode @linea_map "LocalSize", 64, 1, 1
     ;
@@ -720,6 +759,27 @@ test "GPU images are serialized and checked against Vulkan" {
         defer gpa.free(bytes);
         try testing.expect(bytes.len >= 20);
         try testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, bytes[0..4], .little));
+        if (index == 0) {
+            const selection = try selectGpuEntry(gpa, io, bytes, "linea_map_other", image);
+            if (selection) |failed| {
+                defer gpa.free(failed.output);
+                std.debug.print("{s}: {s}\n", .{ failed.tool.command(), failed.output });
+                return error.UnexpectedGpuToolFailure;
+            }
+            if (Tool.metal_shader_converter.enabled()) {
+                const metal_path = try std.fs.path.join(gpa, &.{ source, "kernel.metal" });
+                defer gpa.free(metal_path);
+                if (try metalShader(gpa, io, bytes, "linea_map_other", image, metal_path)) |failed| {
+                    defer gpa.free(failed.output);
+                    std.debug.print("{s}: {s}\n", .{ failed.tool.command(), failed.output });
+                    return error.UnexpectedGpuToolFailure;
+                }
+                const msl = try tmp.dir.readFileAlloc(io, "kernel.metal", gpa, .unlimited);
+                defer gpa.free(msl);
+                try testing.expect(std.mem.indexOf(u8, msl, "kernel void linea_map_other(") != null);
+                try testing.expect(std.mem.indexOf(u8, msl, "kernel void linea_map(") == null);
+            }
+        }
     }
 
     // MLIR can describe and serialize this module, but Shader without an

@@ -109,6 +109,8 @@ static void rounding(void) {
     exact(linea_math_floor, UINT64_C(0x7fefffffffffffff), UINT64_C(0x7fefffffffffffff));
 }
 
+static void sqrt_environment_vectors(uint64_t expected_control, int mode);
+
 static void environment(void) {
     const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
     fenv_t saved;
@@ -140,6 +142,7 @@ static void environment(void) {
         errno = ERANGE;
         exact(linea_math_sqrt, UINT64_C(0x4000000000000000), UINT64_C(0x3ff6a09e667f3bcd));
         exact(linea_math_sqrt, 1, UINT64_C(0x1e60000000000000));
+        sqrt_environment_vectors(hostile, modes[i]);
         exact(linea_math_sin, 1, 1);
         exact(linea_math_cos, 0, UINT64_C(0x3ff0000000000000));
         exact(linea_math_ln, UINT64_C(0x3ff0000000000000), 0);
@@ -156,6 +159,16 @@ static void environment(void) {
         assert(fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO);
         assert(control() == hostile);
     }
+    // Exercise the default-control path with both clear and already-set
+    // exception flags. An inexact result must preserve the original flags.
+    assert(fesetenv(FE_DFL_ENV) == 0);
+#if defined(__aarch64__)
+    set_control(0);
+#endif
+    assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+    sqrt_environment_vectors(control(), FE_TONEAREST);
+    assert(feraiseexcept(FE_INEXACT | FE_DIVBYZERO) == 0);
+    sqrt_environment_vectors(control(), FE_TONEAREST);
     assert(fesetenv(&saved) == 0);
     set_control(original_control);
 }
@@ -168,6 +181,77 @@ struct math_vector {
 };
 
 #include "math_vectors.h"
+
+/* Check the state at each individual square-root boundary, including input
+ * representations for which the instruction would set an exception flag. */
+static void sqrt_environment_vectors(uint64_t expected_control, int mode) {
+    /* Feed consecutive reference inputs to packets of varying lengths. The
+       final packet and fixed three-lane fixture exercise the scalar tail. */
+    for (unsigned width = 1; width <= 8; ++width) {
+        double lanes[8];
+        uint64_t expected[8];
+        unsigned count = 0;
+        for (unsigned i = 0; i < sizeof math_vectors / sizeof math_vectors[0]; ++i) {
+            const struct math_vector *sample = &math_vectors[i];
+            if (sample->operation != 0) continue;
+            lanes[count] = value(sample->input);
+            expected[count++] = sample->expected;
+            if (count != width) continue;
+            const int flags = fetestexcept(FE_ALL_EXCEPT);
+#if defined(__aarch64__)
+            uint64_t status, after;
+            __asm__ volatile("mrs %0, fpsr" : "=r"(status));
+#endif
+            errno = EDOM;
+            linea_math_sqrt_packet(lanes, lanes, count);
+            assert(errno == EDOM);
+#if defined(__aarch64__)
+            __asm__ volatile("mrs %0, fpsr" : "=r"(after));
+            assert(after == status);
+#endif
+            assert(control() == expected_control && fegetround() == mode);
+            assert(fetestexcept(FE_ALL_EXCEPT) == flags);
+            for (unsigned j = 0; j < count; ++j) assert(bits(lanes[j]) == expected[j]);
+            count = 0;
+        }
+        if (count != 0) {
+            linea_math_sqrt_packet(lanes, lanes, count);
+            for (unsigned j = 0; j < count; ++j) assert(bits(lanes[j]) == expected[j]);
+        }
+    }
+    for (unsigned i = 0; i < sizeof math_vectors / sizeof math_vectors[0]; ++i) {
+        const struct math_vector *sample = &math_vectors[i];
+        if (sample->operation != 0) continue;
+        const int flags = fetestexcept(FE_ALL_EXCEPT);
+#if defined(__aarch64__)
+        uint64_t status, after;
+        __asm__ volatile("mrs %0, fpsr" : "=r"(status));
+#endif
+        errno = EDOM;
+        exact(linea_math_sqrt, sample->input, sample->expected);
+        assert(errno == EDOM);
+#if defined(__aarch64__)
+        __asm__ volatile("mrs %0, fpsr" : "=r"(after));
+        assert(after == status);
+#endif
+        assert(control() == expected_control);
+        assert(fegetround() == mode);
+        assert(fetestexcept(FE_ALL_EXCEPT) == flags);
+    }
+    double source[] = {2.0, value(1), value(UINT64_C(0x8000000000000000))};
+    double destination[3] = {0};
+    const int flags = fetestexcept(FE_ALL_EXCEPT);
+    linea_math_sqrt_packet(source, destination, 3);
+    assert(bits(source[0]) == UINT64_C(0x4000000000000000));
+    assert(bits(source[1]) == 1);
+    assert(bits(source[2]) == UINT64_C(0x8000000000000000));
+    assert(bits(destination[0]) == UINT64_C(0x3ff6a09e667f3bcd));
+    assert(bits(destination[1]) == UINT64_C(0x1e60000000000000));
+    assert(bits(destination[2]) == UINT64_C(0x8000000000000000));
+    assert(control() == expected_control && fegetround() == mode);
+    assert(fetestexcept(FE_ALL_EXCEPT) == flags);
+    errno = ERANGE;
+}
 
 static uint64_t ordered(uint64_t bits) {
     const uint64_t sign = UINT64_C(0x8000000000000000);
@@ -266,6 +350,178 @@ static void power(void) {
     assert(bits(linea_math_pow(2.0, value(inf | sign))) == 0);
 }
 
+static float float_word(uint32_t word) {
+    float result;
+    memcpy(&result, &word, sizeof result);
+    return result;
+}
+
+static uint32_t float_bits(float value) {
+    uint32_t result;
+    memcpy(&result, &value, sizeof result);
+    return result;
+}
+
+static void cpu_matrix_provider(void) {
+    enum { width = 512, words = width * width, batches = 2 };
+    static float left[batches * words], right[batches * words], output[batches * words];
+    const unsigned long a = (uintptr_t)left, b = (uintptr_t)right, c = (uintptr_t)output;
+    assert(!linea_cpu_matrix_available(1, 1, 1, 1));
+    assert(!linea_cpu_matrix_available(1, 512, 0, 512));
+    assert(!linea_cpu_matrix_available(1, 512, (1ul << 20) + 1, 512));
+#if defined(__APPLE__) && defined(__aarch64__)
+    assert(linea_cpu_matrix_available(batches, width, width, width));
+#else
+    assert(!linea_cpu_matrix_available(batches, width, width, width));
+    assert(!linea_cpu_matmul_f32(a, batches * words, b, batches * words, c,
+        batches * words, batches, width, width, width, 0));
+    return;
+#endif
+    for (unsigned i = 0; i < batches * words; ++i) {
+        uint32_t word = UINT32_C(0x3f800001) + i % 31;
+        if (i % 16 == 0) word = UINT32_C(0x00800000);
+        if (i % 16 == 1) word = UINT32_C(0x53800000);
+        if (i & 1) word |= UINT32_C(0x80000000);
+        left[i] = float_word(word);
+    }
+    for (unsigned batch = 0; batch < batches; ++batch)
+        for (unsigned i = 0; i < width; ++i)
+            right[batch * words + i * width + i] = 1.0f;
+
+    fenv_t original;
+    assert(fegetenv(&original) == 0);
+    const uint64_t saved_control = control();
+    const int saved_errno = errno;
+    assert(fesetround(FE_DOWNWARD) == 0);
+    assert(feraiseexcept(FE_INVALID) == 0);
+    const int exceptions = fetestexcept(FE_ALL_EXCEPT);
+    const uint64_t incoming_control = control();
+    errno = EINTR;
+    assert(linea_cpu_matmul_f32(a, batches * words, b, batches * words, c,
+        batches * words, batches, width, width, width, 0));
+    assert(errno == EINTR && fegetround() == FE_DOWNWARD &&
+        fetestexcept(FE_ALL_EXCEPT) == exceptions && control() == incoming_control);
+    assert(fesetenv(&original) == 0);
+    set_control(saved_control);
+    errno = saved_errno;
+    for (unsigned i = 0; i < batches * words; ++i)
+        assert(float_bits(output[i]) == float_bits(left[i]));
+
+    assert(linea_cpu_matmul_f32(a, batches * words, b, batches * words, c,
+        batches * words, batches, width, width, width, 1));
+    for (unsigned batch = 0; batch < batches; ++batch)
+        for (unsigned row = 0; row < width; ++row)
+            for (unsigned col = 0; col < width; ++col)
+                assert(float_bits(output[batch * words + row * width + col]) ==
+                    float_bits(left[batch * words + col * width + row]));
+    assert(linea_cpu_matmul_f32(b, batches * words, a, batches * words, c,
+        batches * words, batches, width, width, width, 2));
+    for (unsigned batch = 0; batch < batches; ++batch)
+        for (unsigned row = 0; row < width; ++row)
+            for (unsigned col = 0; col < width; ++col)
+                assert(float_bits(output[batch * words + row * width + col]) ==
+                    float_bits(left[batch * words + col * width + row]));
+
+    assert(linea_cpu_matrix_admissions() == 3);
+    const float saved = output[0];
+    assert(!linea_cpu_matmul_f32(a, batches * words - 1, b, batches * words, c,
+        batches * words, batches, width, width, width, 0));
+    assert(!linea_cpu_matmul_f32(a, batches * words, b, batches * words, a,
+        batches * words, batches, width, width, width, 0));
+    assert(!linea_cpu_matmul_f32(a, batches * words, b, batches * words, c,
+        batches * words, batches, width, width, width, 4));
+    fenv_t refusal_environment;
+    assert(fegetenv(&refusal_environment) == 0);
+    const uint64_t refusal_control = control();
+    const int refusal_errno = errno;
+    assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+    errno = EINTR;
+    const uint32_t outside[] = {1, UINT32_C(0x80000001), UINT32_C(0x7f800000),
+        UINT32_C(0x53800001), UINT32_C(0x7f800001), UINT32_C(0xffc00000)};
+    for (unsigned i = 0; i < sizeof(outside) / sizeof(outside[0]); ++i) {
+        left[words] = float_word(outside[i]);
+        assert(!linea_cpu_matmul_f32(a, batches * words, b, batches * words, c,
+            batches * words, batches, width, width, width, 0));
+        assert(float_bits(output[0]) == float_bits(saved));
+        assert(errno == EINTR && fetestexcept(FE_ALL_EXCEPT) == 0 && control() == refusal_control);
+    }
+    assert(fesetenv(&refusal_environment) == 0);
+    set_control(refusal_control);
+    errno = refusal_errno;
+    assert(linea_cpu_matrix_admissions() == 3);
+
+    /* An irregular contraction leaves a scalar classification tail. Both
+       operands must be checked all the way through their last element. */
+    enum { tail_width = 257, tail_words = tail_width * tail_width };
+    assert(linea_cpu_matrix_available(1, tail_width, tail_width, tail_width));
+    for (unsigned i = 0; i < tail_words; ++i) {
+        left[i] = float_word(UINT32_C(0x3f800001) + i % 31);
+        right[i] = i / tail_width == i % tail_width ? 1.0f : 0.0f;
+    }
+    assert(linea_cpu_matmul_f32(a, tail_words, b, tail_words, c, tail_words,
+        1, tail_width, tail_width, tail_width, 0));
+    for (unsigned i = 0; i < tail_words; ++i)
+        assert(float_bits(output[i]) == float_bits(left[i]));
+    const uint32_t last = float_bits(output[tail_words - 1]);
+    left[tail_words - 1] = float_word(UINT32_C(1));
+    assert(!linea_cpu_matmul_f32(a, tail_words, b, tail_words, c, tail_words,
+        1, tail_width, tail_width, tail_width, 0));
+    left[tail_words - 1] = float_word(last);
+    right[tail_words - 1] = float_word(UINT32_C(0x7fc00000));
+    assert(!linea_cpu_matmul_f32(a, tail_words, b, tail_words, c, tail_words,
+        1, tail_width, tail_width, tail_width, 0));
+    assert(float_bits(output[tail_words - 1]) == last);
+    assert(linea_cpu_matrix_admissions() == 4);
+}
+
+static void cpu_squared_sum(void) {
+    fenv_t saved;
+    assert(fegetenv(&saved) == 0);
+    const uint64_t saved_control = control();
+    const int saved_errno = errno;
+    assert(fesetround(FE_UPWARD) == 0);
+#if defined(__aarch64__)
+    set_control(control() | (UINT64_C(1) << 24));
+#elif defined(__x86_64__)
+    set_control(control() | UINT64_C(0x8040));
+#endif
+    const uint64_t hostile = control();
+    assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+    assert(feraiseexcept(FE_DIVBYZERO) == 0);
+    errno = EDOM;
+    const float tiny = float_word(UINT32_C(1));
+    unsigned long total = 0, correction = 0;
+    assert(linea_cpu_squared_sum_f32((unsigned long)(uintptr_t)&tiny, 1,
+        &total, &correction) == 1);
+    assert(total == bits(0x1p-298) && correction == 0);
+    float ones[16];
+    for (unsigned i = 0; i < 16; ++i) ones[i] = 1.0f;
+    total = bits(0x1p54);
+    assert(linea_cpu_squared_sum_f32((unsigned long)(uintptr_t)ones, 16,
+        &total, &correction) == 1);
+    assert(total == bits(0x1.0000000000004p54) && correction == 0);
+    const unsigned long before = total;
+    const float bad[] = { 2.0f, float_word(UINT32_C(0x7f800001)) };
+    assert(linea_cpu_squared_sum_f32((unsigned long)(uintptr_t)bad, 2,
+        &total, &correction) == 0);
+    assert(total == before && correction == 0);
+    total = UINT64_C(0x7ff0000000000001);
+    assert(linea_cpu_squared_sum_f32((unsigned long)(uintptr_t)ones, 16,
+        &total, &correction) == -1);
+    assert(total == UINT64_C(0x7ff0000000000001) && correction == 0);
+    total = UINT64_C(0x7fefffffffffffff);
+    correction = UINT64_C(0xffefffffffffffff);
+    assert(linea_cpu_squared_sum_f32((unsigned long)(uintptr_t)ones, 16,
+        &total, &correction) == -1);
+    assert(total == UINT64_C(0x7fefffffffffffff) &&
+        correction == UINT64_C(0xffefffffffffffff));
+    assert(control() == hostile && fegetround() == FE_UPWARD);
+    assert(fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO && errno == EDOM);
+    assert(fesetenv(&saved) == 0);
+    set_control(saved_control);
+    errno = saved_errno;
+}
+
 int main(void) {
     reference_comparison();
     special_values();
@@ -273,5 +529,7 @@ int main(void) {
     environment();
     reference_vectors();
     power();
+    cpu_matrix_provider();
+    cpu_squared_sum();
     return 0;
 }

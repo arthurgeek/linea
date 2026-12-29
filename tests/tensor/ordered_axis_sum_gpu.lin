@@ -1,0 +1,140 @@
+import std.env
+import std.gpu
+import std.mem
+
+fn term(row: UInt64, column: UInt64, rows: UInt64) -> Float32 {
+    let ordinary = Float32(Int64((row * 17 + column * 13) % 97) - 48) * 0.00003125
+    return match column % 16 {
+        0 => ordinary,
+        1 => if row % 3 == 0 {
+            16777216.0
+        } else if row % 3 == 1 {
+            1.0
+        } else {
+            -16777216.0
+        },
+        2 => if row == 0 {
+            Float32.from_bits(1)
+        } else {
+            ordinary
+        },
+        3 => if row == rows / 2 {
+            Float32.from_bits(2147483649)
+        } else {
+            ordinary
+        },
+        4 => if row == rows - 1 {
+            Float32.from_bits(8388607)
+        } else {
+            ordinary
+        },
+        5 => if row == rows / 2 {
+            Float32.from_bits(2139095040)
+        } else {
+            ordinary
+        },
+        6 => if row == rows / 2 {
+            Float32.from_bits(4286578688)
+        } else {
+            ordinary
+        },
+        7 => if row == rows - 1 {
+            Float32.from_bits(4290772993)
+        } else {
+            ordinary
+        },
+        8 => if row % 2 == 0 {
+            Float32.from_bits(2147483648)
+        } else {
+            0.0
+        },
+        9 => if row < 2 {
+            Float32.from_bits(2139095039)
+        } else {
+            ordinary
+        },
+        10 => if row % 2 == 0 {
+            Float32.from_bits(226492416)
+        } else {
+            Float32.from_bits(2373976064)
+        },
+        11 => if row == 0 {
+            Float32.from_bits(226492415)
+        } else {
+            ordinary
+        },
+        12 => if row == 0 {
+            Float32.from_bits(1736441856)
+        } else {
+            ordinary
+        },
+        13 => if row == 0 {
+            Float32.from_bits(1736441857)
+        } else {
+            ordinary
+        },
+        14 => if row == 2 {
+            Float32.from_bits(1)
+        } else {
+            ordinary
+        },
+        15 => if row == 1 {
+            Float32.from_bits(2143289344)
+        } else {
+            ordinary
+        },
+        _ => ordinary,
+    }
+}
+
+fn check(device: gpu.Device, rows: UInt64, columns: UInt64) -> Bool {
+    defer let values = mem.Vec.from_fn(rows * columns, [rows, columns] |i| term(i / columns, i % columns, rows)).unwrap()
+    defer let resident = device.upload(values.as_slice(), [rows, columns]).unwrap()
+    defer let eager = resident.sum_keep_dims([UInt64(0)]).unwrap()
+    defer let direct = gpu.download(eager).unwrap()
+    let source = gpu.ready(resident).unwrap()
+    defer let retained = source.retain_output().unwrap().sum_axis_blocked(0, rows).unwrap().wait().unwrap()
+    defer let advanced = source.then_sum_axis_blocked(0, rows).unwrap().wait().unwrap()
+    defer let saved = gpu.download(retained).unwrap()
+    defer let after = gpu.download(advanced).unwrap()
+    for column in UInt64(0)..columns {
+        var sum = Float32(0.0)
+        for row in UInt64(0)..rows {
+            sum += values[row * columns + column]
+        }
+        if direct[column].to_bits() != sum.to_bits() || saved[column].to_bits() != sum.to_bits() || after[column].to_bits() != sum.to_bits() {
+            return false
+        }
+    }
+    defer let row_result = resident.sum_keep_dims([UInt64(1)]).unwrap()
+    defer let row_values = gpu.download(row_result).unwrap()
+    for row in UInt64(0)..rows {
+        var sum = Float32(0.0)
+        for column in UInt64(0)..columns {
+            sum += values[row * columns + column]
+        }
+        if row_values[row].to_bits() != sum.to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 2,
+    }
+    for (rows, columns) in [(UInt64(768), UInt64(128)), (768, 512), (6, 16384), (130, 17)] {
+        if !check(device, rows, columns) {
+            return 1
+        }
+    }
+    0
+}

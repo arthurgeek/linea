@@ -546,8 +546,6 @@ jobs:
       - name: The library's own tests pass
         run: nix develop --command zig build run -- test std
 
-      # The checked-library entries the guide read, kept as the corpus job
-      # keeps its own.
       - name: Keep the newest checked libraries
         if: ${{ !cancelled() && steps.outcomes_restore.outcome == 'success' && steps.outcomes_restore.outputs.cache-hit != 'true' }}
         run: |
@@ -1091,7 +1089,8 @@ jobs:
   #   `changes` said `run`; a draft runs nothing and is not ready;
   # - on a push to main, `check` and the fiber ABIs where `changes` said `run`;
   # - on a manual or scheduled run, `check`, `sanitize` and the three
-  #   optimised lanes, which `changes` always runs there, and `fuzz`.
+  #   optimised lanes, which `changes` always runs there, `fuzz` and the
+  #   MiniGPT CPU integration.
   #
   # A lane `changes` found inherited or not needed counts as passed only when
   # it was skipped. `sweep` reads a clock, so it reports on its own and is not

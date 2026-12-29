@@ -71,6 +71,7 @@ pub const Command = struct {
 /// it; this is what a dispatch matches on.
 pub const Tag = enum {
     run,
+    profile,
     check,
     emit_mlir,
     dump_mlir,

@@ -1,4 +1,5 @@
 import std.mem
+import std.task
 import std.testing
 
 use mem.Lender
@@ -9,23 +10,45 @@ pub enum CpuError {
     Allocation(mem.Oom),
 }
 
+/// Number of completed native CPU matrix products in this process.
+pub fn cpu_matrix_admissions() -> UInt64 {
+    mem.cpu_matrix_admissions()
+}
+
 internal trait CpuArithmetic: Copyable + Release {
     fn cpu_bytes() -> UInt64
+
+    // Only interleave independent reductions when arithmetic cannot trap.
+    fn cpu_interleave_products() -> Bool
+
+    fn cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Bool
+
+    fn cpu_accelerated_product[A: Allocator](inout output: mem.Vec[Self, A], left: mem.Slice[Self], right: mem.Slice[Self], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Bool where carries()
 
     fn cpu_zero() -> Self
 
     fn cpu_add(self: Self, right: Self) -> Self where carries()
 
     fn cpu_multiply(self: Self, right: Self) -> Self where carries()
+
+    // Strict multiply followed by add. Keeping both operations together lets
+    // the compiler canonicalize only the observable floating-point result.
+    fn cpu_add_product(self: Self, a: Self, b: Self) -> Self where carries()
 }
 
 internal trait CpuFloat: CpuArithmetic {
+    fn cpu_is_finite(self: Self) -> Bool
+
     fn cpu_widen(self: Self) -> Float64
 
     fn cpu_narrow(value: Float64) -> Self
 }
 
 impl CpuFloat for Float32 {
+    fn cpu_is_finite(self: Self) -> Bool {
+        self.is_finite()
+    }
+
     fn cpu_widen(self: Self) -> Float64 {
         Float64(self)
     }
@@ -36,6 +59,10 @@ impl CpuFloat for Float32 {
 }
 
 impl CpuFloat for Float64 {
+    fn cpu_is_finite(self: Self) -> Bool {
+        self.is_finite()
+    }
+
     fn cpu_widen(self: Self) -> Float64 {
         self
     }
@@ -46,8 +73,20 @@ impl CpuFloat for Float64 {
 }
 
 impl CpuArithmetic for Float32 {
+    fn cpu_interleave_products() -> Bool {
+        true
+    }
+
     fn cpu_bytes() -> UInt64 {
         4
+    }
+
+    fn cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Bool {
+        mem.cpu_matrix_available(batches, rows, inner, columns)
+    }
+
+    fn cpu_accelerated_product[A: Allocator](inout output: mem.Vec[Float32, A], left: mem.Slice[Float32], right: mem.Slice[Float32], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Bool where carries() {
+        &output.try_accelerated_matrix(left, right, batches, rows, inner, columns, flags)
     }
 
     fn cpu_zero() -> Self {
@@ -60,12 +99,28 @@ impl CpuArithmetic for Float32 {
 
     fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
         self * right
+    }
+
+    fn cpu_add_product(self: Self, a: Self, b: Self) -> Self where carries() {
+        self + a * b
     }
 }
 
 impl CpuArithmetic for Float64 {
+    fn cpu_interleave_products() -> Bool {
+        true
+    }
+
     fn cpu_bytes() -> UInt64 {
         8
+    }
+
+    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
+        false
+    }
+
+    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[Float64, A], _left: mem.Slice[Float64], _right: mem.Slice[Float64], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
+        false
     }
 
     fn cpu_zero() -> Self {
@@ -79,11 +134,27 @@ impl CpuArithmetic for Float64 {
     fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
         self * right
     }
+
+    fn cpu_add_product(self: Self, a: Self, b: Self) -> Self where carries() {
+        self + a * b
+    }
 }
 
 impl CpuArithmetic for Int32 {
+    fn cpu_interleave_products() -> Bool {
+        false
+    }
+
     fn cpu_bytes() -> UInt64 {
         4
+    }
+
+    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
+        false
+    }
+
+    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[Int32, A], _left: mem.Slice[Int32], _right: mem.Slice[Int32], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
+        false
     }
 
     fn cpu_zero() -> Self {
@@ -96,14 +167,30 @@ impl CpuArithmetic for Int32 {
 
     fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
         self * right
+    }
+
+    fn cpu_add_product(self: Self, a: Self, b: Self) -> Self where carries() {
+        self + a * b
     }
 }
 
 impl CpuArithmetic for UInt32 {
+    fn cpu_interleave_products() -> Bool {
+        false
+    }
+
     fn cpu_bytes() -> UInt64 {
         4
     }
 
+    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
+        false
+    }
+
+    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[UInt32, A], _left: mem.Slice[UInt32], _right: mem.Slice[UInt32], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
+        false
+    }
+
     fn cpu_zero() -> Self {
         0
     }
@@ -114,12 +201,28 @@ impl CpuArithmetic for UInt32 {
 
     fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
         self * right
+    }
+
+    fn cpu_add_product(self: Self, a: Self, b: Self) -> Self where carries() {
+        self + a * b
     }
 }
 
 impl CpuArithmetic for Int64 {
+    fn cpu_interleave_products() -> Bool {
+        false
+    }
+
     fn cpu_bytes() -> UInt64 {
         8
+    }
+
+    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
+        false
+    }
+
+    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[Int64, A], _left: mem.Slice[Int64], _right: mem.Slice[Int64], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
+        false
     }
 
     fn cpu_zero() -> Self {
@@ -132,12 +235,28 @@ impl CpuArithmetic for Int64 {
 
     fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
         self * right
+    }
+
+    fn cpu_add_product(self: Self, a: Self, b: Self) -> Self where carries() {
+        self + a * b
     }
 }
 
 impl CpuArithmetic for UInt64 {
+    fn cpu_interleave_products() -> Bool {
+        false
+    }
+
     fn cpu_bytes() -> UInt64 {
         8
+    }
+
+    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
+        false
+    }
+
+    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[UInt64, A], _left: mem.Slice[UInt64], _right: mem.Slice[UInt64], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
+        false
     }
 
     fn cpu_zero() -> Self {
@@ -151,11 +270,27 @@ impl CpuArithmetic for UInt64 {
     fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
         self * right
     }
+
+    fn cpu_add_product(self: Self, a: Self, b: Self) -> Self where carries() {
+        self + a * b
+    }
 }
 
 impl CpuArithmetic for Bool {
+    fn cpu_interleave_products() -> Bool {
+        false
+    }
+
     fn cpu_bytes() -> UInt64 {
         1
+    }
+
+    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
+        false
+    }
+
+    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[Bool, A], _left: mem.Slice[Bool], _right: mem.Slice[Bool], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
+        false
     }
 
     fn cpu_zero() -> Self {
@@ -168,6 +303,10 @@ impl CpuArithmetic for Bool {
 
     fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
         self && right
+    }
+
+    fn cpu_add_product(self: Self, a: Self, b: Self) -> Self where carries() {
+        self || (a && b)
     }
 }
 
@@ -434,6 +573,15 @@ struct Cpu[A: Allocator = mem.SystemAllocator, T: CpuArithmetic + Owned = Float3
 }
 
 impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
+    // Allocate once and write into initialized slots. This avoids a
+    // capacity check and a length update for each element in a dense map.
+    fn allocate_output(self: Self, count: UInt64) -> Result[mem.Vec[T, A], CpuError] where carries(.Ok: self) {
+        let values: mem.Vec[T, A] = mem.Vec.filled_in(self.values.allocator(), count, T.cpu_zero()) else |error| {
+            return .Err(.Allocation(error))
+        }
+        .Ok(values)
+    }
+
     fn allocate(self: Self, count: UInt64) -> Result[mem.Vec[T, A], CpuError] where carries(.Ok: self) {
         allocate_in(self.values.allocator(), count)
     }
@@ -459,12 +607,10 @@ impl[A: Allocator, T: CpuArithmetic + Owned] ConcatStorage[T] for Cpu[A, T] {
         for block in UInt64(0)..plan.blocks {
             let left_start = block * plan.left_block
             let right_start = block * plan.right_block
-            for i in UInt64(0)..plan.left_block {
-                &values.push(copy(self.values[left_start + i])).unwrap()
-            }
-            for i in UInt64(0)..plan.right_block {
-                &values.push(copy(right.values[right_start + i])).unwrap()
-            }
+            let left = self.values.as_slice().subspan(left_start, plan.left_block).unwrap()
+            let right_block = right.values.as_slice().subspan(right_start, plan.right_block).unwrap()
+            &values.append_slice(left).unwrap()
+            &values.append_slice(right_block).unwrap()
         }
         .Ok(.{ values })
     }
@@ -541,7 +687,42 @@ fn reduce_cpu_values[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned, F: fn(v
 
 impl[A: Allocator, T: CpuArithmetic + Owned] BroadcastStorage[T] for Cpu[A, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
-        self.copy_strided(plan, 0)
+        let length = plan.length()
+        let count = self.values.length()
+        if count != plan.source_length() {
+            return .Err(.Shape)
+        }
+        if length < 8192 || count == 0 {
+            return self.copy_strided(plan, 0)
+        }
+        if count == 1 {
+            let values = mem.Vec.filled_in(self.values.allocator(), length, self.values[0]) else |error| {
+                return .Err(.Allocation(error))
+            }
+            return .Ok(.{ values })
+        }
+        // Leading broadcast dimensions repeat the whole compact source.
+        // A repeated trailing or interior dimension interleaves its lanes.
+        let shape = plan.dimensions()
+        let strides = plan.source_strides()
+        var encountered_source = false
+        for axis in UInt64(0)..output_rank {
+            if shape[axis] <= 1 {
+                continue
+            }
+            if strides[axis] == 0 {
+                if encountered_source {
+                    return self.copy_strided(plan, 0)
+                }
+            } else {
+                encountered_source = true
+            }
+        }
+        var values = self.allocate(length)?
+        for _ in UInt64(0)..length / count {
+            &values.append_slice(self.values.as_slice()).unwrap()
+        }
+        .Ok(.{ values })
     }
 }
 
@@ -662,9 +843,10 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
     }
 
     fn map[B: MapBody](self: Self, body: B) -> Result[Self, CpuError] where B.Element == T {
-        var values = self.allocate(self.values.length())?
-        for index in UInt64(0)..self.values.length() {
-            &values.push(body.call(self.values[index])).unwrap()
+        let source = self.values.as_slice()
+        var values = self.allocate_output(source.length())?
+        for index in UInt64(0)..source.length() {
+            values[index] = body.call(source[index])
         }
         .Ok(.{ values })
     }
@@ -673,9 +855,11 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
         if self.values.length() != right.values.length() {
             return .Err(.Shape)
         }
-        var values = self.allocate(self.values.length())?
-        for index in UInt64(0)..self.values.length() {
-            &values.push(body.call(self.values[index], right.values[index])).unwrap()
+        let left = self.values.as_slice()
+        let other = right.values.as_slice()
+        var values = self.allocate_output(left.length())?
+        for index in UInt64(0)..left.length() {
+            values[index] = body.call(left[index], other[index])
         }
         .Ok(.{ values })
     }
@@ -694,27 +878,91 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
         .Ok(.{ values })
     }
 
-    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
-        matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), 1, rows, inner, columns, cpu_identity[T])
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: MatrixArithmetic) -> Result[Self, CpuError] {
+        matmul_cpu_product(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), 1, rows, inner, columns, policy)
     }
 }
 
 impl[A: Allocator, T: CpuArithmetic + Owned] BatchedMatmulStorage[T] for Cpu[A, T] {
-    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
-        matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), batches, rows, inner, columns, cpu_identity[T])
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: MatrixArithmetic) -> Result[Self, CpuError] {
+        matmul_cpu_product(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), batches, rows, inner, columns, policy)
     }
 }
 
-fn matmul_cpu_storage[A: Allocator, I: CpuArithmetic + Owned, T: CpuArithmetic + Owned, F: fn(value: I) -> T where carries()](
-    allocator: A,
-    left: mem.Slice[I],
-    right: mem.Slice[I],
-    batches: UInt64,
-    rows: UInt64,
-    inner: UInt64,
-    columns: UInt64,
-    map: F,
-) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+// Input slices may share storage, as when the tape records a square.
+// Callers prove shapes and reserve their own output before this ordered fold.
+fn product_cell[T: CpuArithmetic + Owned](left: mem.Slice[T], right: mem.Slice[T], row_start: UInt64, column_start: UInt64, inner: UInt64, right_stride: UInt64, left_stride: UInt64 = 1) -> T where carries() {
+    product_cell_seeded(left, right, row_start, column_start, inner, right_stride, left_stride, T.cpu_zero())
+}
+
+// The pullback starts at a live adjoint. Adding a completed dot product
+// to that adjoint would change the order of separately rounded additions.
+fn product_cell_seeded[T: CpuArithmetic + Owned](left: mem.Slice[T], right: mem.Slice[T], row_start: UInt64, column_start: UInt64, inner: UInt64, right_stride: UInt64, left_stride: UInt64, sink initial: T) -> T where carries() {
+    var value = initial
+    for k in UInt64(0)..inner {
+        value = value.cpu_add_product(left[row_start + k * left_stride], right[column_start + k * right_stride])
+    }
+    value
+}
+
+// A full column block exposes independent lanes while keeping each dot
+// product's increasing contraction order. The caller handles incomplete
+// blocks with product_cell, and checked scalar arithmetic remains cell-first.
+let cpu_product_columns: UInt64 = 32
+
+fn product_column_block[T: CpuArithmetic + Owned](left: mem.Slice[T], right: mem.Slice[T], row_start: UInt64, column_start: UInt64, inner: UInt64, right_stride: UInt64) -> [T; cpu_product_columns] where carries() {
+    let empty: [T; 0] = []
+    product_column_block_seeded[T, 0, 1](left, right, row_start, column_start, inner, right_stride, 1, empty)
+}
+
+// Specialize the zero-seeded forward path and known contiguous layouts
+// without a second arithmetic implementation or dynamic seed handling.
+fn product_column_block_seeded[T: CpuArithmetic + Owned, let seed_count: UInt64, let fixed_left_stride: UInt64](left: mem.Slice[T], right: mem.Slice[T], row_start: UInt64, column_start: UInt64, inner: UInt64, right_stride: UInt64, left_stride: UInt64, initial: [T; seed_count]) -> [T; cpu_product_columns] where carries(), requires(seed_count <= cpu_product_columns) {
+    var sums: [T; cpu_product_columns] = mem.filled(T.cpu_zero())
+    for lane in UInt64(0)..seed_count {
+        sums[lane] = copy(initial[lane])
+    }
+    let advance = if fixed_left_stride == 0 {
+        left_stride
+    } else {
+        fixed_left_stride
+    }
+    for k in UInt64(0)..inner {
+        let factor = copy(left[row_start + k * advance])
+        let cells = right.subspan(column_start + k * right_stride, cpu_product_columns).unwrap()
+        for lane in UInt64(0)..cpu_product_columns {
+            sums[lane] = sums[lane].cpu_add_product(factor, cells[lane])
+        }
+    }
+    sums
+}
+
+// Walk a contiguous range of flattened output rows, preserving every dot
+// product's contraction order. The destination may append values in order or
+// fill a disjoint view; both use the same numerical traversal.
+fn product_rows[T: CpuArithmetic + Owned, F: inout fn(sink value: T)](left: mem.Slice[T], right: mem.Slice[T], first: UInt64, count: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, inout emit_value: F) {
+    let right_stride = inner * columns
+    let blocks = if T.cpu_interleave_products() {
+        columns / cpu_product_columns
+    } else {
+        UInt64(0)
+    }
+    for row in first..(first + count) {
+        let row_start = row * inner
+        let right_base = (row / rows) * right_stride
+        for block in UInt64(0)..blocks {
+            let sums = product_column_block(left, right, row_start, right_base + block * cpu_product_columns, inner, columns)
+            for lane in UInt64(0)..cpu_product_columns {
+                &emit_value(copy(sums[lane]))
+            }
+        }
+        for column in (blocks * cpu_product_columns)..columns {
+            &emit_value(product_cell(left, right, row_start, right_base + column, inner, columns))
+        }
+    }
+}
+
+fn checked_product_count[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned](left: mem.Slice[I], right: mem.Slice[I], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[UInt64, CpuError] {
     let left_count = element_count([batches, rows, inner]) else {
         return .Err(.Shape)
     }
@@ -727,25 +975,168 @@ fn matmul_cpu_storage[A: Allocator, I: CpuArithmetic + Owned, T: CpuArithmetic +
     if left_count != left.length() || right_count != right.length() || output_count > UInt64.max / I.cpu_bytes() || output_count > UInt64.max / T.cpu_bytes() {
         return .Err(.Shape)
     }
+    .Ok(output_count)
+}
+
+fn matmul_cpu_storage[A: Allocator, I: CpuArithmetic + Owned, T: CpuArithmetic + Owned, F: fn(value: I) -> T where carries()](
+    allocator: A,
+    left: mem.Slice[I],
+    right: mem.Slice[I],
+    batches: UInt64,
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+    map: F,
+) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+    let output_count = checked_product_count[I, T](left, right, batches, rows, inner, columns)?
     var values: mem.Vec[T, A] = allocate_in(allocator, output_count)?
-    if output_count == 0 {
-        return .Ok(.{ values })
+    append_ordered_cpu_product(&values, left, right, output_count, rows, inner, columns, map)
+    .Ok(.{ values })
+}
+
+fn append_ordered_cpu_product[A: Allocator, I: CpuArithmetic + Owned, T: CpuArithmetic + Owned, F: fn(value: I) -> T where carries()](inout values: mem.Vec[T, A], left: mem.Slice[I], right: mem.Slice[I], output_count: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, map: F) {
+    if output_count != 0 {
+        var emit_value = inout [inout values, read map] |sink value: I| {
+            &values.push(map(value)).unwrap()
+        }
+        product_rows(left, right, 0, output_count / columns, rows, inner, columns, &emit_value)
     }
-    let left_stride = rows * inner
-    let right_stride = inner * columns
-    for batch in UInt64(0)..batches {
-        let left_base = batch * left_stride
-        let right_base = batch * right_stride
-        for row in UInt64(0)..rows {
-            for column in UInt64(0)..columns {
-                var value = I.cpu_zero()
-                for k in UInt64(0)..inner {
-                    value = value.cpu_add(left[left_base + row * inner + k].cpu_multiply(right[right_base + k * columns + column]))
-                }
-                &values.push(map(value)).unwrap()
+}
+
+fn matmul_cpu_product[A: Allocator, T: CpuArithmetic + Owned](allocator: A, left: mem.Slice[T], right: mem.Slice[T], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, arithmetic: MatrixArithmetic) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+    let output_count = checked_product_count[T, T](left, right, batches, rows, inner, columns)?
+    var values: mem.Vec[T, A] = allocate_in(allocator, output_count)?
+    if arithmetic != .Accelerated || !T.cpu_accelerated_product(&values, left, right, batches, rows, inner, columns, 0) {
+        append_ordered_cpu_product(&values, left, right, output_count, rows, inner, columns, cpu_identity[T])
+    }
+    .Ok(.{ values })
+}
+
+// A row worker owns its output and starts each ordered dot at the live
+// adjoint. Both source slices must be independent of that writable view.
+fn seeded_product_rows[T: CpuArithmetic + Owned, let fixed_left_stride: UInt64](inout output: mem.View[T], left: mem.Slice[T], right: mem.Slice[T], first: UInt64, inner: UInt64, columns: UInt64, left_row_stride: UInt64, left_stride: UInt64) {
+    let count = output.length() / columns
+    let blocks = columns / cpu_product_columns
+    for row in UInt64(0)..count {
+        let source = (first + row) * left_row_stride
+        let target = row * columns
+        for block in UInt64(0)..blocks {
+            let column = block * cpu_product_columns
+            var initial: [T; cpu_product_columns] = mem.filled(T.cpu_zero())
+            for lane in UInt64(0)..cpu_product_columns {
+                initial[lane] = copy(output[target + column + lane])
+            }
+            let sums = product_column_block_seeded[T, cpu_product_columns, fixed_left_stride](left, right, source, column, inner, columns, left_stride, initial)
+            for lane in UInt64(0)..cpu_product_columns {
+                output[target + column + lane] = copy(sums[lane])
             }
         }
+        for column in (blocks * cpu_product_columns)..columns {
+            let initial = copy(output[target + column])
+            output[target + column] = product_cell_seeded(left, right, source, column, inner, columns, left_stride, initial)
+        }
     }
+}
+
+// The caller has proved that the source spans and the target range fit.
+// Split off precisely the target adjoint; no worker can write other nodes.
+fn seeded_product[T: CpuArithmetic + Owned + Shareable, let fixed_left_stride: UInt64](inout adjoints: mem.Vec[T], target: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, left: mem.Slice[T], right: mem.Slice[T], left_row_stride: UInt64, left_stride: UInt64, policy: task.Policy) {
+    let minimum = product_minimum_rows(policy, inner, columns)
+    var suffix_fill = inout [read left, read right, rows, inner, columns, left_row_stride, left_stride, policy, minimum] |inout _: mem.View[T], inout suffix: mem.View[T]| {
+        var fill = inout [read left, read right, inner, columns, left_row_stride, left_stride, policy, minimum] |inout output: mem.View[T], inout _: mem.View[T]| {
+            let work = [read left, read right, inner, columns, left_row_stride, left_stride] |inout part: mem.View[T], first: UInt64| {
+                seeded_product_rows[T, fixed_left_stride](&part, left, right, first, inner, columns, left_row_stride, left_stride)
+            }
+            let _ = task.reduce_view(&output, columns, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: minimum, policy: policy)
+        }
+        &suffix.split(rows * columns, &fill)
+    }
+    &adjoints.split(target, &suffix_fill)
+}
+
+// Preserve the existing ordered seeded contraction, including its
+// independently rounded prefix. Each batch owns a disjoint result span.
+fn seeded_product_cpu(left: mem.Slice[Float32], right: mem.Slice[Float32], initial: mem.Slice[Float32], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, workers: task.Policy) -> Result[Cpu[mem.SystemAllocator], CpuError] {
+    let count = checked_product_count[Float32, Float32](left, right, batches, rows, inner, columns)?
+    if initial.length() != count || workers.worker_limit() == 0 {
+        return .Err(.Shape)
+    }
+    defer var values: mem.Vec[Float32] = mem.Vec.new()
+    &values.append_slice(initial).map_err(|sink reason| CpuError.Allocation(reason))?
+    if count != 0 && inner != 0 {
+        for batch in UInt64(0)..batches {
+            let left_size = rows * inner
+            let right_size = inner * columns
+            let result_size = rows * columns
+            let a = left.subspan(batch * left_size, left_size).unwrap()
+            let b = right.subspan(batch * right_size, right_size).unwrap()
+            seeded_product[Float32, 1](&values, batch * result_size, rows, inner, columns, a, b, inner, 1, workers)
+        }
+    }
+    .Ok(.{ values })
+}
+
+impl[let rank: UInt64] Tensor[Float32, rank, Cpu[mem.SystemAllocator]] {
+    /// Strict ordered contraction with a caller-supplied initial matrix.
+    pub fn seeded_batched_matmul(self: Self, right: Self, initial: Self, workers: task.Policy = .Automatic) -> Result[Self, CpuError] {
+        let product = batched_product(self.dimensions(), right.dimensions()) else {
+            return .Err(.Shape)
+        }
+        if initial.dimensions() != product.shape {
+            return .Err(.Shape)
+        }
+        let data = seeded_product_cpu(self.values(), right.values(), initial.values(), product.batches, product.rows, product.inner, product.columns, workers)?
+        Tensor.from_storage(data, product.shape)
+    }
+}
+
+// Plain floating products have no effectful epilogue and independent rows.
+// Keep small products and trapping integer operations on the caller. The
+// task combinator falls back to the caller if worker preparation is refused.
+fn matmul_cpu_plain[A: Allocator, T: CpuArithmetic + Owned + Shareable](allocator: A, left: mem.Slice[T], right: mem.Slice[T], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: task.Policy, arithmetic: MatrixArithmetic) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+    let output_count = checked_product_count[T, T](left, right, batches, rows, inner, columns)?
+    let workers = policy.worker_limit()
+    if workers == 0 {
+        panic("tensor.batched_matmul_with_policy: worker limit must be positive")
+    }
+    let accelerated = arithmetic == .Accelerated && T.cpu_matrix_available(batches, rows, inner, columns)
+    if !accelerated && (output_count == 0 || !T.cpu_interleave_products() || inner == 0 || workers == 1) {
+        return matmul_cpu_storage(allocator, left, right, batches, rows, inner, columns, cpu_identity[T])
+    }
+    let output_rows = output_count / columns
+    let minimum = product_minimum_rows(policy, inner, columns)
+    let parallel = workers > 1 && output_rows / minimum >= 2
+    if !accelerated && !parallel {
+        return matmul_cpu_storage(allocator, left, right, batches, rows, inner, columns, cpu_identity[T])
+    }
+    let allocated: Result[mem.Vec[T, A], mem.Oom] = mem.Vec.allocate(allocator, output_count)
+    var values = match allocated {
+        Ok(value) => value,
+        Err(reason) => return .Err(.Allocation(reason)),
+    }
+    if accelerated && T.cpu_accelerated_product(&values, left, right, batches, rows, inner, columns, 0) {
+        return .Ok(.{ values })
+    }
+    if !parallel {
+        append_ordered_cpu_product(&values, left, right, output_count, rows, inner, columns, cpu_identity[T])
+        return .Ok(.{ values })
+    }
+    for _ in UInt64(0)..output_count {
+        &values.push(T.cpu_zero()).unwrap()
+    }
+    var fill = inout [read left, read right, rows, inner, columns, minimum, policy] |inout _: mem.View[T], inout output: mem.View[T]| {
+        let work = [read left, read right, rows, inner, columns] |inout part: mem.View[T], first: UInt64| {
+            var index = UInt64(0)
+            let count = part.length() / columns
+            var emit_value = inout [inout part, inout index] |sink value: T| {
+                part[index] = value
+                index += 1
+            }
+            product_rows(left, right, first, count, rows, inner, columns, &emit_value)
+        }
+        let _ = task.reduce_view(&output, columns, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: minimum, policy: policy)
+    }
+    &values.split(0, &fill)
     .Ok(.{ values })
 }
 
@@ -768,9 +1159,8 @@ fn allocate_in[A: Allocator, T: CpuArithmetic + Owned](allocator: A, count: UInt
 fn copy_cpu_slice[A: Allocator, T: CpuArithmetic + Owned](allocator: A, values: mem.Slice[T]) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
     let count = values.length()
     var copied: mem.Vec[T, A] = allocate_in(allocator, count)?
-    for index in UInt64(0)..count {
-        &copied.push(copy(values[index])).unwrap()
-    }
+    // Capacity is already checked and reserved for the entire slice.
+    &copied.append_slice(values).unwrap()
     .Ok(.{ values = copied })
 }
 
@@ -782,18 +1172,10 @@ impl[A: Allocator] AllocationDomain for A {
     }
 
     fn copy_rows[let rows: UInt64, let columns: UInt64](self: Self, values: [[Float32; columns]; rows]) -> Result[Cpu[A], CpuError] where carries(.Ok: self) {
-        let count = float_count([rows, columns]) else {
+        if float_count([rows, columns]).is_none() {
             return .Err(.Shape)
         }
-        var copied: mem.Vec[Float32, A] = allocate_in(self, count)?
-        if count != 0 {
-            for row in UInt64(0)..rows {
-                for column in UInt64(0)..columns {
-                    &copied.push(values[row][column]).unwrap()
-                }
-            }
-        }
-        .Ok(.{ values = copied })
+        copy_cpu_slice(self, values.as_slice().flatten())
     }
 }
 
@@ -924,6 +1306,32 @@ test "CPU concat validates each source length independently" {
     testing.assert(rejected_shape(forward_concat(two, two, plan)), "wrong left length accepted")?
     testing.assert(rejected_shape(forward_concat(one, one, plan)), "wrong right length accepted")?
     testing.assert(rejected_shape(forward_concat(two, one, plan)), "swapped lengths with the same total accepted")?
+}
+
+test "CPU concat copies complete and empty blocks with one output allocation" {
+    defer let allocator = mem.TestAllocator.open(mem.system()).unwrap()
+    {
+        defer let left = matrix_in(allocator.handle(), [[Float32(1.0)], [4.0]]).unwrap()
+        defer let right = matrix_in(allocator.handle(), [[Float32(2.0), 3.0], [5.0, 6.0]]).unwrap()
+        let before = allocator.attempts()
+        defer let merged = left.concat(right, 1).unwrap()
+        testing.assert_eq(allocator.attempts(), before + 1, "concatenation must allocate once")?
+        testing.assert_eq(merged.values(), [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0].as_slice(), "block order")?
+        let rows: [[Float32; 0]; 2] = [[], []]
+        defer let empty = matrix_in(allocator.handle(), rows).unwrap()
+        defer let combined = empty.concat(right, 1).unwrap()
+        testing.assert_eq(combined.dimensions(), right.dimensions(), "empty left block shape")?
+        testing.assert_eq(combined.values(), right.values(), "empty left block values")?
+    }
+    testing.assert_eq(allocator.outstanding(), UInt64(0), "concatenation leaked storage")?
+    defer let refusing = mem.TestAllocator.open(mem.system(), fail_at: .Some(3)).unwrap()
+    {
+        defer let left = matrix_in(refusing.handle(), [[Float32(1.0)], [4.0]]).unwrap()
+        defer let right = matrix_in(refusing.handle(), [[Float32(2.0), 3.0], [5.0, 6.0]]).unwrap()
+        testing.assert(broadcast_failed_with(left.concat(right, 1), .Allocation(.Exhausted)), "output allocation refusal")?
+        testing.assert_eq(left.values(), [Float32(1.0), 4.0].as_slice(), "refusal changed source")?
+    }
+    testing.assert_eq(refusing.outstanding(), UInt64(0), "refusal leaked storage")
 }
 
 test "CPU pad refuses a plan for a different storage length" {
@@ -1317,9 +1725,27 @@ fn sort_cpu_lines[A: Allocator, T: CpuArithmetic + Owned, F: inout fn(read left:
     .Ok(.{ values = sorted })
 }
 
+impl[T: CpuArithmetic + Owned + Shareable, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
+    /// Contract the last two axes with an explicit host worker policy.
+    /// A qualified accelerated provider schedules the native operation.
+    /// The host worker policy applies to independent portable output rows.
+    pub fn batched_matmul_with_policy[R: CpuValues[T]](self: Self, right: Tensor[T, rank, R], policy: task.Policy = .Automatic, arithmetic: MatrixArithmetic = .Accelerated) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
+        let product = batched_product(self.dimensions(), right.dimensions()) else {
+            return .Err(.Shape)
+        }
+        let storage = matmul_cpu_plain(self.data.cpu_allocator(), self.data.cpu_values(), right.data.cpu_values(), product.batches, product.rows, product.inner, product.columns, policy, arithmetic)?
+        Tensor.from_storage(storage, product.shape)
+    }
+}
+
 impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
     pub fn values(self: Self) -> mem.Slice[T] where borrows(self) {
         self.data.cpu_values()
+    }
+
+    /// Observe the existing host storage with its logical dimensions.
+    pub fn view(self: Self) -> TensorView[T, rank] where borrows(self) {
+        TensorView.from_slice(self.values(), self.dimensions()).unwrap()
     }
 
     /// Copy the requested indices along one axis in the supplied order.
@@ -1369,13 +1795,7 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
     }
 
     fn map_cpu_expression[U: CpuArithmetic + Owned, F: fn(value: T) -> U where carries()](self: Self, body: F) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
-        let source = self.data.cpu_values()
-        let count = source.length()
-        var converted: mem.Vec[U, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
-        for index in UInt64(0)..count {
-            &converted.push(body(source[index])).unwrap()
-        }
-        let store: Cpu[S.Alloc, U] = .{ values = converted }
+        let store = map_cpu_values(self.data.cpu_allocator(), self.data.cpu_values(), body)?
         Tensor.from_storage(store, self.shape)
     }
 
@@ -1388,14 +1808,7 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         if self.shape != right.shape {
             return .Err(.Shape)
         }
-        let left_values = self.data.cpu_values()
-        let right_values = right.data.cpu_values()
-        let count = left_values.length()
-        var converted: mem.Vec[U, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
-        for index in UInt64(0)..count {
-            &converted.push(body(left_values[index], right_values[index])).unwrap()
-        }
-        let store: Cpu[S.Alloc, U] = .{ values = converted }
+        let store = zip_cpu_values(self.data.cpu_allocator(), self.data.cpu_values(), right.data.cpu_values(), body)?
         Tensor.from_storage(store, self.shape)
     }
 
@@ -1859,6 +2272,186 @@ test "compiled CPU map reduction takes a fresh seed on every run" {
     testing.assert_eq(seeded.values()[0], UInt64(11), "empty reduction mapped the seed")?
 }
 
+test "CPU column-block products preserve the ordered scalar result across batches and tails" {
+    let rows = UInt64(2)
+    let inner = UInt64(5)
+    let columns = cpu_product_columns + 3
+    let batches = UInt64(2)
+    defer let left = mem.Vec.from_fn(
+        batches * rows * inner,
+        |i| {
+            match i % 5 {
+                0 => Float32(1e20),
+                1 => -1e20,
+                2 => 1.0,
+                3 => Float32.from_bits(2147483648),
+                _ => Float32(Int64(i) - 8) / 127.0,
+            }
+        },
+    ).unwrap()
+    defer let right = mem.Vec.from_fn(
+        batches * inner * columns,
+        |i| {
+            if i % 37 == 0 {
+                Float32.from_bits(2143289344)
+            } else if i % 13 == 0 {
+                Float32.from_bits(2147483648)
+            } else {
+                Float32(Int64(i % 7) - 3) / 127.0
+            }
+        },
+    ).unwrap()
+    defer let a = from_slice(left.as_slice(), [batches, rows, inner]).unwrap()
+    defer let b = from_slice(right.as_slice(), [batches, inner, columns]).unwrap()
+    defer let actual = a.batched_matmul(b).unwrap()
+    defer let parallel = a.batched_matmul_with_policy(b, .Threads(3)).unwrap()
+    let plan = compile_matmul_map[Float32, Float32](cpu_identity[Float32])
+    defer let mapped = plan.run_batched(a, b).unwrap()
+    for batch in UInt64(0)..batches {
+        for row in UInt64(0)..rows {
+            for column in UInt64(0)..columns {
+                let expected = product_cell(left.as_slice(), right.as_slice(), (batch * rows + row) * inner, batch * inner * columns + column, inner, columns)
+                let at = (batch * rows + row) * columns + column
+                testing.assert_eq(actual.values()[at].to_bits(), expected.to_bits(), "blocked product differs from the ordered contraction")?
+                testing.assert_eq(parallel.values()[at].to_bits(), expected.to_bits(), "parallel product differs from the ordered contraction")?
+                testing.assert_eq(mapped.values()[at].to_bits(), expected.to_bits(), "blocked epilogue differs from the ordered contraction")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+test "CPU matrix default admits normal inputs and preserves exceptional strict fallback" {
+    let available = Float32.cpu_matrix_available(1, 256, 256, 256)
+    let width = if available {
+        UInt64(256)
+    } else {
+        UInt64(4)
+    }
+    let count = width * width
+    defer var values = mem.Vec.from_fn(count, |i| Float32.from_bits(1065353217 + UInt32(i % 31))).unwrap()
+    defer let identity = mem.Vec.from_fn(
+        count,
+        [width] |i| if i / width == i % width {
+            Float32(1.0)
+        } else {
+            0.0
+        },
+    ).unwrap()
+    defer let a = from_slice(values.as_slice(), [width, width]).unwrap()
+    defer let b = from_slice(identity.as_slice(), [width, width]).unwrap()
+    let before = cpu_matrix_admissions()
+    defer let product = a.matmul(b).unwrap()
+    defer let batch = a.batched_matmul(b).unwrap()
+    testing.assert_eq(product.values(), values.as_slice(), "ordinary product lost precision")?
+    testing.assert_eq(batch.values(), values.as_slice(), "batched product lost precision")?
+    testing.assert_eq(
+        cpu_matrix_admissions() - before,
+        if available {
+            UInt64(2)
+        } else {
+            0
+        },
+        "ordinary products did not use the available provider",
+    )?
+    let strict_before = cpu_matrix_admissions()
+    defer let strict = a.matmul(b, .Strict).unwrap()
+    testing.assert_eq(strict.values(), values.as_slice(), "strict identity product")?
+    values[0] = Float32.from_bits(1)
+    defer let exceptional = from_slice(values.as_slice(), [width, width]).unwrap()
+    defer let fallback = exceptional.matmul(b).unwrap()
+    testing.assert_eq(fallback.values()[0].to_bits(), UInt32(1), "subnormal input did not retain the strict result")?
+    testing.assert_eq(cpu_matrix_admissions(), strict_before, "strict or exceptional input reached the native provider")
+}
+
+test "ordinary CPU matrix products retain independently ordered rows under automatic scheduling" {
+    let rows = UInt64(10)
+    let inner = UInt64(257)
+    let columns = UInt64(1025)
+    defer let left_values = mem.Vec.from_fn(
+        rows * inner,
+        |i| {
+            match i % 7 {
+                0 => Float32(1e20),
+                1 => -1e20,
+                2 => Float32.from_bits(2147483648),
+                3 => Float32.from_bits(1),
+                _ => Float32(Int64(i % 19) - 9) / 127.0,
+            }
+        },
+    ).unwrap()
+    defer let right_values = mem.Vec.from_fn(
+        2 * inner * columns,
+        |i| {
+            if i % 2039 == 0 {
+                Float32.from_bits(2143289344)
+            } else {
+                Float32(Int64(i % 17) - 8) / 127.0
+            }
+        },
+    ).unwrap()
+    defer let a = from_slice(left_values.as_slice(), [rows, inner]).unwrap()
+    defer let b = from_slice(right_values.as_slice().subspan(0, inner * columns).unwrap(), [inner, columns]).unwrap()
+    defer let actual = a.matmul(b).unwrap()
+    defer let expected = a.batched_matmul_with_policy(b, .Sequential, .Strict).unwrap()
+    defer let strict = a.matmul(b, .Strict).unwrap()
+    for i in UInt64(0)..actual.values().length() {
+        testing.assert_eq(actual.values()[i].to_bits(), expected.values()[i].to_bits(), "ordinary product differs from ordered scalar rows")?
+        testing.assert_eq(strict.values()[i].to_bits(), expected.values()[i].to_bits(), "strict product differs from ordered scalar rows")?
+    }
+    defer let batch_a = from_slice(left_values.as_slice(), [UInt64(2), rows / 2, inner]).unwrap()
+    defer let batch_b = from_slice(right_values.as_slice(), [UInt64(2), inner, columns]).unwrap()
+    defer let batch_actual = batch_a.batched_matmul(batch_b).unwrap()
+    defer let batch_expected = batch_a.batched_matmul_with_policy(batch_b, .Sequential, .Strict).unwrap()
+    for i in UInt64(0)..batch_actual.values().length() {
+        testing.assert_eq(batch_actual.values()[i].to_bits(), batch_expected.values()[i].to_bits(), "ordinary batched product differs from ordered scalar rows")?
+    }
+}
+
+test "CPU column-block wide products retain Float64 precision and empty contractions" {
+    defer let a = from_slice_typed([Float64(16777217.0), 2.0, -16777217.0].as_slice(), [UInt64(1), 3]).unwrap()
+    defer let b = from_slice_typed(mem.filled[Float64, 99](1.0).as_slice(), [UInt64(3), 33]).unwrap()
+    defer let output = a.matmul(b).unwrap()
+    for i in UInt64(0)..33 {
+        testing.assert_eq(output.values()[i], Float64(2.0), "wide ordered sum")?
+    }
+    let empty: [Float64; 0] = []
+    defer let left = from_slice_typed(empty.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let right = from_slice_typed(empty.as_slice(), [UInt64(0), 33]).unwrap()
+    defer let zero = left.matmul(right).unwrap()
+    for i in UInt64(0)..66 {
+        testing.assert_eq(zero.values()[i].to_bits(), UInt64(0), "empty dot product")?
+    }
+    .Ok(())
+}
+
+test "CPU policy products preserve wide shared operands and reject mismatched shapes" {
+    defer let input_values = mem.Vec.from_fn(35 * 35, |i| Float64(Int64(i % 17) - 8) / 7.0).unwrap()
+    defer let input = from_slice_typed(input_values.as_slice(), [UInt64(35), 35]).unwrap()
+    defer let sequential = input.batched_matmul(input).unwrap()
+    defer let parallel = input.batched_matmul_with_policy(input, .Threads(4)).unwrap()
+    for i in UInt64(0)..sequential.values().length() {
+        testing.assert_eq(parallel.values()[i].to_bits(), sequential.values()[i].to_bits(), "parallel wide product changed a shared input contraction")?
+    }
+    defer let wrong = from_slice_typed([Float64(1.0), 2.0].as_slice(), [UInt64(2), 1]).unwrap()
+    testing.assert(rejected_shape(input.batched_matmul_with_policy(wrong, .Threads(3))), "parallel product accepted incompatible dimensions")?
+    let empty: [Float64; 0] = []
+    defer let left = from_slice_typed(empty.as_slice(), [UInt64(3), 0]).unwrap()
+    defer let right = from_slice_typed(empty.as_slice(), [UInt64(0), 2]).unwrap()
+    defer let zeros = left.batched_matmul_with_policy(right, .Threads(3)).unwrap()
+    for value in zeros.values() {
+        testing.assert_eq(value.to_bits(), UInt64(0), "empty contraction changed positive zero")?
+    }
+    defer let integers = from_slice_typed([Int32(2), 3, 4, 5].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let checked = integers.batched_matmul_with_policy(integers, .Threads(3)).unwrap()
+    testing.assert_eq(checked.values(), [Int32(16), 21, 28, 37].as_slice(), "integer product changed ordered arithmetic")?
+    defer let arena = mem.Arena.open(mem.system(), 24)
+    defer let small = matrix_in(arena.handle(), [[Float32(1.0)], [2.0]]).unwrap()
+    defer let wide = matrix([[Float32(1.0), 2.0, 3.0, 4.0]]).unwrap()
+    testing.assert(broadcast_failed_with(small.batched_matmul_with_policy(wide, .Threads(2)), .Allocation(.Exhausted)), "parallel product did not use the left allocator")?
+    testing.assert_eq(small.values(), [Float32(1.0), 2.0].as_slice(), "failed parallel product changed its input")?
+}
+
 test "compiled CPU matrix products apply the epilogue once per output" {
     let plan = compile_matmul_map[UInt64, UInt64](increment_wide_integer)
     defer let left = from_slice_typed([UInt64(2), 3].as_slice(), [UInt64(1), 2]).unwrap()
@@ -2135,4 +2728,73 @@ test "typed CPU promotion checks integer and floating representability" {
             return testing.assert(false, "out-of-range Float64 round trip was accepted")
         },
     }
+}
+
+internal trait CpuSoftmaxElement: CpuArithmetic {
+    fn accumulate_weight(total: Self, correction: Self, value: Self) -> (Self, Self) where carries()
+}
+
+impl CpuSoftmaxElement for Float32 {
+    fn accumulate_weight(total: Self, correction: Self, value: Self) -> (Self, Self) where carries() {
+        compensated_add(total, correction, value, add_elements, subtract_elements)
+    }
+}
+
+impl[A: Allocator, T: CpuSoftmaxElement + Owned] SoftmaxStorage[T] for Cpu[A, T] {
+    fn sum_softmax_weights[let rank: UInt64](self: Self, plan: AxisReductionPlan[rank]) -> Result[Self, CpuError] {
+        if element_count(plan.input_dimensions()) != .Some(self.values.length()) || plan.length() > UInt64.max / T.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        defer var sums = self.allocate(plan.length())?
+        defer var corrections = self.allocate(plan.length())?
+        for _ in UInt64(0)..plan.length() {
+            &sums.push(T.cpu_zero()).unwrap()
+            &corrections.push(T.cpu_zero()).unwrap()
+        }
+        for index in UInt64(0)..self.values.length() {
+            let group = plan.output_index(index)
+            let (next, correction) = T.accumulate_weight(sums[group], corrections[group], self.values[index])
+            sums[group] = next
+            corrections[group] = correction
+        }
+        .Ok(.{ values = sums })
+    }
+}
+
+test "CPU seeded matrix contraction preserves ordered live accumulators and empty seeds" {
+    let negative_zero = Float32.from_bits(2147483648)
+    defer let left = from_slice([Float32(1.0), 1.0, negative_zero, negative_zero].as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let right = from_slice([Float32(-1e20), 1.0, 1.0, 1.0].as_slice(), [UInt64(2), 2, 1]).unwrap()
+    defer let seed = from_slice([Float32(1e20), negative_zero].as_slice(), [UInt64(2), 1, 1]).unwrap()
+    defer let result = left.seeded_batched_matmul(right, seed, workers: .Sequential).unwrap()
+    testing.assert_eq(result.values()[0].to_bits(), Float32(1.0).to_bits(), "live contraction seed rounded as post-add")?
+    testing.assert_eq(result.values()[1].to_bits(), negative_zero.to_bits(), "seeded negative zero disappeared")?
+    let empty: [Float32; 0] = []
+    defer let no_left = from_slice(empty.as_slice(), [UInt64(1), 0]).unwrap()
+    defer let no_right = from_slice(empty.as_slice(), [UInt64(0), 2]).unwrap()
+    let special = Float32.from_bits(2143289345)
+    defer let initial = matrix([[negative_zero, special]]).unwrap()
+    defer let copied = no_left.seeded_batched_matmul(no_right, initial).unwrap()
+    testing.assert_eq(copied.values()[0].to_bits(), negative_zero.to_bits(), "empty seed lost signed zero")?
+    testing.assert_eq(copied.values()[1].to_bits(), special.to_bits(), "empty seed changed raw NaN bits")?
+    defer let bad = from_slice([Float32(0.0)].as_slice(), [UInt64(1), 1, 1]).unwrap()
+    defer let refused = left.seeded_batched_matmul(right, bad)
+    testing.assert(refused.is_err(), "different seed shape admitted")
+}
+
+test "CPU broadcast repeats whole compact sources and preserves interleaved rows" {
+    for shape in [[UInt64(1), 17], [UInt64(13), 1], [UInt64(1), 1]] {
+        let count = shape[0] * shape[1]
+        defer let values = mem.Vec.from_fn(count, |i| Float32(i) - 7.0).unwrap()
+        defer let input = from_slice(values.as_slice(), shape).unwrap()
+        let expanded = [UInt64(13), 17]
+        let output_shape = [UInt64(128), expanded[0], expanded[1]]
+        defer let output = input.broadcast_to(output_shape).unwrap()
+        for index in UInt64(0)..output.values().length() {
+            let row = index / expanded[1] % shape[0]
+            let column = index % shape[1]
+            testing.assert_eq(output.values()[index], values[row * shape[1] + column], "broadcast coefficient")?
+        }
+    }
+    .Ok(())
 }

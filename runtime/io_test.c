@@ -639,8 +639,27 @@ static void directory_streams(void) {
     umask(previous_mask);
 }
 
+static void executable_image(void) {
+    const long opened = linea_executable_open();
+    assert(opened >= 0);
+    const int fd = (int)opened;
+    struct stat st;
+    assert(fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    unsigned char magic[4];
+    assert(read(fd, magic, sizeof(magic)) == sizeof(magic));
+#if defined(__APPLE__)
+    assert(magic[0] == 0xcf && magic[1] == 0xfa && magic[2] == 0xed && magic[3] == 0xfe);
+#elif defined(__linux__)
+    assert(magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F');
+#endif
+    assert(linea_executable_validate(fd) == 0);
+    assert(close(fd) == 0);
+    assert(linea_executable_validate(fd) == -EBADF);
+}
+
 int main(void) {
     error_categories();
+    executable_image();
     transfers();
     random_bytes();
     broken_pipe();

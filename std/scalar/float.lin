@@ -246,6 +246,22 @@ impl Float64 {
         self != self
     }
 
+    /// A finite IEEE 754 value has an exponent other than all ones.
+    pub fn is_finite(self: Self) -> Bool {
+        let exponent = UInt64(9218868437227405312)
+        (self.to_bits() & exponent) != exponent
+    }
+
+    test "float64 finiteness classifies every exponent boundary and either sign" {
+        for bits in [UInt64(0), 9223372036854775808, 1, 9223372036854775809, 1 << 52, 9218868437227405311, 18442240474082181119] {
+            testing.assert(Float64.from_bits(bits).is_finite(), "finite IEEE representation rejected")?
+        }
+        for bits in [UInt64(9218868437227405312), 18442240474082181120, 9218868437227405313, 18442240474082181121, 9221120237041090567, 18444492273895866375] {
+            testing.assert(!Float64.from_bits(bits).is_finite(), "nonfinite IEEE representation admitted")?
+        }
+        .Ok(())
+    }
+
     test "a nan is equal to nothing including itself" {
         let nan = 0.0 / 0.0
 
@@ -497,6 +513,22 @@ impl Float32 {
     pub fn is_nan(self: Self) -> Bool {
         self != self
     }
+
+    /// A finite IEEE 754 value has an exponent other than all ones.
+    pub fn is_finite(self: Self) -> Bool {
+        let exponent = UInt32(2139095040)
+        (self.to_bits() & exponent) != exponent
+    }
+}
+
+test "float32 finiteness classifies every exponent boundary and either sign" {
+    for bits in [UInt32(0), 2147483648, 1, 2147483649, 8388608, 2139095039, 4286578687] {
+        testing.assert(Float32.from_bits(bits).is_finite(), "finite IEEE representation rejected")?
+    }
+    for bits in [UInt32(2139095040), 4286578688, 2139095041, 4286578689, 2143289349, 4290772997] {
+        testing.assert(!Float32.from_bits(bits).is_finite(), "nonfinite IEEE representation admitted")?
+    }
+    .Ok(())
 }
 
 test "a float32 nan is equal to nothing including itself" {
@@ -513,6 +545,47 @@ fn exp_scale(word: UInt32, adjustment: UInt32) -> Float32 {
     Float32.from_bits((((word % 256) + (adjustment % 256)) % 256) * 8388608)
 }
 
+// The range reduction and polynomial keep the same rounding order for
+// general inputs and for a caller that has proved normal output.
+fn exp_reduced(input: Float32, normal: Bool) -> Float32 {
+    // At this offset adjacent floats are exactly one apart. The addition
+    // rounds the binary32 approximation to x/log(2) to an integer. The low
+    // bits hold that integer + 256.
+    let offset = Float32(12583168.0)
+    let rounded = input * 1.4426950408889634 + offset
+    let exponent = rounded - offset
+    let word = rounded.to_bits()
+    let biased = word % UInt32(512)
+
+    // The high part has enough trailing zeros that exponent * high is
+    // exact. The second subtraction restores the low part of log(2).
+    let reduced = (input - exponent * 0.693145751953125) - exponent * 0.0000014286068203094172
+    let tail = 0.5 + reduced * (0.16666666666666667 + reduced * (0.041666666666666664 + reduced * (0.008333333333333333 + reduced * (0.001388888888888889 + reduced * 0.0001984126984126984))))
+    let value = 1.0 + (reduced + (reduced * reduced) * tail)
+
+    if !normal && biased < 130 {
+        // Scale into the normal range first, so the final multiply
+        // rounds directly to the subnormal representation.
+        // An adjustment of 253 subtracts 3 in the exponent field.
+        return (value * exp_scale(word, 253)) * Float32.from_bits(8388608)
+    }
+    if !normal && biased == 384 {
+        return (value * 2.0) * Float32.from_bits(2130706432)
+    }
+    // Add 127 modulo 256 to encode subtracting 129 from the low bits.
+    value * exp_scale(word, 127)
+}
+
+// The caller has bounded its argument to [-72, 0] or a NaN. On that
+// interval the rounded binary exponent is between -104 and zero, so
+// neither subnormal scaling nor the top exponent needs a special case.
+internal fn exp_nonpositive_normal(input: Float32) -> Float32 {
+    if input.is_nan() {
+        return Float32.from_bits(2143289344)
+    }
+    exp_reduced(input, normal: true)
+}
+
 impl Float32 {
     // Shared scalar implementation for host and admitted device code.
     pub fn exp(self: Self) -> Float32 {
@@ -526,34 +599,24 @@ impl Float32 {
         if self <= Float32.from_bits(3268407733) {
             return 0.0
         }
-
-        // At this offset adjacent floats are exactly one apart. The addition
-        // rounds the binary32 approximation to x/log(2) to an integer. The low
-        // bits hold that integer + 256.
-        let offset = Float32(12583168.0)
-        let rounded = self * 1.4426950408889634 + offset
-        let exponent = rounded - offset
-        let word = rounded.to_bits()
-        let biased = word % UInt32(512)
-
-        // The high part has enough trailing zeros that exponent * high is
-        // exact. The second subtraction restores the low part of log(2).
-        let reduced = (self - exponent * 0.693145751953125) - exponent * 0.0000014286068203094172
-        let tail = 0.5 + reduced * (0.16666666666666667 + reduced * (0.041666666666666664 + reduced * (0.008333333333333333 + reduced * (0.001388888888888889 + reduced * 0.0001984126984126984))))
-        let value = 1.0 + (reduced + (reduced * reduced) * tail)
-
-        if biased < 130 {
-            // Scale into the normal range first, so the final multiply
-            // rounds directly to the subnormal representation.
-            // An adjustment of 253 subtracts 3 in the exponent field.
-            return (value * exp_scale(word, 253)) * Float32.from_bits(8388608)
-        }
-        if biased == 384 {
-            return (value * 2.0) * Float32.from_bits(2130706432)
-        }
-        // Add 127 modulo 256 to encode subtracting 129 from the low bits.
-        value * exp_scale(word, 127)
+        exp_reduced(self, normal: false)
     }
+}
+
+test "Float32 exponential shares normal range bits at every exponent boundary" {
+    for value in [Float32(-72.0), -64.0, -0.0, 0.0, Float32.from_bits(2143289344), Float32.from_bits(4288677121)] {
+        testing.assert_eq(exp_nonpositive_normal(value).to_bits(), value.exp().to_bits(), "bounded exponential endpoint")?
+    }
+    for exponent in UInt32(0)..104 {
+        let midpoint = -(Float32(exponent) + 0.5) / 1.4426950408889634
+        for offset in UInt32(0)..17 {
+            let value = Float32.from_bits(midpoint.to_bits() - 8 + offset)
+            if value >= -72.0 {
+                testing.assert_eq(exp_nonpositive_normal(value).to_bits(), value.exp().to_bits(), "bounded exponential range reduction")?
+            }
+        }
+    }
+    .Ok(())
 }
 
 test "Float32 exponential preserves special values and endpoint rounding" {

@@ -1,0 +1,5 @@
+error[T-Mismatch]: `columns` was already settled as `2`, and this settles it as `3`
+ --> tests/tensor/incompatible_static_matrix_product.lin:7:37
+  |
+7 |     defer let product = left.matmul(right, on: context).unwrap()
+  |                                     ^^^^^ one length parameter, two lengths

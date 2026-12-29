@@ -58,6 +58,14 @@ fn main() -> Result[UInt8, io.IoError] {
     .Ok(0)
 }
 
+test "host Float32 exponential matches the independent reference" {
+    let cases = reference_cases()
+    for index in UInt64(0)..cases.length() {
+        let actual = exponential(Float32.from_bits(cases[index].input))
+        testing.assert(matches_reference(actual, cases[index].expected, cases[index].tolerance), "CPU exponential differs from the reference")?
+    }
+}
+
 test "resident Float32 exponential matches CPU bits and the reference" {
     defer let device = match gpu.Device.open() {
         Ok(value) => value,

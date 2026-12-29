@@ -248,3 +248,6 @@ performance investigation, not setup needed to use SIMD or fibers.
 The [Mandelbrot benchmarks](../../examples/mandelbrot/README.md#benchmarks)
 measure the time to render the same image on one CPU thread, across CPU
 workers, with SIMD, and on the GPU.
+
+Continue with [Profiling an optimized program](18-profiling.md) to locate
+where a larger application spends its execution time.

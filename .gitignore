@@ -23,3 +23,10 @@ editor-support/tree-sitter-linea/src/*
 /docs/matrix-layout-measurements.md
 /docs/simd-optimization-follow-up.md
 /docs/gpu-qualification.md
+
+# Local experiment and measurement tools.
+/tools/*
+!/tools/target-plan/
+!/tools/mini-gpt-upgrade/
+!/tools/mini-gpt-qualification/
+!/tools/mini-gpt-compare/

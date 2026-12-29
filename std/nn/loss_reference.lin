@@ -1,0 +1,134 @@
+// Independent Float64 reference for the training fixture's logits and targets.
+import std.tensor
+import std.testing
+
+fn mean_cross_entropy[let rows: UInt64, let classes: UInt64](logits: [[Float64; classes]; rows], targets: [UInt32; rows]) -> Option[Float64] {
+    if rows == 0 || classes == 0 {
+        return .None
+    }
+    let limit = Float64.from_bits(9218868437227405311)
+    var half_mean = Float64(0.0)
+    for row in UInt64(0)..rows {
+        let target = UInt64(targets[row])
+        if target >= classes {
+            return .None
+        }
+        var largest = -limit
+        for column in UInt64(0)..classes {
+            let value = logits[row][column]
+            if !(value >= -limit && value <= limit) {
+                return .None
+            }
+            if value > largest {
+                largest = value
+            }
+        }
+        var weights = Float64(0.0)
+        for column in UInt64(0)..classes {
+            weights += (logits[row][column] - largest).exp()
+        }
+        // Half the gap fits even for opposite finite extremes. Keeping a
+        // running mean avoids overflowing the sum before the division.
+        let half_loss = (largest * 0.5 - logits[row][target] * 0.5) + weights.ln() * 0.5
+        half_mean += (half_loss - half_mean) / Float64(row + 1)
+    }
+    .Some(half_mean * 2.0)
+}
+
+test "stable loss retains representable means across extreme gaps" {
+    let limit = Float64.from_bits(9218868437227405311)
+    let targets = [UInt32(1), 1]
+    let repeated = [[limit, 0.0], [limit, 0.0]]
+    testing.assert_eq(mean_cross_entropy(repeated, targets).unwrap(), limit, "sum overflowed before averaging")?
+    let opposite = [[limit, -limit], [0.0, limit]]
+    testing.assert_eq(mean_cross_entropy(opposite, targets).unwrap(), limit, "individual gap overflowed before averaging")?
+}
+
+test "stable loss handles large logits and averages per-token losses" {
+    let logits = [[Float64(1000.0), 1001.0, 999.0], [-1000.0, -1000.0, -1002.0]]
+    let loss = mean_cross_entropy(logits, [UInt32(1), 2]).unwrap()
+    testing.assert((loss - 1.5831148200619469).abs() <= 0.000000000001, "loss differs from the decimal log-sum-exp oracle")?
+    let equal = mean_cross_entropy([[Float64(1e20), 1e20]], [UInt32(0)]).unwrap()
+    testing.assert((equal - 0.6931471805599453).abs() <= 0.000000000001, "large equal logits lost the log-sum-exp correction")?
+}
+
+test "stable loss refuses empty, invalid, or nonfinite rows" {
+    let empty: [[Float64; 3]; 0] = []
+    testing.assert(mean_cross_entropy(empty, []).is_none(), "empty batch has no mean loss")?
+    testing.assert(mean_cross_entropy([[Float64(2.0), 3.0]], [UInt32(2)]).is_none(), "a target outside the class range was accepted")?
+    let infinity = Float64.from_bits(9218868437227405312)
+    testing.assert(mean_cross_entropy([[infinity, 3.0]], [UInt32(0)]).is_none(), "nonfinite logits were accepted")?
+}
+
+test "reference loss finite differences agree with known logit gradients" {
+    let logits = [[Float64(1000.0), 1001.0, 999.0]]
+    let target = [UInt32(1)]
+    let expected = [Float64(0.24472847105479764), -0.3347590442251781, 0.09003057317038046]
+    let step = Float64(0.0001)
+    for column in UInt64(0)..3 {
+        var above = copy(logits)
+        var below = copy(logits)
+        above[0][column] += step
+        below[0][column] -= step
+        let gradient = (mean_cross_entropy(above, target).unwrap() - mean_cross_entropy(below, target).unwrap()) / (2.0 * step)
+        testing.assert((gradient - expected[column]).abs() <= 0.000000001, "finite-difference logit gradient differs from the analytical reference")?
+    }
+}
+
+test "training loss and gradients match the independent Float64 fixture" {
+    let logits = [[Float32(1000.0), 1001.0, 999.0], [-1000.0, -1000.0, -1002.0]]
+    let targets = [UInt32(1), 2]
+    let actual = tensor.mean_cross_entropy_with_gradient(logits, targets).unwrap()
+    let reference = [[Float64(1000.0), 1001.0, 999.0], [-1000.0, -1000.0, -1002.0]]
+    let expected_loss = mean_cross_entropy(reference, targets).unwrap()
+    testing.assert((Float64(actual.mean) - expected_loss).abs() <= 0.000001, "Float32 loss differs from the reference")?
+    let step = Float64(0.0001)
+    for row in UInt64(0)..2 {
+        for column in UInt64(0)..3 {
+            var above = copy(reference)
+            var below = copy(reference)
+            above[row][column] += step
+            below[row][column] -= step
+            let expected = (mean_cross_entropy(above, targets).unwrap() - mean_cross_entropy(below, targets).unwrap()) / (2.0 * step)
+            testing.assert((Float64(actual.gradient[row][column]) - expected).abs() <= 0.0000001, "Float32 loss gradient differs from finite differences")?
+        }
+    }
+}
+
+// Differentiate the output projection for a fixed batch of hidden states.
+struct ProjectionStep[let rows: UInt64, let width: UInt64, let classes: UInt64] {
+    loss: Float32,
+    logits: [[Float32; classes]; rows],
+    weight_gradient: [[Float32; classes]; width],
+    hidden_gradient: [[Float32; width]; rows],
+}
+
+fn projection_step[let rows: UInt64, let width: UInt64, let classes: UInt64](hidden: [[Float32; width]; rows], weights: [[Float32; classes]; width], targets: [UInt32; rows]) -> Option[ProjectionStep[rows, width, classes]] {
+    let logits = tensor.fixed_matmul(hidden, weights)
+    let objective = tensor.mean_cross_entropy_with_gradient(logits, targets)?
+    // Both gradients use the weights from the forward pass.
+    let (hidden_gradient, weight_gradient) = tensor.fixed_matmul_backward(hidden, weights, objective.gradient)
+    .Some(.{ loss = objective.mean, logits, weight_gradient, hidden_gradient })
+}
+
+test "output projection gradients agree with the independent reference" {
+    let hidden = [[Float32(1.0), 2.0], [-1.0, 1.0]]
+    let weights = [[Float32(0.5), -0.25, 0.125], [0.75, 0.5, -0.5]]
+    let targets = [UInt32(0), 2]
+    let step = projection_step(hidden, weights, targets).unwrap()
+    let logits = [[Float32(2.0), 0.75, -0.875], [0.25, 0.75, -0.625]]
+    let expected = [[Float64(-0.2907783597397648), -0.16223599875721064, 0.45301435849697504], [-0.0922534261363776, 0.482252750044056, -0.3899993239076784]]
+    testing.assert_eq(step.logits, logits, "projection changed the output logit order")?
+    testing.assert((Float64(step.loss) - 1.145042451494659).abs() <= 0.000001, "projection loss differs from the decimal reference")?
+    for feature in UInt64(0)..2 {
+        for class in UInt64(0)..3 {
+            testing.assert((Float64(step.weight_gradient[feature][class]) - expected[feature][class]).abs() <= 0.0000001, "the projection gradient differs from the decimal reference")?
+        }
+    }
+    let upstream = [[Float64(-0.0878810671453734), -0.05292432701944404], [-0.03967768177691581, 0.4727846214124721]]
+    for row in UInt64(0)..2 {
+        for feature in UInt64(0)..2 {
+            testing.assert((Float64(step.hidden_gradient[row][feature]) - upstream[row][feature]).abs() <= 0.0000001, "the hidden gradient used the wrong weights")?
+        }
+    }
+}

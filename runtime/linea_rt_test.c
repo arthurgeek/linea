@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,11 +21,17 @@
 
 unsigned long linea_alloc(unsigned long size, unsigned long align);
 void linea_free(unsigned long at, unsigned long size, unsigned long align);
+unsigned long linea_lease_slots_new(uint64_t count);
+void linea_lease_slots_drop(unsigned long handle);
+uint64_t linea_lease_slots_available(unsigned long handle);
+uint64_t linea_lease_slots_claim(unsigned long handle, uint64_t *generation);
+void linea_lease_slots_retire(unsigned long handle, uint64_t index, uint64_t generation);
 void linea_set_args(int argc, char **argv);
 unsigned long linea_arg_count(void);
 unsigned long linea_claim_identity(void);
 unsigned long linea_arg_span(unsigned long i, unsigned long *length);
 unsigned long linea_env_count(void);
+uint64_t linea_host_execution_identity(void);
 unsigned long linea_env_span(unsigned long i, unsigned long *length);
 void linea_trap(int kind, const char *file, int line, int col);
 void linea_panic(unsigned long at, unsigned long len, const char *file, int line, int col);
@@ -581,6 +588,8 @@ static void environment(void) {
     unsigned long count = 0;
     while (environ[count] != NULL) count += 1;
     assert(linea_env_count() == count);
+    const uint64_t host_identity = linea_host_execution_identity();
+    assert(host_identity != 0 && linea_host_execution_identity() == host_identity);
     int found = 0;
     for (unsigned long i = 0; i < count; i += 1) {
         unsigned long length = 0;
@@ -860,6 +869,51 @@ static void relocate_live_rows(void) {
     linea_free(destination, 48, 8);
 }
 
+
+struct lease_stress {
+    unsigned long slots;
+    unsigned busy[2];
+};
+
+static void *lease_worker(void *raw) {
+    struct lease_stress *state = raw;
+    for (unsigned iteration = 0; iteration < 2000; ++iteration) {
+        uint64_t generation, slot;
+        while (!(slot = linea_lease_slots_claim(state->slots, &generation))) sched_yield();
+        assert(slot <= 2 && (generation & 1));
+        assert(__atomic_fetch_add(&state->busy[slot - 1], 1, __ATOMIC_ACQ_REL) == 0);
+        assert(__atomic_fetch_sub(&state->busy[slot - 1], 1, __ATOMIC_ACQ_REL) == 1);
+        linea_lease_slots_retire(state->slots, slot - 1, generation);
+    }
+    return NULL;
+}
+
+static void lease_slots(void) {
+    assert(!linea_lease_slots_new(0));
+    assert(!linea_lease_slots_new(UINT64_MAX));
+    struct lease_stress state = {.slots = linea_lease_slots_new(2)};
+    assert(state.slots);
+    uint64_t first_generation, second_generation, refused = 0;
+    assert(linea_lease_slots_claim(state.slots, &first_generation) == 1);
+    assert(linea_lease_slots_claim(state.slots, &second_generation) == 2);
+    assert(!linea_lease_slots_claim(state.slots, &refused));
+    assert(!refused && !linea_lease_slots_available(state.slots));
+    linea_lease_slots_retire(state.slots, 0, first_generation);
+    uint64_t next_generation;
+    assert(linea_lease_slots_claim(state.slots, &next_generation) == 1);
+    assert(next_generation == first_generation + 2);
+    linea_lease_slots_retire(state.slots, 0, next_generation);
+    linea_lease_slots_retire(state.slots, 1, second_generation);
+    pthread_t threads[8];
+    for (unsigned i = 0; i < 8; ++i) assert(pthread_create(&threads[i], NULL, lease_worker, &state) == 0);
+    for (unsigned i = 0; i < 8; ++i) assert(pthread_join(threads[i], NULL) == 0);
+    assert(linea_lease_slots_available(state.slots) == 2);
+    const uint64_t slot = linea_lease_slots_claim(state.slots, &next_generation);
+    assert(slot);
+    linea_lease_slots_drop(state.slots);
+    linea_lease_slots_retire(state.slots, slot - 1, next_generation);
+}
+
 int main(void) {
     identities();
     /* First, so the host's handlers are in place before the runtime installs
@@ -889,6 +943,8 @@ int main(void) {
 #endif
     allocation();
     relocate_live_rows();
+
+    lease_slots();
     arguments();
     environment();
 #if defined(LINEA_CHECK_STORAGE) && LINEA_CHECK_STORAGE

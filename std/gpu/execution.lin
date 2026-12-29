@@ -1,0 +1,112 @@
+import std.mem
+import std.testing
+import std.text
+
+/// Select execution independently of the algorithm. The CPU choice never
+/// opens a GPU. Explicit GPU choices report unavailable devices; only Auto
+/// permits CPU fallback.
+@(copyable, derive(Equatable, Equivalent, Display, Debug, Release))
+pub enum DeviceRequest {
+    Cpu,
+    Gpu,
+    Metal,
+    Vulkan,
+    Auto,
+}
+
+impl text.Parse for DeviceRequest {
+    fn parse(text: Str) -> Result[DeviceRequest, text.ParseError] where carries() {
+        if text == "cpu" {
+            .Ok(.Cpu)
+        } else if text == "gpu" {
+            .Ok(.Gpu)
+        } else if text == "metal" {
+            .Ok(.Metal)
+        } else if text == "vulkan" {
+            .Ok(.Vulkan)
+        } else if text == "auto" {
+            .Ok(.Auto)
+        } else {
+            .Err(.Syntax(0))
+        }
+    }
+}
+
+impl Device {
+    /// Open this backend for one device, independently of the environment's
+    /// default backend. Existing float and matrix provider requests still
+    /// apply. An unavailable forced backend returns Unavailable.
+    pub fn open_backend(backend: ExecutionBackend) -> Result[Self, GpuError] {
+        let request = match backend {
+            Metal => UInt64(1),
+            Vulkan => 2,
+        }
+        match mem.GpuDevice.open_backend(request) {
+            Ok(resource) => .Ok(.{ resource }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+impl DeviceRequest {
+    /// Auto tries native Metal, then Vulkan, then CPU if both devices are
+    /// unavailable. Allocation failures and other runtime errors propagate.
+    /// Gpu preserves Device.open's environment selection and requires a GPU.
+    pub fn open(self: Self) -> Result[Option[Device], GpuError] {
+        match self {
+            Cpu => .Ok(.None),
+            Gpu => .Ok(.Some(Device.open()?)),
+            Metal => .Ok(.Some(Device.open_backend(.Metal)?)),
+            Vulkan => .Ok(.Some(Device.open_backend(.Vulkan)?)),
+            Auto => match Device.open_backend(.Metal) {
+                Ok(device) => .Ok(.Some(device)),
+                Err(Unavailable) => match Device.open_backend(.Vulkan) {
+                    Ok(device) => .Ok(.Some(device)),
+                    Err(Unavailable) => .Ok(.None),
+                    Err(error) => .Err(error),
+                },
+                Err(error) => .Err(error),
+            },
+        }
+    }
+}
+
+test "execution device requests parse and CPU selection opens no GPU" {
+    testing.assert_eq("cpu".parse[DeviceRequest]().unwrap(), DeviceRequest.Cpu, "CPU request")?
+    testing.assert_eq("gpu".parse[DeviceRequest]().unwrap(), DeviceRequest.Gpu, "GPU request")?
+    testing.assert_eq("metal".parse[DeviceRequest]().unwrap(), DeviceRequest.Metal, "Metal request")?
+    testing.assert_eq("vulkan".parse[DeviceRequest]().unwrap(), DeviceRequest.Vulkan, "Vulkan request")?
+    testing.assert_eq("auto".parse[DeviceRequest]().unwrap(), DeviceRequest.Auto, "automatic request")?
+    testing.assert("bogus".parse[DeviceRequest]().is_err(), "unrecognized device accepted")?
+    defer let selected = DeviceRequest.Cpu.open().unwrap()
+    testing.assert(selected.is_none(), "CPU selection opened GPU")
+}
+
+test "explicit execution device requests report the actual selected backend" {
+    var observed: Option[ExecutionBackend] = .None
+    for (request, backend) in [(DeviceRequest.Metal, ExecutionBackend.Metal), (.Vulkan, .Vulkan)] {
+        let selected = match request.open() {
+            Ok(value) => value,
+            Err(Unavailable) => continue,
+            Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "backend opening failed"),
+        }
+        defer let device = selected.unwrap()
+        let identity = device.execution_identity().unwrap()
+        testing.assert_eq(identity.backend, backend, "selected a different backend")?
+        if observed.is_none() {
+            observed = .Some(backend)
+        }
+    }
+    defer let automatic = DeviceRequest.Auto.open().unwrap()
+    match observed {
+        Some(backend) => {
+            defer let device = automatic.unwrap()
+            testing.assert_eq(device.execution_identity().unwrap().backend, backend, "automatic backend precedence")?
+        },
+        None => {
+            testing.assert(automatic.is_none(), "automatic fallback returned an unavailable GPU")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    .Ok(())
+}

@@ -340,6 +340,23 @@ pub fn emit(
         try w.print("\\00\") : !llvm.array<{d} x i8>\n", .{path.len + 1});
     }
 
+    if (options.profile) |profile| {
+        try writeProfileShaderManifest(gpa, w, module, options.gpu_images);
+        try w.writeAll("  llvm.mlir.global internal constant @linea_profile_path(\"");
+        try writeMlirString(w, profile.path);
+        try w.print("\\00\") : !llvm.array<{d} x i8>\n", .{profile.path.len + 1});
+        for (module.functions, 0..) |_, i| {
+            const name = module.nameOf(.at(@intCast(i)));
+            try w.print("  llvm.mlir.global internal constant @linea_profile_name{d}(\"", .{i});
+            try writeMlirString(w, name);
+            try w.print("\\00\") : !llvm.array<{d} x i8>\n", .{name.len + 1});
+        }
+        try declareOwned(w, runtime_symbols.profile_open_signature);
+        try declareOwned(w, runtime_symbols.profile_begin_signature);
+        try declareOwned(w, runtime_symbols.profile_end_signature);
+        try declareOwned(w, runtime_symbols.profile_close_signature);
+    }
+
     // The blobs a literal names. No terminating zero: a `Str` carries its
     // length, nothing hands one to C as a C string, and leaving it off is what
     // would let two blobs share a tail later.
@@ -395,6 +412,16 @@ pub fn emit(
             }
         }
     }
+    for (options.vector_regions) |selection| {
+        if (options.definitions) |definitions| if (!definitions[selection.function.index()]) continue;
+        if (selection.report.functions) |*functions| {
+            if (@import("lane_vector.zig").needsSqrtPacket(module, functions)) {
+                math_operations[@intFromEnum(FloatMathOperation.sqrt)] = true;
+                try declareOwned(w, runtime_symbols.math_sqrt_packet_signature);
+                break;
+            }
+        }
+    }
     for (math_operations, runtime_symbols.math_functions) |used, signature| {
         if (used) try declareOwned(w, signature);
     }
@@ -409,7 +436,7 @@ pub fn emit(
     defer declared.deinit(gpa);
     for (module.functions, 0..) |*f, i| {
         const id = FunctionId.at(@intCast(i));
-        if (!module.isExternal(id) or (gpuSelector(module, id) and options.definitions == null)) continue;
+        if (!module.isExternal(id) or ((gpuSelector(module, id) or module.scalarRecordingSelector(id)) and options.definitions == null)) continue;
         if (references) |r| if (!r.functions[i]) continue;
         if ((try declared.getOrPut(gpa, link_symbols[i])).found_existing) continue;
         try w.writeAll("  func.func private @");
@@ -441,6 +468,8 @@ pub fn emit(
     // would describe a fallback rather than the production lookup, and images
     // belong only to the exact backend artifact.
     if (options.definitions == null and module.hasGpuSelectors()) try writeGpuSelector(w, module, options.gpu_images, link_symbols);
+    if (options.definitions == null and module.scalar_recording_decl != .none)
+        try writeScalarRecordingSelectors(gpa, w, module, link_symbols);
 
     if (references) |r| {
         for (module.functions, 0..) |*f, i| {
@@ -468,7 +497,7 @@ pub fn emit(
     // Only where something is to be entered. A library holds no entry point, so
     // there is nothing for the runtime to call and no wrapper that could call
     // it -- and an object without one is exactly what a library is.
-    if (module.entry != .none and (references == null or references.?.set_args)) try emitEntryWrapperDisplayed(w, module, options.sanitize, options.display_names);
+    if (module.entry != .none and (references == null or references.?.set_args)) try emitEntryWrapperDisplayed(w, module, options.sanitize, options.display_names, options.profile);
 
     // What a library is entered through instead: one thunk per export, after
     // every body, so a reader meets a symbol only once its callee is defined,
@@ -512,6 +541,8 @@ pub const Sanitizer = enum {
 };
 
 /// What emission is asked to add to the module beyond what the MIR says.
+pub const ProfileOptions = struct { path: []const u8, gpu: bool, include_calls: []const []const u8 = &.{} };
+
 pub const Options = struct {
     /// Independently admitted source regions with target-selected shapes.
     vector_regions: []const @import("lane_region_vector.zig").Selection = &.{},
@@ -528,6 +559,7 @@ pub const Options = struct {
     display_names: ?[]const ?[]const u8 = null,
     compact: bool = false,
     locations: bool = true,
+    profile: ?ProfileOptions = null,
     /// Internal recording pass used only by inspection; never caller-owned.
     references: ?*InspectionReferences = null,
     gpu_images: []const gpu.Image = &.{},
@@ -697,7 +729,7 @@ test "owned runtime symbols are declared and called with their table's widths" {
 /// where a program reads its arguments: a second shape for how a program starts
 /// would be a second answer to one question. A module with no entry point has
 /// nothing to wrap, and a library never has one.
-fn emitEntryWrapperDisplayed(w: *std.Io.Writer, module: *const Module, sanitize: ?Sanitizer, display_names: ?[]const ?[]const u8) std.Io.Writer.Error!void {
+fn emitEntryWrapperDisplayed(w: *std.Io.Writer, module: *const Module, sanitize: ?Sanitizer, display_names: ?[]const ?[]const u8, profile: ?ProfileOptions) std.Io.Writer.Error!void {
     const entry = runtime_symbols.entry_signature;
     try w.print("  func.func @{s}(%argc: {s}, %argv: {s}) -> {s}", .{
         entry.symbol, mlirType(entry.parameters[0].scalar), mlirType(entry.parameters[1].scalar), mlirType(entry.result),
@@ -711,13 +743,27 @@ fn emitEntryWrapperDisplayed(w: *std.Io.Writer, module: *const Module, sanitize:
     try w.print("    func.call @{s}(%argc, %argv)", .{runtime_symbols.set_args});
     try writeOwnedCallType(w, runtime_symbols.set_args_signature);
     try w.writeAll("\n");
+    if (profile) |setting| {
+        try w.writeAll("    %profile_path = llvm.mlir.addressof @linea_profile_path : !llvm.ptr\n");
+        try w.print("    %profile_gpu = arith.constant {d} : i32\n", .{@intFromBool(setting.gpu)});
+        try w.writeAll("    %profile_images = llvm.mlir.addressof @linea_profile_images : !llvm.ptr\n");
+        try w.writeAll("    %profile_open = func.call @linea_profile_open(%profile_path, %profile_gpu, %profile_images)");
+        try writeOwnedCallType(w, runtime_symbols.profile_open_signature);
+        try w.writeAll("\n    %profile_zero = arith.constant 0 : i32\n    %profile_ready = arith.cmpi eq, %profile_open, %profile_zero : i32\n    cf.cond_br %profile_ready, ^profile_run, ^profile_failed\n  ^profile_failed:\n    func.return %profile_open : i32\n  ^profile_run:\n");
+    }
     try w.writeAll("    %status = func.call @");
     try writeDisplayedSymbol(w, module, module.entry, display_names);
     try w.print("() : () -> {s}\n", .{int_type});
     // The status narrows to the runtime's width here and nowhere else -- the
     // one place a 64-bit computation meets a 32-bit interface.
     try w.print("    %status32 = arith.trunci %status : {s} to {s}\n", .{ int_type, mlirType(entry.result) });
-    try w.print("    func.return %status32 : {s}\n", .{mlirType(entry.result)});
+    if (profile != null) {
+        try w.writeAll("    %profile_status = func.call @linea_profile_close()");
+        try writeOwnedCallType(w, runtime_symbols.profile_close_signature);
+        try w.writeAll("\n    %program_ok = arith.cmpi eq, %status32, %profile_zero : i32\n    %profile_result = arith.select %program_ok, %profile_status, %status32 : i32\n    func.return %profile_result : i32\n");
+    } else {
+        try w.print("    func.return %status32 : {s}\n", .{mlirType(entry.result)});
+    }
     try w.writeAll("  }\n");
 }
 
@@ -1627,7 +1673,7 @@ fn emitBulkWrapper(w: *std.Io.Writer, module: *const Module, f: *const Mir, id: 
 fn emitBulkStages(w: *std.Io.Writer, module: *const Module, f: *const Mir, id: FunctionId, map: *const SourceMap, path: []const u8, file_symbol: u32, options: Options, link_symbols: []const []const u8, plan: @import("bulk.zig").Plan, sources: ?*const EmissionSources) std.Io.Writer.Error!void {
     const element = computationType(module.representationOf(plan.shape.element).computation);
     const layout = module.layoutOf(f.return_type);
-    var e: FunctionEmitter = .{ .w = w, .mir = f, .map = map, .path = path, .file_symbol = file_symbol, .sources = sources, .module = module, .indirect = true, .link_symbols = link_symbols, .options = options };
+    var e: FunctionEmitter = .{ .w = w, .mir = f, .map = map, .path = path, .file_symbol = file_symbol, .sources = sources, .module = module, .indirect = true, .link_symbols = link_symbols, .options = options, .profile_function = id };
     const span = e.sourceAt(plan.shape.invocation);
     try w.writeAll("  func.func private @");
     try writeDerivedSymbol(w, module, id, options, .stages);
@@ -1756,6 +1802,7 @@ fn emitFunctionBody(
         .float_observations = float_observations,
         .requested_calls = requested_calls,
         .options = options,
+        .profile_function = id,
         .dynamic_plan = if (options.region_index != null and options.region_index.?.first.contains(id)) null else if (options.bulk_plans) |plans| plans.getDynamic(id) else null,
     };
     try writeInternalSignatureAs(w, module, mir, id, true, options.display_names, helper);
@@ -1961,7 +2008,13 @@ fn emitFunctionBody(
         if (lanes_at_entry) |selection| try @import("lane_region_vector.zig").emitEntry(gpa, &e, selection, b);
         // Every block has one: `Mir.Builder.finish` refuses to produce a
         // function where one does not.
-        try e.inst(mir.terminatorOf(b));
+        const terminator = mir.terminatorOf(b);
+        if (@import("loops.zig").matrixContractionUnroll(mir, b)) {
+            try w.print("    llvm.br ^b{d} {{loop_annotation = #llvm.loop_annotation<unroll = <count = 2 : i32>>}}", .{mir.targetOf(terminator).index()});
+            try e.here(e.sourceAt(terminator));
+        } else {
+            try e.inst(terminator);
+        }
     }
 
     try w.writeAll("  }\n");
@@ -2299,6 +2352,7 @@ const FunctionEmitter = struct {
     file_symbol: u32 = 0,
     sources: ?*const EmissionSources = null,
     active_source: FileId = .none,
+    profile_function: FunctionId = .none,
     module: *const Module,
     /// Whether this function writes its answer through a caller-owned pointer
     /// rather than returning it.
@@ -2343,6 +2397,30 @@ const FunctionEmitter = struct {
             self.last_position = null;
         }
         return at.span;
+    }
+
+    /// Keep authored and numerical-library boundaries. Scalar accessors,
+    /// iterator steps and allocation helpers called inside a hot loop can
+    /// otherwise crowd millions of trivial events ahead of actual GPU work.
+    fn profileCallSite(self: *const FunctionEmitter, callee: FunctionId, external: bool) bool {
+        // Explicit callee selection enables narrow library investigations
+        // without tracing every scalar access in a numerical loop.
+        const name = self.module.nameOf(callee);
+        for (self.options.profile.?.include_calls) |filter| {
+            if (std.mem.indexOf(u8, name, filter) != null) return true;
+        }
+        if (external) return std.mem.startsWith(u8, name, "linea_gpu_");
+        const sources = self.sources orelse return false;
+        const file = self.module.functions[callee.index()].file;
+        if (file == .none) return false;
+        const path = sources.table.get(file).path;
+        const authored_caller = !std.mem.startsWith(u8, self.path, "std/");
+        const authored_callee = !std.mem.startsWith(u8, path, "std/");
+        const gpu_callee = std.mem.startsWith(u8, path, "std/gpu/");
+        const tensor_callee = std.mem.startsWith(u8, path, "std/tensor/");
+        const nn_callee = std.mem.startsWith(u8, path, "std/nn/");
+        return (authored_caller and (authored_callee or gpu_callee or tensor_callee or nn_callee)) or
+            (std.mem.startsWith(u8, self.path, "std/gpu/") and gpu_callee);
     }
 
     fn callsiteInlining(self: *const FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
@@ -3292,12 +3370,20 @@ const FunctionEmitter = struct {
         const external = module.isExternal(c.func);
         const runtime_signature = if (external) runtime_symbols.signatureOf(module.nameOf(c.func)) else null;
         const foreign_frame = external and runtime_signature == null;
+        if (self.options.profile == null) if (runtime_signature) |signature| {
+            if (signature.profile_only) {
+                std.debug.assert(!is_noreturn and signature.result == .u64 and mir.typeOf(id) == .u64);
+                try w.print("    %v{d} = arith.constant 0 : i64", .{n});
+                try self.here(span);
+                return;
+            }
+        };
         // T-Extern admits this registry row only at the standard library's
         // certified declaration. A different archive cannot enable a device
         // when the compiler was built without device-image support.
         if (!@import("build_options").gpu) if (runtime_signature) |signature| {
             if (signature.opens_gpu) {
-                std.debug.assert(!is_noreturn and c.args.len == 0 and mir.typeOf(id) == .i64);
+                std.debug.assert(!is_noreturn and c.args.len == signature.parameters.len and mir.typeOf(id) == .i64);
                 try w.print("    %v{d} = arith.constant -19 : i64", .{n});
                 try self.here(span);
                 return;
@@ -3327,6 +3413,18 @@ const FunctionEmitter = struct {
 
         if (foreign_frame) try self.foreignGuard(true) else if (external) {
             try self.migrationGuard(runtime_symbols.signatureOf(module.nameOf(c.func)).?.*);
+        }
+        const profile_call = self.options.profile != null and self.profile_function != .none and !is_noreturn and
+            self.profileCallSite(c.func, external);
+        if (profile_call) {
+            const at = self.position(self.sourceAt(id));
+            try w.print("    %profile_file{d} = llvm.mlir.addressof @linea_file{d} : !llvm.ptr\n", .{ n, self.file_symbol });
+            try w.print("    %profile_caller{d} = llvm.mlir.addressof @linea_profile_name{d} : !llvm.ptr\n", .{ n, self.profile_function.index() });
+            try w.print("    %profile_callee{d} = llvm.mlir.addressof @linea_profile_name{d} : !llvm.ptr\n", .{ n, c.func.index() });
+            try w.print("    %profile_line{d} = arith.constant {d} : i64\n    %profile_column{d} = arith.constant {d} : i64\n    %profile_site{d} = arith.constant {d} : i64\n", .{ n, at.line, n, at.column, n, n });
+            try w.print("    %profile_start{0d} = func.call @linea_profile_begin(%profile_file{0d}, %profile_caller{0d}, %profile_callee{0d}, %profile_line{0d}, %profile_column{0d}, %profile_site{0d})", .{n});
+            try writeOwnedCallType(w, runtime_symbols.profile_begin_signature);
+            try self.here(span);
         }
         if (is_noreturn or indirect or (external and ty == .unit)) {
             try w.writeAll("    func.call @");
@@ -3369,6 +3467,11 @@ const FunctionEmitter = struct {
         }
         try self.here(span);
 
+        if (profile_call) {
+            try w.print("    func.call @linea_profile_end(%profile_start{0d}, %profile_file{0d}, %profile_caller{0d}, %profile_callee{0d}, %profile_line{0d}, %profile_column{0d}, %profile_site{0d})", .{n});
+            try writeOwnedCallType(w, runtime_symbols.profile_end_signature);
+            try self.here(span);
+        }
         if (foreign_frame and !is_noreturn) try self.foreignGuard(false);
 
         if (c.func == module.zeroed_allocator) try self.zeroedAllocation(id, c.args[0]);
@@ -5549,6 +5652,57 @@ test "foreign frame guards balance calls and C entries while runtime callbacks s
     }
 }
 
+/// The runtime identifies the exact bytes submitted to the device. Retain
+/// the compiler's mapping for every variant so traces can distinguish
+/// specializations and the arithmetic profile selected on the device.
+fn writeProfileShaderManifest(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, images: []const gpu.Image) !void {
+    var manifest: std.Io.Writer.Allocating = .init(gpa);
+    defer manifest.deinit();
+    const out = &manifest.writer;
+    try out.writeByte('[');
+    var first = true;
+    for (images) |image| {
+        const parts = [_]?[]const u8{ image.bytes, image.guarded, image.preserve, image.guarded_fma, image.preserve_fma };
+        const names = [_][]const u8{ "software", "guarded", "preserve", "guarded-fma", "preserve-fma" };
+        for (parts, names) |part, variant| {
+            const bytes = part orelse continue;
+            try writeProfileShaderRecord(out, module, image, bytes, variant, null, &first);
+        }
+        if (image.metal_entries) |blob| {
+            var entries: @import("gpu/metal_image.zig").Entries = .{ .remaining = blob };
+            while (entries.next() catch return error.WriteFailed) |entry|
+                try writeProfileShaderRecord(out, module, image, entry.source, "metal", entry.name, &first);
+        }
+    }
+    try out.writeByte(']');
+    const json = manifest.written();
+    try w.writeAll("  llvm.mlir.global internal constant @linea_profile_images(\"");
+    try writeMlirString(w, json);
+    try w.print("\\00\") : !llvm.array<{d} x i8>\n", .{json.len + 1});
+}
+
+fn writeProfileShaderRecord(out: *std.Io.Writer, module: *const Module, image: gpu.Image, bytes: []const u8, variant: []const u8, entry: ?[]const u8, first: *bool) !void {
+    if (!first.*) try out.writeByte(',');
+    first.* = false;
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+    const hex = std.fmt.bytesToHex(hash, .lower);
+    var identity_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &identity_bytes, std.hash.Fnv1a_64.hash(bytes), .big);
+    const identity = std.fmt.bytesToHex(identity_bytes, .lower);
+    try std.json.Stringify.value(.{
+        .shader_hash = &identity,
+        .sha256 = &hex,
+        .function = module.nameOf(image.function),
+        .function_id = image.function.index(),
+        .other = if (image.other == .none) null else module.nameOf(image.other),
+        .kind = @tagName(image.kind),
+        .variant = variant,
+        .entry = entry,
+        .bytes = bytes.len,
+    }, .{}, out);
+}
+
 fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     for (images) |image| {
         const n = image.function.index();
@@ -5559,8 +5713,10 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         std.debug.assert(variants == (image.preserve != null));
         const fma_variants = image.guarded_fma != null or image.preserve_fma != null;
         std.debug.assert(!fma_variants or variants);
-        const parts = [_]?[]const u8{ image.bytes, image.guarded, image.preserve, image.guarded_fma, image.preserve_fma };
-        const descriptor = if (fma_variants)
+        const parts = [_]?[]const u8{ image.bytes, image.guarded, image.preserve, image.guarded_fma, image.preserve_fma, image.metal_entries };
+        const descriptor = if (image.metal_entries != null)
+            "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64)>"
+        else if (fma_variants)
             "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64)>"
         else if (variants)
             "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64)>"
@@ -5579,9 +5735,9 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         else
             0;
         const abi_kind = if (image.kind.isTyped()) image.kind.base() else image.kind;
-        const workgroup_tag: u64 = if (image.kind.base() == .matmul or image.kind == .map_reduce_typed) 0 else 1024;
+        const workgroup_tag: u64 = if (image.kind.base() == .matmul or image.kind == .map_reduce_typed or image.kind == .scan_words) 0 else 1024;
         const tag = @as(u64, @intFromEnum(abi_kind)) | 16 | @as(u64, if (variants) 4 else 0) |
-            @as(u64, if (fma_variants) 8 else 0) | matrix_tag | workgroup_tag | gpu.bindingTag(module, image);
+            @as(u64, if (fma_variants) 8 else 0) | matrix_tag | workgroup_tag | gpu.bindingTag(module, image) | @as(u64, if (image.metal_entries != null) 8192 else 0);
         try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
         var last: usize = 0;
         for (parts, 0..) |part, i| {
@@ -5603,6 +5759,134 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         const id = FunctionId.at(@intCast(i));
         if (module.typedGpuSelector(id)) |kind| try writeGpuLookup(w, module, id, kind, images, link_symbols);
     }
+}
+
+// Emit the immutable descriptor once per admitted body and the lookup once
+// per concrete width. The only value crossing into Linea is a checked word,
+// never a pointer. A zero node count means the callable was not admitted.
+fn writeScalarRecordingSelectors(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, link_symbols: []const []const u8) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    const programs = try @import("scalar_recording.zig").collect(gpa, module);
+    defer {
+        for (programs) |program| program.deinit(gpa);
+        gpa.free(programs);
+    }
+    for (programs, 0..) |program, n| {
+        try w.print("  llvm.mlir.global internal constant @linea_scalar_program{d}() {{alignment = 8 : i64}} : !llvm.array<{d} x i64> {{\n", .{ n, program.words.len });
+        try w.print("    %a0 = llvm.mlir.zero : !llvm.array<{d} x i64>\n", .{program.words.len});
+        for (program.words, 0..) |word, i| {
+            try w.print("    %word{d} = llvm.mlir.constant({d} : i64) : i64\n", .{ i, @as(i64, @bitCast(word)) });
+            try w.print("    %a{d} = llvm.insertvalue %word{d}, %a{d}[{d}] : !llvm.array<{d} x i64>\n", .{ i + 1, i, i, i, program.words.len });
+        }
+        try w.print("    llvm.return %a{d} : !llvm.array<{d} x i64>\n  }}\n", .{ program.words.len, program.words.len });
+    }
+    for (module.functions, 0..) |*selector, ordinal| {
+        const selector_id = FunctionId.at(@intCast(ordinal));
+        if (!module.scalarRecordingSelector(selector_id)) continue;
+        const callable = module.types.get(selector.locals[0]).callable;
+        try w.writeAll("  func.func private @");
+        try writeCallee(w, module, link_symbols, selector_id);
+        try w.writeAll("(%function: !llvm.ptr, %index: i64) -> i64 {\n");
+        for (programs, 0..) |program, n| {
+            if (module.functionOf(program.function).return_type != callable.result) continue;
+            try w.print("    %function{d} = func.constant @", .{n});
+            try writeCallee(w, module, link_symbols, program.function);
+            try w.writeAll(" : ");
+            try writeOrdinaryFunctionType(w, module, program.function);
+            try w.print("\n    %pointer{d} = builtin.unrealized_conversion_cast %function{d} : ", .{ n, n });
+            try writeOrdinaryFunctionType(w, module, program.function);
+            try w.writeAll(" to !llvm.ptr\n");
+            try w.print("    %matches{d} = llvm.icmp \"eq\" %function, %pointer{d} : !llvm.ptr\n", .{ n, n });
+            try w.print("    cf.cond_br %matches{d}, ^found{d}, ^next{d}\n  ^found{d}:\n", .{ n, n, n, n });
+            try w.print("    %length{d} = arith.constant {d} : i64\n", .{ n, program.words.len });
+            try w.print("    %fits{d} = arith.cmpi ult, %index, %length{d} : i64\n", .{ n, n });
+            try w.print("    cf.cond_br %fits{d}, ^read{d}, ^unavailable\n  ^read{d}:\n", .{ n, n, n });
+            try w.print("    %base{d} = llvm.mlir.addressof @linea_scalar_program{d} : !llvm.ptr\n", .{ n, n });
+            try w.print("    %at{d} = llvm.getelementptr %base{d}[%index] : (!llvm.ptr, i64) -> !llvm.ptr, i64\n", .{ n, n });
+            try w.print("    %word{d} = llvm.load %at{d} : !llvm.ptr -> i64\n    func.return %word{d} : i64\n  ^next{d}:\n", .{ n, n, n, n });
+        }
+        try w.writeAll("    cf.br ^unavailable\n  ^unavailable:\n    %unavailable = arith.constant 0 : i64\n    func.return %unavailable : i64\n  }\n");
+    }
+}
+
+test "scalar recording selector emits immutable words and checked host lookup" {
+    const gpa = testing.allocator;
+    var types = try types_mod.Typing.Builder.init(gpa);
+    defer types.deinit();
+    const callback = try types.internCallable(&.{.{ .spelling = "value", .convention = .read, .ty = .f32, .default = .absent }}, .f32, &.{}, .read);
+    const signature = try types.internCallable(&.{
+        .{ .spelling = "body", .convention = .read, .ty = callback, .default = .absent },
+        .{ .spelling = "word", .convention = .read, .ty = .u64, .default = .absent },
+    }, .u64, &.{}, .read);
+    try testing.expect(types.view().validScalarRecordingSelector(types.view().get(signature).callable, null));
+    const wrong = try types.internCallable(&.{
+        .{ .spelling = "body", .convention = .read, .ty = callback, .default = .absent },
+        .{ .spelling = "word", .convention = .read, .ty = .u32, .default = .absent },
+    }, .u64, &.{}, .read);
+    try testing.expect(!types.view().validScalarRecordingSelector(types.view().get(wrong).callable, null));
+
+    const layouts = try gpa.alloc(types_mod.Layout, types.pool.items.len);
+    defer gpa.free(layouts);
+    @memset(layouts, .{ .size = 8, .alignment = 8 });
+    var representations = try mir_mod.deriveRepresentations(gpa, &types.view(), layouts);
+    defer representations.deinit(gpa);
+
+    var square = Mir.Builder.init(gpa);
+    defer square.deinit();
+    const input = try square.addLocal(.f32, .value);
+    square.param_count = 1;
+    square.return_type = .f32;
+    square.signature = callback;
+    const entry = try square.addBlock();
+    const value = try square.addInst(entry, .{ .tag = .load, .ty = .f32, .span = .empty, .data = .{ .local = input } });
+    const product = try square.addInst(entry, .{ .tag = .mul, .ty = .f32, .span = .empty, .data = .{ .binary = .{ .lhs = value, .rhs = value } } });
+    _ = try square.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = product } });
+    var body = try square.finish(entry, .from(0));
+    defer body.deinit(gpa);
+
+    var caller = Mir.Builder.init(gpa);
+    defer caller.deinit();
+    const caller_entry = try caller.addBlock();
+    _ = try caller.addFunctionAddr(caller_entry, callback, .empty, .at(0));
+    const unit = try caller.addInst(caller_entry, .{ .tag = .constant, .ty = .unit, .span = .empty, .data = .{ .constant = 0 } });
+    _ = try caller.setTerminator(caller_entry, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = unit } });
+    var call_body = try caller.finish(caller_entry, .from(0));
+    defer call_body.deinit(gpa);
+
+    var selector = Mir.Builder.init(gpa);
+    defer selector.deinit();
+    _ = try selector.addLocal(callback, .value);
+    _ = try selector.addLocal(.u64, .value);
+    selector.param_count = 2;
+    selector.return_type = .u64;
+    selector.signature = signature;
+    const selected_entry = try selector.addBlock();
+    const dummy = try selector.addInst(selected_entry, .{ .tag = .constant, .ty = .u64, .span = .empty, .data = .{ .constant = 0 } });
+    _ = try selector.setTerminator(selected_entry, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = dummy } });
+    var selector_body = try selector.finish(selected_entry, .from(0));
+    defer selector_body.deinit(gpa);
+
+    var functions = [_]Mir{ body, call_body, selector_body };
+    var names = [_][]const u8{ ";square", ";caller", "linea_scalar_recording.2" };
+    const module: Module = .{
+        .functions = &functions,
+        .external = &.{ false, false, true },
+        .scalar_recording_decl = .at(1),
+        .bytes = &.{},
+        .names = &names,
+        .origins = &.{ .{ .decl = .none }, .{ .decl = .none }, .{ .decl = .at(1) } },
+        .types = types.view(),
+        .representations = representations,
+        .layouts = layouts,
+        .entry = .none,
+    };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeScalarRecordingSelectors(gpa, &out.writer, &module, &names);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "@linea_scalar_program0") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "arith.cmpi ult, %index, %length0") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "llvm.load %at0") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "func.constant @") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "func.call") == null);
 }
 
 fn gpuSelector(module: *const Module, id: FunctionId) bool {

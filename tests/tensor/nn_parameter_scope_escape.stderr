@@ -1,0 +1,5 @@
+error[O-Reinit]: `scope` is moved out and not put back
+ --> tests/tensor/nn_parameter_scope_escape.lin:3:21
+  |
+3 | pub fn escape(inout scope: nn.ParameterScope) -> nn.ParameterScope {
+  |                     ^^^^^ assign it before returning on every path

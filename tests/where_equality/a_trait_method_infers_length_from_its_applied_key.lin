@@ -1,0 +1,41 @@
+// An inherent generic method can infer its own length from a receiver
+// whose associated type contains that length, in either equality direction.
+trait Source {
+    type Item
+}
+
+@copyable
+struct Shape[phantom let width: UInt64] {}
+
+impl[let width: UInt64] Shape[width] {
+    fn size(_self: Self) -> UInt64 {
+        width
+    }
+}
+
+@copyable
+struct Concrete {}
+
+impl Source for Concrete {
+    type Item = Shape[3]
+}
+
+trait Reader[T: Source] {
+    fn result[let width: UInt64](_self: Self, _source: T) -> Shape[width] where T.Item == Shape[width] {
+        Shape[width] {}
+    }
+}
+
+@copyable
+struct Carrier {}
+
+impl Reader[Concrete] for Carrier {}
+
+fn main() -> UInt8 {
+    let inferred = Carrier {}.result(Concrete {})
+    if inferred.size() == 3 {
+        0
+    } else {
+        1
+    }
+}

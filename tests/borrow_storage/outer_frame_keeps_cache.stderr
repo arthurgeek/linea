@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/borrow_storage/outer_frame_keeps_cache.lin:15:5
+   |
+15 |     &cache.rebind(0, &update).unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^ keep this place available until the last use of its observation
+16 |     UInt8(frame.dimensions()[0])
+   |           ----- the observation is still used here

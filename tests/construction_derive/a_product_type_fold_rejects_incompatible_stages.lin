@@ -1,0 +1,44 @@
+trait Stage {
+    type Input
+    type Output
+}
+
+struct First {}
+
+impl Stage for First {
+    type Input = UInt8
+    type Output = UInt16
+}
+
+struct Last {}
+
+impl Stage for Last {
+    type Input = UInt32
+    type Output = Bool
+}
+
+struct Chain[phantom L: Stage, phantom R: Stage] {}
+
+impl[L: Stage, R: Stage] Stage for Chain[L, R] where L.Output == R.Input {
+    type Input = L.Input
+    type Output = R.Output
+}
+
+trait Compose {
+    type Built: Stage
+}
+
+template impl Compose where reflect.target: struct, reflect.components: Stage {
+    type Built = reflect.product.fold[Chain, reflect.component.Type]
+}
+
+@derive(Compose)
+struct InvalidPipeline {
+    first: First,
+    last: Last,
+}
+
+fn main() -> UInt8 {
+    let _ = InvalidPipeline { first = First {}, last = Last {} }
+    0
+}

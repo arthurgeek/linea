@@ -1,0 +1,64 @@
+import std.tensor
+
+// Three observations have two matching features and three measured values.
+// Evaluate an independent scalar objective with small unshifted logits.
+alias Inputs = [Float64; 21]
+
+fn objective(x: Inputs) -> Float64 {
+    var total = Float64(0.0)
+    for row in UInt64(0)..3 {
+        var mass = Float64(0.0)
+        var weighted = Float64(0.0)
+        for col in UInt64(0)..row + 1 {
+            let dot = x[2 * row] * x[6 + 2 * col] + x[2 * row + 1] * x[7 + 2 * col]
+            let weight = (0.75 * dot).exp()
+            let start = 12 + 3 * col
+            let measurement = x[start] - 2.0 * x[start + 1] + 0.5 * x[start + 2]
+            mass += weight
+            weighted += weight * measurement
+        }
+        total += Float64(row + 1) * weighted / mass
+    }
+    total
+}
+
+fn main() -> UInt8 {
+    let x: Inputs = [1.0, -0.5, 0.5, 0.25, 1.0, 0.75, -0.5, 0.25, 0.25, 1.5, 0.75, -1.0, 0.5, 0.0, 1.0, 0.25, -0.5, -1.0, -0.25, 0.5, 0.0]
+    let q = [[Float32(1.0), -0.5], [0.5, 0.25], [1.0, 0.75]]
+    let k = [[Float32(-0.5), 0.25], [0.25, 1.5], [0.75, -1.0]]
+    let v = [[Float32(0.5), 0.0, 1.0], [0.25, -0.5, -1.0], [-0.25, 0.5, 0.0]]
+    let upstream = [[Float32(1.0), -2.0, 0.5], [2.0, -4.0, 1.0], [3.0, -6.0, 1.5]]
+    let forward = tensor.causal_attention(q, k, v, 0.75)
+    let gradient = tensor.causal_attention_backward(q, k, v, forward.weights, upstream, 0.75)
+    var observed = Float64(0.0)
+    for row in UInt64(0)..3 {
+        for j in UInt64(0)..3 {
+            observed += Float64(forward.output[row][j]) * Float64(upstream[row][j])
+            if j > row && (forward.weights[row][j].to_bits() != 0 || gradient.scores[row][j].to_bits() != 0) {
+                return 1
+            }
+        }
+    }
+    if !((observed - objective(x)).abs() < 0.000002) {
+        return 2
+    }
+    let h = Float64(0.00001)
+    for i in UInt64(0)..21 {
+        var perturbed = copy(x)
+        perturbed[i] += h
+        let plus = objective(perturbed)
+        perturbed[i] -= 2.0 * h
+        let expected = (plus - objective(perturbed)) / (2.0 * h)
+        let actual = if i < 6 {
+            gradient.queries[i / 2][i % 2]
+        } else if i < 12 {
+            gradient.keys[(i - 6) / 2][i % 2]
+        } else {
+            gradient.values[(i - 12) / 3][i % 3]
+        }
+        if !((Float64(actual) - expected).abs() < 0.000002) {
+            return 3
+        }
+    }
+    0
+}

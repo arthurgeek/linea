@@ -2129,6 +2129,16 @@ fn namesAddress(name: []const u8) bool {
         std.mem.endsWith(u8, name, "_at");
 }
 
+test "fixed-width runtime word declarations preserve the scalar and borrowed pointer ABI" {
+    const no_typedefs: Typedefs = .empty;
+    const word = scalarOf("uint64_t", &no_typedefs).?;
+    const pointer = scalarOf("uint64_t *", &no_typedefs).?;
+    try testing.expect(runtime_symbols.sameParameter(word, .{ .scalar = .u64 }));
+    try testing.expect(runtime_symbols.sameParameter(pointer, .{ .scalar = .u64, .passing = .inout }));
+    try testing.expect(!runtime_symbols.sameParameter(word, pointer));
+    try testing.expect(scalarOf("uint64_t **", &no_typedefs) == null);
+}
+
 test "an address parameter is named as one" {
     try testing.expect(namesAddress("at"));
     try testing.expect(namesAddress("answer_at"));
@@ -2352,6 +2362,7 @@ fn scalarOf(written: []const u8, typedefs: *const Typedefs) ?runtime_symbols.Par
     const Spelling = struct { []const u8, runtime_symbols.Parameter };
     const spellings = [_]Spelling{
         .{ "uint8_t", .{ .scalar = .u8 } },
+        .{ "uint64_t", .{ .scalar = .u64 } },
         .{ "int", .{ .scalar = .i32 } },
         .{ "long", .{ .scalar = .i64 } },
         .{ "unsigned long", .{ .scalar = .u64 } },
@@ -2369,6 +2380,7 @@ fn scalarOf(written: []const u8, typedefs: *const Typedefs) ?runtime_symbols.Par
         .{ "*u64", .{ .scalar = .u64, .passing = .inout } },
         .{ "*i64", .{ .scalar = .i64, .passing = .inout } },
         .{ "unsigned long *", .{ .scalar = .u64, .passing = .inout } },
+        .{ "uint64_t *", .{ .scalar = .u64, .passing = .inout } },
         .{ "long *", .{ .scalar = .i64, .passing = .inout } },
         .{ "int *", .{ .scalar = .i32, .passing = .inout } },
     };
@@ -2415,6 +2427,10 @@ const Unread = struct { symbol: []const u8, why: []const u8 };
 /// unread rather than skipped: a runtime function the table cannot be held to
 /// is a failure, not an omission.
 fn declaredIn(gpa: std.mem.Allocator, written: []const u8, typedefs: *const Typedefs, out: *std.ArrayList(Declared), unread: *std.ArrayList(Unread)) !void {
+    return declaredInScope(gpa, written, typedefs, out, unread, false);
+}
+
+fn declaredInScope(gpa: std.mem.Allocator, written: []const u8, typedefs: *const Typedefs, out: *std.ArrayList(Declared), unread: *std.ArrayList(Unread), private_provider: bool) !void {
     const scanned = try scannable(gpa, written);
     const text = scanned.text;
     var conditionals: Conditionals = .{};
@@ -2436,6 +2452,9 @@ fn declaredIn(gpa: std.mem.Allocator, written: []const u8, typedefs: *const Type
             continue;
         };
         if (std.mem.startsWith(u8, head, "static")) continue;
+        // The private Metal interface is reserved but is not a language
+        // call ABI. Only its registered C declarations may be skipped.
+        if (private_provider and runtime_symbols.isPrivateProviderFunction(symbol)) continue;
         if (conditionals.inside(text, line_start)) {
             try unread.append(gpa, .{ .symbol = symbol, .why = "it is declared inside a conditional block" });
             continue;
@@ -2715,6 +2734,28 @@ test "a runtime declaration the table cannot read is reported, not skipped" {
     try testing.expectEqualStrings("linea_split", unread.items[1].symbol);
 }
 
+test "private provider scope admits only registered private C functions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const prototypes =
+        \\#if defined(__APPLE__)
+        \\void linea_metal_close(struct linea_metal_device *device);
+        \\void linea_metal_unregistered(struct linea_metal_device *device);
+        \\#endif
+    ;
+    var typedefs: Typedefs = .empty;
+    var declared: std.ArrayList(Declared) = .empty;
+    var unread: std.ArrayList(Unread) = .empty;
+    try declaredInScope(gpa, prototypes, &typedefs, &declared, &unread, true);
+    try testing.expectEqual(@as(usize, 0), declared.items.len);
+    try testing.expectEqual(@as(usize, 1), unread.items.len);
+    try testing.expectEqualStrings("linea_metal_unregistered", unread.items[0].symbol);
+    unread.clearRetainingCapacity();
+    try declaredIn(gpa, prototypes, &typedefs, &declared, &unread);
+    try testing.expectEqual(@as(usize, 2), unread.items.len);
+}
+
 test "the runtime signature table is the runtime's own sources" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2727,9 +2768,18 @@ test "the runtime signature table is the runtime's own sources" {
     // typedef is read before any prototype.
     var typedefs: Typedefs = .empty;
     for (sources) |file| try callbackTypedefs(gpa, file.text, &typedefs);
-    for (sources) |file| try declaredIn(gpa, file.text, &typedefs, &declared, &unread);
+    for (sources) |file| {
+        const provider = std.mem.eql(u8, file.path, "runtime/gpu_metal.c") or
+            std.mem.eql(u8, file.path, "runtime/gpu_metal.h");
+        if (provider) {
+            for (runtime_symbols.private_provider_functions) |symbol| {
+                try testing.expect(std.mem.indexOf(u8, file.text, symbol) != null);
+            }
+        }
+        try declaredInScope(gpa, file.text, &typedefs, &declared, &unread, provider);
+    }
 
-    // Every declaration reads, so nothing the runtime provides escapes the
+    // Every language-callable declaration reads, so nothing the runtime provides escapes the
     // comparison below.
     for (unread.items) |u| std.debug.print("{s}: {s}\n", .{ u.symbol, u.why });
     try testing.expectEqual(@as(usize, 0), unread.items.len);

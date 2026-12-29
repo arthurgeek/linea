@@ -1,0 +1,7 @@
+error[T-Equal]: `T.Item` must be the same type as `Shape[width]`, and here they are `Shape[3]` and `Shape[4]`
+  --> tests/where_equality/a_method_refuses_a_conflicting_explicit_length.lin:30:25
+   |
+23 |     fn result[let width: UInt64](_self: Self) -> Shape[width] where T.Item == Shape[width] {
+   |                                                                     --------------- required by this `where` clause
+30 |     let _wrong = holder.result[4]()
+   |                         ^^^^^^ both sides of the equality must settle to one type

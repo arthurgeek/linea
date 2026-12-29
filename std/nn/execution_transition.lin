@@ -1,0 +1,90 @@
+import std.hash
+import std.mem
+import std.json
+import std.tensor
+
+// The parent hash links the full prior checkpoint, including any previous
+// transition. Exact handoffs preserve the last transition byte for byte.
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+pub struct ExecutionTransition {
+    version: UInt64,
+    mode: String[mem.SystemAllocator],
+    sequence: UInt64,
+    parent_sha256: hash.DigestWords,
+    update: UInt64,
+    source_identity: String[mem.SystemAllocator],
+    target_identity: String[mem.SystemAllocator],
+    source_strict: Bool,
+    source_strict_matrix: Bool,
+    target_strict: Bool,
+    target_strict_matrix: Bool,
+}
+
+impl ExecutionTransition {
+    pub fn duplicate(self: Self) -> Result[Self, mem.Oom] {
+        defer let source_identity = self.source_identity.view().to_owned()?
+        defer let target_identity = self.target_identity.view().to_owned()?
+        let mode = self.mode.view().to_owned()?
+        .Ok(.{
+            version = self.version,
+            mode,
+            sequence = self.sequence,
+            parent_sha256 = copy(self.parent_sha256),
+            update = self.update,
+            source_identity,
+            target_identity,
+            source_strict = self.source_strict,
+            source_strict_matrix = self.source_strict_matrix,
+            target_strict = self.target_strict,
+            target_strict_matrix = self.target_strict_matrix,
+        })
+    }
+
+    pub fn matches_execution(self: Self, identity: Str, numerics: Numerics, arithmetic: tensor.MatrixArithmetic) -> Bool {
+        self.target_identity.view() == identity && self.target_strict == (numerics == .Strict) && self.target_strict_matrix == (arithmetic == .Strict)
+    }
+
+    pub fn valid(self: Self, clock: UInt64) -> Bool {
+        self.version == 1 && self.mode.view() == "numerical" && self.sequence > 0 && self.update <= clock && self.source_identity.view().length() > 0 && self.target_identity.view().length() > 0
+    }
+}
+
+pub fn copy_lineage(history: Option[ExecutionTransition]) -> Result[Option[ExecutionTransition], mem.Oom] {
+    match read history {
+        Some(value) => .Ok(.Some(value.duplicate()?)),
+        None => .Ok(.None),
+    }
+}
+
+/// Record the original and requested policies prior to changing execution.
+/// An existing transition must end at the declared source execution.
+pub fn numerical_transition[T: Owned + Release](header: IndexedCheckpointHeader[T], prior: Option[ExecutionTransition], parent: hash.DigestWords, identity: Str, numerics: Numerics, arithmetic: tensor.MatrixArithmetic) -> Result[ExecutionTransition, CheckpointError] {
+    let sequence = match read prior {
+        Some(previous) => {
+            if !previous.valid(header.updates) || !previous.matches_execution(header.execution_identity.view(), header.numerics, header.matrix_arithmetic) {
+                return .Err(.Contract)
+            }
+            previous.sequence
+        },
+        None => UInt64(0),
+    }
+    if sequence == UInt64.max || identity.length() == 0 || header.execution_identity.view().length() == 0 {
+        return .Err(.Contract)
+    }
+    defer let source_identity = header.execution_identity.view().to_owned()?
+    defer let target_identity = identity.to_owned()?
+    let mode = "numerical".to_owned()?
+    .Ok(.{
+        version = 1,
+        mode,
+        sequence = sequence + 1,
+        parent_sha256 = copy(parent),
+        update = header.updates,
+        source_identity,
+        target_identity,
+        source_strict = header.numerics == .Strict,
+        source_strict_matrix = header.matrix_arithmetic == .Strict,
+        target_strict = numerics == .Strict,
+        target_strict_matrix = arithmetic == .Strict,
+    })
+}

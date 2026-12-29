@@ -757,6 +757,72 @@ fn is_ascii_block(bytes: mem.Slice[UInt8], start: UInt64) -> Bool {
     simd.all(simd.less(lanes, non_ascii))
 }
 
+// Consume one scalar or the longest prefix that could still have started
+// one. Leave the first incompatible byte for the next iteration.
+fn utf8_sequence(bytes: mem.Slice[UInt8], at: UInt64) -> (UInt64, Bool) {
+    let lead = bytes[at]
+    let width: UInt64 = match read lead {
+        0..=127 => 1,
+        194..=223 => 2,
+        224..=239 => 3,
+        240..=244 => 4,
+        _ => return (1, false),
+    }
+    for i in UInt64(1)..width {
+        if i >= bytes.length() - at {
+            return (i, false)
+        }
+        let byte = bytes[at + i]
+        if byte < 128 || byte > 191 {
+            return (i, false)
+        }
+        if i == 1 {
+            let invalid = match read lead {
+                224 => byte < 160,
+                237 => byte > 159,
+                240 => byte < 144,
+                244 => byte > 143,
+                _ => false,
+            }
+            if invalid {
+                return (1, false)
+            }
+        }
+    }
+    (width, true)
+}
+
+/// Preserve valid UTF-8 and replace each maximal malformed subpart with U+FFFD.
+pub fn from_utf8_lossy(bytes: mem.Slice[UInt8]) -> Result[String[mem.SystemAllocator], Oom] where carries() {
+    defer var output = String.new()
+    var start = UInt64(0)
+    var at = UInt64(0)
+    while at < bytes.length() {
+        let (width, valid) = utf8_sequence(bytes, at)
+        if !valid {
+            &output.bytes.append_slice(bytes.subspan(start, count: at - start).unwrap())?
+            &output.append("�")?
+            start = at + width
+        }
+        at += width
+    }
+    &output.bytes.append_slice(bytes.subspan(start, count: at - start).unwrap())?
+    .Ok(output)
+}
+
+test "lossy UTF8 preserves valid runs and replaces only maximal malformed prefixes" {
+    let bytes = [UInt8(65), 226, 130, 66, 195, 169, 240, 159, 146]
+    defer let repaired = from_utf8_lossy(bytes.as_slice()).unwrap()
+    testing.assert_eq(repaired.view(), "A�Bé�", "valid suffix or partial character lost")?
+    let invalid = [UInt8(237), 160, 128, 192, 175, 97]
+    defer let result = from_utf8_lossy(invalid.as_slice()).unwrap()
+    testing.assert_eq(result.view(), "�����a", "accepted surrogate or overlong encoding")?
+    defer let empty = from_utf8_lossy("".as_bytes()).unwrap()
+    testing.assert_eq(empty.view(), "", "empty input changed")?
+    defer let valid = from_utf8_lossy("olá 😀".as_bytes()).unwrap()
+    testing.assert_eq(valid.view(), "olá 😀", "valid input changed")?
+}
+
 // Report the lead-byte offset of an invalid or truncated encoded sequence.
 // Restrict the second byte to exclude overlong encodings and non-scalars.
 pub fn validate_utf8(bytes: mem.Slice[UInt8]) -> Result[(), Utf8Error] where carries() {
@@ -779,37 +845,8 @@ pub fn validate_utf8(bytes: mem.Slice[UInt8]) -> Result[(), Utf8Error] where car
                 at += 1
                 continue
             }
-            // Legal non-ASCII lead bytes select widths: C2..DF, E0..EF, F0..F4.
-            // C0/C1 would be overlong; F5..FF cannot start a valid Unicode scalar.
-            let width: UInt64 = match read lead {
-                194..=223 => 2,
-                224..=239 => 3,
-                240..=244 => 4,
-                _ => 0,
-            }
-            if width == 0 || width > length - at {
-                return .Err(.{ offset = at })
-            }
-            for i in UInt64(1)..width {
-                let byte = bytes[at + i]
-                // Continuation bytes have the binary prefix 10: 128..191.
-                if byte < 128 || byte > 191 {
-                    return .Err(.{ offset = at })
-                }
-            }
-            let second = bytes[at + 1]
-            let invalid = match read lead {
-                // E0 A0 is the lowest three-byte encoding (U+0800).
-                224 => second < 160,
-                // ED A0 starts the surrogate range (U+D800).
-                237 => second > 159,
-                // F0 90 is the lowest four-byte encoding (U+10000).
-                240 => second < 144,
-                // F4 8F is the final permitted prefix, through U+10FFFF.
-                244 => second > 143,
-                _ => false,
-            }
-            if invalid {
+            let (width, valid) = utf8_sequence(bytes, at)
+            if !valid {
                 return .Err(.{ offset = at })
             }
             at += width

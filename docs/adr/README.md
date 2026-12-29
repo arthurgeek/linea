@@ -104,7 +104,7 @@ true of a different implementation.
 | [0067](0067-a-place-is-updated-through-itself.md) | A compound assignment updates a place through itself | Accepted |
 | [0068](0068-a-declaration-may-name-a-symbol-the-runtime-provides.md) | A declaration may name a symbol the runtime provides | Accepted; extended by 0150 and 0156; `std/` clause superseded by 0171; integer-only, linear and callable clauses superseded by 0228 |
 | [0150](0150-float-math-crosses-a-checked-scalar-boundary.md) | Float math crosses a checked scalar boundary | Accepted; extends 0068; general-Float64 clause superseded by 0228; extended by 0249 |
-| [0226](0226-float32-is-a-second-binary-floating-point-width.md) | Float32 is a second binary floating-point width | Accepted; extends 0018 and 0152; extended by 0249 |
+| [0226](0226-float32-is-a-second-binary-floating-point-width.md) | Float32 is a second binary floating-point width | Accepted; extends 0018 and 0152; extended by 0249 and 0420 |
 | [0249](0249-a-float-has-a-total-order-and-a-computed-nan-is-canonical.md) | A float has a total order, and a computed NaN is canonical | Accepted; extends 0013, 0143, 0150 and 0226 |
 | [0156](0156-every-declaration-of-an-extern-symbol-is-one-function.md) | Every declaration of an extern symbol is one function | Accepted; extends 0068 |
 | [0228](0228-a-granted-module-calls-c.md) | A granted module calls C | Accepted; supersedes clauses of 0068, 0150 and 0171; extends 0013, 0101 and 0229; extended by 0246, 0260 and 0262 |
@@ -125,7 +125,7 @@ true of a different implementation.
 | [0311](0311-numeric-arrays-apply-scalar-arithmetic-elementwise.md) | Numeric arrays apply scalar arithmetic elementwise | Accepted; extends 0020 and 0061 |
 | [0314](0314-fixed-matrices-have-nominal-arithmetic-and-ordered-products.md) | Fixed matrices have nominal arithmetic and ordered products | Accepted |
 | [0315](0315-generated-index-loops-carry-checked-bounds-witnesses.md) | Generated index loops carry checked bounds witnesses | Accepted |
-| [0316](0316-device-aggregate-calls-use-independent-caller-storage.md) | Device aggregate calls use independent caller storage | Accepted |
+| [0316](0316-device-aggregate-calls-use-independent-caller-storage.md) | Device aggregate calls use independent caller storage | Accepted. Extended by 0367 |
 | [0317](0317-matrix-layout-follows-measured-access-patterns.md) | Matrix layout follows measured access patterns | Accepted |
 | [0318](0318-benchmark-observation-preserves-typed-storage.md) | Benchmark observation preserves typed storage | Accepted |
 | [0319](0319-named-benchmarks-return-measurements.md) | Named benchmarks return measurements | Accepted; extended by 0326; calibration/warmup exclusion for partial limit results superseded by 0326 |
@@ -147,11 +147,11 @@ true of a different implementation.
 | [0083](0083-an-arrays-length-is-part-of-its-type-everywhere-it-is-written.md) | An array's length is part of its type, everywhere it is written | Accepted; extends 0061 and 0020; extended by 0149, 0172, 0198 and 0307 |
 | [0307](0307-a-length-may-be-a-parameter.md) | A length may be a parameter: `let n: UInt64` | Accepted; extends 0061, 0083, 0181 and 0189; supersedes the view rows of 0166 |
 | [0308](0308-device-tensors-run-ordinary-numerical-functions.md) | Device tensors run ordinary numerical functions | Library placement and result API superseded by 0309, shader arithmetic implementation by 0328 |
-| [0328](0328-device-float32-selects-qualified-native-operations.md) | Device Float32 selects qualified native operations | Accepted. Supersedes the shader arithmetic implementation in 0308 |
-| [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310, 0322, 0329, 0337, 0342 and 0344 |
-| [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 and 0329 |
+| [0328](0328-device-float32-selects-qualified-native-operations.md) | Device Float32 selects qualified native operations | Accepted. Supersedes the shader arithmetic implementation in 0308. Extended by 0368 |
+| [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310, 0322, 0329, 0337, 0342, 0344, 0382, 0390 and 0473 |
+| [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322, 0329, 0394 and 0473 |
 | [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310; extended by 0329 and 0337 |
-| [0329](0329-device-tensors-preserve-their-element-type.md) | Device tensors preserve their element type | Accepted; extends 0309, 0310 and 0322; extended by 0332, 0333, 0344 and 0354 |
+| [0329](0329-device-tensors-preserve-their-element-type.md) | Device tensors preserve their element type | Accepted; extends 0309, 0310 and 0322; extended by 0332, 0333, 0344, 0354 and 0473 |
 | [0332](0332-deferred-device-pipelines-have-one-submission-boundary.md) | Deferred device pipelines have one submission boundary | Accepted; extends 0329 |
 | [0333](0333-device-tensors-admit-64-bit-integers.md) | Device tensors admit 64-bit integers | Accepted; extends 0329 |
 | [0354](0354-resident-boolean-tensors-use-device-words.md) | Resident Boolean tensors use device words | Accepted. Extends 0329 |
@@ -159,8 +159,8 @@ true of a different implementation.
 | [0336](0336-array-aliases-preserve-storage-and-infer-lengths-at-bindings.md) | Array aliases preserve storage and infer lengths at bindings | Accepted; extends 0194 and 0334 |
 | [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322; extended by 0338, 0339 and 0343 |
 | [0338](0338-tensor-axis-permutation-copies-within-its-storage-domain.md) | Tensor axis permutation copies within its storage domain | Accepted. Extends 0337 |
-| [0339](0339-tensor-axis-reductions-fold-in-row-major-order.md) | Tensor axis reductions fold in row-major order | Accepted. Extends 0337 |
-| [0342](0342-batched-matrix-products-share-strict-contraction.md) | Batched matrix products share strict contraction | Accepted. Extends 0309 |
+| [0339](0339-tensor-axis-reductions-fold-in-row-major-order.md) | Tensor axis reductions fold in row-major order | Accepted. Extends 0337. Extended by 0360 and 0365 |
+| [0342](0342-batched-matrix-products-share-strict-contraction.md) | Batched matrix products share strict contraction | Accepted. Extends 0309. Extended by 0363, 0364, 0381 and 0383 |
 | [0343](0343-tensor-slices-copy-a-checked-window.md) | Tensor slices copy a checked window | Accepted. Extends 0337 |
 | [0344](0344-row-gathers-stage-checked-host-indices.md) | Row gathers stage checked host indices | Accepted. Extends 0309 and 0329, extended by 0345 |
 | [0345](0345-row-scatter-retains-source-order.md) | Row scatter retains source order | Accepted. Extends 0344 |
@@ -210,7 +210,7 @@ true of a different implementation.
 | [0109](0109-text-io-and-formatting-have-separate-modules.md) | Text, I/O and formatting have separate modules | Accepted |
 | [0110](0110-a-trait-reference-may-be-qualified.md) | A trait reference may be qualified | Accepted; supersedes ADR 0080's bare trait-slot clause |
 | [0112](0112-comparable-carries-equality-compatible-order.md) | Comparable carries an equality-compatible order | Accepted; extends 0082 |
-| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209, 0258 and 0419; partially superseded by 0142 and 0274; one-template clause superseded by 0424; extended by 0437 |
+| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209, 0258 and 0419; partially superseded by 0142 and 0274; one-template clause superseded by 0424; extended by 0437, 0449 and 0451 |
 | [0258](0258-a-template-decides-what-its-descriptors-settle.md) | A template decides what its descriptors settle | Accepted; extends 0113 |
 | [0261](0261-an-owning-task-holds-nothing-that-waits.md) | An owning task holds nothing that waits | Accepted; supersedes the owning-task clause of 0250 §9 and the `Owned` job clause of 0253 §4; extends 0250 §5 |
 | [0145](0145-closed-attributes-attach-ordinary-derive-requests.md) | Closed attributes attach ordinary derive requests | Accepted; extends 0056 and 0113; extended by 0209 and 0303; generic constraint clause superseded by 0165; standalone-derive clauses superseded by 0303; extended by 0437 |
@@ -228,7 +228,7 @@ true of a different implementation.
 | [0282](0282-clean-fiber-continuations-can-change-carriers.md) | Clean fiber continuations can change carriers | Accepted; supersedes the fixed-carrier clause of 0265; implements its migration and Linux completion phases |
 | [0281](0281-the-signal-router-chains-to-a-snapshot-of-the-hosts-action-as-the-system-would-call-it.md) | The signal router chains to a snapshot of the host's action, as the system would call it | Accepted; supersedes the delivery and host-handler clauses of 0265 §4.5 and its sentence on the share a taken or closed registration answers |
 | [0270](0270-a-fallible-map-is-task-map.md) | A fallible map is `task.map` | Accepted; supersedes the `task.map_results` name of 0253 §2 |
-| [0276](0276-independent-jobs-run-through-one-bounded-window.md) | Independent jobs run through one bounded window of workers, and a lazy map yields from it | Accepted; supersedes the chunked and batched scheduling of 0253 §1; extends 0253 §2; extended by 0288, 0302 and 0411 |
+| [0276](0276-independent-jobs-run-through-one-bounded-window.md) | Independent jobs run through one bounded window of workers, and a lazy map yields from it | Accepted; supersedes the chunked and batched scheduling of 0253 §1; extends 0253 §2; extended by 0288, 0302, 0390 and 0411 |
 | [0288](0288-a-session-send-leaves-its-value-queued-and-returns.md) | A session send leaves its value queued and returns | Accepted; supersedes the rendezvous of 0250 §8, the slot clauses of 0250 §10 and the reason 0265 §4.1 gives for an endpoint's readiness; extends 0250 §9 and 0276 |
 | [0295](0295-a-child-process-is-a-linear-value-reaped-by-its-wait.md) | A child process is a linear value, reaped by its wait | Accepted; extends 0265 §1, §4.5 and §5, 0171 and 0255 |
 | [0302](0302-a-lazy-map-yields-in-input-or-completion-order.md) | A lazy map yields in input order or, when asked, in completion order | Accepted; extends 0276; extended by 0411 |
@@ -245,8 +245,8 @@ true of a different implementation.
 | [0279](0279-an-extern-naming-a-c-ifunc-is-held-to-its-declared-type.md) | An `extern` naming a C `ifunc` is held to the type C declares for it | Accepted; supersedes the `ifunc` clause of 0262 |
 | [0126](0126-observations-project-referent-places-transparently.md) | Observations project referent places transparently | Accepted; supersedes projection syntax of 0123; extends 0088 |
 | [0127](0127-constants-retain-distinct-values-and-infer-their-types.md) | Constants infer initializer types and retain distinct integer, boolean and text values | Accepted; extends 0020 and 0059, supersedes the representation decision in 0078; extended by 0140, 0146, 0157 and 0420 |
-| [0420](0420-floating-literal-constants-retain-checked-bits.md) | Floating literal constants retain checked bits | Accepted; extends 0020, 0059 and 0127 |
-| [0140](0140-aggregate-constants-retain-checked-construction-plans.md) | Aggregate constants retain shared data and checked construction plans | Accepted; extends 0020, 0059 and 0127; extended by 0157, 0183 and 0227; materialization clause superseded by 0178; unit-expression clause superseded by 0188 |
+| [0420](0420-floating-literal-constants-retain-checked-bits.md) | Floating literal constants retain checked bits | Accepted; extends 0020, 0059, 0127 and 0226; supersedes the float exclusion of 0140 |
+| [0140](0140-aggregate-constants-retain-checked-construction-plans.md) | Aggregate constants retain shared data and checked construction plans | Accepted; extends 0020, 0059 and 0127; extended by 0157, 0183 and 0227; float exclusion superseded by 0420; materialization clause superseded by 0178; unit-expression clause superseded by 0188 |
 | [0188](0188-the-unit-value-is-written-as-its-type.md) | The unit value is written as its type is, `()` | Accepted; supersedes the unit-expression clause of 0140 |
 | [0223](0223-a-function-returning-nothing-writes-no-result.md) | A function returning nothing writes no result | Accepted |
 | [0178](0178-a-constant-is-a-static-place.md) | A constant is a static place | Accepted; supersedes the materialization clause of 0140; extends 0123 and 0147; extended by 0227 |
@@ -270,7 +270,7 @@ true of a different implementation.
 | [0453](0453-request-query-appends-retain-canonical-targets.md) | Request query appends retain canonical targets | Accepted; extends 0416 |
 | [0294](0294-a-directory-walk-is-a-lazy-linear-iterator.md) | A directory walk is a lazy, linear iterator with bounded open directories | Accepted |
 | [0300](0300-tls-runs-over-rustls-linked-into-the-runtime.md) | TLS runs over rustls, linked into the runtime, and drives any transport from Linea | Accepted; extends 0154 and 0299; extended by 0301 |
-| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422, 0425 and 0450; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |
+| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422, 0425, 0450 and 0449; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |
 | [0419](0419-type-only-product-components-expand-without-a-subject.md) | Type-only product components expand without a subject | Accepted; extends 0113 and 0142; extended by 0423, 0425 and 0430 |
 | [0422](0422-checked-newtype-construction-supports-derived-parsing.md) | Checked newtype construction supports derived parsing | Accepted; extends 0142; extended by 0424 and 0428 |
 | [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422; extended by 0468 and 0469 |
@@ -416,7 +416,7 @@ ones most likely to be superseded as the compiler grows.
 | [0197](0197-a-checking-runtime-makes-a-use-of-freed-storage-abort.md) | A checking runtime makes a use of freed storage abort | Accepted; granted-address, corpus and skip clauses superseded by 0255 |
 | [0256](0256-run-and-test-compile-unoptimised-build-ships-optimised.md) | `run` and `test` compile unoptimised; `build` ships optimised | Accepted; builds on 0090 and 0091; extended by 0324 |
 | [0459](0459-ordinary-vector-growth-relocates-typed-live-prefixes.md) | Ordinary vector growth relocates typed live prefixes | Accepted; extends 0121 |
-| [0121](0121-typed-storage-is-private-and-checked.md) | Typed storage is private and checked | Accepted; extends 0076 and 0088; storage lifetime clauses superseded by 0123; extended by 0459 |
+| [0121](0121-typed-storage-is-private-and-checked.md) | Typed storage is private and checked | Accepted; extends 0076 and 0088; storage lifetime clauses superseded by 0123; extended by 0459 and 0479 |
 | [0111](0111-import-paths-are-root-relative.md) | Import paths are root-relative | Accepted; supersedes ADR 0032's descending-path clause; reserved-root sentence superseded by 0171; extended by 0229 |
 | [0133](0133-empty-typed-storage-needs-no-allocation.md) | Empty typed storage needs no allocation | Accepted; supersedes mandatory backing-buffer shape in 0123; extends 0098 |
 | [0136](0136-callback-binders-are-local-to-the-implementation.md) | Callback implementations choose local binders while contextual interfaces retain labels | Accepted; supersedes conversion name equality in 0105; refines 0077; extended by 0159; conversion contract equality superseded by 0159; labels in callable identity superseded by 0177 |
@@ -458,6 +458,78 @@ ones most likely to be superseded as the compiler grows.
 | [0470](0470-scalar-predicates-in-structural-templates.md) | Scalar predicates in structural templates | Accepted. Extends 0468 and 0469 |
 | [0471](0471-reflect-annotations-on-result-type-arguments.md) | Reflect annotations on result type arguments | Accepted. Extends 0469; extended by 0472 |
 | [0472](0472-reflect-cases-of-result-arguments.md) | Reflect cases of result arguments | Accepted. Extends 0467 and 0471 |
+| [0360](0360-softmax-compensates-axis-weight-sums.md) | Softmax compensates axis weight sums | Accepted. Extends 0339 |
+| [0362](0362-matrix-programs-can-select-input-adjoints.md) | Matrix programs can select input adjoints | Accepted |
+| [0363](0363-selected-matrix-replay-can-read-right-transposes-directly.md) | Selected matrix replay can read right transposes directly | Accepted. Extends 0342. Extended by 0366, 0399 and 0406. Leading-binding exception superseded by 0407 |
+| [0364](0364-matrix-products-select-a-numerical-contract.md) | Matrix products select a numerical contract | Accepted. Extends 0342. Extended by 0381, 0406 and 0452 |
+| [0365](0365-blocked-matrix-sums-specify-their-order.md) | Blocked matrix sums specify their order | Accepted. Extends 0339 |
+| [0366](0366-selected-matrix-replay-reads-row-group-windows-directly.md) | Selected matrix replay reads row-group windows directly | Accepted. Extends 0363 |
+| [0367](0367-device-helpers-admit-homogeneous-records.md) | Device helpers admit homogeneous records | Accepted. Extends 0316 |
+| [0368](0368-device-int64-and-float32-capabilities-are-independent.md) | Device Int64 and Float32 capabilities are independent | Accepted. Extends 0328 |
+| [0369](0369-gpu-execution-selects-a-device-provider.md) | GPU execution selects a device provider | Proposed; extended by 0392, 0393, 0474 and 0478 |
+| [0370](0370-selected-matrix-replay-joins-disjoint-slice-adjoints.md) | Selected matrix replay joins disjoint slice adjoints | Accepted |
+| [0371](0371-device-maps-return-two-resident-results.md) | Device maps return two resident results | Accepted |
+| [0372](0372-recorded-gelu-admits-a-qualified-gaussian-cdf-algorithm.md) | Recorded GELU admits a qualified Gaussian-CDF algorithm | Accepted |
+| [0373](0373-recorded-causal-softmax-admits-qualified-row-algorithms.md) | Recorded causal softmax admits qualified row algorithms | Accepted; extended by 0476 |
+| [0374](0374-recorded-layer-normalization-admits-qualified-row-algorithms.md) | Recorded layer normalization admits qualified row algorithms | Accepted; extended by 0475 |
+| [0375](0375-native-gradient-peaks-preserve-folded-binary32-results.md) | Native gradient peaks preserve folded binary32 results | Accepted |
+| [0376](0376-accelerated-softmax-adjoints-use-qualified-row-dots.md) | Accelerated softmax adjoints use qualified row dots | Accepted. Extended by 0404 |
+| [0377](0377-native-compensated-sums-preserve-ordered-prefixes.md) | Native compensated sums preserve ordered prefixes | Accepted; extended by 0397 |
+| [0378](0378-native-philox-uses-explicit-checked-entry-sources.md) | Native Philox uses explicit checked entry sources | Accepted |
+| [0381](0381-pending-operations-and-selections-own-execution.md) | Pending operations and selections own execution | Accepted; extends 0342 and 0364; extended by 0385 and 0394 |
+| [0382](0382-model-parameters-outlive-graph-recordings.md) | Model parameters outlive graph recordings | Accepted; extends 0309; extended by 0383, 0384, 0387, 0391, 0477 and 0454 |
+| [0383](0383-feed-forward-weights-use-output-major-layout.md) | Feed-forward weights use output-major layout | Accepted; extends 0342 and 0382 |
+| [0384](0384-neural-network-layers-bind-persistent-parameters.md) | Neural-network layers bind persistent parameters | Accepted; extends 0382; extended by 0389 |
+| [0385](0385-execution-plan-leases-track-retirement.md) | Execution-plan leases track retirement | Accepted; extends 0381; extended by 0388 |
+| [0386](0386-executable-identity-is-bound-to-the-running-image.md) | Executable identity is bound to the running image | Accepted |
+| [0387](0387-model-optimizer-state-follows-named-parameters.md) | Model optimizer state follows named parameters | Accepted; extends 0382; extended by 0388, 0392 and 0477 |
+| [0388](0388-resident-training-plans-own-replays.md) | Resident training plans own replays | Accepted; extends 0385 and 0387; extended by 0389 |
+| [0389](0389-cpu-training-plans-own-recordings.md) | CPU training plans own recordings | Accepted; extends 0384 and 0388; extended by 0480 |
+| [0390](0390-paired-worker-views-write-direct-activation-results.md) | Paired worker views write direct activation results | Accepted; extends 0276 and 0309; extended by 0473 and 0479 |
+| [0391](0391-model-state-dictionaries-preserve-canonical-aliases.md) | Model state dictionaries preserve canonical aliases | Accepted; extends 0382 |
+| [0392](0392-pair-resident-finite-checks-before-publication.md) | Pair resident finite checks before publication | Accepted; extends 0369 and 0387; extended by 0396 |
+| [0393](0393-admit-direct-32-aligned-mps-contractions.md) | Admit direct 32-aligned MPS contractions | Accepted; extends 0369; extended by 0478 |
+| [0394](0394-device-zips-carry-bounded-uniform-scalars.md) | Device zips carry bounded uniform scalars | Accepted; extends 0310 and 0381; extended by 0395 |
+| [0395](0395-resident-adamw-fuses-rounded-intermediates.md) | Resident AdamW fuses rounded intermediates | Accepted; extends 0394 |
+| [0396](0396-accumulate-resident-finite-failures-in-one-flag.md) | Accumulate resident finite failures in one flag | Accepted; extends 0392 |
+| [0397](0397-native-ordered-sums-preserve-scalar-prefixes.md) | Native ordered sums preserve scalar prefixes | Accepted; extends 0377; extended by 0398 |
+| [0398](0398-native-ordered-sum-prefixes-group-loads.md) | Native ordered sum prefixes group loads | Accepted; extends 0397 |
+| [0399](0399-selected-replay-fuses-exclusive-relu-bias-and-pullback.md) | Selected replay fuses exclusive ReLU bias and pullback | Accepted; extends 0363 |
+| [0400](0400-group-native-finite-pair-submissions.md) | Group native finite pair submissions | Accepted. Extended by 0403 |
+| [0401](0401-shared-input-zips-retain-independent-results.md) | Shared-input zips retain independent results | Accepted. Extended by 0402 |
+| [0402](0402-dependent-zips-share-a-command-with-private-scratch.md) | Dependent zips share a command with private scratch | Accepted. Extends 0401. Extended by 0403 and 0405 |
+| [0403](0403-native-uniform-map-groups-publish-independent-results.md) | Native uniform map groups publish independent results | Accepted. Extends 0400 and 0402. Extended by 0405 |
+| [0404](0404-ordered-softmax-adjoint-fallback-parallelizes-rounded-products.md) | Ordered softmax adjoint fallback parallelizes rounded products | Accepted. Extends 0376 |
+| [0405](0405-native-uniform-zip-programs-publish-selected-destinations.md) | Native uniform zip programs publish selected destinations | Accepted. Extends 0402 and 0403 |
+| [0406](0406-selected-matrix-products-consume-both-transposed-layouts.md) | Selected matrix products consume both transposed layouts | Accepted. Extends 0363 and 0364. Leading-binding exception superseded by 0407. Extended by 0408 |
+| [0407](0407-exclusive-binding-transposes-are-selected-directly.md) | Exclusive binding transposes are selected directly | Accepted. Partially supersedes 0363 and 0406. Extended by 0408 |
+| [0408](0408-selected-products-can-publish-transposed-results-directly.md) | Selected products can publish transposed results directly | Accepted. Extends 0406 and 0407 |
+| [0409](0409-graph-numerics-inherit-a-shared-policy.md) | Graph numerics inherit a shared policy | Accepted; extended by 0477 |
+| [0473](0473-typed-elementwise-operations-share-storage-polymorphic-entry-points.md) | Typed elementwise operations share storage-polymorphic entry points | Accepted; extends 0309, 0310, 0329 and 0390; extended by 0435 |
+| [0474](0474-execution-device-requests-select-a-backend-per-instance.md) | Execution device requests select a backend per instance | Accepted; extends 0369; extended by 0435 |
+| [0475](0475-native-layer-normalization-preserves-ordered-forward-statistics.md) | Native layer normalization preserves ordered forward statistics | Accepted; extends 0374 |
+| [0476](0476-native-softmax-preserves-ordered-probability-statistics.md) | Native softmax preserves ordered probability statistics | Accepted; extends 0373; extended by 0458 |
+| [0458](0458-excluded-softmax-weights-do-not-advance-compensation.md) | Excluded softmax weights do not advance compensation | Accepted; extends 0476 |
+| [0477](0477-module-specifications-build-owned-trainers.md) | Module specifications build owned trainers | Accepted; extends 0382, 0387 and 0409; extended by 0480 and 0454 |
+| [0454](0454-structural-models-derive-canonical-parameter-paths.md) | Structural models derive canonical parameter paths | Accepted; extends 0382, 0477 and 0449; extended by 0457 |
+| [0457](0457-reuse-structural-parameter-name-storage.md) | Reuse structural parameter name storage | Accepted; extends 0454 |
+| [0478](0478-native-metal-prefers-qualified-mps-products.md) | Native Metal prefers qualified MPS products | Accepted; extends 0369 and 0393 |
+| [0479](0479-checked-float-tail-initialization-publishes-after-workers.md) | Checked float-tail initialization publishes after workers | Accepted; extends 0121 and 0390 |
+| [0480](0480-prepared-indexed-training-accumulates-physical-batches.md) | Prepared indexed training accumulates physical batches | Accepted; extends 0389 and 0477; extended by 0446 |
+| [0435](0435-execution-contexts-reuse-ordinary-numerical-functions.md) | Execution contexts reuse ordinary numerical functions | Accepted; extends 0473 and 0474; extended by 0436, 0481 and 0439 |
+| [0436](0436-function-gradients-select-recorded-inputs.md) | Function gradients select recorded inputs | Accepted; extends 0435; extended by 0438 |
+| [0481](0481-shape-aware-matrices-share-execution-storage.md) | Shape-aware matrices share execution storage | Accepted; extends 0435 |
+| [0438](0438-scalar-recording-uses-verified-mir-and-the-gradient-tape.md) | Scalar recording uses verified MIR and the gradient tape | Accepted; extends 0436 |
+| [0439](0439-indexed-forward-plans-snapshot-authoritative-model-values.md) | Indexed forward plans snapshot authoritative model values | Accepted; extends 0435; extended by 0440, 0445, 0446 and 0448 |
+| [0440](0440-resident-row-stores-preserve-exclusive-destinations.md) | Resident row stores preserve exclusive destinations | Accepted; extends 0439; extended by 0441 |
+| [0441](0441-logical-prefix-products-own-resident-attention-publication.md) | Logical prefix products own resident attention publication | Accepted; extends 0440; extended by 0445 |
+| [0445](0445-decoder-segments-share-cache-publication-and-recorded-execution.md) | Decoder segments share cache publication and recorded execution | Accepted; extends 0439 and 0441 |
+| [0446](0446-prepared-training-records-one-objective-on-each-backend.md) | Prepared training records one objective on each backend | Accepted; extends 0480 and 0439; extended by 0452 |
+| [0448](0448-indexed-window-scoring-observes-per-target-losses.md) | Indexed window scoring observes per-target losses | Accepted; extends 0439 |
+| [0452](0452-strict-recorded-contractions-preserve-live-adjoint-seeds.md) | Strict recorded contractions preserve live adjoint seeds | Accepted; extends 0364 and 0446 |
+| [0361](0361-profiling-origins-link-recorded-and-executed-operations.md) | Profiling origins link recorded and executed operations | Accepted |
+| [0451](0451-structural-templates-inherit-provided-operations.md) | Structural templates inherit provided operations | Accepted; extends 0113; extended by 0449 |
+| [0449](0449-structural-product-type-folds-answer-associated-types.md) | Structural product type folds answer associated types | Accepted; extends 0113, 0142 and 0451; extended by 0454 |
 
 ## Open questions
 

@@ -1,0 +1,11 @@
+import pipeline
+
+@derive(Release, pipeline.StageSpec)
+struct Model {
+    first: pipeline.ScaleSpec,
+    last: pipeline.LabelSpec,
+}
+
+fn main() -> UInt8 {
+    pipeline.verify(Model { first = pipeline.ScaleSpec { factor = 3 }, last = pipeline.LabelSpec { prefix = "total" } })
+}

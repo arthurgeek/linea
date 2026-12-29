@@ -1,0 +1,24 @@
+error[T-Literal]: `Float32` cannot hold 1e39
+ --> tests/diag/float_default_range.lin:1:24
+  |
+1 | fn _wide(_x: Float32 = 1e39) {}
+  |          -- expected because of this parameter
+  |                        ^^^^ literal is out of range for its type
+error[T-Literal]: `Float32` cannot hold 1e-100
+ --> tests/diag/float_default_range.lin:3:26
+  |
+3 | fn _narrow(_x: Float32 = 1e-100) {}
+  |            -- expected because of this parameter
+  |                          ^^^^^^ a nonzero literal that rounds to zero in this type
+error[T-Literal]: `Float64` cannot hold 1e400
+ --> tests/diag/float_default_range.lin:5:26
+  |
+5 | fn _wide64(_x: Float64 = 1e400) {}
+  |            -- expected because of this parameter
+  |                          ^^^^^ literal is out of range for its type
+error[T-Literal]: `Float64` cannot hold 1e-400
+ --> tests/diag/float_default_range.lin:7:28
+  |
+7 | fn _narrow64(_x: Float64 = 1e-400) {}
+  |              -- expected because of this parameter
+  |                            ^^^^^^ a nonzero literal that rounds to zero in this type

@@ -1,0 +1,135 @@
+// Tokenization, corpus identity, train/validation boundaries and window sampling.
+import std.hash
+import std.mem
+import std.nn
+import std.text
+
+pub let corpus_limit = UInt64(1073741824)
+
+pub let shakespeare_alphabet = "\n !$&',-.3:;?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+@derive(Display, Debug, Release, From[mem.Oom])
+pub enum DatasetError {
+    Allocation(mem.Oom),
+    InvalidUtf8,
+    UnknownSymbol(UInt8, UInt64),
+    Geometry,
+    Digest,
+}
+
+impl DecoderVocabulary {
+    pub fn name(self: Self) -> Str {
+        match self {
+            Characters => "characters",
+            Bytes => "bytes",
+        }
+    }
+
+    pub fn token_byte(self: Self, token: UInt32) -> Option[UInt8] {
+        if UInt64(token) >= self.size() {
+            return .None
+        }
+        match self {
+            Characters => .Some(shakespeare_alphabet.as_bytes()[UInt64(token)]),
+            Bytes => .Some(UInt8(token)),
+        }
+    }
+
+    // Construct the same inverse table for corpus and prompt encoding.
+    pub fn encode_tokens(self: Self, bytes: mem.Slice[UInt8]) -> Result[mem.Vec[UInt32, mem.SystemAllocator], DatasetError] {
+        if self == .Characters && Str.from_bytes(bytes).is_err() {
+            return .Err(.InvalidUtf8)
+        }
+        let invalid = UInt32(self.size())
+        var lookup: [UInt32; 256] = mem.filled(invalid)
+        for token in UInt64(0)..self.size() {
+            let byte = self.token_byte(UInt32(token)).unwrap()
+            lookup[UInt64(byte)] = UInt32(token)
+        }
+        defer var encoded = mem.Vec.filled(bytes.length(), UInt32(0))?
+        for index in UInt64(0)..bytes.length() {
+            let id = lookup[UInt64(bytes[index])]
+            if id == invalid {
+                return .Err(.UnknownSymbol(bytes[index], index))
+            }
+            encoded[index] = id
+        }
+        .Ok(encoded)
+    }
+}
+
+@(copyable, derive(Release, Equatable))
+pub enum DatasetSplit {
+    Matched,
+    Upstream,
+}
+
+impl text.Parse for DatasetSplit {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        if text == "matched" {
+            .Ok(.Matched)
+        } else if text == "upstream" {
+            .Ok(.Upstream)
+        } else {
+            .Err(.Syntax(0))
+        }
+    }
+}
+
+impl DatasetSplit {
+    pub fn name(self: Self) -> Str {
+        match self {
+            Matched => "matched",
+            Upstream => "upstream",
+        }
+    }
+
+    pub fn boundary(self: Self, count: UInt64) -> UInt64 {
+        // Matched Linea reserves floor(10%) for validation; the pinned
+        // upstream script takes floor(90%) for training.
+        let matched = count - count / 10
+        if self == .Upstream && count % 10 != 0 {
+            matched - 1
+        } else {
+            matched
+        }
+    }
+}
+
+@derive(Release)
+pub struct Dataset {
+    tokens: mem.Vec[UInt32, mem.SystemAllocator],
+    training_count: UInt64,
+    digest: [UInt8; 32],
+    vocabulary: DecoderVocabulary,
+    split: DatasetSplit,
+}
+
+impl Dataset {
+    pub fn new(bytes: mem.Slice[UInt8], vocabulary: DecoderVocabulary, context: UInt64, split: DatasetSplit = .Matched) -> Result[Self, DatasetError] {
+        let boundary = split.boundary(bytes.length())
+        if context == 0 || boundary <= context || bytes.length() - boundary <= context {
+            return .Err(.Geometry)
+        }
+        let digest = hash.sha256(bytes) else {
+            return .Err(.Digest)
+        }
+        let tokens = vocabulary.encode_tokens(bytes)?
+        .Ok(.{ tokens, training_count = boundary, digest, vocabulary, split })
+    }
+
+    pub fn training(self: Self) -> mem.Slice[UInt32] where borrows(self) {
+        self.tokens.as_slice().subspan(0, self.training_count).unwrap()
+    }
+
+    pub fn validation(self: Self) -> mem.Slice[UInt32] where borrows(self) {
+        self.tokens.as_slice().subspan(self.training_count, self.tokens.length() - self.training_count).unwrap()
+    }
+
+    pub fn sample(self: Self, cursor: nn.WindowSampler, span: UInt64, inout inputs: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[nn.WindowSampler, DatasetError] {
+        let next = cursor.next_windows(self.training(), span, &inputs, &targets) else {
+            return .Err(.Geometry)
+        }
+        .Ok(next)
+    }
+}

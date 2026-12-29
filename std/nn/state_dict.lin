@@ -1,0 +1,237 @@
+import std.fmt
+import std.fs
+import std.mem
+import std.safetensors
+import std.tensor
+import std.testing
+
+fn state_dict_alias_key(name: Str) -> Result[String, safetensors.ArchiveError] {
+    fmt.render_owned("nn.state_dict.alias.{name}").map_err(|sink _| safetensors.ArchiveError.Allocation)
+}
+
+fn state_dict_finite(values: mem.Slice[Float32]) -> Bool {
+    for index in UInt64(0)..values.length() {
+        if !values[index].is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+impl Parameters {
+    /// Serialize canonical model weights once, with explicit tied aliases.
+    /// The owned SafeTensors parts can be written without another payload
+    /// copy. Optimizer and training progress remain independent state.
+    pub fn state_dict(self: Self) -> Result[safetensors.Encoded, safetensors.ArchiveError] {
+        defer var builder = safetensors.Builder.new()
+        self.write_state(&builder, "")?
+        builder.finish_parts()
+    }
+
+    /// Materialize the canonical weights as one owned byte vector.
+    pub fn save_to_bytes(self: Self) -> Result[mem.Vec[UInt8, mem.SystemAllocator], safetensors.ArchiveError] {
+        self.state_dict()?.into_bytes()
+    }
+
+    /// Validate the complete archive before replacing existing weights.
+    pub fn load_from_bytes(inout self: Self, bytes: mem.Slice[UInt8]) -> Result[(), safetensors.ArchiveError] {
+        defer let archive = safetensors.Archive.open(bytes)?
+        &self.load_state_dict(archive)
+    }
+
+    /// Atomically save private model weights without copying the payload.
+    pub fn save_file(self: Self, path: fs.Path, policy: fs.WritePolicy = .Replace) -> Result[(), CheckpointError] {
+        defer let encoded = self.state_dict()?
+        fs.save_atomic_parts(path, encoded.parts().as_slice(), policy: policy, permissions: .Exact(384))?
+        .Ok(())
+    }
+
+    /// Bound file reads explicitly and publish only a validated dictionary.
+    pub fn load_file(inout self: Self, path: fs.Path, max_bytes: UInt64) -> Result[(), CheckpointError] {
+        defer let bytes = fs.read_file(path, max_bytes: max_bytes).settled()?
+        &self.load_from_bytes(bytes.as_slice())?
+        .Ok(())
+    }
+
+    // Share the canonical weight and alias schema with training checkpoints.
+    fn write_state(self: Self, inout builder: safetensors.Builder, prefix: Str) -> Result[(), safetensors.ArchiveError] {
+        var bytes = UInt64(0)
+        for slot in UInt64(0)..self.length() {
+            let values = self.values(slot).unwrap()
+            if values.length() > (UInt64.max - bytes) / 4 {
+                return .Err(.Range)
+            }
+            if !state_dict_finite(values) {
+                return .Err(.Element)
+            }
+            bytes += values.length() * 4
+        }
+        &builder.reserve_payload(bytes)?
+        &builder.set_metadata("nn.state_dict.version", "1")?
+        defer let alias_count = fmt.render_owned("{self.aliases.length()}").map_err(|sink _| safetensors.ArchiveError.Allocation)?
+        &builder.set_metadata("nn.state_dict.alias_count", alias_count.view())?
+        for read alias in self.aliases {
+            defer let key = state_dict_alias_key(alias.name.view())?
+            &builder.set_metadata(key.view(), self.entries[alias.slot].name())?
+        }
+        for slot in UInt64(0)..self.length() {
+            let parameter = self.at(slot).unwrap()
+            if prefix.length() == 0 {
+                &builder.add(parameter.name(), parameter.shape(), self.values(slot).unwrap())?
+            } else {
+                defer let name = state_tensor_name(prefix, parameter.name())?
+                &builder.add(name.view(), parameter.shape(), self.values(slot).unwrap())?
+            }
+        }
+        .Ok(())
+    }
+
+    /// Restore a complete weight dictionary by canonical identity rather
+    /// than registration order. All shapes, aliases and values must validate
+    /// before publishing any storage.
+    pub fn load_state_dict(inout self: Self, archive: safetensors.Archive) -> Result[(), safetensors.ArchiveError] {
+        if self.constructing || archive.tensor_count() != self.length() {
+            return .Err(.Header)
+        }
+        let staged = self.stage_state(archive, "")?
+        mem.replace(&self.weights, staged).release()
+        .Ok(())
+    }
+
+    fn stage_state(self: Self, archive: safetensors.Archive, prefix: Str) -> Result[mem.Vec[mem.Vec[Float32]], safetensors.ArchiveError] {
+        if archive.metadata("nn.state_dict.version") != .Some("1") {
+            return .Err(.Header)
+        }
+        let alias_count = archive.metadata("nn.state_dict.alias_count") else {
+            return .Err(.Header)
+        }
+        let count = alias_count.parse[UInt64]() else |_| {
+            return .Err(.Header)
+        }
+        if count != self.aliases.length() {
+            return .Err(.Header)
+        }
+        for read alias in self.aliases {
+            defer let key = state_dict_alias_key(alias.name.view())?
+            if archive.metadata(key.view()) != .Some(self.entries[alias.slot].name()) {
+                return .Err(.Header)
+            }
+            let has_alias = if prefix.length() == 0 {
+                archive.has_tensor(alias.name.view())
+            } else {
+                defer let name = state_tensor_name(prefix, alias.name.view())?
+                archive.has_tensor(name.view())
+            }
+            if has_alias {
+                return .Err(.Header)
+            }
+        }
+        defer var staged: mem.Vec[mem.Vec[Float32]] = mem.Vec.new()
+        &staged.reserve(self.length()).map_err(|sink _| safetensors.ArchiveError.Allocation)?
+        for slot in UInt64(0)..self.length() {
+            let parameter = self.at(slot).unwrap()
+            let offered = if prefix.length() == 0 {
+                archive.elements[Float32, 2](parameter.name(), parameter.shape())?
+            } else {
+                defer let name = state_tensor_name(prefix, parameter.name())?
+                archive.elements[Float32, 2](name.view(), parameter.shape())?
+            }
+            defer var values: mem.Vec[Float32] = mem.Vec.new()
+            &values.reserve(offered.length()).map_err(|sink _| safetensors.ArchiveError.Allocation)?
+            for value in offered {
+                if !value.is_finite() {
+                    return .Err(.Element)
+                }
+                &values.push(value).unwrap()
+            }
+            &staged.push(values).unwrap()
+        }
+        .Ok(staged)
+    }
+}
+
+fn state_tensor_name(prefix: Str, name: Str) -> Result[String, safetensors.ArchiveError] {
+    fmt.render_owned("{prefix}{name}").map_err(|sink _| safetensors.ArchiveError.Allocation)
+}
+
+test "named state dictionaries load by identity and preserve tied storage" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var model = Parameters.new()
+    let _ = &model.register("hidden.weight", [UInt64(2), 1], group, mem.Vec.from_fn(2, |index| Float32(index + 1)).unwrap()).unwrap()
+    let _ = &model.register("bias", [UInt64(1), 1], group, mem.Vec.filled(1, Float32(-0.0)).unwrap()).unwrap()
+    let _ = &model.tie("output.weight", "hidden.weight").unwrap()
+    defer let bytes = model.save_to_bytes().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    testing.assert_eq(archive.tensor_count(), UInt64(2), "tied weight stored twice")?
+    testing.assert(!archive.has_tensor("output.weight"), "alias must refer to canonical storage")?
+    defer var restored = Parameters.new()
+    let _ = &restored.register("bias", [UInt64(1), 1], group, mem.Vec.filled(1, Float32(42.0)).unwrap()).unwrap()
+    let _ = &restored.register("hidden.weight", [UInt64(2), 1], group, mem.Vec.filled(2, Float32(42.0)).unwrap()).unwrap()
+    let _ = &restored.tie("output.weight", "hidden.weight").unwrap()
+    &restored.load_state_dict(archive).unwrap()
+    testing.assert_eq(restored.values(restored.find("output.weight").unwrap()).unwrap(), [Float32(1.0), 2.0].as_slice(), "alias did not restore its canonical storage")?
+    testing.assert_eq(restored.values(restored.find("bias").unwrap()).unwrap()[0].to_bits(), UInt32(2147483648), "negative zero changed")?
+    testing.assert_eq(restored.length(), UInt64(2), "state restoration changed the parameter count")
+}
+
+test "state dictionary failures leave every existing parameter unchanged" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var model = Parameters.new()
+    let shape = [UInt64(1), 1]
+    let last_shape = [UInt64(1), 3]
+    let _ = &model.register("first", shape, group, mem.Vec.filled(1, Float32(2.0)).unwrap()).unwrap()
+    let _ = &model.register("last", last_shape, group, mem.Vec.from_fn(3, |index| Float32(3 + index)).unwrap()).unwrap()
+    let _ = &model.tie("shared", "last").unwrap()
+    for fault in UInt64(0)..4 {
+        var builder = safetensors.Builder.new()
+        &builder.set_metadata("nn.state_dict.version", "1").unwrap()
+        &builder.set_metadata("nn.state_dict.alias_count", "1").unwrap()
+        &builder.set_metadata(
+            "nn.state_dict.alias.shared",
+            if fault == 0 {
+                "first"
+            } else {
+                "last"
+            },
+        ).unwrap()
+        &builder.add("first", shape, [Float32(7.0)].as_slice()).unwrap()
+        if fault != 1 {
+            let value = if fault == 2 {
+                Float32.from_bits(2143289344)
+            } else {
+                Float32(8.0)
+            }
+            &builder.add("last", last_shape, [Float32(8.0), 9.0, value].as_slice()).unwrap()
+        }
+        if fault == 3 {
+            &builder.add("unexpected", shape, [Float32(0.0)].as_slice()).unwrap()
+        }
+        defer let bytes = builder.finish().unwrap()
+        defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+        testing.assert((&model.load_state_dict(archive)).is_err(), "invalid state dictionary accepted")?
+        testing.assert_eq(model.values(0).unwrap()[0], Float32(2.0), "first parameter partly published")?
+        testing.assert_eq(model.values(1).unwrap(), [Float32(3.0), 4.0, 5.0].as_slice(), "last parameter partly published")?
+    }
+    .Ok(())
+}
+
+test "model weight file and byte convenience preserve aliases and reject partial input" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var model = Parameters.new()
+    let _ = &model.register("weight", [UInt64(1), 2], group, mem.Vec.from_fn(2, |i| Float32(i + 1)).unwrap()).unwrap()
+    let _ = &model.tie("shared", "weight").unwrap()
+    defer let saved = model.save_to_bytes().unwrap()
+    defer let owned_path = fs.scratch_path()
+    let path = fs.Path.from_str(owned_path.view()).unwrap()
+    defer fs.remove_scratch(path)
+    model.save_file(path, policy: .CreateNew).unwrap()
+    testing.assert(model.save_file(path, policy: .CreateNew).is_err(), "create-new accepted an existing file")?
+    defer let stored = fs.read_file(path, max_bytes: saved.length()).unwrap()
+    testing.assert_eq(stored.as_slice(), saved.as_slice(), "multipart and contiguous file contents")?
+    &model.replace(0, mem.Vec.filled(2, Float32(9.0)).unwrap()).unwrap()
+    testing.assert((&model.load_file(path, max_bytes: saved.length() - 1)).is_err(), "an oversized archive was accepted")?
+    testing.assert((&model.load_from_bytes(saved.as_slice().subspan(0, saved.length() - 1).unwrap())).is_err(), "partial archive was accepted")?
+    testing.assert_eq(model.values(0).unwrap(), [Float32(9.0), 9.0].as_slice(), "failed load changed model")?
+    &model.load_file(path, max_bytes: saved.length()).unwrap()
+    testing.assert_eq(model.values(model.find("shared").unwrap()).unwrap(), [Float32(1.0), 2.0].as_slice(), "tied weights did not restore")?
+}

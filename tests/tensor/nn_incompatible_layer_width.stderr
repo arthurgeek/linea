@@ -1,0 +1,8 @@
+error[T-Equal]: `Self.Output` must be the same type as `N.Input`, and here they are `nn.Features[3]` and `nn.Features[4]`
+  --> tests/tensor/nn_incompatible_layer_width.lin:11:36
+   |
+11 |     defer let model = first.relu().then(second)
+   |                                    ^^^^ both sides of the equality must settle to one type
+  ::: std/nn/module.lin
+L  |     fn then[N: Module](sink self: Self, sink next: N) -> Sequential[Self, N] where Self.Output == N.Input, carries(self, ...
+   |                                                                                    ---------------------- required by this `where` clause

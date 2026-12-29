@@ -1,0 +1,125 @@
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.tensor
+
+fn state(device: gpu.Device, count: UInt64, moments: tensor.AdamW, rate: Float32, retained: Bool, report: Bool, expected: mem.Slice[[UInt32; 3]]) -> Bool {
+    let words = [UInt32(0), 2147483648, 1, 2147483649, 8388608, 1065353217, 3212836864, 2139095039, 4286578687, 2139095040, 4286578688, 2139095041, 4290772997]
+    defer let weight_values = mem.Vec.from_fn(count, [words] |i| Float32.from_bits(words[i % words.length()])).unwrap()
+    defer let first_values = mem.Vec.from_fn(count, [words] |i| Float32.from_bits(words[(i * 3 + 1) % words.length()])).unwrap()
+    defer let second_values = mem.Vec.from_fn(count, [words] |i| Float32.from_bits(words[(i * 5 + 3) % words.length()])).unwrap()
+    defer let gradients = mem.Vec.from_fn(count, [words] |i| Float32.from_bits(words[(i * 7 + 2) % words.length()])).unwrap()
+    defer let w = device.upload(weight_values.as_slice(), [UInt64(1), count]).unwrap()
+    defer let m = device.upload(first_values.as_slice(), [UInt64(1), count]).unwrap()
+    defer let v = device.upload(second_values.as_slice(), [UInt64(1), count]).unwrap()
+    defer let g = device.upload(gradients.as_slice(), [UInt64(1), count]).unwrap()
+    let initial = gpu.ready(w).unwrap()
+    let next = if retained {
+        gpu.adamw_retained(initial.retain_output().unwrap(), gpu.ready(m).unwrap(), gpu.ready(v).unwrap(), 17, gpu.ready(g).unwrap(), moments, rate).unwrap()
+    } else {
+        let start: gpu.PendingAdamW[mem.GpuBuffer, 2] = .{ weights = initial.retain_output().unwrap().map(identity).unwrap(), first = gpu.ready(m).unwrap(), second = gpu.ready(v).unwrap(), steps = 17 }
+        start.step(gpu.ready(g).unwrap(), moments, rate).unwrap()
+    }
+    let PendingAdamW { weights, first, second, steps } = next
+    defer let updated = weights.wait().unwrap()
+    defer let new_m = first.wait().unwrap()
+    defer let new_v = second.wait().unwrap()
+    defer let out = gpu.download(updated).unwrap()
+    defer let mean = gpu.download(new_m).unwrap()
+    defer let variance = gpu.download(new_v).unwrap()
+    defer let saved = initial.wait().unwrap()
+    defer let original = gpu.download(saved).unwrap()
+    if steps != 18 || out.length() != count || mean.length() != count || variance.length() != count {
+        return false
+    }
+    for i in UInt64(0)..count {
+        if weight_values[i].to_bits() != original[i].to_bits() {
+            return false
+        }
+        if [out[i].to_bits(), mean[i].to_bits(), variance[i].to_bits()] != expected[i % expected.length()] {
+            return false
+        }
+        if report {
+            io.println("{retained},{rate},{i},{out[i].to_bits()},{mean[i].to_bits()},{variance[i].to_bits()}").unwrap()
+        }
+    }
+    true
+}
+
+fn identity(value: Float32) -> Float32 {
+    value
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    let report = env.args().at(2) == .Some("--report")
+    let rule: tensor.AdamW = .{ moments = .{ beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8 }, decay = 0.1 }
+    // Captured from the six-dispatch implementation on both physical providers.
+    // Each row is the exact weight, first moment and second moment word.
+    let expected: [[[UInt32; 3]; 13]; 3] = [
+        [
+            [2143289344, 0, 2147483649],
+            [2143289344, 2139095040, 2139095040],
+            [2143289344, 2137417317, 0],
+            [2143289344, 4286578688, 2139095040],
+            [2143289344, 838861, 4286578688],
+            [2143289344, 2143289344, 2143289344],
+            [3212836864, 3209481420, 2139078262],
+            [2143289344, 2143289344, 2143289344],
+            [2143289344, 2143289344, 981668352],
+            [2143289344, 1, 2139095040],
+            [2143289344, 2110573775, 2139095040],
+            [2143289344, 4284900965, 3212820087],
+            [2143289344, 2143289344, 2143289344],
+        ],
+        [
+            [2143289344, 0, 2147483649],
+            [2143289344, 2139095040, 2139095040],
+            [4286578688, 2137417317, 0],
+            [2143289344, 4286578688, 2139095040],
+            [2143289344, 838861, 4286578688],
+            [2143289344, 2143289344, 2143289344],
+            [3212835186, 3209481420, 2139078262],
+            [2143289344, 2143289344, 2143289344],
+            [2143289344, 2143289344, 981668352],
+            [2143289344, 1, 2139095040],
+            [2143289344, 2110573775, 2139095040],
+            [2143289344, 4284900965, 3212820087],
+            [2143289344, 2143289344, 2143289344],
+        ],
+        [
+            [2143289344, 0, 2147483649],
+            [2143289344, 2139095040, 2139095040],
+            [4286578688, 2137417317, 0],
+            [2143289344, 4286578688, 2139095040],
+            [2143289344, 838861, 4286578688],
+            [2143289344, 2143289344, 2143289344],
+            [3212417434, 3209481420, 2139078262],
+            [2143289344, 2143289344, 2143289344],
+            [2143289344, 2143289344, 981668352],
+            [2143289344, 1, 2139095040],
+            [2143289344, 2110573775, 2139095040],
+            [2143289344, 4284900965, 3212820087],
+            [2143289344, 2143289344, 2143289344],
+        ],
+    ]
+    let rates = [Float32(0.0), 0.001, 0.25]
+    for index in UInt64(0)..rates.length() {
+        for retained in [false, true] {
+            if !state(device, 4097, rule, rates[index], retained, report, expected[index].as_slice()) {
+                return 1
+            }
+        }
+    }
+    0
+}

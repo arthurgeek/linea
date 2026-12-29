@@ -1,0 +1,17 @@
+alias Pair[A, B] = (A, B)
+
+trait Packed {
+    type Layout
+}
+
+template impl Packed where reflect.target: struct {
+    type Layout = reflect.product.fold[Pair, reflect.component.Type]
+}
+
+@derive(Packed)
+struct Empty {}
+
+fn main() -> UInt8 {
+    let _ = Empty {}
+    0
+}

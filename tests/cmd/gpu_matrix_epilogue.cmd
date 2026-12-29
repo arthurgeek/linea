@@ -1,5 +1,5 @@
 A callable can supply an eager map or a matrix epilogue in the same
-program. Both matrix traversals apply the epilogue at the output binding
+program. Every matrix traversal applies the epilogue at the output binding
 after the dot product. Both map forms request Float64 without Int64 for
 native addition and request Int64 for bit-preserving negation.
 
@@ -8,9 +8,11 @@ native addition and request Int64 for bit-preserving negation.
   >   spirv-dis "$image" > "$image.dis" || exit
   >   case "$image" in
   >     *.guarded.spv|*.guarded-fma.spv)
-  >       entries=3; stores=5; epilogue="%linea_native_entry"
+  >       entries=5; stores=53; epilogue="%linea_native_entry"
   >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_classify"' "$image.dis" || exit
   >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_tiled"' "$image.dis" || exit
+  >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_tiled32"' "$image.dis" || exit
+  >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_tiled64"' "$image.dis" || exit
   >       ;;
   >     *) entries=1; stores=1; epilogue="%(linea_f64_entry|linea_native_entry|linea_dev[0-9]+)" ;;
   >   esac

@@ -96,7 +96,8 @@ pub const Ranges = struct {
         const signed: []?SignedInterval = if (has_signed) try gpa.alloc(?SignedInterval, mir.insts.len) else &.{};
         errdefer gpa.free(signed);
         @memset(signed, null);
-        const slots = if (has_signed or native_integers) try slotDefinitions(gpa, mir) else &.{};
+        const has_unsigned_locals = std.mem.indexOfScalar(TypeId, mir.locals, .u32) != null;
+        const slots = if (has_signed or has_unsigned_locals or native_integers) try slotDefinitions(gpa, mir) else &.{};
         defer gpa.free(slots);
         var result: Ranges = .{ .items = items, .signed = signed, .loops = loops, .mir = mir };
         for (items, 0..) |*item, i| {
@@ -116,7 +117,7 @@ pub const Ranges = struct {
                     continue;
                 }
             }
-            item.* = result.derive(id);
+            item.* = result.derive(id, slots);
         }
         // Full source-width scalar facts depend on the completed address
         // bounds, but never make a pointer offset fit the device index.
@@ -163,7 +164,7 @@ pub const Ranges = struct {
                     else => full,
                 };
             },
-            .call, .load_indirect, .bit_cast => full,
+            .call, .load_indirect, .bit_cast, .bit_and, .bit_or, .bit_xor => full,
             .neg => integers.operation(i128, .sub, .{ .min = 0, .max = 0 }, self.nativeAt(mir.unaryOf(id), id) orelse return null) orelse return null,
             .add, .sub, .mul, .div, .rem => blk: {
                 const pair = mir.binaryOf(id);
@@ -250,7 +251,7 @@ pub const Ranges = struct {
         return if (condition.min == 0) branch.else_block else branch.then_block;
     }
 
-    fn derive(self: *const Ranges, id: InstId) ?Interval {
+    fn derive(self: *const Ranges, id: InstId, slots: []const SlotDefinition) ?Interval {
         const mir = self.mir;
         const ty = mir.typeOf(id);
         if (ty != .u32 and ty != .u64 and ty != .bool_) return null;
@@ -259,8 +260,11 @@ pub const Ranges = struct {
             .constant => if (mir.constantOf(id) >= 0 and mir.constantOf(id) <= std.math.maxInt(u32)) Interval.constant(@intCast(mir.constantOf(id))) else null,
             .load => if (self.loops.counterBound(id, id)) |bound|
                 if (bound.max <= std.math.maxInt(u32)) .{ .min = 0, .max = @intCast(bound.max) } else null
-            else if (ty == .u32) word else null,
-            .bit_cast, .call, .load_indirect => if (ty == .u32) word else null,
+            else if (ty == .u32) switch (slots[mir.localOf(id).index()]) {
+                .definition => |value| self.at(value, id) orelse word,
+                else => word,
+            } else null,
+            .bit_cast, .call, .load_indirect, .bit_and, .bit_or, .bit_xor => if (ty == .u32) word else null,
             .add,
             .sub,
             .mul,
@@ -619,6 +623,36 @@ test "device index checks require exact values and satisfied predicates" {
     }
 }
 
+test "device unsigned scalar ranges retain a sole stored divisor" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |multiple_writers| {
+        var builder = Mir.Builder.init(gpa);
+        defer builder.deinit();
+        const block = try builder.addBlock();
+        const local = try builder.addLocal(.u32, .value);
+        const divisor = try builder.addInst(block, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 2147483648 } });
+        _ = try builder.addInst(block, .{ .tag = .store, .ty = .u32, .span = .empty, .data = .{ .store = .{ .local = local, .value = divisor } } });
+        if (multiple_writers) {
+            const zero = try builder.addInst(block, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 0 } });
+            _ = try builder.addInst(block, .{ .tag = .store, .ty = .u32, .span = .empty, .data = .{ .store = .{ .local = local, .value = zero } } });
+        }
+        const loaded = try builder.addInst(block, .{ .tag = .load, .ty = .u32, .span = .empty, .data = .{ .local = local } });
+        const checked = try builder.addInst(block, .{ .tag = .check, .ty = .u32, .span = .empty, .data = .{ .check = .{ .value = loaded, .kind = .division_by_zero } } });
+        _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = checked } });
+        var mir = try builder.finish(block, .from(0));
+        defer mir.deinit(gpa);
+        var ranges = (try Ranges.init(gpa, &mir, null, false)).?;
+        defer ranges.deinit(gpa);
+        const proven = ranges.at(checked, checked);
+        if (multiple_writers) {
+            try std.testing.expect(proven == null);
+        } else {
+            try std.testing.expect(proven != null);
+            try std.testing.expectEqual(Interval.constant(2147483648), proven.?);
+        }
+    }
+}
+
 test "device index intervals retain independently sampled full-width members" {
     const ops = [_]mir_mod.Inst.Tag{ .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge };
     var prng = std.Random.DefaultPrng.init(0x6a7e_2bac);
@@ -694,5 +728,28 @@ noinline fn signedRangeOracle(tag: mir_mod.Inst.Tag, x: i64, y: i64) i64 {
         .div => return @divTrunc(x, y),
         .rem => return x - @divTrunc(x, y) * y,
         else => unreachable,
+    }
+}
+
+test "device bitwise word ranges preserve all UInt32 values" {
+    const gpa = std.testing.allocator;
+    var builder = Mir.Builder.init(gpa);
+    defer builder.deinit();
+    const block = try builder.addBlock();
+    const lhs = try builder.addInst(block, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 2147483648 } });
+    const rhs = try builder.addInst(block, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 2147483647 } });
+    const ops = [_]mir_mod.Inst.Tag{ .bit_and, .bit_or, .bit_xor };
+    var results: [ops.len]InstId = undefined;
+    for (ops, &results) |tag, *result| {
+        result.* = try builder.addInst(block, .{ .tag = tag, .ty = .u32, .span = .empty, .data = .{ .binary = .{ .lhs = lhs, .rhs = rhs } } });
+    }
+    _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = results[2] } });
+    var mir = try builder.finish(block, .from(0));
+    defer mir.deinit(gpa);
+    var ranges = (try Ranges.init(gpa, &mir, null, true)).?;
+    defer ranges.deinit(gpa);
+    for (results) |result| {
+        try std.testing.expectEqual(Interval{ .min = 0, .max = std.math.maxInt(u32) }, ranges.at(result, result).?);
+        try std.testing.expectEqual(IntegerInterval{ .min = 0, .max = std.math.maxInt(u32) }, ranges.nativeAt(result, result).?);
     }
 }

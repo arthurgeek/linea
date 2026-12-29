@@ -1,0 +1,411 @@
+import std.mem
+import std.tensor
+import std.testing
+
+// The CPU state owns the validated rule, schedule and checkpoint layout.
+// Here each present moment is an advancing chain on the selected device.
+@(opaque, linear)
+struct OptimizerState[let rank: UInt64] {
+    shape: [UInt64; rank],
+    rule: tensor.Optimizer,
+    schedule: Option[tensor.LearningRate],
+    completed: UInt64,
+    first: Option[Pending[mem.GpuBuffer, Float32, rank]],
+    second: Option[Pending[mem.GpuBuffer, Float32, rank]],
+}
+
+impl[let rank: UInt64] Release for OptimizerState[rank] {
+    fn release(sink self: Self) {
+        let OptimizerState { shape: _, rule: _, schedule: _, completed: _, first, second } = self
+        first.release()
+        second.release()
+    }
+}
+
+fn upload_slot[let rank: UInt64](device: Device, values: mem.Slice[Float32], shape: [UInt64; rank], present: Bool) -> Result[Option[Pending[mem.GpuBuffer, Float32, rank]], GpuError] where carries() {
+    if !present {
+        return .Ok(.None)
+    }
+    defer let matrix = device.upload(values, shape)?
+    .Ok(.Some(ready(matrix)?))
+}
+
+fn export_slot[let rank: UInt64](sink slot: Option[Pending[mem.GpuBuffer, Float32, rank]]) -> Result[mem.Vec[Float32, mem.SystemAllocator], GpuError] where carries() {
+    let chain = slot else {
+        return .Ok(mem.Vec.new())
+    }
+    defer let value = chain.wait()?
+    download(value)
+}
+
+fn restore_moments[let rank: UInt64, A: mem.Allocator](inout state: tensor.OptimizerState[rank, A], completed: UInt64, sink first: Option[UpdateChain[rank]], sink second: Option[UpdateChain[rank]]) -> Result[(), UpdateError] {
+    defer let pending = second
+    defer let m = export_slot(first)?
+    defer let v = export_slot(pending)?
+    match &state.restore(completed, m.as_slice(), v.as_slice()) {
+        Ok(_) => .Ok(()),
+        Err(reason) => .Err(restore_error(reason)),
+    }
+}
+
+/// Consume one update's pending slots and replace the CPU group only after
+/// all clocks, settings and downloaded values have passed validation.
+pub fn download_optimizer_group[let rank: UInt64, A: mem.Allocator, B: mem.Allocator](
+    inout states: mem.Vec[tensor.OptimizerState[rank, mem.SystemAllocator], A],
+    sink slots: mem.Vec[Option[OptimizerState[rank]], B],
+    completed: UInt64,
+) -> Result[(), UpdateError] {
+    defer var pending = slots
+    if pending.length() != states.length() {
+        return .Err(.Device(.Shape))
+    }
+    defer var staged: mem.Vec[tensor.OptimizerState[rank, mem.SystemAllocator], mem.SystemAllocator] = mem.Vec.new_in(mem.system())
+    if (&staged.reserve(states.length())).is_err() {
+        return .Err(.Device(.Allocation))
+    }
+    while pending.length() > 0 {
+        defer let current = &pending.pop().unwrap() else {
+            return .Err(.Configuration)
+        }
+        if current.steps() != completed {
+            return .Err(.Configuration)
+        }
+        let index = pending.length()
+        current.check_destination(states[index])?
+        let OptimizerState { first, second, shape: _, rule: _, schedule: _, completed: _ } = current
+        defer let variance = second
+        defer let m = export_slot(first)?
+        let v = export_slot(variance)?
+        let replacement = states[index].with_moments(completed, m, v) else |reason| {
+            return .Err(restore_error(reason))
+        }
+        &staged.push(replacement).unwrap()
+    }
+    // Slots were removed from the tail. Pop again for the original order.
+    for index in UInt64(0)..states.length() {
+        let replacement = &staged.pop().unwrap()
+        mem.replace(&states[index], replacement).release()
+    }
+    .Ok(())
+}
+
+fn restore_error(sink reason: tensor.OptimizerError) -> UpdateError {
+    match reason {
+        InvalidState => .InvalidState,
+        _ => .Device(.Shape),
+    }
+}
+
+impl[let rank: UInt64] OptimizerState[rank] {
+    pub fn upload_from[A: mem.Allocator](device: Device, state: tensor.OptimizerState[rank, A]) -> Result[Self, UpdateError] {
+        let shape = state.dimensions()
+        let rule = state.settings()
+        // A zero-sized tensor still needs the chains belonging to its rule.
+        let (m, v) = tensor.moment_counts(rule, 1).unwrap()
+        defer let first = upload_slot(device, state.first_moment(), shape, m != 0)?
+        let second = upload_slot(device, state.second_moment(), shape, v != 0)?
+        .Ok(.{ shape, rule, schedule = state.group_schedule(), completed = state.steps(), first, second })
+    }
+
+    pub fn steps(self: Self) -> UInt64 {
+        self.completed
+    }
+
+    fn check_destination[A: mem.Allocator](self: Self, state: tensor.OptimizerState[rank, A]) -> Result[(), UpdateError] {
+        if self.rule != state.settings() || self.schedule != state.group_schedule() {
+            return .Err(.Configuration)
+        }
+        if self.shape != state.dimensions() {
+            return .Err(.Device(.Shape))
+        }
+        .Ok(())
+    }
+
+    pub fn download_into[A: mem.Allocator](sink self: Self, inout state: tensor.OptimizerState[rank, A]) -> Result[(), UpdateError] {
+        defer let current = self
+        current.check_destination(state)?
+        let OptimizerState { first, second, completed, shape: _, rule: _, schedule: _ } = current
+        restore_moments(&state, completed, first, second)
+    }
+
+    pub fn check_moments(self: Self, sink check: FiniteCheck) -> Result[FiniteCheck, GpuError] {
+        defer let current = check
+        match read self.first {
+            Some(first) => match read self.second {
+                Some(second) => {
+                    defer let left = first.retain_output()?
+                    let right = second.retain_output()?
+                    current.including_pair(left, right)
+                },
+                None => current.including(first),
+            },
+            None => match read self.second {
+                Some(second) => current.including(second),
+                None => .Ok(current),
+            },
+        }
+    }
+
+    pub fn step_scheduled(sink self: Self, sink weights: Pending[mem.GpuBuffer, Float32, rank], sink gradient: Pending[mem.GpuBuffer, Float32, rank]) -> Result[(Pending[mem.GpuBuffer, Float32, rank], Self), UpdateError] {
+        self.advance(.Advancing(weights), gradient, .None)
+    }
+
+    pub fn step_scheduled_retained(sink self: Self, sink weights: PendingInput[mem.GpuBuffer, Float32, rank], sink gradient: Pending[mem.GpuBuffer, Float32, rank]) -> Result[(Pending[mem.GpuBuffer, Float32, rank], Self), UpdateError] {
+        self.advance(.Saved(weights), gradient, .None)
+    }
+
+    pub fn step(sink self: Self, sink weights: Pending[mem.GpuBuffer, Float32, rank], sink gradient: Pending[mem.GpuBuffer, Float32, rank], rate: Float32) -> Result[(Pending[mem.GpuBuffer, Float32, rank], Self), UpdateError] {
+        self.advance(.Advancing(weights), gradient, .Some(rate))
+    }
+
+    pub fn step_retained(sink self: Self, sink weights: PendingInput[mem.GpuBuffer, Float32, rank], sink gradient: Pending[mem.GpuBuffer, Float32, rank], rate: Float32) -> Result[(Pending[mem.GpuBuffer, Float32, rank], Self), UpdateError] {
+        self.advance(.Saved(weights), gradient, .Some(rate))
+    }
+
+    fn advance(sink self: Self, sink weights: UpdateWeight[rank], sink gradient: UpdateChain[rank], explicit: Option[Float32]) -> Result[(UpdateChain[rank], Self), UpdateError] {
+        defer let current = self
+        defer let w = weights
+        defer let g = gradient
+        let rate = match copy(explicit) {
+            Some(value) => value,
+            None => {
+                let plan = copy(current.schedule) else {
+                    return .Err(.Configuration)
+                }
+                plan.at(current.completed)
+            },
+        }
+        if current.shape != w.dimensions() || current.shape != g.dimensions() {
+            return .Err(.Device(.Shape))
+        }
+        if !tensor.valid_update_rate(rate) {
+            return .Err(.Configuration)
+        }
+        if current.completed == UInt64.max {
+            return .Err(.StepOverflow)
+        }
+        let OptimizerState { shape, rule, schedule, completed, first, second } = current
+        let (updated, m, v) = queue_rule(w, g, first, second, completed, rule, rate)?
+        .Ok((updated, .{ shape, rule, schedule, completed = completed + 1, first = m, second = v }))
+    }
+}
+
+alias UpdateChain[let rank: UInt64] = Pending[mem.GpuBuffer, Float32, rank]
+alias UpdateResult[let rank: UInt64] = (UpdateChain[rank], Option[UpdateChain[rank]], Option[UpdateChain[rank]])
+
+@derive(Release)
+enum UpdateWeight[let rank: UInt64] {
+    Advancing(UpdateChain[rank]),
+    Saved(PendingInput[mem.GpuBuffer, Float32, rank]),
+}
+
+fn descend_from_gradient(direction: Float32, weight: Float32, rate: Float32) -> Float32 {
+    tensor.sgd(weight, direction, rate)
+}
+
+impl[let rank: UInt64] UpdateWeight[rank] {
+    fn dimensions(self: Self) -> [UInt64; rank] {
+        match read self {
+            Advancing(value) => value.dimensions(),
+            Saved(value) => copy(value.shape),
+        }
+    }
+
+    fn descend(sink self: Self, sink direction: UpdateChain[rank], rate: Float32) -> Result[UpdateChain[rank], GpuError] {
+        match self {
+            Advancing(weight) => weight.zip_uniform(direction, tensor.sgd, rate),
+            Saved(weight) => direction.zip_uniform_retained(weight, descend_from_gradient, rate),
+        }
+    }
+
+    fn momentum_step(sink self: Self, sink velocity: PendingInput[mem.GpuBuffer, Float32, rank], rate: Float32) -> Result[UpdateChain[rank], GpuError] {
+        defer let saved = velocity
+        // Both the saved weight and the next velocity must stay readable.
+        // Only this combination needs a fresh advancing chain.
+        let weight = match self {
+            Advancing(value) => value,
+            Saved(value) => value.map(identity_f32)?,
+        }
+        weight.zip_uniform_retained(saved, tensor.sgd, rate)
+    }
+}
+
+fn queue_rule[let rank: UInt64](
+    sink weights: UpdateWeight[rank],
+    sink gradient: UpdateChain[rank],
+    sink first: Option[UpdateChain[rank]],
+    sink second: Option[UpdateChain[rank]],
+    completed: UInt64,
+    rule: tensor.Optimizer,
+    rate: Float32,
+) -> Result[UpdateResult[rank], UpdateError] {
+    defer let w = weights
+    defer let g = gradient
+    defer let m = first
+    defer let v = second
+    match copy(rule) {
+        Sgd => {
+            m.release()
+            v.release()
+            .Ok((w.descend(g, rate)?, .None, .None))
+        },
+        Momentum(mu) => {
+            v.release()
+            defer let velocity = m.unwrap().zip_uniform(g, tensor.momentum_velocity, mu)?
+            let saved = velocity.retain_output()?
+            let updated = w.momentum_step(saved, rate)?
+            .Ok((updated, .Some(velocity), .None))
+        },
+        Nesterov(mu) => {
+            v.release()
+            let saved = g.retain_output()?
+            defer let velocity = m.unwrap().zip_uniform_retained(saved, tensor.momentum_velocity, mu)?
+            let lookahead = velocity.retain_output()?
+            let direction = g.zip_uniform_retained(lookahead, tensor.nesterov_direction, mu)?
+            .Ok((w.descend(direction, rate)?, .Some(velocity), .None))
+        },
+        RmsProp(params) => {
+            m.release()
+            let saved = g.retain_output()?
+            defer let square = v.unwrap().zip_uniform_retained(saved, tensor.moving_square, params.alpha)?
+            let denominator = square.retain_output()?.map_uniform_pair(adam_denominator, 1.0, params.epsilon)?
+            let direction = g.zip(denominator, norm_divide)?
+            .Ok((w.descend(direction, rate)?, .None, .Some(square)))
+        },
+        _ => {
+            let params = tensor.adam_rule(rule).unwrap()
+            let next = match w {
+                Advancing(value) => {
+                    let state: PendingAdamW[mem.GpuBuffer, rank] = .{ weights = value, first = m.unwrap(), second = v.unwrap(), steps = completed }
+                    state.step(g, params, rate)?
+                },
+                Saved(value) => adamw_retained(value, m.unwrap(), v.unwrap(), completed, g, params, rate)?,
+            }
+            let PendingAdamW { weights: updated, first: mean, second: square, steps: _ } = next
+            .Ok((updated, .Some(mean), .Some(square)))
+        },
+    }
+}
+
+test "queued optimizer rejects incompatible clocks shapes rates and rules before publication" {
+    defer let device = compiled_test_device()?
+    defer let w = device.matrix([[Float32(2.0)]]).unwrap()
+    defer let g = device.matrix([[Float32(4.0)]]).unwrap()
+    defer let wrong = device.matrix([[Float32(1.0), 2.0]]).unwrap()
+    defer var state = tensor.OptimizerState.new_in(mem.system(), w.dimensions(), .Momentum(0.5)).unwrap()
+    defer var other = tensor.OptimizerState.new_in(mem.system(), w.dimensions(), .Nesterov(0.5)).unwrap()
+    let clock = [Float32(7.0)]
+    let empty: [Float32; 0] = []
+    &other.restore(5, clock.as_slice(), empty.as_slice()).unwrap()
+    defer let mismatch = OptimizerState.upload_from(device, state).unwrap().download_into(&other)
+    testing.assert(mismatch.is_err(), "changed rule accepted")?
+    testing.assert_eq(other.first_moment(), clock.as_slice(), "rejected state changed velocity")?
+    testing.assert_eq(other.steps(), UInt64(5), "rejected state changed clock")?
+    defer let shape = OptimizerState.upload_from(device, state).unwrap().step(ready(w).unwrap(), ready(wrong).unwrap(), 0.25)
+    testing.assert(shape.is_err(), "mismatched shape accepted")?
+    defer let rate = OptimizerState.upload_from(device, state).unwrap().step(ready(w).unwrap(), ready(g).unwrap(), -0.25)
+    testing.assert(rate.is_err(), "negative rate accepted")?
+    defer let missing = OptimizerState.upload_from(device, state).unwrap().step_scheduled(ready(w).unwrap(), ready(g).unwrap())
+    testing.assert(missing.is_err(), "unscheduled state accepted")?
+    &state.restore(UInt64.max, clock.as_slice(), empty.as_slice()).unwrap()
+    defer let overflow = OptimizerState.upload_from(device, state).unwrap().step(ready(w).unwrap(), ready(g).unwrap(), 0.25)
+    testing.assert(overflow.is_err(), "clock wrapped")?
+}
+
+test "queued optimizer publishes a complete group only after the last download validates" {
+    defer let device = compiled_test_device()?
+    defer let w = device.matrix([[Float32(2.0)]]).unwrap()
+    defer let gradient = device.matrix([[Float32(1e30)]]).unwrap()
+    defer let ordinary = device.matrix([[Float32(2.0)]]).unwrap()
+    defer var states: mem.Vec[tensor.OptimizerState[2]] = mem.Vec.new()
+    &states.push(tensor.OptimizerState.new_in(mem.system(), w.dimensions(), .RmsProp(.{ alpha = 0.5, epsilon = 0.125 })).unwrap()).unwrap()
+    &states.push(tensor.OptimizerState.new_in(mem.system(), w.dimensions(), .Momentum(0.5)).unwrap()).unwrap()
+    for fail in [true, false] {
+        var slots: mem.Vec[Option[OptimizerState[2]]] = mem.Vec.new()
+        for i in UInt64(0)..states.length() {
+            let g = if i == 0 && fail {
+                ready(gradient).unwrap()
+            } else {
+                ready(ordinary).unwrap()
+            }
+            let resident = OptimizerState.upload_from(device, states[i]).unwrap()
+            let (next, updated) = resident.step(ready(w).unwrap(), g, 0.25).unwrap()
+            next.release()
+            &slots.push(.Some(updated)).unwrap()
+        }
+        let exported = download_optimizer_group(&states, slots, 1)
+        testing.assert(exported.is_err() == fail, "publication outcome")?
+        if fail {
+            testing.assert_eq(states[1].steps(), UInt64(0), "published partial clock")?
+            testing.assert_eq(states[1].first_moment()[0], Float32(0.0), "published partial velocity")?
+        }
+    }
+    testing.assert_eq(states[0].steps(), UInt64(1), "first clock")?
+    testing.assert_eq(states[1].steps(), UInt64(1), "last clock")?
+    testing.assert_eq(states[0].second_moment()[0], Float32(2.0), "square")?
+    testing.assert_eq(states[1].first_moment()[0], Float32(2.0), "velocity")?
+}
+
+test "queued optimizer detects invalid moments without replacing the CPU checkpoint" {
+    defer let device = compiled_test_device()?
+    defer let w = device.matrix([[Float32(2.0)]]).unwrap()
+    defer let g = device.matrix([[Float32(1e30)]]).unwrap()
+    defer var state = tensor.OptimizerState.new_in(mem.system(), w.dimensions(), .RmsProp(.{ alpha = 0.5, epsilon = 0.125 })).unwrap()
+    let (weight, next) = OptimizerState.upload_from(device, state).unwrap().step(ready(w).unwrap(), ready(g).unwrap(), 0.0).unwrap()
+    defer let pending = weight
+    let finite = next.check_moments(FiniteCheck.new()).unwrap().wait().unwrap()
+    defer let exported = next.download_into(&state)
+    testing.assert(!finite, "overflowing square was hidden")?
+    testing.assert(exported.is_err(), "invalid moment accepted")?
+    testing.assert_eq(state.steps(), UInt64(0), "clock changed after invalid export")?
+    testing.assert_eq(state.second_moment()[0], Float32(0.0), "invalid moment published")?
+}
+
+test "queued optimizer follows all six CPU rules through schedule and restoration" {
+    defer let device = compiled_test_device()?
+    let adam: tensor.Adam = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }
+    let rules: [tensor.Optimizer; 6] = [.Sgd, .Momentum(0.5), .Nesterov(0.5), .RmsProp(.{ alpha = 0.75, epsilon = 0.5 }), .Adam(copy(adam)), .AdamW(.{ moments = adam, decay = 0.25 })]
+    defer let initial = device.matrix([[Float32(2.0), -1.0]]).unwrap()
+    defer let a = device.matrix([[Float32(4.0), -2.0]]).unwrap()
+    defer let b = device.matrix([[Float32(-2.0), 3.0]]).unwrap()
+    defer let first = tensor.matrix([[Float32(4.0), -2.0]]).unwrap()
+    defer let second = tensor.matrix([[Float32(-2.0), 3.0]]).unwrap()
+    for i in UInt64(0)..rules.length() {
+        let group: tensor.ParameterGroup = .{ rule = copy(rules[i]), schedule = tensor.LearningRate.constant(0.25, warmup: 2).unwrap() }
+        defer var cpu = tensor.matrix([[Float32(2.0), -1.0]]).unwrap()
+        defer var reference = group.state_in(mem.system(), cpu.dimensions()).unwrap()
+        defer var saved = group.state_in(mem.system(), cpu.dimensions()).unwrap()
+        let start = OptimizerState.upload_from(device, saved).unwrap()
+        let (w, one) = start.step_scheduled(ready(initial).unwrap(), ready(a).unwrap()).unwrap()
+        let (w2, two) = one.step_scheduled(w, ready(b).unwrap()).unwrap()
+        defer let result = w2.wait().unwrap()
+        two.download_into(&saved).unwrap()
+        &reference.step_scheduled(&cpu, first).unwrap()
+        &reference.step_scheduled(&cpu, second).unwrap()
+        defer let values = download(result).unwrap()
+        for j in UInt64(0)..2 {
+            testing.assert((values[j] - cpu.values()[j]).abs() < 0.000002, "two-step parameter")?
+        }
+        testing.assert_eq(saved.steps(), UInt64(2), "two updates")?
+        testing.assert_eq(saved.first_moment(), reference.first_moment(), "velocity or mean")?
+        testing.assert_eq(saved.second_moment(), reference.second_moment(), "square average")?
+        let restored = OptimizerState.upload_from(device, saved).unwrap()
+        let producer = ready(result).unwrap()
+        let saved_weight = producer.retain_output().unwrap()
+        let forward = producer.map(increment).unwrap()
+        let (w3, three) = restored.step_scheduled_retained(saved_weight, ready(a).unwrap()).unwrap()
+        defer let advanced = forward.wait().unwrap()
+        defer let readback = download(advanced).unwrap()
+        defer let last = w3.wait().unwrap()
+        defer let actual = download(last).unwrap()
+        three.download_into(&saved).unwrap()
+        testing.assert_eq(readback[0], values[0] + 1.0, "optimizer changed forward chain")?
+        &reference.step_scheduled(&cpu, first).unwrap()
+        testing.assert_eq(saved.steps(), UInt64(3), "restored clock")?
+        testing.assert_eq(saved.first_moment(), reference.first_moment(), "restored first")?
+        testing.assert_eq(saved.second_moment(), reference.second_moment(), "restored second")?
+        for j in UInt64(0)..2 {
+            testing.assert((actual[j] - cpu.values()[j]).abs() < 0.000002, "restored parameter")?
+        }
+    }
+}

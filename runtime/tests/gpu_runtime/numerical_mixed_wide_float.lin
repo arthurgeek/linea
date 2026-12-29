@@ -1,0 +1,47 @@
+import std.gpu
+
+fn encode(value: Float32) -> UInt64 {
+    UInt64((value * 2.0).to_bits()) * 4294967296 + UInt64(value.to_bits())
+}
+
+fn decode(word: UInt64) -> Float32 {
+    Float32.from_bits(UInt32(word / 4294967296)) * 0.5
+}
+
+fn combine(value: Float32, word: UInt64) -> Float32 {
+    value + Float32.from_bits(UInt32(word % 4294967296))
+}
+
+fn smaller_word(left: UInt64, right: UInt64) -> UInt64 {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let values = [Float32(0.0), -0.0, 1.5, -3.0, Float32.from_bits(1), Float32.from_bits(8388607), Float32.from_bits(2139095039), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289344)]
+    defer let input = device.upload(values.as_slice(), [values.length()])?
+    defer let encoded = gpu.map(input, encode)?
+    defer let decoded = gpu.map(encoded, decode)?
+    defer let combined = gpu.zip_with(input, encoded, combine)?
+    defer let reduced = gpu.reduce_map(input, UInt64.max, encode, smaller_word)?
+    defer let reduction = gpu.download(reduced)?
+    var expected_minimum = UInt64.max
+    defer let words = gpu.download(encoded)?
+    defer let decoded_values = gpu.download(decoded)?
+    defer let combined_values = gpu.download(combined)?
+    for i in UInt64(0)..values.length() {
+        let expected = encode(values[i])
+        expected_minimum = smaller_word(expected_minimum, expected)
+        if words[i] != expected || decoded_values[i].to_bits() != decode(expected).to_bits() || combined_values[i].to_bits() != combine(values[i], expected).to_bits() {
+            return .Ok(1)
+        }
+    }
+    if reduction.length() != 1 || reduction[0] != expected_minimum {
+        return .Ok(2)
+    }
+    .Ok(0)
+}

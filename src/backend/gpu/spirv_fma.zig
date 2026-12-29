@@ -5,55 +5,14 @@
 const std = @import("std");
 const symbols = @import("symbols.zig");
 
-const header_bytes = 5 * 4;
-const Op = enum(u16) {
-    name = 5,
-    extension = 10,
-    execution_mode = 16,
-    capability = 17,
-    type_int = 21,
-    type_float = 22,
-    constant = 43,
-    function = 54,
-    function_call = 57,
-    decorate = 71,
-    fadd = 129,
-    fsub = 131,
-    fmul = 133,
-    execution_mode_id = 331,
-    fma_khr = 4427,
-    _,
-};
+const binary = @import("spirv_binary.zig");
+const header_bytes = binary.header_bytes;
+const Op = binary.Op;
+const Instructions = binary.Instructions;
 
 const preserve_special_mode = 4461;
 const preserve_special_capability = 4466;
 const no_contraction = 42;
-
-const Instruction = struct {
-    bytes: []const u8,
-
-    fn word(self: Instruction, index: usize) u32 {
-        return std.mem.readInt(u32, self.bytes[index * 4 ..][0..4], .little);
-    }
-
-    fn op(self: Instruction) Op {
-        return @enumFromInt(@as(u16, @truncate(self.word(0))));
-    }
-};
-
-const Instructions = struct {
-    remaining: []const u8,
-
-    fn next(self: *Instructions) !?Instruction {
-        if (self.remaining.len == 0) return null;
-        if (self.remaining.len < 4) return error.InvalidSpirv;
-        const size = @as(usize, std.mem.readInt(u32, self.remaining[0..4], .little) >> 16) * 4;
-        if (size < 4 or size > self.remaining.len) return error.InvalidSpirv;
-        const instruction: Instruction = .{ .bytes = self.remaining[0..size] };
-        self.remaining = self.remaining[size..];
-        return instruction;
-    }
-};
 
 const Output = struct {
     bytes: std.ArrayList(u8) = .empty,

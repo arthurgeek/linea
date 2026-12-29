@@ -1,0 +1,292 @@
+// Shared preparation and timing records for the direct decoder controls.
+import decoder_archive
+import std.fmt
+import std.fs
+import std.gpu
+import std.hash
+import std.io
+import std.json
+import std.mem
+import std.nn
+import std.safetensors
+import std.text
+import std.testing
+
+@derive(Display, Release, From[nn.TrainingError], From[nn.CheckpointError], From[nn.ExecutionIdentityError], From[gpu.GpuError], From[safetensors.ArchiveError], From[fs.PathError], From[fs.ReadFileReason], From[mem.Oom], From[io.IoError], From[decoder_archive.DatasetError])
+pub enum ControlError {
+    Model(nn.TrainingError),
+    Archive(nn.CheckpointError),
+    Identity(nn.ExecutionIdentityError),
+    Device(gpu.GpuError),
+    Checkpoint(safetensors.ArchiveError),
+    Path(fs.PathError),
+    File(fs.ReadFileReason),
+    Allocation(mem.Oom),
+    Output(io.IoError),
+    Input(decoder_archive.DatasetError),
+    Contract,
+}
+
+pub fn eligible(kind: decoder_archive.ArchiveKind, config: decoder_archive.TrainingConfig) -> Bool {
+    let geometry = copy(config.geometry)
+    kind == .Weights && geometry == decoder_archive.DecoderGeometry.v9(vocabulary: geometry.vocabulary) && config.batch.effective() == 64 && (config.batch.physical() == 8 || config.batch.physical() == 32) && config.numerics == .Accelerated && config.arithmetic == .Accelerated
+}
+
+pub fn protocol_digest(value: Str) -> Bool {
+    if value.length() != 64 {
+        return false
+    }
+    for byte in value.as_bytes() {
+        if !((*byte >= 48 && *byte <= 57) || (*byte >= 97 && *byte <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Release)
+pub struct ControlModel {
+    model: decoder_archive.DecoderModel,
+    info: decoder_archive.ModelInfo,
+    weights: [UInt8; 32],
+}
+
+pub fn open_weights(path: Str, require_v9: Bool = true) -> Result[ControlModel, ControlError] {
+    defer let bytes = fs.read_file(fs.Path.from_str(path)?, max_bytes: decoder_archive.archive_limit).settled()?
+    defer let archive = safetensors.Archive.open(bytes.as_slice())?
+    defer let info = decoder_archive.inspect_model(archive, verify_values: true)?
+    if info.kind != .Weights || info.config.numerics != .Accelerated || info.config.arithmetic != .Accelerated || (require_v9 && !eligible(info.kind, info.config)) {
+        return .Err(.Contract)
+    }
+    let geometry = copy(info.config.geometry)
+    defer var model = decoder_archive.build_decoder(geometry, decoder_archive.DecoderGroups.v9(), nn.ZeroParameterSource {})?
+    defer let _state: decoder_archive.DecoderWeightsState = &model.parameters.load_state_dict_with_metadata(archive, decoder_archive.weights_schema, [geometry] |state: decoder_archive.DecoderWeightsState| state.matches_geometry(geometry))?
+    let weights = hash.sha256(bytes.as_slice()) else {
+        return .Err(.Contract)
+    }
+    .Ok(.{ model, info, weights })
+}
+
+pub fn timing[T: json.Encode](source: ControlModel, device: Option[gpu.Device], protocol: Str, name: Str, input: T, units: UInt64, elapsed_ns: UInt64) -> Result[String[mem.SystemAllocator], ControlError] {
+    if units == 0 || elapsed_ns == 0 {
+        return .Err(.Contract)
+    }
+    let info = borrow source.info
+    let backend = match read device {
+        None => "CPU",
+        Some(accelerator) => {
+            let identity = accelerator.execution_identity() else {
+                return .Err(.Contract)
+            }
+            match identity.backend {
+                Metal => "Metal",
+                Vulkan => "Vulkan",
+            }
+        },
+    }
+    defer var encoded = String.new()
+    let _ = json.encode(&encoded, input) else |error| {
+        error.release()
+        return .Err(.Contract)
+    }
+    let inputs = hash.sha256(encoded.as_bytes()) else {
+        return .Err(.Contract)
+    }
+    defer let implementation = "low_level".to_owned()?
+    defer let identity = nn.execution_identity("execution-v1", device, info.config.workers)?
+    defer let plan = protocol.to_owned()?
+    defer let workload = name.to_owned()?
+    defer let provider = backend.to_owned()?
+    defer let numerics = info.config.numerics.name().to_owned()?
+    defer let matrix_arithmetic = info.config.arithmetic.name().to_owned()?
+    defer let data_sha256 = fmt.render_owned("{text.hex_encoded(info.digest.as_slice())}")?
+    defer let weights_sha256 = fmt.render_owned("{text.hex_encoded(source.weights.as_slice())}")?
+    let inputs_sha256 = fmt.render_owned("{text.hex_encoded(inputs.as_slice())}")?
+    defer let timing: decoder_archive.InferenceTiming = .{
+        implementation,
+        identity,
+        protocol = plan,
+        architecture = copy(info.config.geometry),
+        batch = copy(info.config.batch),
+        data_sha256,
+        workload,
+        backend = provider,
+        workers = info.config.workers.worker_limit(),
+        numerics,
+        matrix_arithmetic,
+        weights_sha256,
+        inputs_sha256,
+        units,
+        elapsed_ns,
+    }
+    &encoded.clear()
+    let _ = json.encode(&encoded, timing) else |error| {
+        error.release()
+        return .Err(.Contract)
+    }
+    .Ok(encoded)
+}
+
+// Storage observations span one complete direct control, including its
+// preparation and warmup. This separate file is not a timing receipt.
+@derive(Release, json.Encode)
+struct StorageReport {
+    workload: Str,
+    start_ns: UInt64,
+    end_ns: UInt64,
+    allocated_before: UInt64,
+    allocated_after: UInt64,
+    live_before: UInt64,
+    live_after: UInt64,
+    peak_allocated: UInt64,
+    peak_live: UInt64,
+    peak_submissions: UInt64,
+    allocations: UInt64,
+    reuses: UInt64,
+    reused_bytes: UInt64,
+    metal_allocated_bytes: Option[UInt64],
+    metal_recommended_working_set_bytes: Option[UInt64],
+}
+
+@(copyable, derive(Release))
+pub struct Snapshot {
+    host_ns: UInt64,
+    allocated_bytes: UInt64,
+    live_bytes: UInt64,
+    interval_peak_allocated_bytes: UInt64,
+    interval_peak_live_bytes: UInt64,
+    allocations: UInt64,
+    reuses: UInt64,
+    reused_bytes: UInt64,
+    active_submissions: UInt64,
+    interval_peak_submissions: UInt64,
+    metal_allocated_bytes: Option[UInt64],
+    metal_recommended_working_set_bytes: Option[UInt64],
+}
+
+fn observe(device: Option[gpu.Device]) -> Result[Snapshot, ControlError] {
+    let observation = match read device {
+        Some(accelerator) => accelerator.take_storage_observation()?,
+        None => return .Err(.Contract),
+    }
+    .Ok(.{
+        host_ns = observation.host_ns,
+        allocated_bytes = observation.allocated_bytes,
+        live_bytes = observation.live_bytes,
+        interval_peak_allocated_bytes = observation.interval_peak_allocated_bytes,
+        interval_peak_live_bytes = observation.interval_peak_live_bytes,
+        allocations = observation.allocations,
+        reuses = observation.reuses,
+        reused_bytes = observation.reused_bytes,
+        active_submissions = observation.active_submissions,
+        interval_peak_submissions = observation.interval_peak_submissions,
+        metal_allocated_bytes = copy(observation.metal_allocated_bytes),
+        metal_recommended_working_set_bytes = copy(observation.metal_recommended_working_set_bytes),
+    })
+}
+
+pub fn storage_start(device: Option[gpu.Device], output: Option[Str]) -> Result[Option[Snapshot], ControlError] {
+    let path = copy(output) else {
+        return .Ok(.None)
+    }
+    if device.is_none() {
+        return .Err(.Contract)
+    }
+    let _ = fs.check_new_files(fs.Path.from_str(path)?) else |_| {
+        return .Err(.Contract)
+    }
+    let start = observe(device)?
+    if start.active_submissions != 0 {
+        return .Err(.Contract)
+    }
+    .Ok(.Some(start))
+}
+
+fn storage_interval(workload: Str, start: Snapshot, end: Snapshot) -> Option[StorageReport] where carries(.Some: workload) {
+    if end.active_submissions != 0 || start.active_submissions != 0 || end.host_ns < start.host_ns || end.allocations < start.allocations || end.reuses < start.reuses || end.reused_bytes < start.reused_bytes {
+        return .None
+    }
+    if end.interval_peak_allocated_bytes < start.allocated_bytes || end.interval_peak_allocated_bytes < end.allocated_bytes || end.interval_peak_live_bytes < start.live_bytes || end.interval_peak_live_bytes < end.live_bytes {
+        return .None
+    }
+    .Some(.{
+        workload = copy(workload),
+        start_ns = start.host_ns,
+        end_ns = end.host_ns,
+        allocated_before = start.allocated_bytes,
+        allocated_after = end.allocated_bytes,
+        live_before = start.live_bytes,
+        live_after = end.live_bytes,
+        peak_allocated = end.interval_peak_allocated_bytes,
+        peak_live = end.interval_peak_live_bytes,
+        peak_submissions = end.interval_peak_submissions,
+        allocations = end.allocations - start.allocations,
+        reuses = end.reuses - start.reuses,
+        reused_bytes = end.reused_bytes - start.reused_bytes,
+        metal_allocated_bytes = copy(end.metal_allocated_bytes),
+        metal_recommended_working_set_bytes = copy(end.metal_recommended_working_set_bytes),
+    })
+}
+
+pub fn storage_finish(device: Option[gpu.Device], output: Option[Str], start: Option[Snapshot], workload: Str) -> Result[(), ControlError] {
+    let first = copy(start) else {
+        return .Ok(())
+    }
+    let path = copy(output) else {
+        return .Err(.Contract)
+    }
+    let last = observe(device)?
+    defer let report = storage_interval(workload, first, last) else {
+        return .Err(.Contract)
+    }
+    defer var text = String.new()
+    let _ = json.encode(&text, report) else |error| {
+        error.release()
+        return .Err(.Contract)
+    }
+    let _ = fs.save_atomic(fs.Path.from_str(path)?, text.view().as_bytes(), policy: .CreateNew) else |_| {
+        return .Err(.Contract)
+    }
+    .Ok(())
+}
+
+test "storage measurements are opt-in and refuse CPU requests" {
+    defer let device: Option[gpu.Device] = .None
+    testing.assert(storage_start(device, .None).unwrap().is_none(), "ordinary control opened storage capture")?
+    testing.assert(storage_start(device, .Some("observation.json")).is_err(), "CPU accepted device capture")
+}
+
+test "storage intervals report deltas and reject inconsistent observations" {
+    let first = Snapshot {
+        host_ns = 1,
+        allocated_bytes = 120,
+        live_bytes = 60,
+        interval_peak_allocated_bytes = 125,
+        interval_peak_live_bytes = 90,
+        allocations = 4,
+        reuses = 3,
+        reused_bytes = 72,
+        active_submissions = 0,
+        interval_peak_submissions = 1,
+        metal_allocated_bytes = .None,
+        metal_recommended_working_set_bytes = .None,
+    }
+    var last = copy(first)
+    last.host_ns = 9
+    last.allocations += 3
+    last.reuses += 2
+    last.reused_bytes += 96
+    last.interval_peak_live_bytes = 150
+    last.interval_peak_allocated_bytes = 180
+    defer let report = storage_interval("training", first, last).unwrap()
+    testing.assert(report.allocations == 3 && report.reuses == 2 && report.reused_bytes == 96, "reported cumulative counters")?
+    testing.assert(report.peak_live == 150 && report.peak_allocated == 180, "lost interval peaks")?
+    last.active_submissions = 1
+    testing.assert(storage_interval("training", first, last).is_none(), "reported unfinished work")?
+    last.active_submissions = 0
+    last.reuses = 0
+    testing.assert(storage_interval("training", first, last).is_none(), "accepted counter reset")?
+    last.reuses = 3
+    last.interval_peak_live_bytes = 1
+    testing.assert(storage_interval("training", first, last).is_none(), "accepted impossible peak")
+}

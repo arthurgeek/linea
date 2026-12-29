@@ -1,0 +1,30 @@
+import std.nn
+
+use nn.ModuleSpec
+use nn.Module
+
+pub fn impossible_spec() {
+    let a = nn.seeded_dense[2, 4]("left")
+    let b = nn.seeded_dense[8, 2]("right")
+    a.then(b).release()
+}
+
+pub fn forge[L: nn.Module, R: nn.Module](sink left: L, sink right: R) -> nn.Sequential[L, R] where carries(left, right) {
+    .{ first = left, second = right }
+}
+
+pub fn bypass[L: nn.Module, R: nn.Module](sink left: L, sink right: R) -> nn.Sequential[L, R] where carries(left, right) {
+    nn.Sequential.new(left, right)
+}
+
+pub fn bypass_spec[L: nn.ModuleSpec, R: nn.ModuleSpec](sink left: L, sink right: R) -> nn.SequenceSpec[L, R] where carries(left, right) {
+    nn.SequenceSpec.new(left, right)
+}
+
+pub fn forge_spec[L: nn.ModuleSpec, R: nn.ModuleSpec](sink left: L, sink right: R) -> nn.SequenceSpec[L, R] where carries(left, right) {
+    .{ first = left, second = right }
+}
+
+fn main() -> UInt8 {
+    0
+}

@@ -1,0 +1,569 @@
+import std.gpu
+import std.mem
+import std.tensor
+import std.task
+import std.testing
+
+@(copyable, derive(Equatable))
+pub enum ClassificationTie {
+    First,
+    Last,
+}
+
+/// The evaluated batch's scores, predictions, mean cross-entropy and accuracy.
+/// Nonfinite scores or loss are refused before a result is published.
+pub struct ClassificationReport[let rows: UInt64, let classes: UInt64] {
+    logits: [[Float32; classes]; rows],
+    predictions: [UInt32; rows],
+    loss: Float32,
+    correct: UInt64,
+}
+
+impl[let rows: UInt64, let classes: UInt64] ClassificationReport[rows, classes] {
+    pub fn accuracy(self: Self) -> Float64 {
+        Float64(self.correct) / Float64(rows)
+    }
+
+    pub fn all_correct(self: Self) -> Bool {
+        self.correct == rows
+    }
+}
+
+// Classify a finite row without evaluating a loss for an arbitrary label.
+fn classification_argmax(scores: mem.Slice[Float32], ties: ClassificationTie) -> Result[UInt32, TrainingError] {
+    if scores.length() == 0 || scores.length() - 1 > UInt64(UInt32.max) {
+        return .Err(.InvalidState)
+    }
+    var chosen = UInt64(0)
+    for column in UInt64(0)..scores.length() {
+        let score = scores[column]
+        if !score.is_finite() {
+            return .Err(.Nonfinite)
+        }
+        let best = scores[chosen]
+        if score > best || (ties == .Last && score == best) {
+            chosen = column
+        }
+    }
+    .Ok(UInt32(chosen))
+}
+
+fn classification_report[let rows: UInt64, let classes: UInt64](sink logits: [[Float32; classes]; rows], labels: [UInt32; rows], loss: Float32, ties: ClassificationTie) -> Result[ClassificationReport[rows, classes], TrainingError] {
+    if rows == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) {
+        return .Err(.InvalidState)
+    }
+    if !loss.is_finite() {
+        return .Err(.Nonfinite)
+    }
+    var predictions: [UInt32; rows] = mem.filled(0)
+    var correct = UInt64(0)
+    for row in UInt64(0)..rows {
+        if UInt64(labels[row]) >= classes {
+            return .Err(.InvalidState)
+        }
+        predictions[row] = classification_argmax(logits[row].as_slice(), ties)?
+        if predictions[row] == labels[row] {
+            correct += 1
+        }
+    }
+    .Ok(.{ logits, predictions, loss, correct })
+}
+
+/// Evaluate the same model forward callable on the chosen execution device.
+/// The resident path compiles only forward operations and retains just the
+/// logits and loss. Both paths explicitly return the requested host scores.
+pub fn evaluate_classifier[let rows: UInt64, let columns: UInt64, let classes: UInt64, F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], inout forward: F, device: Option[gpu.Device], ties: ClassificationTie = .First, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic) -> Result[ClassificationReport[rows, classes], TrainingError] {
+    if rows == 0 || columns == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) {
+        return .Err(.InvalidState)
+    }
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: device.is_some(), workers: workers, numerics: numerics)
+    defer let bindings = model.bind(&graph)?
+    let input = &graph.input(inputs.as_slice().flatten(), [rows, columns])?
+    let logits = &forward(&graph, bindings, input)?
+    let logits_node = graph.node_id(logits)?
+    if graph.recording().node_shape(logits_node)? != [rows, classes] {
+        return .Err(.InvalidState)
+    }
+    let loss = &graph.cross_entropy(logits, labels.as_slice())?
+    let (scores, mean) = match read device {
+        Some(accelerator) => {
+            defer var resident = ResidentClassifierEvaluation.compile(accelerator, graph, input, logits, loss, labels.as_slice())?
+            let (prediction, scalar) = &resident.evaluate(accelerator)?
+            defer let scores = prediction
+            defer let mean = scalar
+            defer var scratch: mem.Vec[Float32] = mem.Vec.new()
+            let output_scores = gpu.download_matrix[rows, classes, Float32, mem.GpuBuffer](scores, &scratch)?
+            let mean_loss = gpu.download_matrix[1, 1, Float32, mem.GpuBuffer](mean, &scratch)?
+            (output_scores, mean_loss[0][0])
+        },
+        None => {
+            let scores = graph.values(logits, [rows, classes])?
+            var matrix: [[Float32; classes]; rows] = mem.filled(mem.filled[Float32, classes](0.0))
+            for row in UInt64(0)..rows {
+                for column in UInt64(0)..classes {
+                    matrix[row][column] = scores[row * classes + column]
+                }
+            }
+            (matrix, graph.values(loss, [UInt64(1), 1])?[0])
+        },
+    }
+    classification_report(scores, labels, mean, ties)
+}
+
+// The same forward-only graph and exact output/feature identities are
+// used by both executors.
+fn classifier_forward_program(graph: Graph, input: Value, logits: Value, loss: Value) -> Result[(tensor.MatrixProgram, UInt64, UInt64, UInt64), TrainingError] {
+    let input_node = graph.node_id(input)?
+    let logits_node = graph.node_id(logits)?
+    let output = graph.node_id(loss)?
+    let empty: [UInt64; 0] = []
+    let (created, observed) = graph.recording().matrix_program_observed(output, requested: .Some(empty.as_slice()))?
+    defer let program = created
+    defer let mapping = observed
+    let score_slot = mapping.slot(logits_node) else {
+        return .Err(.InvalidState)
+    }
+    let feature_slot = feature_binding(program, input_node) else {
+        return .Err(.InvalidState)
+    }
+    let loss_slot = program.output()
+    .Ok((program, feature_slot, score_slot, loss_slot))
+}
+
+// A forward-only recording and its persistent device bindings. All calls
+// settle the preceding replay before a feature or label allocation changes.
+@(opaque, derive(Release))
+struct ResidentClassifierEvaluation {
+    execution: gpu.MatrixExecutionPlan[mem.GpuBuffer],
+    bindings: ResidentWeights,
+    targets: mem.Vec[gpu.ClassTargets[mem.GpuBuffer]],
+    seed: tensor.Matrix[Float32, gpu.Storage],
+    feature_slot: UInt64,
+    score_slot: UInt64,
+    loss_slot: UInt64,
+    device_instance: UInt64,
+}
+
+impl ResidentClassifierEvaluation {
+    fn compile(device: gpu.Device, graph: Graph, input: Value, logits: Value, loss: Value, labels: mem.Slice[UInt32]) -> Result[Self, TrainingError] {
+        let (created, feature_slot, score_slot, loss_slot) = classifier_forward_program(graph, input, logits, loss)?
+        defer let program = created
+        defer var bindings: ResidentWeights = mem.Vec.new()
+        bind_recorded(device, *graph.recording(), program, &bindings)?
+        defer let targets = gpu.bind_class_targets(device, program, labels)?
+        let selection = gpu.MatrixSelection.compile(program, [score_slot, loss_slot].as_slice())?
+        defer let execution: gpu.MatrixExecutionPlan[mem.GpuBuffer] = gpu.MatrixExecutionPlan.new_in(selection, mem.system(), 1)?
+        let seed = device.matrix([[Float32(1.0)]])?
+        .Ok(.{ execution, bindings, targets, seed, feature_slot, score_slot, loss_slot, device_instance = device.instance() })
+    }
+
+    fn refresh(inout self: Self, device: gpu.Device, inputs: mem.Slice[Float32], labels: mem.Slice[UInt32]) -> Result[(), TrainingError] {
+        if device.instance() != self.device_instance || self.execution.available() != 1 {
+            return .Err(.InvalidState)
+        }
+        gpu.overwrite_input(&self.bindings[self.feature_slot], inputs)?
+        gpu.refresh_class_targets(&self.targets, labels)?
+        .Ok(())
+    }
+
+    fn evaluate(inout self: Self, device: gpu.Device) -> Result[(tensor.Matrix[Float32, gpu.Storage], tensor.Matrix[Float32, gpu.Storage]), TrainingError] {
+        if device.instance() != self.device_instance {
+            return .Err(.InvalidState)
+        }
+        let recording = self.execution.program()
+        defer let pending = gpu.bind_pending_recorded(device, self.bindings.as_slice(), *recording, 1, 0)?
+        let seed = gpu.ready(self.seed)?
+        let no_indices: [UInt32; 0] = []
+        defer var replay = &self.execution.queue(pending, seed, targets: .Some(self.targets.as_slice()), indices: no_indices.as_slice(), prepared_transposes: .None)?
+        defer let prediction = &replay.take(self.score_slot).unwrap().wait()?
+        defer let scalar = &replay.take(self.loss_slot).unwrap().wait()?
+        let workspace = replay.recycle()?
+        &self.execution.recycle(workspace)?
+        .Ok((prediction, scalar))
+    }
+}
+
+// CPU observations retain the selected outputs in one forward plan.
+@(opaque, derive(Release))
+struct CpuClassifierEvaluation {
+    execution: tensor.CpuMatrixForwardPlan,
+    feature_slot: UInt64,
+    score_slot: UInt64,
+    loss_slot: UInt64,
+}
+
+impl CpuClassifierEvaluation {
+    fn compile(graph: Graph, input: Value, logits: Value, loss: Value, workers: task.Policy) -> Result[Self, TrainingError] {
+        let (created, feature_slot, score_slot, loss_slot) = classifier_forward_program(graph, input, logits, loss)?
+        defer let program = created
+        defer var bindings: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
+        &bindings.reserve(program.input_count())?
+        for slot in UInt64(0)..program.input_count() {
+            let step = copy(program.steps()[slot])
+            let node = match copy(step.operation) {
+                Input(node) => node,
+                _ => return .Err(.InvalidState),
+            }
+            let values = graph.recording().value_slice(node, step.shape)?
+            &bindings.push(tensor.from_slice(values, step.shape)?).unwrap()
+        }
+        let execution = tensor.CpuMatrixForwardPlan.new_selected(program, bindings, [score_slot, loss_slot].as_slice(), mutable_inputs: [feature_slot].as_slice(), workers: workers)?
+        .Ok(.{ execution, feature_slot, score_slot, loss_slot })
+    }
+
+    fn refresh(inout self: Self, inputs: mem.Slice[Float32]) -> Result[(), TrainingError] {
+        .Ok((&self.execution.refresh_input(self.feature_slot, inputs))?)
+    }
+
+    fn evaluate(inout self: Self, labels: mem.Slice[UInt32], classes: UInt64) -> Result[(UInt64, Float32), TrainingError] {
+        let no_indices: [UInt32; 0] = []
+        (&self.execution.run_selected(no_indices.as_slice(), labels))?
+        let logits = self.execution.output_at(self.score_slot) else {
+            return .Err(.InvalidState)
+        }
+        let loss = self.execution.output_at(self.loss_slot) else {
+            return .Err(.InvalidState)
+        }
+        let mean = loss.values()[0]
+        if !mean.is_finite() {
+            return .Err(.Nonfinite)
+        }
+        let correct = host_classification_metrics(logits.values(), labels, classes)?
+        .Ok((correct, mean))
+    }
+}
+
+@derive(Release)
+enum ClassifierEvaluation {
+    Cpu(CpuClassifierEvaluation),
+    Resident(ResidentClassifierEvaluation),
+}
+
+// Record once and discard the temporary tape as soon as the chosen
+// executor owns its checked bindings.
+fn prepare_classifier_evaluation[let rows: UInt64, let columns: UInt64, F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], classes: UInt64, inout forward: F, device: Option[gpu.Device], numerics: Numerics, workers: task.Policy) -> Result[ClassifierEvaluation, TrainingError] {
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true, workers: workers, numerics: numerics)
+    defer let bindings = model.bind(&graph)?
+    let input = &graph.input(inputs.as_slice().flatten(), [rows, columns])?
+    let logits = &forward(&graph, bindings, input)?
+    if graph.shape(logits)? != [rows, classes] {
+        return .Err(.InvalidState)
+    }
+    let loss = &graph.cross_entropy(logits, labels.as_slice())?
+    match read device {
+        Some(accelerator) => .Ok(.Resident(ResidentClassifierEvaluation.compile(accelerator, graph, input, logits, loss, labels.as_slice())?)),
+        None => .Ok(.Cpu(CpuClassifierEvaluation.compile(graph, input, logits, loss, workers)?)),
+    }
+}
+
+pub struct ClassificationMetrics {
+    loss: Float64,
+    correct: UInt64,
+    samples: UInt64,
+}
+
+impl ClassificationMetrics {
+    pub fn accuracy(self: Self) -> Float64 {
+        Float64(self.correct) / Float64(self.samples)
+    }
+}
+
+fn count_predictions(predictions: mem.Slice[UInt64], labels: mem.Slice[UInt32]) -> Result[UInt64, TrainingError] {
+    if predictions.length() != labels.length() {
+        return .Err(.InvalidState)
+    }
+    var correct = UInt64(0)
+    for row in UInt64(0)..labels.length() {
+        if predictions[row] == UInt64(labels[row]) {
+            correct += 1
+        }
+    }
+    .Ok(correct)
+}
+
+// Compute first-maximum predictions from CPU plan values without copying
+// the whole score matrix. All nonfinite scores are refused, including
+// excluded competitors whose cross-entropy loss may otherwise be finite.
+fn host_classification_metrics(scores: mem.Slice[Float32], labels: mem.Slice[UInt32], classes: UInt64) -> Result[UInt64, TrainingError] {
+    var correct = UInt64(0)
+    for row in UInt64(0)..labels.length() {
+        let start = row * classes
+        var predicted = UInt64(0)
+        for column in UInt64(0)..classes {
+            let score = scores[start + column]
+            if !score.is_finite() {
+                return .Err(.Nonfinite)
+            }
+            if score > scores[start + predicted] {
+                predicted = column
+            }
+        }
+        if predicted == UInt64(labels[row]) {
+            correct += 1
+        }
+    }
+    .Ok(correct)
+}
+
+/// Evaluate changing fixed-geometry batches. GPU evaluation records once
+/// and reads back only loss and argmax coordinates. CPU defaults to eager
+/// recording per batch so arbitrary stateful callbacks retain their contract.
+/// `prepared: true` records once on CPU as well: choose it for a stable,
+/// replay-compatible forward graph whose callback need only run once.
+/// The first maximal class is selected when scores tie.
+pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, classes: UInt64, batches: UInt64, inout sample: B, inout forward: F, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = false) -> Result[ClassificationMetrics, E] {
+    if rows == 0 || columns == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) || batches == 0 || batches > UInt64.max / rows {
+        return .Err(E.from(TrainingError.InvalidState))
+    }
+    var inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
+    var labels: [UInt32; rows] = mem.filled(0)
+    var total_loss = Float64(0.0)
+    var correct = UInt64(0)
+    &sample(0, &inputs, &labels)?
+    if device.is_none() && !prepared {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(workers: workers, numerics: numerics)
+        defer var bindings = model.bind(&graph).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+        for index in UInt64(0)..batches {
+            if index != 0 {
+                &sample(index, &inputs, &labels)?
+                &graph.reset().map_err(|sink error| E.from(TrainingError.Graph(error)))?
+                model.bind_into(&graph, &bindings).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+            }
+            let input = &graph.input(inputs.as_slice().flatten(), [rows, columns]).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+            let logits = &forward(&graph, bindings, input).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+            if graph.shape(logits).map_err(|sink error| E.from(TrainingError.Graph(error)))? != [rows, classes] {
+                return .Err(E.from(TrainingError.InvalidState))
+            }
+            let loss = &graph.cross_entropy(logits, labels.as_slice()).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+            let mean = graph.values(loss, [UInt64(1), 1]).map_err(|sink error| E.from(TrainingError.Graph(error)))?[0]
+            if !mean.is_finite() {
+                return .Err(E.from(TrainingError.Nonfinite))
+            }
+            let scores = graph.values(logits, [rows, classes]).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+            correct += host_classification_metrics(scores, labels.as_slice(), classes).map_err(|sink error| E.from(error))?
+            total_loss += Float64(mean)
+        }
+    } else {
+        let planned = prepare_classifier_evaluation(model, inputs, labels, classes, &forward, device, numerics, workers).map_err(|sink error| E.from(error))?
+        match planned {
+            Resident(plan) => {
+                defer var resident = plan
+                match read device {
+                    Some(accelerator) => {
+                        for index in UInt64(0)..batches {
+                            if index != 0 {
+                                &sample(index, &inputs, &labels)?
+                                &resident.refresh(accelerator, inputs.as_slice().flatten(), labels.as_slice()).map_err(|sink error| E.from(error))?
+                            }
+                            let (scores, scalar) = &resident.evaluate(accelerator).map_err(|sink error| E.from(error))?
+                            defer let logits = scores
+                            defer let loss = scalar
+                            defer let loss_values = gpu.download(loss).map_err(|sink error| E.from(TrainingError.Device(error)))?
+                            let mean = loss_values[0]
+                            if !mean.is_finite() {
+                                return .Err(E.from(TrainingError.Nonfinite))
+                            }
+                            defer let predictions = logits.argmax[1](1).map_err(|sink error| E.from(TrainingError.Device(error)))?
+                            defer let values = gpu.download(predictions).map_err(|sink error| E.from(TrainingError.Device(error)))?
+                            correct += count_predictions(values.as_slice(), labels.as_slice()).map_err(|sink error| E.from(error))?
+                            total_loss += Float64(mean)
+                        }
+                    },
+                    None => return .Err(E.from(TrainingError.InvalidState)),
+                }
+            },
+            Cpu(plan) => {
+                defer var host = plan
+                for index in UInt64(0)..batches {
+                    if index != 0 {
+                        &sample(index, &inputs, &labels)?
+                        &host.refresh(inputs.as_slice().flatten()).map_err(|sink error| E.from(error))?
+                    }
+                    let (matches, mean) = &host.evaluate(labels.as_slice(), classes).map_err(|sink error| E.from(error))?
+                    correct += matches
+                    total_loss += Float64(mean)
+                }
+            },
+        }
+    }
+    .Ok(.{ loss = total_loss / Float64(batches), correct, samples = rows * batches })
+}
+
+test "classification evaluation rejects nonfinite scores and resolves configurable ties" {
+    let scores = [[Float32(3.0), 3.0, 1.0], [1.0, 2.0, 2.0]]
+    let labels = [UInt32(1), 2]
+    let first = classification_report(copy(scores), labels, 1.0, .First).unwrap()
+    let last = classification_report(scores, labels, 1.0, .Last).unwrap()
+    testing.assert_eq(first.predictions, [UInt32(0), 1], "first maximum")?
+    testing.assert_eq(last.predictions, labels, "last maximum")?
+    testing.assert_eq(last.accuracy(), Float64(1.0), "batch accuracy")?
+    let invalid = classification_report([[Float32.from_bits(2143289344), 1.0]], [UInt32(1)], 1.0, .First)
+    testing.assert(invalid.is_err(), "NaN prediction accepted")?
+    let infinite = classification_report([[Float32(0.0), Float32.from_bits(2139095040)]], [UInt32(1)], 1.0, .Last)
+    testing.assert(infinite.is_err(), "infinite prediction accepted")
+}
+
+test "classification evaluation retains logits and loss from the same CPU and resident model" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var parameters = Parameters.new()
+    defer let layer = Linear.from_rows(&parameters, "classifier", weights: [[Float32(1.0), 0.0], [0.0, 1.0], [-1.0, -1.0]], bias: [Float32(0.0), 0.0, 0.0], group: group).unwrap()
+    let held = borrow layer
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        held.forward(&graph, bindings, input)
+    }
+    let features = [[Float32(1.0), 0.0], [0.0, 1.0]]
+    let labels = [UInt32(0), 1]
+    defer let host: Option[gpu.Device] = .None
+    let cpu: Result[ClassificationReport[2, 3], TrainingError] = evaluate_classifier(parameters, features, labels, &forward, device: host)
+    let expected = cpu.unwrap()
+    testing.assert_eq(expected.predictions, labels, "CPU score predictions")?
+    testing.assert_eq(expected.logits, [[Float32(1.0), 0.0, -1.0], [0.0, 1.0, -1.0]], "CPU score orientation")?
+    let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer let execution: Option[gpu.Device] = .Some(device)
+    let gpu_result: Result[ClassificationReport[2, 3], TrainingError] = evaluate_classifier(parameters, features, labels, &forward, device: execution)
+    let actual = gpu_result.unwrap()
+    testing.assert_eq(actual.predictions, labels, "resident score predictions")?
+    testing.assert_eq(actual.logits, expected.logits, "resident score orientation")?
+    testing.assert((actual.loss - expected.loss).abs() <= 0.00001, "resident loss")
+}
+
+test "classification batch metrics refresh resident features and targets with one plan" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var parameters = Parameters.new()
+    defer let layer = Linear.from_rows(&parameters, "classifier", weights: [[Float32(1.0), 0.0], [0.0, 1.0]], bias: [Float32(0.0), 0.0], group: group).unwrap()
+    let held = borrow layer
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        held.forward(&graph, bindings, input)
+    }
+    var sample = inout [] |index: UInt64, inout inputs: [[Float32; 2]; 2], inout labels: [UInt32; 2]| -> Result[(), FixedStepError] {
+        if index == 0 {
+            inputs = [[Float32(1.0), 0.0], [0.0, 1.0]]
+            labels = [UInt32(0), 1]
+        } else {
+            inputs = [[Float32(0.0), 4.0], [2.0, 0.0]]
+            labels = [UInt32(1), 1]
+        }
+        .Ok(())
+    }
+    defer let cpu: Option[gpu.Device] = .None
+    let expected = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: cpu).unwrap()
+    testing.assert_eq(expected.correct, UInt64(3), "CPU changed samples")?
+    testing.assert_eq(expected.samples, UInt64(4), "CPU sample count")?
+    let prepared = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: cpu, prepared: true).unwrap()
+    testing.assert_eq(prepared.correct, expected.correct, "prepared CPU correct count")?
+    testing.assert_eq(prepared.samples, expected.samples, "prepared CPU sample count")?
+    testing.assert_eq(prepared.loss.to_bits(), expected.loss.to_bits(), "prepared CPU loss bits")?
+    let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer let execution: Option[gpu.Device] = .Some(device)
+    let actual = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: execution).unwrap()
+    testing.assert_eq(actual.correct, expected.correct, "resident feature and label refresh")?
+    testing.assert_eq(actual.samples, expected.samples, "resident sample count")?
+    testing.assert((actual.loss - prepared.loss).abs() <= 0.00001, "resident loss of changed batches")?
+    defer let empty = Parameters.new()
+    var identity = inout [] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let _ = borrow bindings
+        graph.value_at(graph.node_id(input)?)
+    }
+    var bad = inout [] |_index: UInt64, inout inputs: [[Float32; 2]; 1], inout labels: [UInt32; 1]| -> Result[(), FixedStepError] {
+        inputs = [[Float32.from_bits(4286578688), 0.0]]
+        labels = [UInt32(1)]
+        .Ok(())
+    }
+    match evaluate_classifier_batches(empty, 2, 1, &bad, &identity, device: execution) {
+        Err(Training(Nonfinite)) => .Ok(()),
+        Err(_) => testing.assert(false, "resident evaluation returned the wrong nonfinite diagnostic"),
+        Ok(_) => testing.assert(false, "resident evaluation accepted a nonfinite masked competitor"),
+    }
+}
+
+test "prepared CPU classification records once and exactly matches repeated eager batches" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var parameters = Parameters.new()
+    defer let layer = Linear.from_rows(&parameters, "classifier", weights: [[Float32(1.0), 0.0], [0.0, 1.0]], bias: [Float32(0.0), 0.0], group: group).unwrap()
+    let held = borrow layer
+    var prepared_calls = UInt64(0)
+    var forward = inout [held, inout prepared_calls] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        prepared_calls += 1
+        held.forward(&graph, bindings, input)
+    }
+    var sample = inout [] |index: UInt64, inout inputs: [[Float32; 2]; 2], inout labels: [UInt32; 2]| -> Result[(), FixedStepError] {
+        if index == 0 {
+            inputs = [[Float32(1.0), 1.0], [0.0, 2.0]]
+            labels = [UInt32(0), 1]
+        } else {
+            inputs = [[Float32(0.0), 4.0], [2.0, 0.0]]
+            labels = [UInt32(1), 1]
+        }
+        .Ok(())
+    }
+    defer let device: Option[gpu.Device] = .None
+    let planned = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: device, prepared: true, workers: .Sequential).unwrap()
+    testing.assert_eq(prepared_calls, UInt64(1), "prepared callback was re-recorded")?
+    var eager_calls = UInt64(0)
+    var eager_forward = inout [held, inout eager_calls] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        eager_calls += 1
+        held.forward(&graph, bindings, input)
+    }
+    let eager = evaluate_classifier_batches(parameters, 2, 2, &sample, &eager_forward, device: device, workers: .Sequential).unwrap()
+    testing.assert_eq(eager_calls, UInt64(2), "legacy eager callback count changed")?
+    testing.assert_eq(planned.correct, UInt64(3), "changed features, labels or first tie")?
+    testing.assert_eq(planned.correct, eager.correct, "exact eager correctness")?
+    testing.assert_eq(planned.samples, eager.samples, "exact sample count")?
+    testing.assert_eq(planned.loss.to_bits(), eager.loss.to_bits(), "exact eager loss bits")
+}
+
+test "prepared CPU evaluation refuses nonfinite logits and eager-only callback without fallback" {
+    defer let parameters = Parameters.new()
+    defer let device: Option[gpu.Device] = .None
+    var identity = inout [] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let _ = borrow bindings
+        graph.value_at(graph.node_id(input)?)
+    }
+    var bad = inout [] |_index: UInt64, inout inputs: [[Float32; 2]; 1], inout labels: [UInt32; 1]| -> Result[(), FixedStepError] {
+        inputs = [[Float32.from_bits(4286578688), 0.0]]
+        labels = [UInt32(1)]
+        .Ok(())
+    }
+    for prepared in [false, true] {
+        match evaluate_classifier_batches(parameters, 2, 1, &bad, &identity, device: device, prepared: prepared) {
+            Err(Training(Nonfinite)) => (),
+            Err(_) => return testing.assert(false, "wrong nonfinite diagnostic"),
+            Ok(_) => return testing.assert(false, "nonfinite score accepted"),
+        }
+    }
+
+    // The eager callback may ignore the input and derive its graph on every
+    // batch. That remains valid by default, and an opted-in replay refuses
+    // the missing feature binding without calling the callback a second time.
+    var calls = UInt64(0)
+    var independent = inout [inout calls] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let _ = borrow bindings
+        let _ = borrow input
+        calls += 1
+        &graph.input([Float32(1.0), 0.0].as_slice(), [UInt64(1), 2])
+    }
+    var sample = inout [] |_index: UInt64, inout inputs: [[Float32; 2]; 1], inout labels: [UInt32; 1]| -> Result[(), FixedStepError] {
+        inputs = [[Float32(0.0), 0.0]]
+        labels = [UInt32(0)]
+        .Ok(())
+    }
+    let eager = evaluate_classifier_batches(parameters, 2, 2, &sample, &independent, device: device).unwrap()
+    testing.assert_eq(eager.correct, UInt64(2), "eager-only callback stopped working")?
+    match evaluate_classifier_batches(parameters, 2, 2, &sample, &independent, device: device, prepared: true) {
+        Err(Training(InvalidState)) => (),
+        Err(_) => return testing.assert(false, "wrong replay refusal"),
+        Ok(_) => return testing.assert(false, "unbound feature accepted"),
+    }
+    testing.assert_eq(calls, UInt64(3), "prepared refusal silently retried callback")
+}

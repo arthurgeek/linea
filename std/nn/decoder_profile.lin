@@ -1,0 +1,139 @@
+import std.gpu
+import std.mem
+import std.num
+import std.task
+import std.tensor
+import std.testing
+
+/// Per-layer observations from the actual forward computation. The two
+/// residual summaries center each feature row separately before pooling.
+@(copyable, derive(Release))
+pub struct DecoderLayerProfile {
+    attention: num.PairedRowSummary,
+    feed_forward: num.PairedRowSummary,
+    activation_rms: Float64,
+    activation_count: UInt64,
+    activation_zeros: UInt64,
+}
+
+fn residual_statistics(residual: tensor.HostMatrix, branch: tensor.HostMatrix) -> Result[num.PairedRowSummary, TrainingError] {
+    let shape = residual.dimensions()
+    let rows = shape[0]
+    let width = shape[1]
+    if rows == 0 || width == 0 || branch.dimensions() != [rows, width] {
+        return .Err(.InvalidState)
+    }
+    var stats = num.PairedRows.new()
+    for row in UInt64(0)..rows {
+        let offset = row * width
+        let before = residual.values().subspan(offset, width).unwrap()
+        let update = branch.values().subspan(offset, width).unwrap()
+        &stats.include(before, update).map_err(|sink _error| TrainingError.Nonfinite)?
+    }
+    .Ok(stats.summary().unwrap())
+}
+
+fn summarize_decoder_layer(values: mem.Slice[tensor.HostMatrix]) -> Result[DecoderLayerProfile, TrainingError] {
+    if values.length() != 5 || values[4].dimensions()[0] != values[0].dimensions()[0] {
+        return .Err(.InvalidState)
+    }
+    let attention = residual_statistics(values[0], values[1])?
+    let feed_forward = residual_statistics(values[2], values[3])?
+    let activated = values[4].values()
+    var energy = tensor.ActivationRms.new()
+    &energy.include(activated).map_err(|sink _error| TrainingError.Nonfinite)?
+    let rms = energy.value() else {
+        return .Err(.InvalidState)
+    }
+    var zeros = UInt64(0)
+    for value in activated {
+        if *value == 0.0 {
+            zeros += 1
+        }
+    }
+    .Ok(.{ attention, feed_forward, activation_rms = rms, activation_count = energy.count(), activation_zeros = zeros })
+}
+
+// The observation plan owns the output slots. Only the requested profile
+// downloads intermediate values, and no allocation or transfer is added
+// to ordinary training, scoring or generation.
+fn observe_decoder(model: Parameters, graph: Graph, bindings: ParameterBindings, root: Value, selected: mem.Slice[Value], ids: mem.Slice[UInt32], device: Option[gpu.Device], workers: task.Policy) -> Result[mem.Vec[tensor.HostMatrix], TrainingError] {
+    let labels: [UInt32; 0] = []
+    defer var values: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
+    &values.reserve(selected.length())?
+    match read device {
+        None => {
+            let (prepared, retained) = CpuIndexedForwardPlan.prepare_recorded(model, graph, bindings, root, selected, ids, labels.as_slice(), workers: workers)?
+            defer var plan = prepared
+            defer let slots = retained
+            &plan.run_selected(ids, labels.as_slice())?
+            for slot in UInt64(1)..slots.length() {
+                let matrix = plan.output_at(slots[slot]) else {
+                    return .Err(.InvalidState)
+                }
+                &values.push(tensor.from_slice(matrix.values(), matrix.dimensions())?).unwrap()
+            }
+        },
+        Some(accelerator) => {
+            let (prepared, retained) = IndexedForwardPlan.prepare_recorded(accelerator, model, graph, bindings, root, selected, ids, labels.as_slice())?
+            defer var plan = prepared
+            defer let slots = retained
+            defer var replay = &plan.queue_selected(accelerator, ids, labels.as_slice())?
+            for slot in UInt64(0)..slots.length() {
+                let pending = &replay.take(slots[slot]) else {
+                    return .Err(.InvalidState)
+                }
+                defer let matrix = pending.wait()?
+                if slot != 0 {
+                    &values.push(tensor.cpu_matrix_from_vec(gpu.download(matrix)?, matrix.dimensions())?).unwrap()
+                }
+            }
+            &plan.finish_selected(replay)?
+        },
+    }
+    .Ok(values)
+}
+
+impl CausalDecoder {
+    /// Evaluate one batch with dropout suppressed. Each observation is
+    /// selected from the same packed graph used by the ordinary scorer.
+    pub fn profile(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[mem.Vec[DecoderLayerProfile, mem.SystemAllocator], TrainingError] {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers)
+        defer let bindings = model.bind(&graph, shapes_only: true)?
+        defer var trace: DecoderObservations = .{ mode = .Residuals, nodes = mem.Vec.new() }
+        let output = decoder_logits(&graph, self, bindings, ids, windows, span, &trace)?
+        defer var selected: mem.Vec[Value] = mem.Vec.new()
+        &selected.reserve(trace.nodes.length())?
+        for node in trace.nodes.as_slice() {
+            &selected.push(graph.value_at(*node)?).unwrap()
+        }
+        defer let values = observe_decoder(model, graph, bindings, output, selected.as_slice(), ids, device, workers)?
+        defer var result: mem.Vec[DecoderLayerProfile] = mem.Vec.new()
+        &result.reserve(self.geometry.layers)?
+        for layer in UInt64(0)..self.geometry.layers {
+            let branches = values.as_slice().subspan(5 * layer, 5) else {
+                return .Err(.InvalidState)
+            }
+            &result.push(summarize_decoder_layer(branches)?).unwrap()
+        }
+        .Ok(result)
+    }
+}
+
+test "decoder layer profile pools centered residuals and counts activation zeros" {
+    defer var observations: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
+    &observations.reserve(5).unwrap()
+    &observations.push(tensor.matrix([[Float32(1.0), 3.0], [6.0, 8.0]]).unwrap()).unwrap()
+    &observations.push(tensor.matrix([[Float32(4.0), 8.0], [1.0, 5.0]]).unwrap()).unwrap()
+    &observations.push(tensor.matrix([[Float32(5.0), 11.0], [7.0, 13.0]]).unwrap()).unwrap()
+    &observations.push(tensor.matrix([[Float32(3.0), 1.0], [8.0, 6.0]]).unwrap()).unwrap()
+    &observations.push(tensor.matrix([[Float32(0.0), 2.0, 0.0], [-2.0, 0.0, 0.0]]).unwrap()).unwrap()
+    let measured = summarize_decoder_layer(observations.as_slice()).unwrap()
+    testing.assert_eq(measured.attention.covariance, Float64(2.0), "attention covariance")?
+    testing.assert_eq(measured.feed_forward.covariance, Float64(-3.0), "feed covariance")?
+    testing.assert_eq(measured.activation_count, UInt64(6), "activation count")?
+    testing.assert_eq(measured.activation_zeros, UInt64(4), "zero count")?
+    testing.assert_close(measured.activation_rms, (Float64(8.0) / 6.0).sqrt(), .Absolute(0.000000000001), "activation RMS")?
+    testing.assert(summarize_decoder_layer(observations.as_slice().subspan(0, 4).unwrap()).is_err(), "incomplete observation accepted")
+}

@@ -59,7 +59,7 @@ struct Window {
 pub enum RenderMode {
     Sequential,
     Cpu,
-    Vulkan,
+    Gpu,
     Simd,
 }
 
@@ -94,7 +94,7 @@ fn mode_code(mode: RenderMode) -> UInt8 {
     match mode {
         Sequential => 3,
         Cpu => 0,
-        Vulkan => 1,
+        Gpu => 1,
         Simd => 2,
     }
 }
@@ -140,7 +140,7 @@ impl Window {
             3 => .Ok(.Zoom(Float32.from_bits(x), Float32.from_bits(y), true)),
             4 => .Ok(.Zoom(Float32.from_bits(x), Float32.from_bits(y), false)),
             5 => .Ok(.Select(.Simd)),
-            6 => .Ok(.Select(.Vulkan)),
+            6 => .Ok(.Select(.Gpu)),
             7 => .Ok(.Select(.Cpu)),
             8 => .Ok(.Pan(Float32.from_bits(x), Float32.from_bits(y))),
             10 => .Ok(.Select(.Sequential)),

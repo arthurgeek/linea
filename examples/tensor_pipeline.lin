@@ -1,6 +1,7 @@
 // Run one numerical pipeline on host, system-device and arena-device storage.
 import std.gpu
 import std.io
+import std.mem
 import std.tensor
 import std.testing
 
@@ -30,14 +31,13 @@ fn compute[S: tensor.Storage[Float32]](left: tensor.Matrix[Float32, S], right: t
 }
 
 fn biased_product[S: tensor.BroadcastStorage[Float32]](left: tensor.Matrix[Float32, S], right: tensor.Matrix[Float32, S], sink bias: tensor.Vector[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: left, right, bias) {
+    defer bias.release()
+    defer let product = left.matmul(right)?
     let columns = bias.dimensions()[0]
-    defer let row = bias.reshape([UInt64(1), columns]) else |original| {
-        original.release()
+    if columns != 1 && columns != product.dimensions()[1] {
         return .Err(S.shape_error())
     }
-    defer let product = left.matmul(right)?
-    defer let expanded = row.broadcast_to(product.dimensions())?
-    product.zip_with(expanded, add)
+    product.zip_broadcast(bias, add)
 }
 
 fn main() -> Result[UInt8, PipelineError] {
@@ -108,6 +108,43 @@ test "CPU tensor pipeline broadcasts a column bias" {
     defer let result = biased_product(left, right, bias).unwrap()
     let expected = [Float32(68.0), 62.0, 149.0, 152.0]
     testing.assert_eq(result.values(), expected.as_slice(), "CPU pipeline applied the bias to the wrong columns")?
+}
+
+test "a singleton bias expands but the matrix never expands to the bias" {
+    defer let left = tensor.matrix([[Float32(2.0)]]).unwrap()
+    defer let right = tensor.matrix([[Float32(3.0), 4.0]]).unwrap()
+    let scalar_bias = tensor.from_slice([Float32(1.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer let output = biased_product(left, right, scalar_bias).unwrap()
+    testing.assert_eq(output.values(), [Float32(7.0), 9.0].as_slice(), "singleton bias")?
+    defer let narrow = tensor.matrix([[Float32(3.0)]]).unwrap()
+    let incompatible = tensor.from_slice([Float32(1.0), 2.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let rejected = biased_product(left, narrow, incompatible)
+    testing.assert(rejected.is_err(), "bias expanded the matrix")?
+    let empty: [Float32; 0] = []
+    defer let empty_right = tensor.from_slice(empty.as_slice(), [UInt64(1), 0]).unwrap()
+    let singleton = tensor.from_slice([Float32(1.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer let empty_output = biased_product(left, empty_right, singleton).unwrap()
+    testing.assert_eq(empty_output.dimensions(), [UInt64(1), 0], "empty product shape changed")?
+}
+
+test "biased product releases the consumed bias and matrix on allocation refusal" {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let left = tensor.from_slice_in(allocator.handle(), [Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let right = tensor.from_slice_in(allocator.handle(), [Float32(3.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+    for offset in UInt64(1)..3 {
+        let bias = tensor.from_slice_in(allocator.handle(), [Float32(1.0)].as_slice(), [UInt64(1)]).unwrap()
+        allocator.fail_at(.Some(allocator.attempts() + offset))
+        match biased_product(left, right, bias) {
+            Err(Allocation(_)) => {},
+            Err(_) => return testing.assert(false, "bias allocation refusal changed error category"),
+            Ok(value) => {
+                value.release()
+                return testing.assert(false, "biased product ignored allocation refusal")
+            },
+        }
+        testing.assert_eq(allocator.outstanding(), UInt64(2), "biased product retained an intermediate")?
+        allocator.fail_at(.None)
+    }
 }
 
 test "GPU pipeline matches the complete host algorithm" {

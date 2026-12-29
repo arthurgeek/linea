@@ -1,0 +1,10 @@
+import std.nn
+
+pub fn escape(inout scope: nn.ParameterScope) -> nn.ParameterScope {
+    let previous = scope
+    previous
+}
+
+fn main() -> UInt8 {
+    0
+}

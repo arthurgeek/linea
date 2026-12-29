@@ -19,6 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/utsname.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -759,6 +763,62 @@ void linea_free(unsigned long at, unsigned long size, unsigned long align) {
 #endif
 }
 
+/* Bounded, independently retained host lease slots. Each slot's generation
+ * is even when free and odd while claimed. Linear library handles own one
+ * reference per claim, so neither an owner drop nor an overlapping claim
+ * can free this table while another ticket still names it. */
+struct linea_lease_slots {
+    uint64_t count;
+    uint64_t references;
+    uint64_t generations[];
+};
+
+unsigned long linea_lease_slots_new(uint64_t count) {
+    if (!count || count > (SIZE_MAX - sizeof(struct linea_lease_slots)) / sizeof(uint64_t)) return 0;
+    struct linea_lease_slots *slots = calloc(1, sizeof(*slots) + (size_t)count * sizeof(uint64_t));
+    if (!slots) return 0;
+    slots->count = count;
+    slots->references = 1;
+    return (unsigned long)(uintptr_t)slots;
+}
+
+void linea_lease_slots_drop(unsigned long handle) {
+    struct linea_lease_slots *slots = (struct linea_lease_slots *)(uintptr_t)handle;
+    const uint64_t previous = __atomic_fetch_sub(&slots->references, 1, __ATOMIC_ACQ_REL);
+    if (!previous) abort();
+    if (previous == 1) free(slots);
+}
+
+uint64_t linea_lease_slots_available(unsigned long handle) {
+    const struct linea_lease_slots *slots = (const struct linea_lease_slots *)(uintptr_t)handle;
+    uint64_t available = 0;
+    for (uint64_t i = 0; i < slots->count; ++i) {
+        const uint64_t generation = __atomic_load_n(&slots->generations[i], __ATOMIC_ACQUIRE);
+        if (!(generation & 1) && generation != UINT64_MAX - 1) ++available;
+    }
+    return available;
+}
+
+uint64_t linea_lease_slots_claim(unsigned long handle, uint64_t *generation) {
+    struct linea_lease_slots *slots = (struct linea_lease_slots *)(uintptr_t)handle;
+    for (uint64_t i = 0; i < slots->count; ++i) {
+        uint64_t current = __atomic_load_n(&slots->generations[i], __ATOMIC_ACQUIRE);
+        if ((current & 1) || current == UINT64_MAX - 1) continue;
+        if (!__atomic_compare_exchange_n(&slots->generations[i], &current, current + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        if (__atomic_fetch_add(&slots->references, 1, __ATOMIC_RELAXED) == UINT64_MAX) abort();
+        *generation = current + 1;
+        return i + 1;
+    }
+    return 0;
+}
+
+void linea_lease_slots_retire(unsigned long handle, uint64_t index, uint64_t generation) {
+    struct linea_lease_slots *slots = (struct linea_lease_slots *)(uintptr_t)handle;
+    if (index >= slots->count || !(generation & 1) || generation == UINT64_MAX) abort();
+    if (!__atomic_compare_exchange_n(&slots->generations[index], &generation, generation + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) abort();
+    linea_lease_slots_drop(handle);
+}
+
 /* Called by a runtime entry before it hands the `len` bytes at `at`, which a
  * program handed it as its own storage, to a system call. The checking
  * allocator aborts where any of those bytes were freed or lie outside the
@@ -1337,6 +1397,39 @@ unsigned long linea_arg_span(unsigned long i, unsigned long *length) {
     if (i >= linea_arg_count()) return 0UL;
     *length = terminated_length(linea_argv[i]);
     return (unsigned long)linea_argv[i];
+}
+
+/* A stable compatibility fingerprint of the actual OS and host model.
+ * Terminate each field with a zero delimiter, including empty fields. This is
+ * distinct from a cryptographic digest of the executable itself. */
+static uint64_t host_identity_field(uint64_t hash, const char *field) {
+    const unsigned char *bytes = (const unsigned char *)field;
+    while (*bytes) {
+        (void)__builtin_mul_overflow(hash ^ *bytes, UINT64_C(1099511628211), &hash);
+        ++bytes;
+    }
+    (void)__builtin_mul_overflow(hash, UINT64_C(1099511628211), &hash);
+    return hash;
+}
+
+uint64_t linea_host_execution_identity(void) {
+    struct utsname system;
+    if (uname(&system) != 0) return 0;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    hash = host_identity_field(hash, system.sysname);
+    hash = host_identity_field(hash, system.release);
+    hash = host_identity_field(hash, system.version);
+    hash = host_identity_field(hash, system.machine);
+#if defined(__APPLE__)
+    char value[256] = {0};
+    size_t count = sizeof(value);
+    if (sysctlbyname("hw.model", value, &count, NULL, 0) != 0 || count == 0 || count > sizeof(value) || value[count - 1] != 0) return 0;
+    hash = host_identity_field(hash, value);
+    count = sizeof(value);
+    if (sysctlbyname("kern.osversion", value, &count, NULL, 0) != 0 || count == 0 || count > sizeof(value) || value[count - 1] != 0) return 0;
+    hash = host_identity_field(hash, value);
+#endif
+    return hash;
 }
 
 /* How many entries the environment held at startup, and where entry `i`

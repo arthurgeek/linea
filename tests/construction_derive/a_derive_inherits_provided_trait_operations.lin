@@ -1,0 +1,70 @@
+// Structural templates supply abstract members. Provided methods use the
+// trait's ordinary body, defaults, ownership contracts and call predicates.
+trait Counted {
+    fn fields(self: Self) -> UInt64
+
+    fn with_extra(self: Self, extra: UInt64 = 1) -> UInt64 {
+        self.fields() + extra
+    }
+
+    fn duplicate(sink self: Self) -> (Self, Self) where Self: Copyable, carries(self) {
+        (copy(self), self)
+    }
+
+    fn retire(sink self: Self) -> UInt64 where Self: Release {
+        let count = self.fields()
+        self.release()
+        count
+    }
+}
+
+template impl Counted {
+    fn fields(self: Self) -> UInt64 {
+        match read self {
+            reflect.case => reflect.case.component_count,
+        }
+    }
+}
+
+@(copyable, derive(Counted))
+struct Pair {
+    x: UInt8,
+    y: UInt8,
+}
+
+@derive(Release, Counted)
+struct OwnedEntry {
+    text: String,
+}
+
+// An all-provided parameterized trait requires no generated function.
+trait Tagged[K] {
+    fn tag(_self: Self, sink value: K) -> K where carries(value) {
+        value
+    }
+}
+
+template impl[K] Tagged[K] {}
+
+@derive(Tagged[UInt16])
+struct Tagger {}
+
+fn main() -> UInt8 {
+    let tagger = Tagger {}
+    if tagger.tag(UInt16(513)) != 513 {
+        return 1
+    }
+    let pair = Pair { x = 3, y = 4 }
+    if pair.with_extra() != 3 {
+        return 1
+    }
+    let (first, second) = pair.duplicate()
+    if first.x != 3 || second.y != 4 || second.with_extra(extra: 5) != 7 {
+        return 1
+    }
+    let owned = OwnedEntry { text = "owned".to_owned().unwrap() }
+    if owned.retire() != 1 {
+        return 1
+    }
+    0
+}

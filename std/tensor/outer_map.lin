@@ -1,0 +1,269 @@
+import std.mem
+import std.io.core
+import std.task
+import std.testing
+
+/// Cartesian mapping of two independently typed storage domains. The result
+/// has one row per row element and one column per column element, in the
+/// column storage's allocation domain. No expanded coordinate grids are needed.
+pub trait OuterMapStorage[L, R, T, RS: Storage[R]]: Storage[L] {
+    type OutputStore
+
+    fn map_outer(self: Self, rows: RS, shape: [UInt64; 2], body: fn(column: L, row: R) -> T where carries()) -> Result[Self.OutputStore, Self.Error] where carries(.Ok: self)
+}
+
+/// Apply an ordinary binary function to every column and row pair, retaining
+/// the allocation domain of the columns. The axes need not have equal length.
+pub fn outer_map[L, R, T, RS: Storage[R], LS: OuterMapStorage[L, R, T, RS]](columns: Vector[L, LS], rows: Vector[R, RS], body: fn(column: L, row: R) -> T where carries()) -> Result[Matrix[T, LS.OutputStore], LS.Error] where LS.OutputStore: Storage[T], carries(.Ok: columns) {
+    let shape = [rows.dimensions()[0], columns.dimensions()[0]]
+    if element_count(shape).is_none() {
+        return .Err(LS.shape_error())
+    }
+    let storage = (*columns.storage()).map_outer(*rows.storage(), shape, body)?
+    let mapped = checked_storage[T, 2, LS.OutputStore](storage, shape) else {
+        return .Err(LS.shape_error())
+    }
+    .Ok(mapped)
+}
+
+impl[A: Allocator, C: Allocator, L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned] OuterMapStorage[L, R, T, Cpu[C, R]] for Cpu[A, L] {
+    type OutputStore = Cpu[A, T]
+
+    fn map_outer(self: Self, rows: Cpu[C, R], shape: [UInt64; 2], body: fn(column: L, row: R) -> T where carries()) -> Result[Cpu[A, T], CpuError] where carries(.Ok: self) {
+        let count = element_count(shape) else {
+            return .Err(.Shape)
+        }
+        if shape != [rows.values.length(), self.values.length()] {
+            return .Err(.Shape)
+        }
+        var values: mem.Vec[T, A] = allocate_in(self.values.allocator(), count)?
+        for row in rows.values.as_slice() {
+            for column in self.values.as_slice() {
+                &values.push(body(*column, *row)).unwrap()
+            }
+        }
+        .Ok(.{ values })
+    }
+}
+
+fn mixed_outer(column: Float32, row: UInt32) -> Int64 where carries() {
+    Int64(column) * 10 + Int64(row)
+}
+
+test "tensor outer map preserves mixed element types and row-major shape" {
+    defer let columns = from_slice([Float32(2.0), 3.0, 4.0].as_slice(), [UInt64(3)]).unwrap()
+    defer let rows = from_slice_typed([UInt32(5), 6].as_slice(), [UInt64(2)]).unwrap()
+    defer let mapped = outer_map(columns, rows, mixed_outer).unwrap()
+    testing.assert_eq(mapped.dimensions(), [UInt64(2), 3], "wrong Cartesian dimensions")?
+    testing.assert_eq(mapped.values(), [Int64(25), 35, 45, 26, 36, 46].as_slice(), "wrong Cartesian values")
+}
+
+/// Evaluate one fixed tile of the Cartesian grid. A caller may qualify its
+/// ordinary column array with `@simd` to request vector specialization of
+/// the same numerical body. The return uses the scalar element type of body.
+pub fn outer_map_tile[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned, let width: UInt64, F: fn(column: L, row: R) -> T where carries()](columns: [L; width], row: R, body: F) -> [T; width] where carries() {
+    var mapped: [T; width] = mem.filled(T.cpu_zero())
+    for column in UInt64(0)..width {
+        mapped[column] = body(columns[column], row)
+    }
+    mapped
+}
+
+/// A statically named, stateless numerical operation. This retains its
+/// implementation identity across worker closures, so an explicit SIMD
+/// request can lift a known scalar body rather than an opaque function value.
+pub trait OuterMapKernel[L, R, T]: Copyable {
+    fn apply(column: L, row: R) -> T where carries()
+}
+
+// Store through the caller's ordinary checked view. The fixed array's SIMD
+// request applies to its computation; the dynamic destination remains scalar.
+fn for_each_outer_column[F: inout fn(index: UInt64)](count: UInt64, inout apply: F) {
+    var index = UInt64(0)
+    while index < count {
+        &apply(index)
+        index += 1
+    }
+}
+
+// The mode is chosen through a concrete type, so a sequential CPU caller
+// never instantiates an otherwise inadmissible SIMD version of its kernel.
+trait OuterTileMode[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned, phantom K: OuterMapKernel[L, R, T]] {
+    fn evaluate[let width: UInt64](columns: [L; width], row: R) -> [T; width] where carries()
+}
+
+struct ScalarOuterTile {}
+
+struct SimdOuterTile {}
+
+impl[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned, K: OuterMapKernel[L, R, T]] OuterTileMode[L, R, T, K] for ScalarOuterTile {
+    fn evaluate[let width: UInt64](columns: [L; width], row: R) -> [T; width] where carries() {
+        outer_map_tile(
+            columns,
+            row,
+            |column: L, row_value: R| -> T where carries() {
+                K.apply(column, row_value)
+            },
+        )
+    }
+}
+
+impl[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned, K: OuterMapKernel[L, R, T]] OuterTileMode[L, R, T, K] for SimdOuterTile {
+    fn evaluate[let width: UInt64](columns: [L; width], row: R) -> [T; width] where carries() {
+        let requested: borrow @simd [L; width] = borrow columns
+        outer_map_tile(
+            *requested,
+            row,
+            |column: L, row_value: R| -> T where carries() {
+                K.apply(column, row_value)
+            },
+        )
+    }
+}
+
+/// Fill a pre-sized row-major CPU destination using reusable, fixed column
+/// tiles and disjoint row ranges. A partial tile evaluates only its valid
+/// columns, so its unused padding cannot fault. The kernel value selects
+/// the statically named operation, and contains no per-element state.
+pub fn outer_map_tiles_into[L: CpuArithmetic + Owned + Shareable, R: CpuArithmetic + Owned + Shareable, T: CpuArithmetic + Owned + Shareable, A: Allocator, let tile_width: UInt64, K: OuterMapKernel[L, R, T]](columns: mem.Slice[[L; tile_width]], width: UInt64, rows: mem.Slice[R], inout destination: mem.Vec[T, A], kernel: K, policy: task.Policy = .Sequential, on: core.Io = core.inherited) -> Result[(), CpuError] {
+    let _ = borrow kernel
+    outer_map_tiles_in_mode[L, R, T, A, tile_width, K, ScalarOuterTile](columns, width, rows, &destination, policy, on)
+}
+
+/// Request vector lowering of the same statically named outer-map kernel.
+/// The complete fixed tiles are SIMD-qualified, and the tail is scalar.
+pub fn outer_map_simd_tiles_into[L: CpuArithmetic + Owned + Shareable, R: CpuArithmetic + Owned + Shareable, T: CpuArithmetic + Owned + Shareable, A: Allocator, let tile_width: UInt64, K: OuterMapKernel[L, R, T]](columns: mem.Slice[[L; tile_width]], width: UInt64, rows: mem.Slice[R], inout destination: mem.Vec[T, A], kernel: K, policy: task.Policy = .Sequential, on: core.Io = core.inherited) -> Result[(), CpuError] {
+    let _ = borrow kernel
+    outer_map_tiles_in_mode[L, R, T, A, tile_width, K, SimdOuterTile](columns, width, rows, &destination, policy, on)
+}
+
+fn outer_map_tiles_in_mode[L: CpuArithmetic + Owned + Shareable, R: CpuArithmetic + Owned + Shareable, T: CpuArithmetic + Owned + Shareable, A: Allocator, let tile_width: UInt64, K: OuterMapKernel[L, R, T], M: OuterTileMode[L, R, T, K]](columns: mem.Slice[[L; tile_width]], width: UInt64, rows: mem.Slice[R], inout destination: mem.Vec[T, A], policy: task.Policy, on: core.Io) -> Result[(), CpuError] {
+    if tile_width == 0 || policy.worker_limit() == 0 {
+        return .Err(.Shape)
+    }
+    let count = element_count([rows.length(), width]) else {
+        return .Err(.Shape)
+    }
+    let tiles = if width == 0 {
+        UInt64(0)
+    } else {
+        1 + (width - 1) / tile_width
+    }
+    if columns.length() != tiles || destination.length() != count {
+        return .Err(.Shape)
+    }
+    if count == 0 {
+        return .Ok(())
+    }
+    var fill = inout [read columns, read rows, width, policy, on] |inout whole: mem.View[T], inout _: mem.View[T]| {
+        let work = [read columns, read rows, width] |inout part: mem.View[T], first: UInt64| {
+            for y in UInt64(0)..(part.length() / width) {
+                let row = copy(rows[first + y])
+                for tile in UInt64(0)..columns.length() {
+                    let begin = tile * tile_width
+                    let remaining = width - begin
+                    if remaining >= tile_width {
+                        let mapped = M.evaluate(columns[tile], row)
+                        for_each_outer_column(
+                            tile_width,
+                            inout [inout part, mapped, y, width, begin] |x| {
+                                part[y * width + begin + x] = copy(mapped[x])
+                            },
+                        )
+                    } else {
+                        for x in UInt64(0)..remaining {
+                            part[y * width + begin + x] = K.apply(columns[tile][x], row)
+                        }
+                    }
+                }
+            }
+        }
+        let _ = task.reduce_view(&whole, width, work, |sink _: (), sink _: ()| {}, policy: policy, on: on)
+    }
+    &destination.split(count, &fill)
+    .Ok(())
+}
+
+@copyable
+struct TileOuter {}
+
+impl OuterMapKernel[UInt32, UInt32, UInt32] for TileOuter {
+    fn apply(column: UInt32, row: UInt32) -> UInt32 where carries() {
+        if column == UInt32.max {
+            panic("outer map evaluated padding")
+        }
+        column * 10 + row
+    }
+}
+
+test "outer map writes pre-sized CPU tiles with a partial final tile and worker ranges" {
+    let columns = [[UInt32(1), 2, 3, 4], [5, UInt32.max, UInt32.max, UInt32.max]]
+    let rows = [UInt32(7), 8, 9]
+    let expected = [UInt32(17), 27, 37, 47, 57, 18, 28, 38, 48, 58, 19, 29, 39, 49, 59]
+    defer var output = mem.Vec.filled(expected.length(), UInt32(0)).unwrap()
+    for policy in [task.Policy.Sequential, .Threads(2)] {
+        outer_map_tiles_into(columns.as_slice(), 5, rows.as_slice(), &output, TileOuter {}, policy: policy).unwrap()
+        testing.assert_eq(output.as_slice(), expected.as_slice(), "outer map mixed rows or padding")?
+    }
+    let wrong = outer_map_tiles_into(columns.as_slice(), 6, rows.as_slice(), &output, TileOuter {})
+    testing.assert_eq(wrong, .Err(CpuError.Shape), "wrong destination size was accepted")?
+    testing.assert_eq(output.as_slice(), expected.as_slice(), "shape error altered the destination")
+}
+
+@copyable
+struct TileAffine {}
+
+impl OuterMapKernel[Float32, Float32, Float32] for TileAffine {
+    fn apply(column: Float32, row: Float32) -> Float32 where carries() {
+        column * row + 1.0
+    }
+}
+
+test "SIMD outer tile preserves the ordinary scalar callback" {
+    let columns: @simd [Float32; 7] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let result = outer_map_tile(columns, Float32(2.0), TileAffine.apply)
+    testing.assert_eq(result, [Float32(1.0), 3.0, 5.0, 7.0, 9.0, 11.0, 13.0], "SIMD Cartesian tile changed scalar arithmetic")
+}
+
+test "tensor outer map uses the left allocator and settles refusal without changing axes" {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let columns = from_slice_in(allocator.handle(), [Float32(2.0), 3.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let rows = from_slice_typed([UInt32(5), 6].as_slice(), [UInt64(2)]).unwrap()
+    defer let mapped = outer_map(columns, rows, mixed_outer).unwrap()
+    testing.assert_eq(allocator.outstanding(), UInt64(2), "outer result used another allocation domain")?
+    mapped.release()
+    allocator.fail_at(.Some(allocator.attempts() + 1))
+    match outer_map(columns, rows, mixed_outer) {
+        Err(Allocation(_)) => {},
+        Err(_) => return testing.assert(false, "output refusal changed error category"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "refused outer output allocation succeeded")
+        },
+    }
+    testing.assert_eq(allocator.outstanding(), UInt64(1), "refused outer map retained output storage")?
+    testing.assert_eq(columns.values(), [Float32(2.0), 3.0].as_slice(), "refused outer map changed columns")?
+    testing.assert_eq(rows.values(), [UInt32(5), 6].as_slice(), "refused outer map changed rows")
+}
+
+test "tensor outer map preserves zero axis extents" {
+    let no_columns: [Float32; 0] = []
+    let no_rows: [UInt32; 0] = []
+    defer let empty_columns = from_slice(no_columns.as_slice(), [UInt64(0)]).unwrap()
+    defer let empty_rows = from_slice_typed(no_rows.as_slice(), [UInt64(0)]).unwrap()
+    defer let columns = from_slice([Float32(2.0), 3.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let rows = from_slice_typed([UInt32(5), 6, 7].as_slice(), [UInt64(3)]).unwrap()
+    defer let wide_empty = outer_map(columns, empty_rows, mixed_outer).unwrap()
+    defer let tall_empty = outer_map(empty_columns, rows, mixed_outer).unwrap()
+    testing.assert_eq(wide_empty.dimensions(), [UInt64(0), 2], "empty rows erased column extent")?
+    testing.assert_eq(tall_empty.dimensions(), [UInt64(3), 0], "empty columns erased row extent")?
+    testing.assert_eq(wide_empty.values().length() + tall_empty.values().length(), UInt64(0), "empty map created cells")
+}
+
+test "SIMD outer map tiles retain direct destination and partial-row results" {
+    let columns: [[Float32; 4]; 2] = [[1.0, 2.0, 3.0, 4.0], [5.0, 0.0, 0.0, 0.0]]
+    let rows = [Float32(2.0), 3.0]
+    defer var output = mem.Vec.filled(10, Float32(0.0)).unwrap()
+    outer_map_simd_tiles_into(columns.as_slice(), 5, rows.as_slice(), &output, TileAffine {}, policy: .Threads(2)).unwrap()
+    testing.assert_eq(output.as_slice(), [Float32(3.0), 5.0, 7.0, 9.0, 11.0, 4.0, 7.0, 10.0, 13.0, 16.0].as_slice(), "SIMD tiled grid did not preserve row-major values")
+}

@@ -1,0 +1,118 @@
+// Measure the prepared validation scorer directly. The canonical app and
+// this control use the same decoder kernels and score the same target set.
+import controls
+import decoder_archive
+import std.cli
+import std.env
+import std.fs
+import std.gpu
+import std.io
+import std.nn
+import std.testing
+import std.time
+
+use controls.ControlError
+
+fn score(model: decoder_archive.DecoderModel, config: decoder_archive.TrainingConfig, dataset: decoder_archive.Dataset, samples: UInt64, seed: UInt64, device: Option[gpu.Device]) -> Result[(nn.Evaluation, UInt64), ControlError] {
+    defer let selection = nn.EvaluationWindows.new(dataset.validation(), config.geometry.context, samples: samples, seed: seed)?
+    let regions = nn.EvaluationRegions.new(dataset.validation())?
+    defer var scorer = model.layers.scorer(model.parameters, selection.span(), config.batch.physical(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
+    let start = time.Instant.now()
+    let result = &scorer.evaluate_regions(selection, regions, device)?
+    .Ok((result, start.elapsed().nanoseconds()))
+}
+
+fn main() -> Result[UInt8, ControlError] {
+    defer var command = cli.Command.new("mini-gpt-evaluate", "Measure direct validation scoring with the archived model and split.")
+    &command.positional("weights", "accelerated weights-only archive")
+    &command.positional("corpus", "original training corpus")
+    &command.positional("samples", "sampled windows, or 0 for full validation")
+    &command.positional("seed", "nonzero seed for sampled validation")
+    &command.positional("device", "cpu, gpu, metal, vulkan or auto")
+    &command.positional("protocol", "lowercase SHA-256 of the measurement protocol")
+    &command.option("storage", "--storage-report", "write a separate GPU storage diagnostic to a new JSON file")
+    let args = env.args()
+    defer let matches = command.parse_args(args) else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if matches.is_help() {
+        return .Ok(command.print_help(borrow matches))
+    }
+    let samples = matches.get_positional[UInt64]("samples") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    let seed = matches.get_positional[UInt64]("seed") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if samples != 0 && seed == 0 {
+        return .Ok(command.usage_error(args, "sampled validation requires a nonzero seed"))
+    }
+    let request = matches.get_positional[gpu.DeviceRequest]("device") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    let storage = matches.option("storage")
+    if storage.is_some() && request == .Cpu {
+        return .Ok(command.usage_error(args, "--storage-report requires a GPU device"))
+    }
+    let protocol = matches.positional("protocol").unwrap()
+    if !controls.protocol_digest(protocol) {
+        return .Ok(command.usage_error(args, "protocol requires a lowercase SHA-256 digest"))
+    }
+    // Permit tiny correctness fixtures. The production adapter separately
+    // enforces the required V9 geometry and physical/effective batch.
+    defer let source = controls.open_weights(matches.positional("weights").unwrap(), require_v9: false)?
+    let config = copy(source.info.config)
+    defer let bytes = fs.read_file(fs.Path.from_str(matches.positional("corpus").unwrap())?, max_bytes: decoder_archive.corpus_limit).settled()?
+    defer let dataset = decoder_archive.Dataset.new(bytes.as_slice(), config.geometry.vocabulary, config.geometry.context, split: config.split)?
+    if dataset.digest != source.info.digest {
+        return .Err(.Contract)
+    }
+    defer let device = request.open()?
+    let observation = controls.storage_start(device, storage)?
+    let (result, elapsed) = score(source.model, config, dataset, samples, seed, device)?
+    let workload = if samples == 0 {
+        "evaluation_full"
+    } else {
+        "evaluation_sampled"
+    }
+    controls.storage_finish(device, storage, observation, workload)?
+    defer let record = controls.timing(source, device, protocol, workload, result.spec, result.spec.targets, elapsed)?
+    let split = if config.split == .Upstream {
+        "nano"
+    } else {
+        "linea"
+    }
+    let mode = if samples == 0 {
+        "full"
+    } else {
+        "sampled"
+    }
+    let sample_seed = copy(result.spec.sample_seed).unwrap_or(0)
+    io.println("protocol,split,mode,context,seed,windows,targets,nats,bpb")?
+    io.println("{split},validation,{mode},{result.spec.span},{sample_seed},{result.spec.windows},{result.spec.targets},{result.loss},{result.bits_per_token()}")?
+    var diagnostics = io.stderr()
+    io.line(record.view(), &diagnostics)?
+    .Ok(0)
+}
+
+test "direct validation agrees with canonical full and sampled scoring for both vocabularies" {
+    defer let device: Option[gpu.Device] = .None
+    for vocabulary in [decoder_archive.DecoderVocabulary.Characters, .Bytes] {
+        var config = decoder_archive.fresh_config()
+        config.geometry = .{ vocabulary, context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied = true }
+        config.batch = nn.BatchGeometry.new(1, 2).unwrap()
+        config.workers = .Sequential
+        defer let model = decoder_archive.build_decoder(config.geometry, decoder_archive.DecoderGroups.v9(), nn.SeededParameterSource.new(42, first_stream: decoder_archive.initialization_stream)).unwrap()
+        let corpus = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        defer let dataset = decoder_archive.Dataset.new(corpus.as_bytes(), vocabulary, 4, split: config.split).unwrap()
+        for samples in [UInt64(0), 3] {
+            defer let windows = nn.EvaluationWindows.new(dataset.validation(), 4, samples: samples, seed: 17).unwrap()
+            let regions = config.evaluation_regions(dataset, include_training: false).unwrap()
+            let expected = model.layers.evaluate_regions(model.parameters, windows, regions, 1, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers).unwrap()
+            let (actual, elapsed) = score(model, config, dataset, samples, 17, device).unwrap()
+            testing.assert(elapsed > 0 && actual.spec.compatible(expected.spec), "different validation interval")?
+            testing.assert_eq(actual.loss.to_bits(), expected.loss.to_bits(), "different validation loss")?
+        }
+    }
+    .Ok(())
+}

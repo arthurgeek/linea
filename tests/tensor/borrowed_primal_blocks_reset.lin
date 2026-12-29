@@ -1,0 +1,10 @@
+import std.tensor
+
+fn main() -> UInt8 {
+    defer var tape: tensor.GradientTape[Float32, 1] = tensor.GradientTape.new()
+    let x = &tape.input_slice([Float32(2.0)].as_slice(), []).unwrap()
+    let values = tape.value_slice(x, []).unwrap()
+    &tape.reset()
+    let _ = values[0]
+    0
+}

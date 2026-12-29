@@ -1,0 +1,157 @@
+import std.fmt
+
+@derive(Release)
+pub enum PipelineError {
+    Build,
+    Allocation,
+}
+
+pub trait Stage: Release {
+    type Input: Release
+    type Output: Release
+
+    fn apply(self: Self, sink value: Self.Input) -> Result[Self.Output, PipelineError] where carries()
+
+    fn then[N: Stage](sink self: Self, sink next: N) -> Chain[Self, N] where Self.Output == N.Input, carries(self, next) {
+        Chain.new(self, next)
+    }
+}
+
+@derive(Release)
+pub struct Chain[L: Stage, R: Stage] {
+    first: L,
+    second: R,
+}
+
+impl[L: Stage, R: Stage] Chain[L, R] where L.Output == R.Input {
+    fn new(sink first: L, sink second: R) -> Self where carries(first, second) {
+        .{ first, second }
+    }
+}
+
+impl[L: Stage, R: Stage] Stage for Chain[L, R] where L.Output == R.Input {
+    type Input = L.Input
+    type Output = R.Output
+
+    fn apply(self: Self, sink value: Self.Input) -> Result[Self.Output, PipelineError] where carries() {
+        self.second.apply(self.first.apply(value)?)
+    }
+}
+
+pub trait StageSpec: Release {
+    type Built: Stage
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries()
+
+    fn stage_kind(_self: Self) -> UInt8 {
+        1
+    }
+}
+
+@derive(Release)
+pub struct Scale {
+    factor: UInt64,
+}
+
+impl Stage for Scale {
+    type Input = UInt8
+    type Output = UInt64
+
+    fn apply(self: Self, sink value: UInt8) -> Result[UInt64, PipelineError] where carries() {
+        .Ok(UInt64(value) * self.factor)
+    }
+}
+
+@derive(Release)
+pub struct ScaleSpec {
+    factor: UInt64,
+}
+
+impl StageSpec for ScaleSpec {
+    type Built = Scale
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries() {
+        if self.factor == 0 || self.factor > 100 {
+            return .Err(.Build)
+        }
+        .Ok(Scale { factor = self.factor })
+    }
+}
+
+@derive(Release)
+pub struct Label {
+    prefix: String,
+}
+
+impl Stage for Label {
+    type Input = UInt64
+    type Output = String
+
+    fn apply(self: Self, sink value: UInt64) -> Result[String, PipelineError] where carries() {
+        fmt.render_owned("{self.prefix.view()}:{value}").map_err(|sink _| PipelineError.Allocation)
+    }
+}
+
+@derive(Release)
+pub struct LabelSpec {
+    prefix: Str,
+}
+
+impl StageSpec for LabelSpec {
+    type Built = Label
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries() {
+        if self.prefix.length() == 0 {
+            return .Err(.Build)
+        }
+        .Ok(Label { prefix = self.prefix.to_owned().map_err(|sink _| PipelineError.Allocation)? })
+    }
+}
+
+pub alias BuiltOf[S: StageSpec] = S.Built
+
+pub fn build_spec[S: StageSpec](specification: S) -> Result[S.Built, PipelineError] where carries() {
+    specification.build()
+}
+
+pub fn compose[L: Stage, R: Stage](sink first: L, sink next: R) -> Chain[L, R] where L.Output == R.Input, carries(first, next) {
+    first.then(next)
+}
+
+pub fn verify[S: StageSpec](specification: S) -> UInt8 where S.Built.Input == UInt8, S.Built.Output == String {
+    defer let built = specification.build().unwrap()
+    defer let output = built.apply(UInt8(7)).unwrap()
+    if output.view() == "total:21" {
+        0
+    } else {
+        1
+    }
+}
+
+template impl StageSpec where
+    reflect.target: struct,
+    reflect.components: StageSpec,
+{
+    type Built = reflect.product.fold[Chain, BuiltOf[reflect.component.Type]]
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries() {
+        match read self {
+            reflect.case => {
+                let built = reflect.fold(
+                    reflect.components,
+                    |field| {
+                        // This local belongs only to the first component.
+                        let first = build_spec(field.of(self))?
+                        first
+                    },
+                    |previous, field| {
+                        defer let prefix = previous
+                        let next = build_spec(field.of(self))?
+                        compose(prefix, next)
+                    },
+                )
+                .Ok(built)
+            },
+        }
+    }
+}

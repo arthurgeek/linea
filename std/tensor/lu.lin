@@ -34,7 +34,7 @@ impl LuFloat for Float32 {
     }
 
     fn lu_finite(self: Self) -> Bool {
-        self.abs().to_bits() < 2139095040
+        self.is_finite()
     }
 
     fn lu_subtract(self: Self, right: Self) -> Self where carries() {
@@ -56,7 +56,7 @@ impl LuFloat for Float64 {
     }
 
     fn lu_finite(self: Self) -> Bool {
-        self.abs().to_bits() < 9218868437227405312
+        self.is_finite()
     }
 
     fn lu_subtract(self: Self, right: Self) -> Self where carries() {

@@ -44,7 +44,7 @@ fn main() -> UInt8 {
     }
     let factor = Float32(-2.0)
     let pending = gpu.submit_map(input, tensor.uniform(scale, factor)).unwrap()
-    let dependent = pending.then_map(tensor.uniform(scale, 0.5)).unwrap()
+    let dependent = pending.map(tensor.uniform(scale, 0.5)).unwrap()
     defer let output = dependent.wait().unwrap()
     defer let actual = gpu.download(output).unwrap()
     for index in UInt64(0)..7 {

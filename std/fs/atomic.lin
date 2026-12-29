@@ -5,20 +5,113 @@ import std.text
 
 use io.Reader
 
-// Write `bytes` to `path` so a reader sees either the old file or the complete
-// new one: the bytes go to a randomly named temporary file in the same
-// directory, which is then renamed over the destination. Atomic visibility
-// does not imply power-loss durability. The same open parent anchors
-// metadata, exclusive temporary creation, publication and cleanup.
-// Omitted permissions keep an existing destination's mode, and give a new
-// file octal 0666 less the process umask; pass `permissions: .Exact(bits)` to
-// set the ordinary rwx bits instead.
-pub fn save_atomic_in[A: Allocator](allocator: A, path: Path, bytes: mem.Slice[UInt8], policy: WritePolicy, permissions: SavePermissions = .Preserve) -> Result[(), FsFailure] where carries() {
+// Check the same final component and parent as atomic publication. Nothing
+// is reserved, so the publisher must still enforce CreateNew on success.
+fn check_new_file(path: Path) -> Result[(), FsFailure] where carries() {
+    let target = prepare(mem.system(), path)?
+    let observed = mem.mode_at_fd(target.name, target.parent)
+    if observed >= 0 {
+        let error = io.IoError { operation = .Open, category = .AlreadyExists, code = .None, progress = 0 }
+        return complete(target, FsFailure.new(.Io(error)))
+    }
+    let error = io.IoError.from_os(.Metadata, Int32(-observed))
+    match read error.category {
+        NotFound => complete(target, FsFailure.empty()),
+        _ => complete(target, FsFailure.new(.Io(error))),
+    }
+}
+
+// Different spellings can resolve to the same directory, including through
+// symbolic links. Compare the actual open parents instead of normalizing
+// lexical components across links.
+fn output_parent(path: Path) -> Result[mem.DirStream, FsFailure] where carries() {
+    let parts = path.components() else |reason| {
+        return .Err(FsFailure.new(.Path(reason)))
+    }
+    defer let parent = mem.terminated(mem.system(), parts.parent) else |reason| {
+        return .Err(FsFailure.new(.Allocation(reason)))
+    }
+    let stream = mem.open_dir(parent, follow: true) else |reason| {
+        return .Err(FsFailure.new(.Io(io.IoError.from_os(.Open, reason))))
+    }
+    .Ok(stream)
+}
+
+fn output_identity(stream: mem.DirStream) -> Result[(UInt64, UInt64), FsFailure] where carries() {
+    let (device, inode, _) = stream.lasting_identity() else |reason| {
+        return .Err(FsFailure.new(.Io(io.IoError.from_os(.Metadata, reason))))
+    }
+    .Ok((device, inode))
+}
+
+fn lowercase_ascii(byte: UInt8) -> UInt8 {
+    if byte >= 65 && byte <= 90 {
+        byte + 32
+    } else {
+        byte
+    }
+}
+
+fn same_output_name(left: mem.Slice[UInt8], right: mem.Slice[UInt8], insensitive: Bool) -> Bool {
+    if left == right {
+        return true
+    }
+    if !insensitive || left.length() != right.length() {
+        return false
+    }
+    for i in UInt64(0)..left.length() {
+        if lowercase_ascii(left[i]) != lowercase_ascii(right[i]) {
+            return false
+        }
+    }
+    true
+}
+
+test "preflight folds ASCII filenames only for case-insensitive directories" {
+    let upper = "Model.safetensors".as_bytes()
+    let lower = "model.safetensors".as_bytes()
+    testing.assert(same_output_name(upper, lower, true), "missed a case-insensitive alias")?
+    testing.assert(!same_output_name(upper, lower, false), "rejected distinct case-sensitive names")?
+    testing.assert(!same_output_name(upper, "model.safetensor".as_bytes(), true), "folding ignored differing lengths")?
+    testing.assert(!same_output_name(upper, "model.safetenS0rs".as_bytes(), true), "folding changed a non-letter")
+}
+
+/// Preflight one or two new output paths without creating any file. This
+/// detects existing entries, missing parents and equal final names in the
+/// same directory. For filesystems reporting case-insensitive lookup,
+/// also detect ASCII case aliases. Other normalization, unsupported volume
+/// queries and concurrent changes remain subject to atomic CreateNew.
+pub fn check_new_files(first: Path, second: Option[Path] = .None) -> Result[(), FsFailure] where carries() {
+    check_new_file(first)?
+    let other = copy(second) else {
+        return .Ok(())
+    }
+    check_new_file(other)?
+    defer let a = output_parent(first)?
+    defer let b = output_parent(other)?
+    if output_identity(a)? == output_identity(b)? && same_output_name(first.components().unwrap().name, other.components().unwrap().name, a.case_insensitive()) {
+        let error = io.IoError { operation = .Open, category = .AlreadyExists, code = .None, progress = 0 }
+        return .Err(FsFailure.new(.Io(error)))
+    }
+    .Ok(())
+}
+
+/// Publish the concatenation of borrowed byte slices in order. Scratch
+/// allocation is independent of payload size. Failure progress spans parts.
+pub fn save_atomic_parts_in[A: Allocator](allocator: A, path: Path, parts: mem.Slice[mem.Slice[UInt8]], policy: WritePolicy, permissions: SavePermissions = .Preserve) -> Result[(), FsFailure] where carries() {
     match read permissions {
         Exact(mode) => if mode > permission_bits {
             return .Err(FsFailure.new(.InvalidPermissions))
         },
         Preserve => {},
+    }
+    var total = UInt64(0)
+    for i in UInt64(0)..parts.length() {
+        if parts[i].length() > UInt64.max - total {
+            let error = io.IoError { operation = .Write, category = .InvalidInput, code = .None, progress = 0 }
+            return .Err(FsFailure.new(.Io(error)))
+        }
+        total += parts[i].length()
     }
     let target = prepare(allocator, path)?
     let observed = mem.mode_at_fd(target.name, target.parent)
@@ -53,7 +146,7 @@ pub fn save_atomic_in[A: Allocator](allocator: A, path: Path, bytes: mem.Slice[U
             }
             continue
         }
-        let opened = mem.open_at_fd(temporary, target.parent, .CreateNew, default_file_mode)
+        let opened = open_temporary(temporary, target.parent, mode)
         if opened < 0 {
             last_error = io.IoError.from_os(.Open, Int32(-opened))
             match read last_error.category {
@@ -68,35 +161,97 @@ pub fn save_atomic_in[A: Allocator](allocator: A, path: Path, bytes: mem.Slice[U
         }
         let fd = Int32(opened)
         var writer = io.descriptor(fd)
-        match io.write_all(&writer, bytes) {
-            Err(reason) => {
-                let error = io.IoError.from(reason)
-                return finish_atomic(target, temporary, .Some(fd), true, FsFailure.new(.Io(copy(error)), written: error.progress))
-            },
-            Ok(_) => {},
+        var written = UInt64(0)
+        for i in UInt64(0)..parts.length() {
+            match io.write_all(&writer, parts[i]) {
+                Err(reason) => {
+                    var error = io.IoError.from(reason)
+                    error.progress += written
+                    return finish_atomic(target, temporary, .Some(fd), true, FsFailure.new(.Io(copy(error)), written: error.progress))
+                },
+                Ok(count) => written += count,
+            }
         }
         match read mode {
             Some(bits) => {
                 let answer = linea_set_mode(fd, bits)
                 if answer < 0 {
-                    return finish_atomic(target, temporary, .Some(fd), true, FsFailure.new(.Io(io.IoError.from_os(.Permissions, Int32(-answer))), written: bytes.length()))
+                    return finish_atomic(target, temporary, .Some(fd), true, FsFailure.new(.Io(io.IoError.from_os(.Permissions, Int32(-answer))), written: total))
                 }
             },
             None => {},
         }
         match close_descriptor(fd) {
-            Some(reason) => return finish_atomic(target, temporary, .None, true, FsFailure.new(.Io(reason), written: bytes.length())),
+            Some(reason) => return finish_atomic(target, temporary, .None, true, FsFailure.new(.Io(reason), written: total)),
             None => {},
         }
         let replace: UInt8 = match read policy { CreateNew => 0, Replace => 1 }
         let published = mem.publish_at_fd(temporary, target.name, target.parent, replace)
         if published < 0 {
-            return finish_atomic(target, temporary, .None, true, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-published))), written: bytes.length()))
+            return finish_atomic(target, temporary, .None, true, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-published))), written: total))
         }
-        let success = FsFailure { published = true, written = bytes.length(), ..FsFailure.empty() }
+        let success = FsFailure { published = true, written = total, ..FsFailure.empty() }
         return finish_atomic(target, temporary, .None, true, success)
     }
     finish_atomic(target, temporary, .None, false, FsFailure.new(.Io(last_error)))
+}
+
+// A known final mode is installed only after writing. Until then the
+// creating descriptor alone needs access, even for a write-only target.
+fn open_temporary[A: Allocator](name: mem.Buffer[A], parent: Int32, mode: Option[UInt64]) -> Int64 {
+    let initial = match read mode {
+        Some(_) => UInt64(0),
+        None => default_file_mode,
+    }
+    mem.open_at_fd(name, parent, .CreateNew, initial)
+}
+
+test "atomic parts keep staging files private until permissions are installed" {
+    for bits in [UInt64(384), 416, 0] {
+        defer let owned = scratch_path()
+        let path = Path.from_str(owned.view()).unwrap()
+        let target = prepare(mem.system(), path).unwrap()
+        let opened = open_temporary(target.name, target.parent, .Some(bits))
+        if opened < 0 {
+            complete(target, FsFailure.empty()).unwrap()
+            return testing.assert(false, "temporary creation failed")
+        }
+        defer remove_scratch(path)
+        let fd = Int32(opened)
+        var writer = io.descriptor(fd)
+        let _ = io.write_all(&writer, "header".as_bytes()).unwrap()
+        let during = mem.mode_at_fd(target.name, target.parent)
+        let _ = io.write_all(&writer, "payload".as_bytes()).unwrap()
+        let closed = close_descriptor(fd)
+        complete(target, FsFailure.empty()).unwrap()
+        testing.assert(closed.is_none(), "close failed")?
+        testing.assert_eq(during, Int64(0), "temporary exposed partial contents")?
+    }
+}
+
+test "atomic parts use arena scratch independently of payload size" {
+    defer let arena = mem.Arena.open(mem.system(), size: 1024)
+    defer let owned = scratch_path()
+    let path = Path.from_str(owned.view()).unwrap()
+    defer remove_scratch(path)
+    let block: [UInt8; 2048] = mem.filled(7)
+    let parts = [block.as_slice(), block.as_slice()]
+    save_atomic_parts_in(arena.handle(), path, parts.as_slice(), policy: .CreateNew).unwrap()
+    defer let bytes = read_file(path, max_bytes: 4096).unwrap()
+    testing.assert_eq(bytes.length(), UInt64(4096), "truncated parts")?
+    testing.assert_eq(bytes[4095], UInt8(7), "wrong last byte")?
+}
+
+// Write `bytes` to `path` so a reader sees either the old file or the complete
+// new one: the bytes go to a randomly named temporary file in the same
+// directory, which is then renamed over the destination. Atomic visibility
+// does not imply power-loss durability. The same open parent anchors
+// metadata, exclusive temporary creation, publication and cleanup.
+// Omitted permissions keep an existing destination's mode, and give a new
+// file octal 0666 less the process umask; pass `permissions: .Exact(bits)` to
+// set the ordinary rwx bits instead.
+pub fn save_atomic_in[A: Allocator](allocator: A, path: Path, bytes: mem.Slice[UInt8], policy: WritePolicy, permissions: SavePermissions = .Preserve) -> Result[(), FsFailure] where carries() {
+    save_atomic_parts_in(allocator, path, [copy(bytes)].as_slice(), policy, permissions: permissions)
 }
 
 test "an atomic save takes its scratch names from an arena" {
@@ -143,6 +298,32 @@ test "an atomic save reports scratch allocation failure" {
     }
     testing.assert(refused, "an atomic save took its scratch from another allocator")?
     .Ok(())
+}
+
+/// Save borrowed parts through one temporary file and one publication.
+pub fn save_atomic_parts(path: Path, parts: mem.Slice[mem.Slice[UInt8]], policy: WritePolicy, permissions: SavePermissions = .Preserve) -> Result[(), FsFailure] where carries() {
+    save_atomic_parts_in(mem.system(), path, parts, policy, permissions: permissions)
+}
+
+test "atomic save joins parts and counts all bytes on publication failure" {
+    defer let owned = scratch_path()
+    let path = Path.from_str(owned.view()).unwrap()
+    defer remove_scratch(path)
+    let parts = ["abc".as_bytes(), "".as_bytes(), "def".as_bytes()]
+    save_atomic_parts(path, parts.as_slice(), policy: .CreateNew).unwrap()
+    let other = ["new".as_bytes(), " data".as_bytes()]
+    match save_atomic_parts(path, other.as_slice(), policy: .CreateNew) {
+        Ok(_) => return testing.assert(false, "overwrote destination"),
+        Err(error) => {
+            testing.assert(!error.published, "reported publication")?
+            testing.assert_eq(error.written, UInt64(8), "lost progress across parts")?
+        },
+    }
+    defer let bytes = read_file(path, max_bytes: 8).unwrap()
+    testing.assert_eq(bytes.as_slice(), "abcdef".as_bytes(), "wrong part order or overwritten contents")?
+    save_atomic_parts(path, other.as_slice().subspan(0, count: 0).unwrap(), policy: .Replace).unwrap()
+    defer let empty = read_file(path, max_bytes: 8).unwrap()
+    testing.assert_eq(empty.length(), UInt64(0), "empty parts left old contents")?
 }
 
 // Save `bytes` to `path` atomically, as `save_atomic_in` does, with the system
@@ -388,4 +569,23 @@ internal fn scratch_path() -> String {
 // already gone.
 internal fn remove_scratch(path: Path) {
     match remove_file(path) { _ => {} }
+}
+
+test "new output preflight rejects same parent aliases and existing destinations" {
+    defer let owned = scratch_path()
+    let path = Path.from_str(owned.view()).unwrap()
+    let parts = path.components().unwrap()
+    defer var alias_name = "/tmp/./".to_owned().unwrap()
+    &alias_name.append(Str.from_bytes(parts.name).unwrap()).unwrap()
+    let other = Path.from_str(alias_name.view()).unwrap()
+    check_new_files(path).unwrap()
+    testing.assert(check_new_files(path, second: .Some(other)).is_err(), "accepted equivalent output names")?
+    defer var absent = owned.view().to_owned().unwrap()
+    &absent.append("/missing").unwrap()
+    testing.assert(check_new_files(Path.from_str(absent.view()).unwrap()).is_err(), "accepted a missing parent")?
+    let _ = write_file(path, "old".as_bytes(), .CreateNew).unwrap()
+    defer remove_scratch(path)
+    testing.assert(check_new_files(path).is_err(), "accepted an existing target")?
+    defer let contents = read_file(path, max_bytes: 8).settled().unwrap()
+    testing.assert_eq(contents.as_slice(), "old".as_bytes(), "preflight changed an existing file")
 }

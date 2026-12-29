@@ -1,0 +1,233 @@
+// Device-independent, owned supervised classification sessions.
+import std.gpu
+import std.mem
+import std.task
+import std.tensor
+import std.testing
+
+/// Owns the canonical model and optimizer together across training segments.
+/// A successful segment returns both synchronized at the new update clock.
+/// A refused segment settles its owned state on either execution backend.
+@(opaque, derive(Release))
+struct SupervisedTrainer {
+    model: Parameters,
+    optimizer: ModelOptimizer,
+}
+
+impl SupervisedTrainer {
+    pub fn new(sink model: Parameters) -> Result[Self, TrainingError] {
+        defer let parameters = model
+        let optimizer = ModelOptimizer.new(parameters)?
+        .Ok(.{ model = parameters, optimizer })
+    }
+
+    pub fn restore(sink model: Parameters, sink optimizer: ModelOptimizer) -> Result[Self, TrainingError] {
+        defer let parameters = model
+        defer let states = optimizer
+        if !states.matches_model(parameters) {
+            return .Err(.InvalidState)
+        }
+        .Ok(.{ model = parameters, optimizer = states })
+    }
+
+    pub fn parameters(self: Self) -> borrow Parameters where borrows(self) {
+        borrow self.model
+    }
+
+    /// Observe the synchronized named optimizer without transferring ownership.
+    pub fn optimizer_state(self: Self) -> borrow ModelOptimizer where borrows(self) {
+        borrow self.optimizer
+    }
+
+    pub fn into_parts(sink self: Self) -> (Parameters, ModelOptimizer) {
+        let SupervisedTrainer { model, optimizer } = self
+        (model, optimizer)
+    }
+
+    /// Train on a fixed, statically shaped supervised batch. The same model
+    /// forward function records the eager and resident graphs. Constants stay
+    /// resident and the complete named state is returned after the segment.
+    pub fn fit[let rows: UInt64, let columns: UInt64, F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], inout forward: F, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, TrainingError] {
+        var features = copy(inputs)
+        var targets = copy(labels)
+        var sample = inout [] |_index: UInt64, inout _features: [[Float32; columns]; rows], inout _targets: [UInt32; rows]| -> Result[(), FixedStepError] {
+            .Ok(())
+        }
+        let result = self.fit_shared(&features, &targets, &forward, &sample, updates, device, numerics, workers, clipping, changing: false)
+        match result {
+            Ok(trained) => .Ok(trained),
+            Err(Training(error)) => .Err(error),
+        }
+    }
+
+    /// Train successive supervised minibatches of the same geometry. The
+    /// sampler fills reusable host arrays, and the resident feature binding
+    /// is overwritten between completed updates without recompilation.
+    pub fn fit_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sample: B, inout forward: F, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, E] {
+        var features: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
+        var targets: [UInt32; rows] = mem.filled(0)
+        self.fit_shared(&features, &targets, &forward, &sample, updates, device, numerics, workers, clipping, changing: true)
+    }
+
+    fn fit_shared[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows], inout forward: F, inout sample: B, updates: UInt64, device: Option[gpu.Device], numerics: Numerics, workers: task.Policy, clipping: GradientClipping, changing: Bool) -> Result[Self, E] {
+        let SupervisedTrainer { model, optimizer } = self
+        defer var parameters = model
+        defer var states = optimizer
+        if rows == 0 || columns == 0 || parameters.length() == 0 || !states.matches_model(parameters) {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        let previous = states.states()[0].steps()
+        if updates > UInt64.max - previous {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        if updates == 0 {
+            return .Ok(.{ model = parameters, optimizer = states })
+        }
+        if changing {
+            &sample(0, &inputs, &labels)?
+        }
+        let shape = [rows, columns]
+        var observer = IgnoreTrainingPhases {}
+        match read device {
+            Some(accelerator) => {
+                var scope = GraphScope.new()
+                defer var graph = &scope.record(planning: true, numerics: numerics)
+                defer let bindings = parameters.bind(&graph).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+                let input = &graph.input(inputs.as_slice().flatten(), shape).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+                let input_node = graph.node_id(input).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+                let loss = classification_loss(&graph, bindings, input, labels.as_slice(), &forward).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+                defer var target_values: mem.Vec[UInt32] = mem.Vec.new()
+                &target_values.append_slice(labels.as_slice()).map_err(|sink error| E.from(TrainingError.Allocation(error)))?
+                let indices: mem.Vec[UInt32] = mem.Vec.new()
+                defer var resident = ResidentPlan.prepare_training(accelerator, graph, bindings, loss, parameters, states, clipping, 1, indices, target_values, replay_depth: 1).map_err(|sink error| E.from(error))?
+                let slot = feature_binding(*resident.program(), input_node) else {
+                    return .Err(E.from(TrainingError.InvalidState))
+                }
+                for index in UInt64(0)..updates {
+                    if changing && index != 0 {
+                        &sample(index, &inputs, &labels)?
+                        &resident.refresh_supervised_batch(accelerator, slot, inputs.as_slice().flatten(), labels.as_slice()).map_err(|sink error| E.from(error))?
+                    }
+                    let _ = &resident.step_fixed(accelerator, rows).map_err(|sink error| E.from(error))?
+                }
+                resident.download(&parameters, &states, previous + updates).map_err(|sink error| E.from(error))?
+            },
+            None => {
+                var scope = GraphScope.new()
+                defer var plan = CpuTrainingPlan.new(&scope, workers, numerics.matrix(), clipping, numerics: numerics).map_err(|sink error| E.from(error))?
+                for index in UInt64(0)..updates {
+                    if changing && index != 0 {
+                        &sample(index, &inputs, &labels)?
+                    }
+                    let features = inputs.as_slice().flatten()
+                    let targets = labels.as_slice()
+                    let _ = &plan.step(
+                        &parameters,
+                        &states,
+                        rows,
+                        inout [inout forward, features, targets, shape] |inout graph, bindings| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+                            let input = &graph.input(features, shape)?
+                            classification_loss(&graph, bindings, input, targets, &forward)
+                        },
+                        &observer,
+                    ).map_err(|sink error| E.from(error))?
+                }
+            },
+        }
+        .Ok(.{ model = parameters, optimizer = states })
+    }
+}
+
+fn feature_binding(program: tensor.MatrixProgram, node: UInt64) -> Option[UInt64] {
+    let steps = program.steps()
+    for index in UInt64(0)..program.input_count() {
+        if match copy(steps[index].operation) { Input(value) => value == node, _ => false } {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+fn classification_loss[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value, targets: mem.Slice[UInt32], inout forward: F) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+    let logits = &forward(&graph, bindings, input)?
+    &graph.cross_entropy(logits, targets)
+}
+
+test "supervised trainer retains optimizer clock and supports resumed CPU batches" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.05).unwrap() }
+    var parameters = Parameters.new()
+    let _ = &parameters.register("weight", [UInt64(2), 1], group, mem.Vec.filled(2, Float32(0.0)).unwrap()).unwrap()
+    let weight = parameters.parameter("weight").unwrap()
+    defer let layer = Linear.new(weight)
+    let borrowed = borrow layer
+    var forward = inout [borrowed] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        borrowed.forward(&graph, bindings, input)
+    }
+    let rows = [[Float32(-1.0)], [1.0]]
+    let labels = [UInt32(0), 1]
+    defer let execution: Option[gpu.Device] = .None
+    let first = SupervisedTrainer.new(parameters).unwrap().fit(rows, labels, &forward, updates: 1, device: execution).unwrap()
+    let (model, optimizer) = first.into_parts()
+    let restored = SupervisedTrainer.restore(model, optimizer).unwrap()
+    let second = restored.fit(rows, labels, &forward, updates: 1, device: execution).unwrap()
+    let (trained, state) = second.into_parts()
+    defer let final_model = trained
+    defer let final_state = state
+    testing.assert_eq(final_state.states()[0].steps(), UInt64(2), "resumed optimizer clock")?
+    let values = final_model.values(0).unwrap()
+    testing.assert(values[0] < 0.0 && values[1] > 0.0, "classification update direction")
+}
+
+fn fit_two_changing_batches(device: Option[gpu.Device]) -> Result[(Parameters, ModelOptimizer), TrainingError] {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.05).unwrap() }
+    defer var parameters = Parameters.new()
+    let _ = &parameters.register("weight", [UInt64(2), 1], group, mem.Vec.filled(2, Float32(0.0))?)?
+    defer let layer = Linear.new(parameters.parameter("weight")?)
+    let borrowed = borrow layer
+    var forward = inout [borrowed] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        borrowed.forward(&graph, bindings, input)
+    }
+    var sample = inout [] |index: UInt64, inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), FixedStepError] {
+        if index == 0 {
+            inputs = [[Float32(-1.0)], [1.0]]
+            labels = [UInt32(0), 1]
+        } else {
+            inputs = [[Float32(-2.0)], [2.0]]
+            labels = [UInt32(1), 0]
+        }
+        .Ok(())
+    }
+    let session = SupervisedTrainer.new(parameters)?
+    let result = session.fit_batches(&sample, &forward, updates: 2, device: device)
+    match result {
+        Ok(trained) => .Ok(trained.into_parts()),
+        Err(Training(error)) => .Err(error),
+    }
+}
+
+test "supervised minibatches refresh features and labels without changing the compiled model" {
+    defer let cpu_device: Option[gpu.Device] = .None
+    let (cpu_model, cpu_optimizer) = fit_two_changing_batches(cpu_device).unwrap()
+    defer let expected = cpu_model
+    defer let expected_state = cpu_optimizer
+    let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer let gpu_device: Option[gpu.Device] = .Some(device)
+    let (gpu_model, gpu_optimizer) = fit_two_changing_batches(gpu_device).unwrap()
+    defer let actual = gpu_model
+    defer let actual_state = gpu_optimizer
+    testing.assert_eq(actual_state.states()[0].steps(), UInt64(2), "two device updates")?
+    let cpu_values = expected.values(0).unwrap()
+    let gpu_values = actual.values(0).unwrap()
+    let cpu_state = borrow expected_state.states()[0]
+    let gpu_state = borrow actual_state.states()[0]
+    for index in UInt64(0)..2 {
+        testing.assert((cpu_values[index] - gpu_values[index]).abs() <= 0.00001, "changing feature/target weight")?
+        testing.assert((cpu_state.first_moment()[index] - gpu_state.first_moment()[index]).abs() <= 0.00001, "changing batch first moment")?
+        testing.assert((cpu_state.second_moment()[index] - gpu_state.second_moment()[index]).abs() <= 0.00001, "changing batch second moment")?
+    }
+    .Ok(())
+}

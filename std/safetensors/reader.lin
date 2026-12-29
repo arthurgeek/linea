@@ -1,0 +1,339 @@
+// SafeTensors header validation. Keep the payload borrowed and resolve names
+// through the parsed object. Tensor bytes are little endian and row major.
+import std.json
+import std.mem
+import std.testing
+
+@(copyable, derive(Release, Display, Debug, Equatable))
+pub enum ArchiveError {
+    Header,
+    Allocation,
+    Shape,
+    Range,
+    Element,
+    Missing,
+    Duplicate,
+}
+
+@(copyable, derive(Release))
+struct Span {
+    first: UInt64,
+    end: UInt64,
+}
+
+fn word(bytes: mem.Slice[UInt8], offset: UInt64, size: UInt64) -> UInt64 {
+    var value = UInt64(0)
+    for i in UInt64(0)..size {
+        value = value | (UInt64(bytes[offset + i]) << (8 * i))
+    }
+    value
+}
+
+fn width(dtype: Str) -> Option[UInt64] {
+    if dtype == "F32" || dtype == "U32" || dtype == "I32" {
+        .Some(4)
+    } else if dtype == "F64" || dtype == "U64" || dtype == "I64" {
+        .Some(8)
+    } else if dtype == "BOOL" || dtype == "U8" {
+        .Some(1)
+    } else {
+        .None
+    }
+}
+
+fn dimensions(record: json.Value) -> Option[mem.Slice[json.Value]] where borrows(.Some: record) {
+    record.get("shape")?.elements()
+}
+
+fn span(record: json.Value) -> Option[Span] {
+    let offsets = record.get("data_offsets")?.elements()?
+    if offsets.length() != 2 {
+        return .None
+    }
+    let first = offsets[0].as_uint64() else |_| {
+        return .None
+    }
+    let end = offsets[1].as_uint64() else |_| {
+        return .None
+    }
+    .Some(.{ first, end })
+}
+
+fn validate(record: json.Value, payload: mem.Slice[UInt8]) -> Result[Span, ArchiveError] {
+    let fields = record.members() else {
+        return .Err(.Header)
+    }
+    if fields.count() != 3 {
+        return .Err(.Header)
+    }
+    let name = record.get("dtype") else {
+        return .Err(.Header)
+    }
+    let dtype = name.as_str() else {
+        return .Err(.Header)
+    }
+    let bytes = width(dtype) else {
+        return .Err(.Element)
+    }
+    let shape = dimensions(record) else {
+        return .Err(.Header)
+    }
+    var empty = false
+    for i in UInt64(0)..shape.length() {
+        let dim = shape[i].as_uint64() else |_| {
+            return .Err(.Shape)
+        }
+        if dim == 0 {
+            empty = true
+        }
+    }
+    var extent = if empty {
+        UInt64(0)
+    } else {
+        bytes
+    }
+    if !empty {
+        for i in UInt64(0)..shape.length() {
+            let dim = shape[i].as_uint64().unwrap()
+            if dim > UInt64.max / extent {
+                return .Err(.Shape)
+            }
+            extent *= dim
+        }
+    }
+    let bounds = span(record) else {
+        return .Err(.Range)
+    }
+    if bounds.end > payload.length() || bounds.end < bounds.first || bounds.end - bounds.first != extent {
+        return .Err(.Range)
+    }
+    if dtype == "BOOL" {
+        for i in bounds.first..bounds.end {
+            if payload[i] > 1 {
+                return .Err(.Element)
+            }
+        }
+    }
+    .Ok(bounds)
+}
+
+@(opaque, linear, derive(Release))
+struct Archive {
+    header: json.Value,
+    payload: mem.Slice[UInt8],
+    serialized_bytes: UInt64,
+}
+
+impl Archive {
+    /// Validate the complete index before granting access to any tensor.
+    pub fn open(bytes: mem.Slice[UInt8]) -> Result[Self, ArchiveError] where carries(.Ok: bytes) {
+        if bytes.length() < 10 || bytes[8] != 123 {
+            return .Err(.Header)
+        }
+        let length = word(bytes, 0, 8)
+        if length > bytes.length() - 8 {
+            return .Err(.Header)
+        }
+        let payload = bytes.subspan(8 + length, count: bytes.length() - 8 - length).unwrap()
+        Archive.open_parts(bytes.subspan(8, count: length).unwrap(), payload)
+    }
+
+    /// Validate the same archive when the JSON header and contiguous tensor
+    /// payload are held separately. The header includes its padding but not
+    /// the eight-byte length prefix. Only the tensor payload remains lent.
+    pub fn open_parts(header_bytes: mem.Slice[UInt8], payload: mem.Slice[UInt8]) -> Result[Self, ArchiveError] where carries(.Ok: payload) {
+        let length = header_bytes.length()
+        if length < 2 || header_bytes[0] != 123 || length > UInt64.max - 8 || payload.length() > UInt64.max - 8 - length {
+            return .Err(.Header)
+        }
+        defer let header = json.parse_bytes(header_bytes) else |error| {
+            if error.kind == .Allocation {
+                return .Err(.Allocation)
+            }
+            return .Err(.Header)
+        }
+        let records = header.members() else {
+            return .Err(.Header)
+        }
+        defer var ranges: mem.Vec[Span] = mem.Vec.new()
+        for entry in records {
+            if entry.key.view() == "__metadata__" {
+                let metadata = entry.value.members() else {
+                    return .Err(.Header)
+                }
+                for pair in metadata {
+                    if pair.value.as_str().is_none() {
+                        return .Err(.Header)
+                    }
+                }
+            } else {
+                let extent = validate(entry.value, payload)?
+                let _ = &ranges.push(extent).settled() else |_| {
+                    return .Err(.Allocation)
+                }
+            }
+        }
+        &ranges.sort_by(|a, b| a.first < b.first || (a.first == b.first && a.end < b.end))
+        var cursor = UInt64(0)
+        for i in UInt64(0)..ranges.length() {
+            if ranges[i].first != cursor {
+                return .Err(.Range)
+            }
+            cursor = ranges[i].end
+        }
+        if cursor != payload.length() {
+            return .Err(.Range)
+        }
+        .Ok(.{ header, payload = copy(payload), serialized_bytes = 8 + length + payload.length() })
+    }
+
+    test "archive refuses truncated headers and unused data" {
+        let short = [UInt8(1), 0]
+        defer let rejected_short = Archive.open(short.as_slice())
+        testing.assert(rejected_short.is_err(), "short header accepted")?
+        let extra = [UInt8(2), 0, 0, 0, 0, 0, 0, 0, 123, 125, 0]
+        defer let rejected_extra = Archive.open(extra.as_slice())
+        testing.assert(rejected_extra.is_err(), "payload without a tensor accepted")?
+    }
+
+    pub fn metadata(self: Self, key: Str) -> Option[Str] where borrows(.Some: self) {
+        self.header.get("__metadata__")?.get(key)?.as_str()
+    }
+
+    test "an empty archive has no metadata" {
+        let empty = [UInt8(2), 0, 0, 0, 0, 0, 0, 0, 123, 125]
+        defer let archive = Archive.open(empty.as_slice()).unwrap()
+        testing.assert(archive.metadata("version").is_none(), "unexpected metadata")?
+    }
+
+    /// Count metadata keys beginning with a prefix. An empty prefix counts
+    /// all metadata, for strict versioned archive schemas.
+    pub fn metadata_count(self: Self, prefix: Str = "") -> UInt64 {
+        let metadata = self.header.get("__metadata__") else {
+            return 0
+        }
+        var count: UInt64 = 0
+        for entry in metadata.members().unwrap() {
+            if entry.key.view().starts_with(prefix) {
+                count += 1
+            }
+        }
+        count
+    }
+
+    /// Serialized extent including the length prefix, padded header and payload.
+    pub fn length(self: Self) -> UInt64 {
+        self.serialized_bytes
+    }
+
+    test "serialized archive length includes the prefix and padding" {
+        let bytes = [UInt8(8), 0, 0, 0, 0, 0, 0, 0, 123, 125, 32, 32, 32, 32, 32, 32]
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        testing.assert_eq(archive.length(), bytes.as_slice().length(), "complete archive extent")?
+        testing.assert_eq(archive.payload_bytes(), UInt64(0), "padding became payload")?
+        let header = bytes.as_slice().subspan(8, 8).unwrap()
+        let empty: [UInt8; 0] = []
+        defer let parts = Archive.open_parts(header, empty.as_slice()).unwrap()
+        testing.assert_eq(parts.length(), archive.length(), "split header changed extent")?
+        let extra = [UInt8(0)]
+        defer let invalid = Archive.open_parts(header, extra.as_slice())
+        testing.assert(invalid.is_err(), "split header accepted an unreferenced byte")
+    }
+
+    /// Total bytes covered by the validated, gap-free tensor index.
+    pub fn payload_bytes(self: Self) -> UInt64 {
+        self.payload.length()
+    }
+
+    /// Count tensor records, including empty tensors, excluding metadata.
+    pub fn tensor_count(self: Self) -> UInt64 {
+        let count = self.header.members().unwrap().count()
+        if self.header.get("__metadata__").is_some() {
+            count - 1
+        } else {
+            count
+        }
+    }
+
+    test "tensor count excludes metadata and includes zero-length tensors" {
+        var builder = Builder.new()
+        &builder.set_metadata("key", "value").unwrap()
+        let empty: [UInt8; 0] = []
+        &builder.add_bytes("zero", "U8", [UInt64(0)], empty.as_slice()).unwrap()
+        defer let bytes = builder.finish().unwrap()
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        testing.assert_eq(archive.tensor_count(), UInt64(1), "unexpected tensor count")
+    }
+
+    /// Test for a named tensor, excluding archive metadata.
+    pub fn has_tensor(self: Self, name: Str) -> Bool {
+        name != "__metadata__" && self.header.get(name).is_some()
+    }
+
+    /// Require the caller's exact shape and element type before borrowing bytes.
+    pub fn bytes[let rank: UInt64](self: Self, name: Str, dtype: Str, shape: [UInt64; rank]) -> Result[mem.Slice[UInt8], ArchiveError] where carries(.Ok: self.payload) {
+        if name == "__metadata__" {
+            return .Err(.Missing)
+        }
+        let record = self.header.get(name) else {
+            return .Err(.Missing)
+        }
+        if record.get("dtype").unwrap().as_str().unwrap() != dtype {
+            return .Err(.Element)
+        }
+        let axes = dimensions(*record).unwrap()
+        if axes.length() != rank {
+            return .Err(.Shape)
+        }
+        for i in UInt64(0)..rank {
+            if axes[i].as_uint64().unwrap() != shape[i] {
+                return .Err(.Shape)
+            }
+        }
+        let bounds = span(*record).unwrap()
+        .Ok(self.payload.subspan(bounds.first, count: bounds.end - bounds.first).unwrap())
+    }
+}
+
+// Construct fixtures directly from the documented wire format. These tests
+// must not use Builder or its integer encoder.
+fn fixture(header: Str, data: mem.Slice[UInt8]) -> mem.Vec[UInt8] {
+    let raw = header.as_bytes()
+    var result: mem.Vec[UInt8] = mem.Vec.new()
+    &result.push(UInt8(raw.length())).unwrap()
+    for _ in UInt64(0)..7 {
+        &result.push(0).unwrap()
+    }
+    &result.append_slice(raw).unwrap()
+    &result.append_slice(data).unwrap()
+    result
+}
+
+test "tensor bytes require exact shape dtype and name regardless of header order" {
+    let header = r#"{"b":{"dtype":"U8","shape":[1],"data_offsets":[2,3]},"a":{"shape":[1,2],"data_offsets":[0,2],"dtype":"U8"}}"#
+    let raw = [UInt8(9), 11, 31]
+    defer let bytes = fixture(header, raw.as_slice())
+    defer let archive = Archive.open(bytes.as_slice()).unwrap()
+    let first = archive.bytes("a", "U8", [UInt64(1), 2]).unwrap()
+    testing.assert_eq(first, [UInt8(9), 11].as_slice(), "wrong offset")?
+    testing.assert(archive.bytes("a", "BOOL", [UInt64(1), 2]).is_err(), "dtype erased")?
+    testing.assert(archive.bytes("a", "U8", [UInt64(2), 1]).is_err(), "shape erased")?
+    testing.assert(archive.bytes("a", "U8", [UInt64(2)]).is_err(), "rank erased")?
+    testing.assert(archive.bytes("c", "U8", [UInt64(1)]).is_err(), "missing tensor accepted")?
+}
+
+test "archive refuses overlap gaps duplicate names overflow and malformed metadata" {
+    let body = [UInt8(9), 11]
+    for header in [
+        r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"b":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#,
+        r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+        r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"a":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+        r#"{"a":{"dtype":"U8","shape":[9223372036854775809,2],"data_offsets":[0,2]}}"#,
+        r#"{"__metadata__":{"version":2},"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#,
+        r#"{"a":{"dtype":"BOOL","shape":[2],"data_offsets":[0,2]}}"#,
+    ] {
+        defer let bytes = fixture(header, body.as_slice())
+        defer let result = Archive.open(bytes.as_slice())
+        testing.assert(result.is_err(), "invalid archive was accepted")?
+    }
+}

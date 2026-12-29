@@ -43,7 +43,8 @@ impl Storage[Float32] for Bad {
         wrong(self.values.allocator())
     }
 
-    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, ShapeError] {
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: tensor.MatrixArithmetic) -> Result[Self, ShapeError] {
+        let _ = borrow policy
         let _ = borrow right
         let _ = borrow rows
         let _ = borrow inner

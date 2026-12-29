@@ -23,6 +23,10 @@ pub fn add(
         "runtime/tests/gpu_fault/vulkan.inc",
         "runtime/gpu.c",
         "runtime/gpu.h",
+        "runtime/gpu_metal.h",
+        "runtime/gpu_metal_peak.h",
+        "runtime/gpu_metal_finite.h",
+        "runtime/profile.h",
         "runtime/park.h",
         "runtime/fiber.h",
         "runtime/loop.h",
@@ -36,6 +40,11 @@ pub fn add(
     const run = std.Build.Step.Run.create(b, "run production GPU failure and carrier tests");
     run.addFileArg(binary);
     step.dependOn(&run.step);
+    const scalar_collection = b.step("test-gpu-scalar-collection-runtime", "Check private scalar collection failure and retirement paths");
+    const run_scalar_collection = std.Build.Step.Run.create(b, "check resident scalar collection lifetime");
+    run_scalar_collection.addFileArg(binary);
+    run_scalar_collection.addArg("--scalar-collection");
+    scalar_collection.dependOn(&run_scalar_collection.step);
     const stress = b.step("test-gpu-reuse", "Stress production GPU resource reuse without hardware or fibers");
     const run_stress = std.Build.Step.Run.create(b, "run production GPU recording and worker reuse stress");
     run_stress.addFileArg(binary);

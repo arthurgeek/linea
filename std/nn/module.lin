@@ -1,0 +1,246 @@
+import std.gpu
+import std.mem
+import std.task
+import std.tensor
+import std.testing
+
+pub trait FeatureShape {
+    fn width() -> UInt64
+}
+
+@copyable
+pub struct Features[phantom let size: UInt64] {}
+
+impl[let size: UInt64] FeatureShape for Features[size] {
+    fn width() -> UInt64 {
+        size
+    }
+}
+
+fn feature_width[T: FeatureShape]() -> UInt64 {
+    T.width()
+}
+
+pub trait Module: Release {
+    type Input: FeatureShape
+    type Output: FeatureShape
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity)
+
+    fn forward[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let shape = graph.shape(input)?
+        if shape[1] != feature_width[Self.Input]() {
+            return .Err(.Shape)
+        }
+        let output = self.record(&graph, bindings, input)?
+        if graph.shape(output)? != [shape[0], feature_width[Self.Output]()] {
+            return .Err(.Shape)
+        }
+        .Ok(output)
+    }
+
+    fn then[N: Module](sink self: Self, sink next: N) -> Sequential[Self, N] where Self.Output == N.Input, carries(self, next) {
+        Sequential.new(self, next)
+    }
+
+    fn relu(sink self: Self) -> Sequential[Self, Activation[Self.Output]] where carries(self) {
+        Sequential.new(self, Activation[Self.Output] { operation = .Relu })
+    }
+}
+
+@(opaque, derive(Release))
+struct Sequential[L: Module, R: Module] {
+    first: L,
+    second: R,
+}
+
+impl[L: Module, R: Module] Sequential[L, R] where L.Output == R.Input {
+    pub fn new(sink first: L, sink second: R) -> Self where carries(first, second) {
+        .{ first, second }
+    }
+}
+
+impl[L: Module, R: Module] Module for Sequential[L, R] where L.Output == R.Input {
+    type Input = L.Input
+    type Output = R.Output
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let features = self.first.forward(&graph, bindings, input)?
+        self.second.forward(&graph, bindings, features)
+    }
+}
+
+@(opaque, derive(Release))
+struct Dense[phantom let inputs: UInt64, phantom let outputs: UInt64] {
+    projection: Linear,
+}
+
+impl[let inputs: UInt64, let outputs: UInt64] Dense[inputs, outputs] {
+    /// Use canonical parameters already held by the model registry. Tied
+    /// aliases resolve to those same handles; dimensions are checked here.
+    pub fn from_parameters(sink weight: Parameter, sink bias: Option[Parameter]) -> Result[Self, tensor.GradientError] {
+        defer let matrix = weight
+        defer let offset = bias
+        if inputs == 0 || outputs == 0 || matrix.shape() != [outputs, inputs] {
+            return .Err(.Shape)
+        }
+        match read offset {
+            Some(value) => if value.shape() != [UInt64(1), outputs] {
+                return .Err(.Shape)
+            },
+            None => (),
+        }
+        let projection = match offset {
+            Some(value) => Linear.with_bias(matrix, value),
+            None => Linear.new(matrix),
+        }
+        .Ok(.{ projection })
+    }
+
+    pub fn from_rows(inout parameters: Parameters, name: Str, weights: [[Float32; inputs]; outputs], bias: [Float32; outputs], group: tensor.ParameterGroup) -> Result[Self, tensor.GradientError] {
+        .Ok(.{ projection = Linear.from_rows(&parameters, name, weights, bias, group)? })
+    }
+
+    pub fn seeded(inout parameters: Parameters, name: Str, key: tensor.RandomKey, group: tensor.ParameterGroup, initializer: Option[tensor.Initializer] = .None) -> Result[Self, tensor.GradientError] {
+        if name.length() == 0 {
+            return .Err(.Shape)
+        }
+        Dense.seeded_in_scope(&parameters, name, key, group, initializer: initializer)
+    }
+
+    fn seeded_in_scope(inout parameters: Parameters, name: Str, key: tensor.RandomKey, group: tensor.ParameterGroup, initializer: Option[tensor.Initializer] = .None) -> Result[Self, tensor.GradientError] {
+        let selected = match copy(initializer) {
+            Some(value) => value,
+            None => {
+                let default = tensor.Initializer.xavier(inputs, outputs, .Uniform) else {
+                    return .Err(.Shape)
+                }
+                default
+            },
+        }
+        .Ok(.{ projection = Linear.from_scope_rows(&parameters, name, selected.matrix[outputs, inputs](key), mem.filled[Float32, outputs](0.0), group)? })
+    }
+}
+
+impl[let inputs: UInt64, let outputs: UInt64] Module for Dense[inputs, outputs] {
+    type Input = Features[inputs]
+    type Output = Features[outputs]
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        self.projection.forward(&graph, bindings, input)
+    }
+}
+
+@(opaque, derive(Release))
+struct Activation[phantom S: FeatureShape] {
+    operation: tensor.GradientActivation,
+}
+
+impl[S: FeatureShape] Module for Activation[S] {
+    type Input = S
+    type Output = S
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let _ = borrow bindings
+        &graph.activation(input, self.operation)
+    }
+}
+
+impl SupervisedTrainer {
+    /// Train a statically compatible feature module on fixed rows.
+    pub fn fit_module[let rows: UInt64, let columns: UInt64, M: Module](sink self: Self, module: M, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, TrainingError] where M.Input == Features[columns] {
+        let held = borrow module
+        var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            held.forward(&graph, bindings, input)
+        }
+        self.fit(inputs, labels, &forward, updates: updates, device: device, numerics: numerics, workers: workers, clipping: clipping)
+    }
+
+    /// Train changing batches without repeating a model-recording callback.
+    pub fn fit_batches_module[let rows: UInt64, let columns: UInt64, M: Module, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, module: M, inout sample: B, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, E] where M.Input == Features[columns] {
+        let held = borrow module
+        var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            held.forward(&graph, bindings, input)
+        }
+        self.fit_batches(&sample, &forward, updates: updates, device: device, numerics: numerics, workers: workers, clipping: clipping)
+    }
+}
+
+/// Evaluate a module whose declared input and output shapes agree with the
+/// input rows and returned classification report.
+pub fn evaluate_module[let rows: UInt64, let columns: UInt64, let classes: UInt64, M: Module](parameters: Parameters, module: M, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], device: Option[gpu.Device], ties: ClassificationTie = .First, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic) -> Result[ClassificationReport[rows, classes], TrainingError] where M.Input == Features[columns], M.Output == Features[classes] {
+    let held = borrow module
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        held.forward(&graph, bindings, input)
+    }
+    evaluate_classifier(parameters, inputs, labels, &forward, device: device, ties: ties, numerics: numerics, workers: workers)
+}
+
+/// Evaluate many batches through the module's inferred class dimension.
+pub fn evaluate_module_batches[let rows: UInt64, let columns: UInt64, M: Module, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](parameters: Parameters, module: M, batches: UInt64, inout sample: B, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = false) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
+    let held = borrow module
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        held.forward(&graph, bindings, input)
+    }
+    evaluate_classifier_batches(parameters, feature_width[M.Output](), batches, &sample, &forward, device: device, numerics: numerics, workers: workers, prepared: prepared)
+}
+
+test "typed module composition verifies widths and executes a shared dense model" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var parameters = Parameters.new()
+    let first = Dense.from_rows(&parameters, "first", [[Float32(1.0), 0.0], [-1.0, 0.0], [0.0, 2.0]], [Float32(0.0), 0.0, 0.0], group).unwrap()
+    let second = Dense.from_rows(&parameters, "second", [[Float32(2.0), 3.0, 4.0]], [Float32(0.0)], group).unwrap()
+    defer let model = first.relu().then(second)
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = parameters.bind(&graph).unwrap()
+    let input = &graph.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let output = model.forward(&graph, bindings, input).unwrap()
+    testing.assert_eq(graph.values(output, [UInt64(1), 1]).unwrap(), [Float32(18.0)].as_slice(), "typed composed output")
+}
+
+test "typed module trainer and evaluator infer feature dimensions without graph callbacks" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    var parameters = Parameters.new()
+    defer let model = Dense.from_rows(&parameters, "classifier", [[Float32(0.0)], [0.0]], [Float32(0.0), 0.0], group).unwrap()
+    let rows = [[Float32(-1.0)], [1.0]]
+    let labels = [UInt32(0), 1]
+    defer let device: Option[gpu.Device] = .None
+    let session = SupervisedTrainer.new(parameters).unwrap()
+    defer let first = session.fit_module(model, rows, labels, updates: 1, device: device).unwrap()
+    let evaluated = evaluate_module(*first.parameters(), model, rows, labels, device: device)
+    testing.assert_eq(evaluated.unwrap().correct, UInt64(2), "typed fixed module evaluation")?
+    var sample = inout [] |_index: UInt64, inout inputs: [[Float32; 1]; 2], inout targets: [UInt32; 2]| -> Result[(), FixedStepError] {
+        inputs = [[Float32(-2.0)], [2.0]]
+        targets = [UInt32(0), 1]
+        .Ok(())
+    }
+    defer let trained = first.fit_batches_module(model, &sample, updates: 1, device: device).unwrap()
+    let metrics = evaluate_module_batches(*trained.parameters(), model, batches: 2, sample: &sample, device: device).unwrap()
+    testing.assert_eq(metrics.correct, UInt64(4), "typed changing batch evaluation")?
+    testing.assert_eq(metrics.samples, UInt64(4), "typed inferred classes")
+}
+
+// Both typed layers retain the same canonical handle, regardless of alias.
+test "typed dense layers reuse tied parameters and accumulate one adjoint" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    defer var parameters = Parameters.new()
+    let handle = &parameters.register_rows("blocks.0.weight", [[Float32(2.0)]], group).unwrap()
+    let first: Dense[1, 1] = Dense.from_parameters(handle, bias: .None).unwrap()
+    let slot = &parameters.tie("blocks.1.weight", "blocks.0.weight").unwrap()
+    let second: Dense[1, 1] = Dense.from_parameters(parameters.parameter("blocks.1.weight").unwrap(), bias: .None).unwrap()
+    defer let network = first.then(second)
+    testing.assert_eq(slot, UInt64(0), "alias takes the original slot")?
+    testing.assert_eq(parameters.length(), UInt64(1), "tied dense storage registered once")?
+    defer let incompatible: Result[Dense[2, 1], tensor.GradientError] = Dense.from_parameters(parameters.parameter("blocks.0.weight").unwrap(), bias: .None)
+    testing.assert(incompatible.is_err(), "same handle cannot satisfy an incompatible shape")?
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = parameters.bind(&graph).unwrap()
+    let input = &graph.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let output = network.forward(&graph, bindings, input).unwrap()
+    testing.assert_eq(graph.values(output, [UInt64(1), 1]).unwrap(), [Float32(12.0)].as_slice(), "two uses of one weight")?
+    defer let gradients = graph.backward(output).unwrap()
+    let weight = bindings.at(slot).unwrap().value()
+    testing.assert_eq(gradients.value_slice(graph, weight, [UInt64(1), 1]).unwrap(), [Float32(12.0)].as_slice(), "both uses contribute to the same adjoint")
+}

@@ -1,0 +1,677 @@
+import std.fs
+import std.gpu
+import std.mem
+import std.num
+import std.safetensors
+import std.task
+import std.tensor
+import std.testing
+
+pub use tensor.ParameterGroup
+pub use tensor.RandomKey
+
+/// A model declaration has no optimizer state or device resources. Building
+/// it registers canonical parameters in the supplied model registry.
+pub trait ModuleSpec: Release {
+    type Built: Module
+
+    fn build(self: Self, inout parameters: ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries()
+
+    fn then[N: ModuleSpec](sink self: Self, sink next: N) -> SequenceSpec[Self, N] where Self.Built.Output == N.Built.Input, carries(self, next) {
+        SequenceSpec.new(self, next)
+    }
+
+    fn relu(sink self: Self) -> SequenceSpec[Self, ReluSpec[Self.Built.Output]] where carries(self) {
+        SequenceSpec.new(self, ReluSpec[Self.Built.Output] {})
+    }
+}
+
+/// The built module selected through the specification trait.
+pub alias BuiltOf[S: ModuleSpec] = S.Built
+
+/// Compose statically compatible built modules. This bounded operation is
+/// also usable in a structural template expanded into another module.
+pub fn compose_modules[L: Module, R: Module](sink first: L, sink second: R) -> Sequential[L, R] where L.Output == R.Input, carries(first, second) {
+    first.then(second)
+}
+
+/// Compose a nonempty record of layer specifications in declaration order.
+template impl ModuleSpec where reflect.target: struct, reflect.components: ModuleSpec {
+    type Built = reflect.product.fold[Sequential, BuiltOf[reflect.component.Type]]
+
+    fn build(self: Self, inout parameters: ParameterScope, group: ParameterGroup, key: RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        match read self {
+            reflect.case => {
+                let built = reflect.fold(
+                    reflect.components,
+                    |field| &parameters.build_at(field.of(self), group, key, &stream, field.name)?,
+                    |previous, field| {
+                        defer let prefix = previous
+                        let next = &parameters.build_at(field.of(self), group, key, &stream, field.name)?
+                        compose_modules(prefix, next)
+                    },
+                )
+                .Ok(built)
+            },
+        }
+    }
+}
+
+/// A construction callback can register parameters and tie existing slots.
+/// The private lifetime observation prevents replacing or exporting the owner.
+@(opaque, linear)
+struct ParameterScope {
+    registry: Parameters,
+    lifetime: borrow UInt64,
+}
+
+impl ParameterScope {
+    pub fn length(self: Self) -> UInt64 {
+        self.registry.length()
+    }
+
+    pub fn scoped_name(self: Self, local: Str) -> Result[String[mem.SystemAllocator], tensor.GradientError] {
+        self.registry.scoped_name(local)
+    }
+
+    pub fn parameter(self: Self, name: Str) -> Result[Parameter, tensor.GradientError] {
+        self.registry.parameter(name)
+    }
+
+    pub fn register_rows[let rows: UInt64, let columns: UInt64](inout self: Self, name: Str, values: [[Float32; columns]; rows], group: ParameterGroup) -> Result[Parameter, tensor.GradientError] {
+        &self.registry.register_rows(name, values, group)
+    }
+
+    pub fn register_slice(inout self: Self, name: Str, shape: [UInt64; 2], values: mem.Slice[Float32], group: ParameterGroup) -> Result[Parameter, tensor.GradientError] {
+        &self.registry.register_slice(name, shape, values, group)
+    }
+
+    pub fn register_parameter(inout self: Self, name: Str, shape: [UInt64; 2], group: ParameterGroup, sink values: mem.Vec[Float32, mem.SystemAllocator]) -> Result[Parameter, tensor.GradientError] {
+        &self.registry.register_parameter(name, shape, group, values)
+    }
+
+    pub fn tie(inout self: Self, name: Str, existing: Str) -> Result[UInt64, tensor.GradientError] {
+        &self.registry.tie(name, existing)
+    }
+
+    pub fn tie_parameter(inout self: Self, name: Str, existing: Parameter) -> Result[Parameter, tensor.GradientError] {
+        &self.registry.tie_parameter(name, existing)
+    }
+
+    /// A nested failure restores its own registrations and stream even if the
+    /// enclosing specification handles that failure and continues.
+    pub fn build[S: ModuleSpec](inout self: Self, specification: S, group: ParameterGroup, key: RandomKey, inout stream: UInt64) -> Result[S.Built, TrainingError] where carries() {
+        let before = self.registry.length()
+        let aliases = self.registry.aliases.length()
+        let sequence = stream
+        let result = specification.build(&self, group, key, &stream)
+        if result.is_err() {
+            &self.registry.rollback_registrations(before, aliases)
+            stream = sequence
+        }
+        result
+    }
+
+    pub fn build_at[S: ModuleSpec](inout self: Self, specification: S, group: ParameterGroup, key: RandomKey, inout stream: UInt64, name: Str) -> Result[S.Built, TrainingError] where carries() {
+        let previous = &self.registry.enter_scope(name)?
+        let result = &self.build(specification, group, key, &stream)
+        &self.registry.prefix.truncate(previous)
+        result
+    }
+}
+
+/// Build a specification atomically with respect to appended registrations
+/// and initialization streams. Restore the owner on either callback outcome.
+pub fn build_module[S: ModuleSpec](specification: S, inout parameters: Parameters, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[S.Built, TrainingError] where carries() {
+    let lifetime = UInt64(0)
+    parameters.constructing = true
+    var scope = ParameterScope { registry = parameters, lifetime = borrow lifetime }
+    let result = &scope.build(specification, group, key, &stream)
+    let ParameterScope { registry, lifetime: _ } = scope
+    parameters = registry
+    parameters.constructing = false
+    result
+}
+
+/// Build under a lexical structural namespace. Explicit canonical names
+/// remain valid, and unnamed layer specifications use the surrounding path.
+pub fn build_module_at[S: ModuleSpec](specification: S, inout parameters: Parameters, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64, name: Str) -> Result[S.Built, TrainingError] where carries() {
+    let previous = &parameters.enter_scope(name)?
+    let result = build_module(specification, &parameters, group, key, &stream)
+    &parameters.prefix.truncate(previous)
+    result
+}
+
+@(opaque, derive(Release))
+struct SequenceSpec[L: ModuleSpec, R: ModuleSpec] {
+    first: L,
+    second: R,
+}
+
+impl[L: ModuleSpec, R: ModuleSpec] SequenceSpec[L, R] where L.Built.Output == R.Built.Input {
+    pub fn new(sink first: L, sink second: R) -> Self where carries(first, second) {
+        .{ first, second }
+    }
+}
+
+impl[L: ModuleSpec, R: ModuleSpec] ModuleSpec for SequenceSpec[L, R] where L.Built.Output == R.Built.Input {
+    type Built = Sequential[L.Built, R.Built]
+
+    fn build(self: Self, inout parameters: ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        // Binary composition selects numbered child paths at every depth,
+        // including the root. Explicit layer names remain canonical.
+        defer let first = &parameters.build_at(self.first, group, key, &stream, "0")?
+        let second = &parameters.build_at(self.second, group, key, &stream, "1")?
+        .Ok(first.then(second))
+    }
+}
+
+@(opaque, derive(Release))
+struct ReluSpec[phantom S: FeatureShape] {}
+
+/// An activation specification for a model record's statically known width.
+pub fn relu_spec[let width: UInt64]() -> ReluSpec[Features[width]] {
+    ReluSpec[Features[width]] {}
+}
+
+impl[S: FeatureShape] ModuleSpec for ReluSpec[S] {
+    type Built = Activation[S]
+
+    fn build(self: Self, inout _parameters: ParameterScope, _group: tensor.ParameterGroup, _key: tensor.RandomKey, inout _stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        let _ = borrow self
+        .Ok(.{ operation = .Relu })
+    }
+}
+
+/// An automatically initialized dense layer specification. An omitted name
+/// uses the structural field/child path, or "0" for a standalone root layer.
+/// Explicit names are canonical. The trainer supplies the optimizer policy.
+@(opaque, derive(Release))
+struct SeededDense[phantom let inputs: UInt64, phantom let outputs: UInt64] {
+    name: Str,
+    initializer: Option[tensor.Initializer],
+}
+
+impl[let inputs: UInt64, let outputs: UInt64] SeededDense[inputs, outputs] {
+    pub fn new(name: Str = "", initializer: Option[tensor.Initializer] = .None) -> Self where carries(name) {
+        .{ name = copy(name), initializer = copy(initializer) }
+    }
+}
+
+fn layer_key(key: tensor.RandomKey, inout stream: UInt64) -> Result[tensor.RandomKey, TrainingError] {
+    if stream > UInt64(UInt32.max) {
+        return .Err(.InvalidState)
+    }
+    let selected = key.with_stream(UInt32(stream))
+    stream += 1
+    .Ok(selected)
+}
+
+pub fn seeded_dense[let inputs: UInt64, let outputs: UInt64](name: Str = "", initializer: Option[tensor.Initializer] = .None) -> SeededDense[inputs, outputs] where carries(name) {
+    SeededDense.new(name, initializer)
+}
+
+impl[let inputs: UInt64, let outputs: UInt64] Dense[inputs, outputs] {
+    /// Describe a seeded layer. The construction scope supplies its path
+    /// when no explicit name is given.
+    pub fn new(name: Str = "", initializer: Option[tensor.Initializer] = .None) -> SeededDense[inputs, outputs] where carries(name) {
+        SeededDense.new(name, initializer)
+    }
+
+    /// Describe explicit weights without allocating a parameter registry.
+    pub fn rows(weights: [[Float32; inputs]; outputs], bias: [Float32; outputs], name: Str = "") -> DenseRows[inputs, outputs] where carries(name) {
+        DenseRows.new(name, weights, bias)
+    }
+}
+
+impl[let inputs: UInt64, let outputs: UInt64] ModuleSpec for SeededDense[inputs, outputs] {
+    type Built = Dense[inputs, outputs]
+
+    fn build(self: Self, inout parameters: ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        let selected = layer_key(key, &stream)?
+        let dense: Dense[inputs, outputs] = Dense.seeded_in_scope(&parameters.registry, self.name, selected, group, initializer: self.initializer)?
+        .Ok(dense)
+    }
+}
+
+/// An explicitly initialized dense layer specification, with inferred dimensions.
+@(opaque, derive(Release))
+struct DenseRows[let inputs: UInt64, let outputs: UInt64] {
+    name: Str,
+    weights: [[Float32; inputs]; outputs],
+    bias: [Float32; outputs],
+}
+
+impl[let inputs: UInt64, let outputs: UInt64] DenseRows[inputs, outputs] {
+    pub fn new(name: Str, weights: [[Float32; inputs]; outputs], bias: [Float32; outputs]) -> Self where carries(name) {
+        .{ name = copy(name), weights = copy(weights), bias = copy(bias) }
+    }
+
+    /// Construct a layer whose canonical name comes from its enclosing field.
+    pub fn from_rows(weights: [[Float32; inputs]; outputs], bias: [Float32; outputs]) -> Self {
+        DenseRows.new("", weights, bias)
+    }
+}
+
+pub fn dense_rows[let inputs: UInt64, let outputs: UInt64](name: Str, weights: [[Float32; inputs]; outputs], bias: [Float32; outputs]) -> DenseRows[inputs, outputs] where carries(name) {
+    DenseRows.new(name, weights, bias)
+}
+
+impl[let inputs: UInt64, let outputs: UInt64] ModuleSpec for DenseRows[inputs, outputs] {
+    type Built = Dense[inputs, outputs]
+
+    fn build(self: Self, inout parameters: ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        let _ = layer_key(key, &stream)?
+        .Ok(.{ projection = Linear.from_scope_rows(&parameters.registry, self.name, self.weights, self.bias, group)? })
+    }
+}
+
+/// A typed model, persistent optimizer state and selected device are owned
+/// together across training segments. Backend configuration is chosen once.
+@(opaque, derive(Release))
+struct ModuleTrainer[M: Module] {
+    model: M,
+    session: SupervisedTrainer,
+    device: Option[gpu.Device],
+    numerics: Numerics,
+    workers: task.Policy,
+    clipping: GradientClipping,
+}
+
+impl[M: Module] ModuleTrainer[M] {
+    fn open(sink parameters: Parameters, sink model: M, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, TrainingError] {
+        defer let network = model
+        defer let session = SupervisedTrainer.new(parameters)?
+        let selected = device.open()?
+        .Ok(.{ model = network, session, device = selected, numerics, workers = copy(workers), clipping = copy(clipping) })
+    }
+
+    pub fn parameters(self: Self) -> borrow Parameters where borrows(self) {
+        self.session.parameters()
+    }
+
+    pub fn fit[let rows: UInt64, let columns: UInt64](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns] {
+        defer let trainer = self
+        if rows == 0 || columns == 0 || !trainer.session.optimizer.matches_model(trainer.session.model) || trainer.session.model.length() == 0 || updates > UInt64.max - trainer.session.optimizer.states()[0].steps() {
+            return .Err(.InvalidState)
+        }
+        if updates == 0 {
+            return .Ok(trainer)
+        }
+        let result = trainer.with_training(
+            inputs,
+            labels,
+            inout [updates] |inout training| -> Result[(), FixedStepError] {
+                for _ in UInt64(0)..updates {
+                    let _ = &training.step()?
+                }
+                .Ok(())
+            },
+        )
+        match result {
+            Ok((trained, _)) => .Ok(trained),
+            Err(Training(error)) => .Err(error),
+        }
+    }
+
+    pub fn evaluate[let rows: UInt64, let columns: UInt64, let classes: UInt64](self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], ties: ClassificationTie = .First) -> Result[ClassificationReport[rows, classes], TrainingError] where M.Input == Features[columns], M.Output == Features[classes] {
+        evaluate_module(*self.session.parameters(), self.model, inputs, labels, device: self.device, ties: ties, numerics: self.numerics, workers: self.workers)
+    }
+
+    /// Forward one input through the trained model and select its finite
+    /// class score. The output width is inferred from the module itself.
+    pub fn predict[let columns: UInt64](self: Self, input: [Float32; columns], ties: ClassificationTie = .First) -> Result[UInt32, TrainingError] where M.Input == Features[columns] {
+        defer var predictor = self.predictor()?
+        &predictor.predict(input, ties: ties)
+    }
+
+    /// Export only model weights and tied aliases, independent of optimizer
+    /// state. Full training resume uses checkpoint instead.
+    pub fn save_weights(self: Self) -> Result[mem.Vec[UInt8, mem.SystemAllocator], CheckpointError] {
+        .Ok(self.session.parameters().save_to_bytes()?)
+    }
+
+    /// Import weights atomically and start a fresh optimizer with the same
+    /// parameter groups. A refused archive or allocation leaves both intact.
+    pub fn load_weights(inout self: Self, bytes: mem.Slice[UInt8]) -> Result[(), CheckpointError] {
+        defer let fresh = ModelOptimizer.new(self.session.model)?
+        &self.session.model.load_from_bytes(bytes)?
+        mem.replace(&self.session.optimizer, fresh).release()
+        .Ok(())
+    }
+
+    pub fn fit_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[Self, E] where M.Input == Features[columns], carries(.Ok: self) {
+        let ModuleTrainer { model, session, device, numerics, workers, clipping } = self
+        defer let network = model
+        defer let execution = device
+        let trained = session.fit_batches_module(network, &sample, updates: updates, device: execution, numerics: numerics, workers: workers, clipping: clipping)?
+        .Ok(.{ model = network, session = trained, device = execution, numerics, workers, clipping })
+    }
+
+    pub fn evaluate_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](self: Self, batches: UInt64, inout sample: B, prepared: Bool = false) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
+        evaluate_module_batches(*self.session.parameters(), self.model, batches, &sample, device: self.device, numerics: self.numerics, workers: self.workers, prepared: prepared)
+    }
+
+    pub fn checkpoint(self: Self, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64) -> Result[safetensors.Encoded, CheckpointError] {
+        self.session.checkpoint(sampler, data_identity, batch_size, numerics: self.numerics)
+    }
+
+    /// Atomically save the complete trainer with private file permissions.
+    pub fn save_checkpoint(self: Self, path: fs.Path, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64, policy: fs.WritePolicy = .Replace) -> Result[(), CheckpointError] {
+        defer let encoded = self.checkpoint(sampler, data_identity, batch_size)?
+        fs.save_atomic_parts(path, encoded.parts().as_slice(), policy: policy, permissions: .Exact(384))?
+        .Ok(())
+    }
+
+    pub fn into_parts(sink self: Self) -> (M, SupervisedTrainer, Option[gpu.Device]) {
+        let ModuleTrainer { model, session, device, numerics: _, workers: _, clipping: _ } = self
+        (model, session, device)
+    }
+}
+
+/// Materialize a declarative module and its parameters with the supplied
+/// optimizer policy, then select and own its execution device.
+pub fn train_model[S: ModuleSpec](sink specification: S, optimizer: tensor.ParameterGroup, seed: UInt64 = 1, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[ModuleTrainer[S.Built], TrainingError] where carries() {
+    defer let architecture = specification
+    defer var parameters = Parameters.new()
+    var stream = UInt64(0)
+    let model = build_module(architecture, &parameters, optimizer, tensor.RandomKey.from_seed(seed), &stream)?
+    ModuleTrainer.open(parameters, model, device: device, numerics: numerics, workers: workers, clipping: clipping)
+}
+
+/// Restore a complete trainer using the same architectural declaration. The
+/// saved optimizer policy, names, dimensions and arithmetic contract are
+/// validated by the existing supervised checkpoint loader. Supply the same
+/// forward architecture and continuation clipping policy.
+pub fn restore_model[S: ModuleSpec](sink specification: S, optimizer: tensor.ParameterGroup, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[(ModuleTrainer[S.Built], num.EpochSampler), CheckpointError] where carries() {
+    defer let architecture = specification
+    defer var parameters = Parameters.new()
+    var stream = UInt64(0)
+    defer let model = build_module(architecture, &parameters, optimizer, tensor.RandomKey.from_seed(0), &stream)?
+    let (restored, saved_sampler) = SupervisedTrainer.restore_checkpoint(parameters, archive, data_identity, sample_count, batch_size, numerics: numerics)?
+    defer let session = restored
+    defer let sampler = saved_sampler
+    let selected = device.open().map_err(|sink error| CheckpointError.Training(.Device(error)))?
+    .Ok((.{ model, session, device = selected, numerics, workers = copy(workers), clipping = copy(clipping) }, sampler))
+}
+
+/// Read a bounded checkpoint and restore the same declared architecture.
+pub fn restore_model_file[S: ModuleSpec](sink specification: S, optimizer: tensor.ParameterGroup, path: fs.Path, max_bytes: UInt64, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[(ModuleTrainer[S.Built], num.EpochSampler), CheckpointError] where carries() {
+    defer let architecture = specification
+    defer let bytes = fs.read_file(path, max_bytes: max_bytes).settled()?
+    defer let archive = safetensors.Archive.open(bytes.as_slice())?
+    restore_model(architecture, optimizer, archive, data_identity, sample_count: sample_count, batch_size: batch_size, device: device, numerics: numerics, workers: workers, clipping: clipping)
+}
+
+test "owned typed module trainer declares layers and retains optimizer clock" {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    let inputs = [[Float32(0.0), 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    let labels = [UInt32(0), 1, 1, 0]
+    let model = seeded_dense[2, 4]("hidden").relu().then(seeded_dense[4, 2]("output"))
+    defer let initial = train_model(model, optimizer, seed: 1).unwrap()
+    testing.assert_eq(initial.parameters().length(), UInt64(4), "automatic layer parameter count")?
+    let first = initial.fit(inputs, labels, updates: 75).unwrap()
+    defer let trained = first.fit(inputs, labels, updates: 75).unwrap()
+    let result = trained.evaluate(inputs, labels)
+    testing.assert_eq(result.unwrap().correct, UInt64(4), "seeded model did not learn XOR")?
+    let (module, session, device) = trained.into_parts()
+    module.release()
+    device.release()
+    let (parameters, states) = session.into_parts()
+    parameters.release()
+    defer let optimizer_state = states
+    testing.assert_eq(optimizer_state.states()[0].steps(), UInt64(150), "segmented training lost optimizer clock")
+}
+
+@derive(Release)
+struct MalformedPrediction {}
+
+impl Module for MalformedPrediction {
+    type Input = Features[2]
+    type Output = Features[2]
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, _bindings: ParameterBindings[A], _input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let _ = borrow self
+        &graph.input([Float32(1.0), 2.0, 8.0, 3.0].as_slice(), [UInt64(2), 2])
+    }
+}
+
+test "typed model rejects a multirow prediction from a custom module" {
+    var parameters = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    defer let _weight = &parameters.register_rows("weight", [[Float32(1.0)]], group).unwrap()
+    defer let model = ModuleTrainer.open(parameters, MalformedPrediction {}).unwrap()
+    defer let result = model.predict([Float32(0.0), 1.0])
+    testing.assert(match read result { Err(Graph(Shape)) => true, _ => false }, "prediction accepted logits outside the declared class domain")
+}
+
+test "typed model predicts a fresh query and loads weights with fresh moments" {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    let cases = [[Float32(0.0), 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    let labels = [UInt32(0), 1, 1, 0]
+    let specification = seeded_dense[2, 4]("hidden").relu().then(seeded_dense[4, 2]("output"))
+    let initial = train_model(specification, optimizer, seed: 1).unwrap()
+    defer let trained = initial.fit(cases, labels, updates: 150).unwrap()
+    defer let bytes = trained.save_weights().unwrap()
+    let second = seeded_dense[2, 4]("hidden").relu().then(seeded_dense[4, 2]("output"))
+    let start = train_model(second, optimizer, seed: 3).unwrap()
+    defer var restored = start.fit(cases, labels, updates: 3).unwrap()
+    let before = restored.session.optimizer.states()[0].steps()
+    testing.assert_eq(before, UInt64(3), "fixture did not acquire moments")?
+    defer let before_weights = restored.save_weights().unwrap()
+    testing.assert((&restored.load_weights(bytes.as_slice().subspan(0, 1).unwrap())).is_err(), "truncated weights accepted")?
+    testing.assert_eq(restored.session.optimizer.states()[0].steps(), before, "refusal changed optimizer clock")?
+    defer let after_weights = restored.save_weights().unwrap()
+    testing.assert_eq(before_weights.as_slice(), after_weights.as_slice(), "refusal changed weights")?
+    &restored.load_weights(bytes.as_slice()).unwrap()
+    testing.assert_eq(restored.session.optimizer.states()[0].steps(), UInt64(0), "weight import retained stale moments")?
+    for read state in restored.session.optimizer.states() {
+        for value in state.first_moment() {
+            testing.assert_eq(*value, Float32(0.0), "weight import retained first moment")?
+        }
+        for value in state.second_moment() {
+            testing.assert_eq(*value, Float32(0.0), "weight import retained second moment")?
+        }
+    }
+    for row in UInt64(0)..4 {
+        let expected = trained.predict(cases[row], ties: .Last).unwrap()
+        testing.assert_eq(expected, labels[row], "trained prediction")?
+        testing.assert_eq(restored.predict(cases[row], ties: .Last).unwrap(), expected, "imported prediction")?
+    }
+}
+
+test "typed trainer file checkpoint restores moments and sampling after bounded read" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let source = seeded_dense[1, 2]("output")
+    let inputs = [[Float32(-1.0)], [1.0]]
+    let labels = [UInt32(0), 1]
+    defer let trained = train_model(source, group, workers: .Sequential).unwrap().fit(inputs, labels, updates: 1).unwrap()
+    defer var sampler = num.EpochSampler.new(5, 42).unwrap()
+    let _ = (&sampler.next[2]()).unwrap()
+    let digest: [UInt8; 32] = mem.filled(12)
+    defer let owned_path = fs.scratch_path()
+    let path = fs.Path.from_str(owned_path.view()).unwrap()
+    defer fs.remove_scratch(path)
+    trained.save_checkpoint(path, sampler, digest, batch_size: 2, policy: .CreateNew).unwrap()
+    let expected = trained.evaluate[2, 1, 2](inputs, labels).unwrap()
+    defer let refused = restore_model_file(seeded_dense[1, 2]("output"), group, path, max_bytes: 1, data_identity: digest, sample_count: 5, batch_size: 2)
+    testing.assert(refused.is_err(), "bounded read accepted a longer checkpoint")?
+    let (loaded, next_sampler) = restore_model_file(seeded_dense[1, 2]("output"), group, path, max_bytes: 1 << 20, data_identity: digest, sample_count: 5, batch_size: 2, workers: .Sequential).unwrap()
+    defer let restored = loaded
+    defer var next = next_sampler
+    testing.assert_eq((&next.next[2]()).unwrap(), (&sampler.next[2]()).unwrap(), "restored sampling clock")?
+    testing.assert_eq(restored.evaluate[2, 1, 2](inputs, labels).unwrap().logits, expected.logits, "restored model logits")?
+    defer let actual = restored.fit(inputs, labels, updates: 1).unwrap()
+    defer let reference = trained.fit(inputs, labels, updates: 1).unwrap()
+    testing.assert_eq(actual.evaluate[2, 1, 2](inputs, labels).unwrap().logits, reference.evaluate[2, 1, 2](inputs, labels).unwrap().logits, "restored optimizer update")
+}
+
+@derive(Release)
+struct TiedDenseFixture {
+    existing: Str,
+    alias_name: Str,
+}
+
+impl ModuleSpec for TiedDenseFixture {
+    type Built = Dense[1, 1]
+
+    fn build(self: Self, inout parameters: ParameterScope, _group: tensor.ParameterGroup, _key: tensor.RandomKey, inout _stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        let _ = &parameters.tie(self.alias_name, self.existing)?
+        let weight = parameters.parameter(self.alias_name)?
+        .Ok(Dense.from_parameters(weight, bias: .None)?)
+    }
+}
+
+@derive(Release, ModuleSpec)
+struct OneDenseFixture {
+    dense: DenseRows[1, 1],
+}
+
+@derive(Release, ModuleSpec)
+struct NestedTiedFixture {
+    input: OneDenseFixture,
+    output: TiedDenseFixture,
+}
+
+test "derived nested models preserve explicit hierarchical parameter paths and tied slots" {
+    defer let specification = NestedTiedFixture {
+        input = OneDenseFixture { dense = dense_rows("blocks.0", [[Float32(2.0)]], [Float32(0.0)]) },
+        output = TiedDenseFixture { existing = "blocks.0.weight", alias_name = "output.weight" },
+    }
+    defer var parameters = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    var stream = UInt64(0)
+    defer let model = build_module(specification, &parameters, group, tensor.RandomKey.from_seed(1), &stream).unwrap()
+    testing.assert_eq(parameters.length(), UInt64(2), "one canonical weight and bias")?
+    testing.assert_eq(stream, UInt64(1), "alias registers no second random layer")?
+    testing.assert_eq(parameters.find("output.weight"), parameters.find("blocks.0.weight"), "alias retains canonical slot")?
+    testing.assert_eq(parameters.at(0).unwrap().name(), "blocks.0.weight", "explicit nested checkpoint identity")?
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = parameters.bind(&graph).unwrap()
+    let input = &graph.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let output = model.forward(&graph, bindings, input).unwrap()
+    testing.assert_eq(graph.values(output, [UInt64(1), 1]).unwrap(), [Float32(12.0)].as_slice(), "nested and shared stage output")?
+    defer let gradients = graph.backward(output).unwrap()
+    let weight = bindings.at(0).unwrap().value()
+    testing.assert_eq(gradients.value_slice(graph, weight, [UInt64(1), 1]).unwrap(), [Float32(12.0)].as_slice(), "one canonical accumulated derivative")
+}
+
+test "scoped parameter construction restores paths and streams after refusal" {
+    defer var parameters = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let key = tensor.RandomKey.from_seed(1)
+    var stream = UInt64(0)
+    defer let specification: DenseRows[1, 1] = DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)])
+    defer let _first = build_module_at(specification, &parameters, group, key, &stream, "input.dense").unwrap()
+    testing.assert_eq(parameters.at(0).unwrap().name(), "input.dense.weight", "structural path")?
+    testing.assert_eq(stream, UInt64(1), "initialization stream")?
+    defer let refused = build_module_at(specification, &parameters, group, key, &stream, "input.dense")
+    testing.assert(refused.is_err(), "duplicate scope accepted")?
+    testing.assert_eq(parameters.length(), UInt64(2), "refused scope altered storage")?
+    testing.assert_eq(stream, UInt64(1), "refused scope consumed stream")?
+    defer let _second = build_module_at(specification, &parameters, group, key, &stream, "output").unwrap()
+    testing.assert_eq(parameters.at(2).unwrap().name(), "output.weight", "previous scope escaped")?
+    testing.assert_eq(stream, UInt64(2), "retry consumed incorrect stream")
+}
+
+@derive(Release)
+struct NestedRefusalFixture {}
+
+impl ModuleSpec for NestedRefusalFixture {
+    type Built = Dense[1, 1]
+
+    fn build(self: Self, inout parameters: ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        let _ = borrow self
+        defer let _temporary = &parameters.register_rows("temporary", [[Float32(3.0)]], group)?
+        let _ = &parameters.tie("temporary_alias", "temporary")?
+        defer let _child = &parameters.build_at(seeded_dense[1, 1](), group, key, &stream, "child")?
+        .Err(.InvalidState)
+    }
+}
+
+test "construction rolls back nested registrations aliases and streams" {
+    defer var parameters = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    defer let existing = &parameters.register_rows("existing", [[Float32(2.0)]], group).unwrap()
+    var stream = UInt64(7)
+    defer let rejected = build_module(NestedRefusalFixture {}, &parameters, group, tensor.RandomKey.from_seed(1), &stream)
+    testing.assert(rejected.is_err(), "refusing parent returned success")?
+    testing.assert_eq(parameters.length(), UInt64(1), "temporary weight survived failure")?
+    testing.assert(parameters.find("temporary_alias").is_none(), "temporary alias survived failure")?
+    testing.assert(parameters.find("child.weight").is_none(), "nested weight survived failure")?
+    testing.assert_eq(parameters.values_for(existing).unwrap()[0], Float32(2.0), "existing weight changed")?
+    testing.assert_eq(stream, UInt64(7), "failed construction consumed stream")?
+    &parameters.replace(0, mem.Vec.filled(1, Float32(4.0)).unwrap()).unwrap()
+    testing.assert_eq(parameters.values_for(existing).unwrap()[0], Float32(4.0), "replacement remained guarded after failure")
+}
+
+test "standalone anonymous dense specifications use the root default name" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    defer let seeded = train_model(seeded_dense[1, 2](), group, workers: .Sequential).unwrap()
+    testing.assert_eq(seeded.parameters().at(0).unwrap().name(), "0.weight", "anonymous seeded identity")?
+    testing.assert_eq(seeded.parameters().at(1).unwrap().name(), "0.bias", "anonymous seeded bias")?
+    let rows: DenseRows[1, 2] = DenseRows.from_rows([[Float32(2.0)], [3.0]], [Float32(0.0), 0.0])
+    defer let explicit = train_model(rows, group, workers: .Sequential).unwrap()
+    testing.assert_eq(explicit.parameters().at(0).unwrap().name(), "0.weight", "anonymous supplied identity")
+}
+
+test "anonymous root chain assigns structural child names and preserves explicit names" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let architecture = seeded_dense[1, 2]().relu().then(seeded_dense[2, 1]())
+    defer let trained = train_model(architecture, group, workers: .Sequential).unwrap()
+    testing.assert_eq(trained.parameters().length(), UInt64(4), "anonymous chain parameter pairs")?
+    testing.assert_eq(trained.parameters().at(0).unwrap().name(), "0.0.weight", "nested left child")?
+    testing.assert_eq(trained.parameters().at(1).unwrap().name(), "0.0.bias", "nested left bias")?
+    testing.assert_eq(trained.parameters().at(2).unwrap().name(), "1.weight", "right child")?
+    testing.assert_eq(trained.parameters().at(3).unwrap().name(), "1.bias", "right bias")?
+    let named = seeded_dense[1, 2]("input").relu().then(seeded_dense[2, 1]("output"))
+    defer let named_model = train_model(named, group, workers: .Sequential).unwrap()
+    testing.assert_eq(named_model.parameters().at(0).unwrap().name(), "input.weight", "explicit left identity changed")?
+    testing.assert_eq(named_model.parameters().at(2).unwrap().name(), "output.weight", "explicit right identity changed")
+}
+
+// Temporarily recover the underlying allocation through its public owner
+// transition to measure capacity without exposing Vec storage internals.
+fn test_prefix_capacity(inout parameters: Parameters) -> UInt64 {
+    let empty: mem.Vec[UInt8] = mem.Vec.new()
+    let allocation = mem.replace(&parameters.prefix, empty).into_row_allocation()
+    let capacity = allocation.capacity()
+    mem.replace(&parameters.prefix, allocation.into_vec()).release()
+    capacity
+}
+
+test "nested UTF-8 scopes reuse path storage and restore names after a child refusal" {
+    defer var parameters = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let key = tensor.RandomKey.from_seed(3)
+    var stream = UInt64(0)
+    defer let root = parameters.scoped_name("").unwrap()
+    defer let manual = parameters.scoped_name("manual").unwrap()
+    testing.assert_eq(root.view(), "0", "standalone scope fallback changed")?
+    testing.assert_eq(manual.view(), "manual", "explicit root path changed")?
+    defer let first = OneDenseFixture { dense = DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]) }
+    defer let _built = build_module_at(first, &parameters, group, key, &stream, "café").unwrap()
+    testing.assert_eq(parameters.at(0).unwrap().name(), "café.dense.weight", "UTF-8 prefix was lost")?
+    testing.assert_eq(parameters.at(1).unwrap().name(), "café.dense.bias", "UTF-8 bias prefix changed")?
+    testing.assert_eq(parameters.prefix.length(), UInt64(0), "nested prefix escaped")?
+    let capacity = test_prefix_capacity(&parameters)
+    defer let second = OneDenseFixture { dense = DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]) }
+    defer let _retry = build_module_at(second, &parameters, group, key, &stream, "b").unwrap()
+    testing.assert_eq(test_prefix_capacity(&parameters), capacity, "short sibling reserved a new path")?
+    testing.assert_eq(parameters.at(2).unwrap().name(), "b.dense.weight", "sibling inherited previous scope")?
+
+    defer let conflicting = &parameters.register_rows("b.other.dense.bias", [[Float32(3.0)]], group).unwrap()
+    let length = parameters.length()
+    let initial_stream = stream
+    defer let third = OneDenseFixture { dense = DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]) }
+    defer let refused = build_module_at(third, &parameters, group, key, &stream, "b.other")
+    testing.assert(refused.is_err(), "nested conflicting bias was accepted")?
+    testing.assert_eq(parameters.length(), length, "partial child weight survived")?
+    testing.assert(parameters.find("b.other.dense.weight").is_none(), "failed weight became canonical")?
+    testing.assert_eq(parameters.values_for(conflicting).unwrap()[0], Float32(3.0), "conflicting bias changed")?
+    testing.assert_eq(stream, initial_stream, "refused child consumed initialization stream")?
+    testing.assert_eq(parameters.prefix.length(), UInt64(0), "refused nested scope escaped")?
+    defer let standalone = parameters.scoped_name("").unwrap()
+    testing.assert_eq(standalone.view(), "0", "root name was not restored after refusal")
+}

@@ -1,0 +1,5 @@
+error[T-Template]: this structural template is not supported
+ --> tests/construction_derive/a_template_cannot_supply_a_provided_operation.lin:9:1
+  |
+9 | template impl Provided {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^ the template supplies each required function and associated type exactly once and leaves provided operations to the trait

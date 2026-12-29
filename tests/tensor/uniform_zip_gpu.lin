@@ -1,0 +1,110 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+fn scale(value: Float32, factor: Float32) -> Float32 {
+    value * factor
+}
+
+fn divide(value: Float32, divisor: Float32) -> Float32 {
+    value / divisor
+}
+
+fn offset(value: Float32, amount: Float32) -> Float32 {
+    value + amount
+}
+
+fn difference(left: Float32, right: Float32) -> Float32 {
+    left - right
+}
+
+fn product(left: Float32, right: Float32) -> Float32 {
+    left * right
+}
+
+fn pair(left: Float32, right: Float32, first: Float32, second: Float32) -> Float32 {
+    difference(scale(left, first), scale(right, second))
+}
+
+fn triple(left: Float32, right: Float32, first: Float32, second: Float32, third: Float32) -> Float32 {
+    product(offset(divide(left, first), second), divide(right, third))
+}
+
+fn same(left: mem.Slice[Float32], right: mem.Slice[Float32]) -> Bool {
+    if left.length() != right.length() {
+        return false
+    }
+    for index in UInt64(0)..left.length() {
+        if left[index].to_bits() != right[index].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+fn exercise(device: gpu.Device) -> Bool {
+    let words = [UInt32(0), 2147483648, 1, 2147483649, 8388608, 1065353217, 3212836864, 2139095039, 4286578687, 2139095040, 4286578688, 2139095041, 4290772997]
+    let count = UInt64(4097)
+    defer let left = mem.Vec.from_fn(count, [words] |i| Float32.from_bits(words[i % words.length()])).unwrap()
+    defer let right = mem.Vec.from_fn(count, [words] |i| Float32.from_bits(words[(i * 3 + 5) % words.length()])).unwrap()
+    defer let a = device.upload(left.as_slice(), [UInt64(1), count]).unwrap()
+    defer let b = device.upload(right.as_slice(), [UInt64(1), count]).unwrap()
+    for scalars in [[Float32(0.75), -0.5, 3.0], [-0.0, 2.0, -0.0], [Float32.from_bits(1), 1.0, 0.3]] {
+        defer let reference_pair = gpu.ready(a).unwrap().map(tensor.uniform(scale, scalars[0])).unwrap().zip(gpu.ready(b).unwrap().map(tensor.uniform(scale, scalars[1])).unwrap(), difference).unwrap().wait().unwrap()
+        defer let saved = gpu.ready(b).unwrap()
+        defer let result_pair = gpu.ready(a).unwrap().zip_uniform_pair_retained(saved.retain_output().unwrap(), pair, scalars[0], scalars[1]).unwrap().wait().unwrap()
+        defer let expected_pair = gpu.download(reference_pair).unwrap()
+        defer let actual_pair = gpu.download(result_pair).unwrap()
+        if !same(expected_pair.as_slice(), actual_pair.as_slice()) {
+            return false
+        }
+        defer let reference_triple = gpu.ready(a).unwrap().map(tensor.uniform(divide, scalars[0])).unwrap().map(tensor.uniform(offset, scalars[1])).unwrap().zip(gpu.ready(b).unwrap().map(tensor.uniform(divide, scalars[2])).unwrap(), product).unwrap().wait().unwrap()
+        defer let result_triple = gpu.ready(a).unwrap().zip_uniform_triple_retained(saved.retain_output().unwrap(), triple, scalars[0], scalars[1], scalars[2]).unwrap().wait().unwrap()
+        defer let expected_triple = gpu.download(reference_triple).unwrap()
+        defer let actual_triple = gpu.download(result_triple).unwrap()
+        if !same(expected_triple.as_slice(), actual_triple.as_slice()) {
+            return false
+        }
+        defer let left_saved = gpu.ready(a).unwrap()
+        defer let pair_saved = left_saved.retain_output().unwrap().zip_uniform_pair(saved.retain_output().unwrap(), pair, scalars[0], scalars[1]).unwrap().wait().unwrap()
+        defer let pair_values = gpu.download(pair_saved).unwrap()
+        if !same(expected_pair.as_slice(), pair_values.as_slice()) {
+            return false
+        }
+        defer let triple_saved = left_saved.retain_output().unwrap().zip_uniform_triple(saved.retain_output().unwrap(), triple, scalars[0], scalars[1], scalars[2]).unwrap().wait().unwrap()
+        defer let triple_values = gpu.download(triple_saved).unwrap()
+        if !same(expected_triple.as_slice(), triple_values.as_slice()) {
+            return false
+        }
+        defer let left_unchanged = left_saved.wait().unwrap()
+        defer let left_original = gpu.download(left_unchanged).unwrap()
+        if !same(left.as_slice(), left_original.as_slice()) {
+            return false
+        }
+        defer let unchanged = saved.wait().unwrap()
+        defer let original = gpu.download(unchanged).unwrap()
+        if !same(right.as_slice(), original.as_slice()) {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    if exercise(device) {
+        0
+    } else {
+        1
+    }
+}

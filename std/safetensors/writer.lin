@@ -1,0 +1,265 @@
+import std.json
+import std.mem
+import std.tensor
+import std.testing
+
+fn oom(sink error: mem.Oom) -> ArchiveError {
+    let _ = error
+    .Allocation
+}
+
+fn mutation(sink error: json.MutationReason) -> ArchiveError {
+    match error {
+        Allocation => .Allocation,
+        _ => .Header,
+    }
+}
+
+fn put(inout object: json.Value, key: Str, sink value: json.Value) -> Result[(), ArchiveError] {
+    defer let item = value
+    if object.get(key).is_some() {
+        return .Err(.Duplicate)
+    }
+    let previous = &object.insert(key, item).settled().map_err(mutation)?
+    previous.release()
+    .Ok(())
+}
+
+fn append_number(inout array: json.Value, number: UInt64) -> Result[(), ArchiveError] {
+    let value = json.Value.from_uint(number).map_err(oom)?
+    &array.append(value).settled().map_err(mutation)
+}
+
+fn write_word(inout buffer: mem.Vec[UInt8], value: UInt64, size: UInt64) {
+    for i in UInt64(0)..size {
+        &buffer.push(UInt8((value >> (8 * i)) & 255)).unwrap()
+    }
+}
+
+/// Complete archive in two owned buffers. The first includes the length
+/// prefix and padding. The second holds the original packed tensor bytes.
+@(opaque, linear, derive(Release))
+struct Encoded {
+    header: mem.Vec[UInt8],
+    payload: mem.Vec[UInt8],
+}
+
+impl Encoded {
+    pub fn length(self: Self) -> UInt64 {
+        self.header.length() + self.payload.length()
+    }
+
+    test "encoded length includes padding and packed tensors" {
+        var writer = Builder.new()
+        &writer.add_bytes("a", "U8", [UInt64(1)], [UInt8(1)].as_slice()).unwrap()
+        &writer.add_bytes("b", "U8", [UInt64(2)], [UInt8(2), 3].as_slice()).unwrap()
+        defer let encoded = writer.finish_parts().unwrap()
+        let parts = encoded.parts()
+        testing.assert_eq(encoded.length(), 8 + word(parts[0], 0, 8) + 3, "missing header or tensor")?
+        testing.assert_eq(parts[1], [UInt8(1), 2, 3].as_slice(), "tensor order changed")?
+    }
+
+    /// Consume the multipart archive and materialize a contiguous byte vector.
+    pub fn into_bytes(sink self: Self) -> Result[mem.Vec[UInt8, mem.SystemAllocator], ArchiveError] {
+        let Encoded { header, payload } = self
+        defer var output = header
+        defer let data = payload
+        &output.append_slice(data.as_slice()).map_err(oom)?
+        .Ok(output)
+    }
+
+    pub fn parts(self: Self) -> [mem.Slice[UInt8]; 2] where borrows(self) {
+        [self.header.as_slice(), self.payload.as_slice()]
+    }
+
+    test "encoded parts expose a complete header for an empty archive" {
+        defer let empty = Builder.new().finish_parts().unwrap()
+        let empty_parts = empty.parts()
+        testing.assert_eq(empty_parts[1].length(), UInt64(0), "unexpected payload")?
+        defer let _archive = Archive.open(empty_parts[0]).unwrap()
+    }
+}
+
+@(opaque, linear, derive(Release))
+struct Builder {
+    index: json.Value,
+    metadata: json.Value,
+    payload: mem.Vec[UInt8],
+}
+
+impl Builder {
+    pub fn new() -> Self {
+        .{ index = json.Value.object(), metadata = json.Value.object(), payload = mem.Vec.new() }
+    }
+
+    /// Reserve additional payload bytes without adding a tensor or changing offsets.
+    pub fn reserve_payload(inout self: Self, additional: UInt64) -> Result[(), ArchiveError] {
+        if additional > UInt64.max - self.payload.length() {
+            return .Err(.Range)
+        }
+        &self.payload.reserve(additional).map_err(oom)
+    }
+
+    test "payload reservation preserves offsets and prevents growth for the planned bytes" {
+        defer var writer = Builder.new()
+        let raw = [UInt8(1), 2, 3]
+        &writer.add_bytes("a", "U8", [UInt64(3)], raw.as_slice()).unwrap()
+        testing.assert(&writer.reserve_payload(UInt64.max).is_err(), "overflow accepted")?
+        &writer.reserve_payload(12).unwrap()
+        let spare = writer.payload.spare_capacity()
+        testing.assert(spare >= 12, "insufficient space")?
+        for name in ["b", "c", "d", "e"] {
+            &writer.add_bytes(name, "U8", [UInt64(3)], raw.as_slice()).unwrap()
+        }
+        testing.assert_eq(writer.payload.spare_capacity(), spare - 12, "payload grew")?
+        defer let bytes = writer.finish().unwrap()
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        testing.assert_eq(archive.bytes("a", "U8", [UInt64(3)]).unwrap(), raw.as_slice(), "lost initial tensor")?
+        testing.assert_eq(archive.bytes("e", "U8", [UInt64(3)]).unwrap(), raw.as_slice(), "wrong offset")
+    }
+
+    test "a new builder emits an empty archive" {
+        defer let bytes = Builder.new().finish().unwrap()
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        testing.assert(archive.bytes("missing", "F32", [UInt64(1)]).is_err(), "empty archive has data")?
+    }
+
+    pub fn set_metadata(inout self: Self, name: Str, value: Str) -> Result[(), ArchiveError] {
+        let item = json.Value.string(value).map_err(oom)?
+        put(&self.metadata, name, item)
+    }
+
+    test "metadata survives escaping and duplicate keys are refused" {
+        defer var writer = Builder.new()
+        &writer.set_metadata("version", "one\ntwo").unwrap()
+        let refusal = &writer.set_metadata("version", "changed")
+        testing.assert(refusal.is_err(), "duplicate key accepted")?
+        defer let bytes = writer.finish().unwrap()
+        defer let loaded = Archive.open(bytes.as_slice()).unwrap()
+        testing.assert_eq(loaded.metadata("version").unwrap(), "one\ntwo", "metadata changed")?
+    }
+
+    fn reserve_record[let rank: UInt64](inout self: Self, name: Str, dtype: Str, shape: [UInt64; rank], count: UInt64) -> Result[(), ArchiveError] {
+        if name == "__metadata__" || self.index.get(name).is_some() {
+            return .Err(.Duplicate)
+        }
+        let size = width(dtype) else {
+            return .Err(.Element)
+        }
+        let elements = tensor.element_count(shape) else {
+            return .Err(.Shape)
+        }
+        if elements > UInt64.max / size || count != elements * size {
+            return .Err(.Shape)
+        }
+        let first = self.payload.length()
+        if count > UInt64.max - first {
+            return .Err(.Range)
+        }
+        defer var record = json.Value.object()
+        defer var axes = json.Value.array()
+        for i in UInt64(0)..rank {
+            append_number(&axes, shape[i])?
+        }
+        defer var offsets = json.Value.array()
+        append_number(&offsets, first)?
+        append_number(&offsets, first + count)?
+        put(&record, "shape", axes)?
+        put(&record, "data_offsets", offsets)?
+        put(&record, "dtype", json.Value.string(dtype).map_err(oom)?)?
+        &self.payload.reserve(count).map_err(oom)?
+        put(&self.index, name, record)
+    }
+
+    /// Add a little-endian row-major tensor. Failed writes leave the index
+    /// and existing values unchanged.
+    pub fn add_bytes[let rank: UInt64](inout self: Self, name: Str, dtype: Str, shape: [UInt64; rank], bytes: mem.Slice[UInt8]) -> Result[(), ArchiveError] {
+        if dtype == "BOOL" {
+            for i in UInt64(0)..bytes.length() {
+                if bytes[i] > 1 {
+                    return .Err(.Element)
+                }
+            }
+        }
+        &self.reserve_record(name, dtype, shape, bytes.length())?
+        &self.payload.append_slice(bytes).unwrap()
+        .Ok(())
+    }
+
+    test "byte tensor refuses the wrong length before inserting the name" {
+        defer var writer = Builder.new()
+        let raw = [UInt8(4), 7]
+        let bad = &writer.add_bytes("ids", "U32", [UInt64(2)], raw.as_slice())
+        testing.assert(bad.is_err(), "accepted truncated integers")?
+        &writer.add_bytes("ids", "U8", [UInt64(2)], raw.as_slice()).unwrap()
+        defer let bytes = writer.finish().unwrap()
+        defer let loaded = Archive.open(bytes.as_slice()).unwrap()
+        testing.assert_eq(loaded.bytes("ids", "U8", [UInt64(2)]).unwrap(), raw.as_slice(), "wrong payload")?
+    }
+
+    /// Finish without copying the payload into the header buffer.
+    pub fn finish_parts(sink self: Self) -> Result[Encoded, ArchiveError] {
+        let Builder { index, metadata, payload } = self
+        defer let data = payload
+        defer var root = index
+        put(&root, "__metadata__", metadata)?
+        defer let text = json.render(root).map_err(oom)?
+        let bytes = text.view().as_bytes()
+        let padding = (8 - bytes.length() % 8) % 8
+        if bytes.length() > UInt64.max - padding - 8 {
+            return .Err(.Range)
+        }
+        let length = bytes.length() + padding
+        if data.length() > UInt64.max - 8 - length {
+            return .Err(.Range)
+        }
+        defer var output: mem.Vec[UInt8] = mem.Vec.new()
+        &output.reserve(8 + length).map_err(oom)?
+        write_word(&output, length, 8)
+        &output.append_slice(bytes).unwrap()
+        for _ in UInt64(0)..padding {
+            &output.push(32).unwrap()
+        }
+        // Enforce the same JSON limits as the reader, including header padding.
+        defer let _checked = json.parse_bytes(output.as_slice().subspan(8, count: length).unwrap()) else |error| {
+            if error.kind == .Allocation {
+                return .Err(.Allocation)
+            }
+            return .Err(.Header)
+        }
+        .Ok(Encoded { header = output, payload = data })
+    }
+
+    test "segmented output matches the contiguous archive byte for byte" {
+        var first = Builder.new()
+        var second = Builder.new()
+        let raw = [UInt8(0), 255, 42]
+        &first.set_metadata("note", "a\nb").unwrap()
+        &second.set_metadata("note", "a\nb").unwrap()
+        &first.add_bytes("ids", "U8", [UInt64(3)], raw.as_slice()).unwrap()
+        &second.add_bytes("ids", "U8", [UInt64(3)], raw.as_slice()).unwrap()
+        defer let encoded = first.finish_parts().unwrap()
+        let parts = encoded.parts()
+        defer let bytes = second.finish().unwrap()
+        let offset = 8 + word(bytes.as_slice(), 0, 8)
+        testing.assert_eq(encoded.length(), bytes.length(), "wrong archive size")?
+        testing.assert_eq(parts[0], bytes.as_slice().subspan(0, count: offset).unwrap(), "header changed")?
+        testing.assert_eq(parts[1], raw.as_slice(), "payload changed")?
+        testing.assert_eq(parts[1], bytes.as_slice().subspan(offset, count: 3).unwrap(), "payload offset changed")?
+    }
+
+    /// Materialize the whole archive in one contiguous buffer.
+    pub fn finish(sink self: Self) -> Result[mem.Vec[UInt8, mem.SystemAllocator], ArchiveError] {
+        self.finish_parts()?.into_bytes()
+    }
+
+    test "finished archives align the payload and exclude padding from tensor offsets" {
+        var writer = Builder.new()
+        &writer.add_bytes("x", "U8", [UInt64(1)], [UInt8(77)].as_slice()).unwrap()
+        defer let bytes = writer.finish().unwrap()
+        let length = word(bytes.as_slice(), 0, 8)
+        testing.assert_eq(length % 8, UInt64(0), "header alignment")?
+        testing.assert_eq(bytes.length(), length + 9, "payload length")?
+        testing.assert_eq(bytes[length + 8], UInt8(77), "padding leaked into payload")?
+    }
+}

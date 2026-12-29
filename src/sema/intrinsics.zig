@@ -222,6 +222,8 @@ pub const RawAccesses = struct {
     vector_into_buffer: DeclId = .none,
     /// `Vec.split`, which lends a vector's two sides as views.
     vec_split: DeclId = .none,
+    /// Float32-only reserved-slot initialization lends a checked spare tail.
+    vec_initialize_reserved_tail: DeclId = .none,
     /// `View.split` alone may advance a checked address to its suffix.
     view_split: DeclId = .none,
     address_advance: DeclId = .none,
@@ -423,10 +425,16 @@ pub const RawAccesses = struct {
     closure_settle: DeclId = .none,
     closure_size: DeclId = .none,
     gpu_function: DeclId = .none,
+    gpu_scan_words: DeclId = .none,
     gpu_reduce_function: DeclId = .none,
+    gpu_zip_uniform_function: DeclId = .none,
+    gpu_zip_uniform_pair_function: DeclId = .none,
+    gpu_zip_uniform_triple_function: DeclId = .none,
     gpu_matmul_function: DeclId = .none,
     gpu_function_f64: DeclId = .none,
+    scalar_recording: DeclId = .none,
     gpu_unary_typed: DeclId = .none,
+    gpu_map_split_typed: DeclId = .none,
     gpu_binary_typed: DeclId = .none,
     gpu_matmul_map_typed: DeclId = .none,
     gpu_map_reduce_typed: DeclId = .none,
@@ -461,17 +469,19 @@ pub const RawAccesses = struct {
 
     /// The free functions of `mem` that `runtime_byte_callers` holds.
     const runtime_byte_functions = [_][]const u8{
-        "read_fd",             "write_slice_fd",          "read_fd_at",             "write_slice_fd_at",
-        "read_socket",         "write_slice_socket",      "random_bytes",           "open_parent_fd",
-        "open_at_fd",          "mode_at_fd",              "publish_at_fd",          "unlink_at_fd",
-        "make_dir_at",         "remove_dir_at",           "symlink_at",             "open_dir",
-        "open_dir_at",         "read_dir",                "reopen_dir",             "parse_float64_bits",
-        "parse_float32_bits",  "spawn_process",           "read_pipe",              "write_slice_pipe",
-        "tls_client_config",   "tls_server_config",       "tls_client_open",        "tls_receive",
-        "tls_transmit",        "tls_decrypt",             "tls_encrypt",            "tls_alpn",
-        "resolve_name",        "gpu_upload",              "gpu_copy_slice",         "gpu_copy_rows",
-        "submit_gpu_pipeline", "submit_gpu_copy_strided", "submit_gpu_axis_reduce", "gather_gpu_rows",
-        "scatter_gpu_rows",    "submit_gpu_pad",          "submit_gpu_window",
+        "read_fd",                 "write_slice_fd",               "read_fd_at",                     "write_slice_fd_at",
+        "read_socket",             "write_slice_socket",           "random_bytes",                   "open_parent_fd",
+        "open_at_fd",              "mode_at_fd",                   "publish_at_fd",                  "unlink_at_fd",
+        "make_dir_at",             "remove_dir_at",                "symlink_at",                     "open_dir",
+        "open_dir_at",             "read_dir",                     "reopen_dir",                     "parse_float64_bits",
+        "parse_float32_bits",      "cpu_squared_sum",              "spawn_process",                  "read_pipe",
+        "write_slice_pipe",        "tls_client_config",            "tls_server_config",              "tls_client_open",
+        "tls_receive",             "tls_transmit",                 "tls_decrypt",                    "tls_encrypt",
+        "tls_alpn",                "resolve_name",                 "gpu_upload",                     "gpu_copy_slice",
+        "gpu_copy_rows",           "submit_gpu_pipeline",          "submit_gpu_copy_strided",        "submit_gpu_axis_reduce",
+        "submit_gpu_finite_group", "submit_gpu_uniform_maps",      "submit_gpu_uniform_zip_program", "gather_gpu_rows",
+        "scatter_gpu_rows",        "submit_gpu_pad",               "submit_gpu_window",              "submit_gpu_broadcast_after",
+        "gather_gpu_rows_after",   "submit_gpu_axis_reduce_after",
     };
 
     /// Identify private storage declarations before checking their generic signatures.
@@ -522,6 +532,7 @@ pub const RawAccesses = struct {
             .vector_from_buffer = moduleFunction(program, ast, "mem", "vector_from_buffer"),
             .vector_into_buffer = moduleFunction(program, ast, "mem", "vector_into_buffer"),
             .vec_split = memberOf(program, ast, "mem", "Vec", "split"),
+            .vec_initialize_reserved_tail = memberOf(program, ast, "mem", "Vec", "initialize_reserved_tail"),
             .view_split = memberOf(program, ast, "mem", "View", "split"),
             .address_advance = moduleFunction(program, ast, "address", "advance"),
             .arena = structIn(program, ast, "mem", "Arena"),
@@ -644,10 +655,16 @@ pub const RawAccesses = struct {
             .closure_settle = rawAccessDecl(program, ast, "closure_settle", 1),
             .closure_size = rawAccessDecl(program, ast, "closure_size", 1),
             .gpu_function = rawAccessDecl(program, ast, "linea_gpu_function", 1),
+            .gpu_scan_words = rawAccessDecl(program, ast, "linea_gpu_scan_function", 1),
             .gpu_reduce_function = rawAccessDecl(program, ast, "linea_gpu_reduce_function", 1),
+            .gpu_zip_uniform_function = rawAccessDecl(program, ast, "linea_gpu_zip_uniform_function", 1),
+            .gpu_zip_uniform_pair_function = rawAccessDecl(program, ast, "linea_gpu_zip_uniform_pair_function", 1),
+            .gpu_zip_uniform_triple_function = rawAccessDecl(program, ast, "linea_gpu_zip_uniform_triple_function", 1),
             .gpu_matmul_function = rawAccessDecl(program, ast, "linea_gpu_matmul_function", 0),
             .gpu_function_f64 = rawAccessDecl(program, ast, "linea_gpu_function_f64", 1),
+            .scalar_recording = rawAccessDecl(program, ast, "linea_scalar_recording", 2),
             .gpu_unary_typed = rawAccessDecl(program, ast, "linea_gpu_unary_typed", 1),
+            .gpu_map_split_typed = rawAccessDecl(program, ast, "linea_gpu_map_split_typed", 1),
             .gpu_binary_typed = rawAccessDecl(program, ast, "linea_gpu_binary_typed", 1),
             .gpu_matmul_map_typed = rawAccessDecl(program, ast, "linea_gpu_matmul_map_typed", 1),
             .gpu_map_reduce_typed = rawAccessDecl(program, ast, "linea_gpu_map_reduce_typed", 2),
@@ -856,12 +873,20 @@ pub const RawAccesses = struct {
     pub fn gpuSelectorKind(self: RawAccesses, d: DeclId) ?types_mod.GpuSelectorKind {
         if (d == .none) return null;
         if (d == self.gpu_function) return .map;
+        if (d == self.gpu_scan_words) return .scan_words;
         if (d == self.gpu_reduce_function) return .reduce;
+        if (d == self.gpu_zip_uniform_function) return .zip_uniform;
+        if (d == self.gpu_zip_uniform_pair_function) return .zip_uniform_pair;
+        if (d == self.gpu_zip_uniform_triple_function) return .zip_uniform_triple;
         if (d == self.gpu_matmul_function) return .matmul;
         if (d == self.gpu_function_f64) return .map_f64;
         if (d == self.gpu_reduce_function_f64) return .reduce_f64;
         if (d == self.gpu_matmul_function_f64) return .matmul_f64;
         return null;
+    }
+
+    pub fn selectsScalarRecording(self: RawAccesses, d: DeclId) bool {
+        return d != .none and d == self.scalar_recording;
     }
 
     pub fn selectsGpu(self: RawAccesses, d: DeclId) bool {
@@ -871,6 +896,7 @@ pub const RawAccesses = struct {
     pub fn typedGpuKind(self: RawAccesses, d: DeclId) ?types_mod.GpuSelectorKind {
         if (d == .none) return null;
         if (d == self.gpu_unary_typed) return .map_typed;
+        if (d == self.gpu_map_split_typed) return .map_split_typed;
         if (d == self.gpu_binary_typed) return .zip_typed;
         if (d == self.gpu_matmul_map_typed) return .matmul_map_typed;
         if (d == self.gpu_map_reduce_typed) return .map_reduce_typed;
@@ -947,7 +973,7 @@ pub const RawAccesses = struct {
         .{ .decl = "storage", .also = &.{ "keep_body", "take_kept_body", "release_kept_bytes", "closure_erase", "arena_table_of" } },
         .{ .decl = "buffer", .allocators = true, .also = &(buffer_numbers ++ [_][]const u8{"storage_from_buffer"} ++ backing_buffer_builders) },
         .{ .decl = "slice" },
-        .{ .decl = "view", .also = &.{"vec_split"} },
+        .{ .decl = "view", .also = &.{ "vec_split", "vec_initialize_reserved_tail" } },
         .{ .decl = "closure" },
         .{ .decl = "vec", .also = &.{ "vector_from_buffer", "vector_into_buffer" } },
         .{ .decl = "kept", .also = &.{ "keep_body", "task_slot_start" } },
@@ -1185,7 +1211,7 @@ pub const RawAccesses = struct {
     }
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_relocate_rows or d == self.type_identity or d == self.type_spelling or d == self.refinement_text or d == self.refinement_data or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_empty_columnar or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or self.selectsScalarRecording(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_relocate_rows or d == self.type_identity or d == self.type_spelling or d == self.refinement_text or d == self.refinement_data or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_empty_columnar or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

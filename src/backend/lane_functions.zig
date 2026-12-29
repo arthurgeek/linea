@@ -487,6 +487,7 @@ fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId)
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .float_extend, .float_truncate, .int_to_float, .bit_cast, .function_addr, .call, .call_indirect, .ret, .jump, .branch => null,
         .check => if (packetCheck(f, id)) null else .trapping_operation,
         .float_to_int => if (ty.integerInfo() == null) .trapping_operation else null,
+        .float_math => if (f.floatMathOf(id).operation == .sqrt) null else .unsupported_operation,
         .trap, .call_noreturn, .call_indirect_noreturn => .trapping_operation,
         .addr_of, .borrow, .observe, .load_indirect, .store_indirect, .load_raw, .store_raw, .storage_addr, .field_addr, .copy_value, .move_value, .benchmark_barrier, .address_bits, .columnar_vec_range, .columnar_subspan, .columnar_split, .columnar_slice, .columnar_view, .columnar_read, .columnar_write, .columnar_field_addr => .unsupported_memory,
         else => .unsupported_operation,
@@ -1176,6 +1177,7 @@ const Contexts = struct {
                             break :binary joined(row.instructions[pair.lhs.index()], row.instructions[pair.rhs.index()]);
                         },
                         .neg, .float_extend, .float_truncate, .int_to_float, .float_to_int, .bit_cast => row.instructions[f.unaryOf(inst).index()],
+                        .float_math => row.instructions[f.floatMathOf(inst).lhs.index()],
                         .check => row.instructions[f.checkOf(inst).value.index()],
                         .load_indirect => .varying,
                         else => unreachable,

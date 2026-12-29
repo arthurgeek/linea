@@ -13,6 +13,8 @@ fn main() -> UInt8 {
     }
     let shape = [UInt64(3), 2]
     let ids = [UInt32(2), 0, 2]
+    let table = tensor.fixed_matrix[3, 2, Float32](values.as_slice()).unwrap()
+    let fixed = tensor.fixed_gather_rows(table, ids).unwrap()
     let input = tensor.from_slice(values.as_slice(), shape).unwrap()
     let answer = input.gather_rows(ids.as_slice())
     input.release()
@@ -22,7 +24,7 @@ fn main() -> UInt8 {
         return 1
     }
     for index in UInt64(0)..6 {
-        if cpu.values()[index].to_bits() != expected[index] {
+        if cpu.values()[index].to_bits() != expected[index] || fixed[index / 2][index % 2].to_bits() != expected[index] {
             return 2
         }
     }

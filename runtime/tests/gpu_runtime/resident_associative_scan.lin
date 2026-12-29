@@ -1,0 +1,74 @@
+import std.gpu
+import std.mem
+
+// Two bits per state, ordered outside, inside, escaped. Every byte is a
+// function on the three possible incoming states, including at a tile edge.
+fn transition(byte: UInt32) -> UInt32 {
+    if byte == 34 {
+        17
+    } else if byte == 92 {
+        24
+    } else {
+        20
+    }
+}
+
+fn lookup(table: UInt32, state: UInt32) -> UInt32 {
+    if state == 0 {
+        table % 4
+    } else if state == 1 {
+        (table / 4) % 4
+    } else {
+        (table / 16) % 4
+    }
+}
+
+fn compose(earlier: UInt32, later: UInt32) -> UInt32 {
+    let outside = lookup(later, lookup(earlier, 0))
+    let inside = lookup(later, lookup(earlier, 1))
+    let escaped = lookup(later, lookup(earlier, 2))
+    // Bound each call result at its use so the device can prove the packed
+    // arithmetic safe for every possible UInt32, even outside the valid states.
+    outside % 4 + 4 * (inside % 4) + 16 * (escaped % 4)
+}
+
+fn check(device: gpu.Device, count: UInt64, seed: UInt32) -> Result[Bool, gpu.GpuError] {
+    defer var bytes = mem.Vec.filled(count, UInt32(97)).unwrap()
+    for i in UInt64(0)..count {
+        if i % 256 == 255 {
+            bytes[i] = 92
+        } else if i % 256 == 0 || i % 11 == 0 {
+            bytes[i] = 34
+        }
+    }
+    defer let input = device.upload(bytes.as_slice(), [count])?
+    defer let tables = input.map(transition)?
+    defer let included = gpu.associative_scan(tables, seed, compose)?
+    defer let excluded = gpu.associative_scan(tables, seed, compose, exclusive: true)?
+    defer let after = gpu.download(included)?
+    defer let before = gpu.download(excluded)?
+    if before.length() != count || after.length() != count {
+        return .Ok(false)
+    }
+    var expected = seed
+    for i in UInt64(0)..count {
+        if before[i] != expected {
+            return .Ok(false)
+        }
+        expected = compose(expected, transition(bytes[i]))
+        if after[i] != expected {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    for count in [UInt64(0), 1, 127, 128, 129, 255, 256, 257, 511, 512, 513, 65537, 1048576] {
+        if !check(device, count, 36)? || !check(device, count, 21)? {
+            return .Ok(1)
+        }
+    }
+    .Ok(0)
+}

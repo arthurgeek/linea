@@ -1,0 +1,101 @@
+import std.mem
+import std.testing
+
+/// A private resident collection of independently produced scalar values.
+/// Its slots are assigned in order, with no reader until every write settles.
+@(opaque, linear, derive(Release))
+struct ScalarCollection {
+    buffer: mem.GpuBuffer,
+    pending: mem.Vec[Completion[mem.GpuBuffer]],
+    values: mem.Vec[Float32],
+    count: UInt64,
+    failed: Bool,
+}
+
+impl ScalarCollection {
+    internal fn new(device: Device, capacity: UInt64) -> Result[Self, GpuError] {
+        if capacity == 0 || capacity > UInt64(UInt32.max) {
+            return .Err(.Shape)
+        }
+        defer let values = mem.Vec.filled(capacity, Float32(0.0)) else |_| {
+            return .Err(.Allocation)
+        }
+        defer var pending: mem.Vec[Completion[mem.GpuBuffer]] = mem.Vec.new()
+        match &pending.reserve(capacity) {
+            Ok(_) => (),
+            Err(_) => return .Err(.Allocation),
+        }
+        let buffer = match mem.gpu_upload(device.resource, values.as_slice()) {
+            Ok(value) => value,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        .Ok(.{ buffer, pending, values, count = 0, failed = false })
+    }
+
+    internal fn capacity(self: Self) -> UInt64 {
+        self.values.length()
+    }
+
+    internal fn append(inout self: Self, sink incoming: Pending[mem.GpuBuffer, Float32, 2]) -> Result[(), GpuError] where retains(self: incoming) {
+        defer let current = incoming
+        if self.failed || self.count >= self.capacity() || current.dimensions() != [UInt64(1), 1] {
+            return .Err(.Shape)
+        }
+        self.failed = true
+        let Pending { job, shape: _, inputs } = current
+        let written = match mem.gpu_store_scalar(job, self.buffer, self.count) {
+            Ok(value) => value,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        &self.pending.push(.{ job = written, inputs }).unwrap()
+        self.count += 1
+        self.failed = false
+        .Ok(())
+    }
+
+    /// Observe every submitted write, read the initialized buffer once and
+    /// reuse its storage for the next collection. An error poisons this owner.
+    internal fn settle(inout self: Self) -> Result[mem.Slice[Float32], GpuError] where borrows(.Ok: self) {
+        if self.failed || self.count == 0 || self.pending.length() != self.count {
+            return .Err(.Shape)
+        }
+        self.failed = true
+        while self.pending.length() > 0 {
+            (&self.pending.pop()).unwrap().wait()?
+        }
+        match &self.values.gpu_download_into(self.buffer) {
+            Ok(_) => (),
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        let count = self.count
+        self.count = 0
+        self.failed = false
+        .Ok(self.values.as_slice().subspan(0, count).unwrap())
+    }
+}
+
+test "resident scalar collection writes ordered slots and reuses its buffer" {
+    defer let device = compiled_test_device()?
+    defer let refused = ScalarCollection.new(device, 0)
+    testing.assert(refused.is_err(), "empty capacity accepted")?
+    defer var collection = ScalarCollection.new(device, 3).unwrap()
+    testing.assert((&collection.settle()).is_err(), "empty collection settled")?
+    defer let wrong = device.matrix([[Float32(1.0), 2.0]]).unwrap()
+    testing.assert((&collection.append(ready(wrong).unwrap())).is_err(), "nonscalar accepted")?
+    let words = [UInt32(2147483648), 2143289345, 1065353216]
+    for i in UInt64(0)..3 {
+        defer let scalar = device.matrix([[Float32.from_bits(words[i])]]).unwrap()
+        &collection.append(ready(scalar).unwrap()).unwrap()
+    }
+    defer let next = device.matrix([[Float32(3.0)]]).unwrap()
+    testing.assert((&collection.append(ready(next).unwrap())).is_err(), "full collection accepted another slot")?
+    let actual = (&collection.settle()).unwrap()
+    testing.assert_eq(actual.length(), UInt64(3), "wrong collected length")?
+    for i in UInt64(0)..3 {
+        testing.assert_eq(actual[i].to_bits(), words[i], "scalar bits or order changed")?
+    }
+    &collection.append(ready(next).unwrap()).unwrap()
+    let again = (&collection.settle()).unwrap()
+    testing.assert_eq(again, [Float32(3.0)].as_slice(), "a reused slot exposed old values")?
+    testing.assert_eq(collection.capacity(), UInt64(3), "collection lost capacity")
+}

@@ -1,0 +1,7 @@
+alias Pair[A, B] = (A, B)
+alias Layout = reflect.product.fold[Pair, reflect.component.Type]
+
+fn main() -> UInt8 {
+    let _: Layout = ()
+    0
+}

@@ -13,6 +13,32 @@ Rank does not prove the dimensions: two rank-two tensors can have different
 sizes. Matrix inner dimensions and elementwise shape compatibility are checked
 at runtime and reported as errors.
 
+## Borrow a logical tensor shape
+
+A contiguous host tensor or a slice can be observed without an allocation.
+A tensor view keeps the rank and the checked dimensions alongside its slice.
+It can reshape without copying elements, and each coordinate or row is
+checked. The original storage must remain alive while the view is used.
+Device-resident storage continues to use the device APIs and explicit readback.
+
+```linea
+import std.tensor
+import std.io
+
+fn main() -> Result[UInt8, io.IoError] {
+    let rows = [[UInt32(1), 2, 3], [UInt32(4), 5, 6]]
+    let view = tensor.matrix_view(rows.as_slice()).unwrap()
+    let reshaped = view.reshape([UInt64(3), 2]).unwrap()
+    let value = *reshaped.get([UInt64(2), 1]).unwrap()
+    io.println("Value: {value}")?
+    .Ok(0)
+}
+```
+
+```text
+Value: 6
+```
+
 ## Reshape a tensor and broadcast a column bias
 
 `reshape` moves an owned tensor to a compatible shape without copying its
@@ -88,8 +114,11 @@ fn transpose[T, S: tensor.PermutationStorage[T]](values: tensor.Matrix[T, S]) ->
 
 The [transpose example](../../examples/tensor_axis_permutation.lin) checks that
 a matrix with rows `[1, 2, 3]` and `[4, 5, 6]` produces rows
-`[1, 4]`, `[2, 5]`, and `[3, 6]`. The same function runs on device buffers and
-arena-backed buffers in the example's device test.
+`[1, 4]`, `[2, 5]`, and `[3, 6]`. The application uses a shape-aware
+execution context, with `--device cpu`, `--device metal` or `--device vulkan`
+selecting the storage domain. Its result type records the exchanged extents.
+The lower-level function above is used on device and arena-backed buffers
+in the example's device test.
 Run `zig build test-gpu-tensor-permutation` in the Nix shell to require
 the device tests. They check wide integer bits across arena resets and
 the Float32 layout change from `[batch, sequence, heads, width]` to
@@ -106,17 +135,18 @@ its values in row-major order from the supplied seed.
 ```linea
 fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
     defer let averages = input.mean_keep_dims([UInt64(1)])?
-    defer let rows = averages.broadcast_to(input.dimensions())?
-    input.zip_with(rows, subtract)
+    input.zip_broadcast(averages, subtract)
 }
 ```
 
 The [row-centering example](../../examples/tensor_axis_reduction.lin) reduces
 each row with `mean_keep_dims`, which divides the row-major Float32 sum by
 the group width converted to Float32. Empty groups yield canonical NaN. The example then
-broadcasts and subtracts each row mean.
-Its device test uses the same function over a device arena and compares the
-complete result with independently calculated values.
+uses `zip_broadcast` to subtract each row mean from its input row. The
+application uses the same operations on an execution array selected with
+`--device cpu`, `--device metal` or `--device vulkan`. Its device test uses
+the lower-level function above over a device arena and compares the complete
+result with independently calculated values.
 Run `zig build test-gpu-axis-reductions` in the Nix shell to require the
 resident checks at `-O3`, including rejection of a forwarded plan whose
 input shape has a different element count from its backing storage.
@@ -136,6 +166,19 @@ Both named scans use Float32. For other CPU element types, use
 `scan_axis` with a seed and combiner of the element type. CPU and GPU
 storage fold each line in increasing axis order.
 
+For a resident UInt32 vector, `gpu.associative_scan(input, seed, combine)`
+folds tiles in parallel. The operation must be total and associative. Operand
+order is preserved, so two functions on a finite set of states can be composed
+even when reversing their order changes the answer. The seed need not be an
+identity. Set `exclusive: true` to use the preceding prefix at each position.
+
+`gpu.compact(input, selected)` keeps the UInt32 words marked by a resident
+Boolean vector of the same length on the same device. It scans the mask,
+reads one count to size the result and writes the kept words in source order.
+The [readings example](../../examples/gpu_readings.lin) applies a predicate
+to resident readings, then compacts their identifiers using the resulting mask.
+The host receives the aggregate and the selected identifiers.
+
 ## Typed CPU elements
 
 `tensor.from_slice_typed` infers the element type from a Float32, Float64,
@@ -144,10 +187,12 @@ same shape, broadcast, permutation, map, and matrix operations as the
 default Float32 tensor. Float64 tensors offer
 `to_float32` and Float32 tensors offer `to_float64`. For integer or mixed
 conversions, `map_to` accepts a function returning the supported destination
-element type. These operations allocate the result in the
-input's allocation domain. Pass a named function or a captureless lambda to
-`map_to` and `zip_to`. The default Float32 `map` also accepts closures that
-capture local values.
+element type. The shared `tensor.map_to(input, body)` and
+`tensor.zip_to(left, right, body)` functions accept typed CPU or resident
+storage and keep the result in the input's or left input's allocation domain.
+The CPU methods of the same names remain available. Pass a named function
+or a captureless lambda to these operations. The default Float32 `map`
+also accepts CPU closures that capture local values.
 
 For a resident tensor, use `gpu.cast(input)` and annotate the result with
 the destination tensor type. It supports conversions between Float32 and
@@ -158,7 +203,7 @@ integer-to-float conversions use ordinary scalar rounding. Float64 and
 64-bit integer conversions require the device
 capabilities used by the corresponding scalar operations.
 
-A CPU `zip_to` applies a typed binary function to tensors with equal
+A `tensor.zip_to` applies a typed binary function to tensors with equal
 shapes. For example, a comparison between Float32 and Float64 elements
 can produce a Bool mask. The result uses the left allocator. A Boolean
 matrix product uses conjunction for products and disjunction for sums.
@@ -273,6 +318,33 @@ fn main() -> UInt8 {
 [1.0, 5.0, 6.0, 9.0, 0.0, 0.0]
 ```
 
+When the matrix and the list of IDs are fixed arrays, you can do the
+same work without allocating a tensor. The result type of
+`fixed_scatter_add_rows` tells Linea how many destination rows to create.
+Both functions return `None` if any ID is out of bounds, even for rows
+with zero columns.
+
+Here the first and last selections both read row 1. Sending their values
+back to the same row doubles it. Row 2 receives no contributions.
+
+```linea
+import std.io
+import std.tensor
+
+fn main() -> UInt8 {
+    let table = [[Float32(1.0), 5.0], [3.0, 4.0], [7.0, 8.0]]
+    let ids = [UInt32(1), 0, 1]
+    let selected = tensor.fixed_gather_rows(table, ids).unwrap()
+    let result: [[Float32; 2]; 3] = tensor.fixed_scatter_add_rows(selected, ids).unwrap()
+    io.println("{result[1][0]}, {result[1][1]}").unwrap()
+    0
+}
+```
+
+```text
+6.0, 8.0
+```
+
 `argmax(axis)` returns the first maximal coordinate in each line as UInt64.
 It accepts Float32, Float64, Int32, UInt32, Int64, UInt64, and Bool on CPU,
 and Float32, Int32, and UInt32 on a device. For Bool, `true` is greater
@@ -297,7 +369,11 @@ between zero inclusive and one exclusive. Obtain a key with
 `tensor.RandomKey.from_seed(seed)` and use `key.with_stream(stream)` to
 give different computations separate streams. With
 `tensor.random_uniform_in(device, key, shape)`, the generator runs on the
-device and produces the same Float32 bits.
+device and produces the same Float32 bits. To draw a few values at a
+time on the CPU, use `key.uniform_block(n)`. Block zero gives the first
+four samples, block one gives the next four, and requesting the same block
+again gives the same values. This lets a decoder consume a long sequence
+without allocating a tensor for every draw in advance.
 
 CPU Float32 and Float64 tensors use separate real and imaginary components
 for Fourier transforms. Call `real.fft(imaginary, axis)` to get the two
@@ -341,6 +417,58 @@ coordinate in the input window. Pad the source first when a window
 should include values outside the original extent. CPU and device Float32
 convolution preserve the same multiplication and addition order.
 
+## Sample windows and replay a split batch
+
+Suppose you have five readings and want three inputs with their next
+values as targets. Each example needs four consecutive readings.
+Starting at index 1, the inputs use indices 1 through 3 and the targets
+use indices 2 through 4. Draw two starts with replacement and save the
+generator state if you need to resume at the next example.
+
+Dropout randomly zeros some activations during training. A separate
+stream controls which activations it drops. Here each example has three
+activations. If you run the second example separately, its mask must
+start three draws into the batch, even if the first example ran on a
+different worker.
+
+```linea
+import std.io
+import std.num
+import std.tensor
+
+fn main() -> UInt8 {
+    var rng = num.XorShift64.new(42).unwrap()
+    let starts = (&rng.window_starts[2](5, 4)).unwrap()
+    io.println("starts {starts[0]} {starts[1]}").unwrap()
+
+    let plan = tensor.RandomBatch.new(71, 9, 2, 3).unwrap()
+    let rule = tensor.Dropout.new(0.2).unwrap()
+    let both = plan.key(0, 0, 2).unwrap()
+    let second = plan.key(0, 1, 1).unwrap()
+    defer let batch = rule.mask(both, [UInt64(2), 3]).unwrap().unwrap()
+    defer let part = rule.mask(second, [UInt64(1), 3]).unwrap().unwrap()
+    for i in UInt64(0)..3 {
+        if batch.values()[3 + i] != part.values()[i] {
+            return 1
+        }
+    }
+    io.println("second mask matches").unwrap()
+    0
+}
+```
+
+```text
+starts 1 0
+second mask matches
+```
+
+`rng.state_word()` gives the word to pass back to `num.XorShift64.new`.
+The mask plan needs the original seed, stream, batch size and values per
+example. Its `key` takes the zero-based update, first example and example
+count. At update 1 the same two examples start at offsets 6 and 9.
+Keep example order fixed and use a different stream for each dropout
+site. Reuse the forward mask in the backward pass.
+
 ## Solve linear systems
 
 CPU Float32 and Float64 matrices support `a.solve(b)` for the system
@@ -373,6 +501,19 @@ with shape `2 × 2`. Their product reconstructs the original matrix
 up to rounding. Both factors use the input's allocation domain.
 
 ## Upload, compute and download
+
+Applications can accept a `gpu.DeviceRequest` as a typed option. Its values
+are Cpu, Gpu, Metal, Vulkan and Auto, with corresponding lowercase argument
+spellings. Calling `open()` produces an optional owned device. Cpu does not
+initialize a GPU. Metal and Vulkan require the requested backend, and Gpu
+uses the backend selected by the runtime environment. Auto tries native
+Metal first, then Vulkan, then CPU when neither GPU is available. Other
+failures propagate. A trainer or generic numerical algorithm uses the
+chosen device or CPU allocation domain without backend-specific mathematics.
+Native Metal automatically prefers eligible MPS matrix products when the
+framework is available. The generated native kernels can be selected for
+diagnostics with `LINEA_GPU_MATRIX_PROVIDER=generated`. The actual operation
+provider and classifier outcome remain observable in runtime traces.
 
 This program uploads four values, maps a function, reduces the resident result
 and downloads the scalar. Its `?` operators propagate errors through `main`,
@@ -426,10 +567,17 @@ Device inputs and results can be Float32, Float64, Int32, UInt32, Int64,
 UInt64 or Bool. A comparison passed to `gpu.zip_with` can produce a Bool
 tensor, and a later `gpu.map` or `gpu.zip_with` can use those Boolean values
 directly. Use `gpu.reduce_map` to reduce a resident Boolean mask. The compiler checks the callable's operations, including bounds for
-checked integer arithmetic. The typed GPU operations can change the result
-element type. The shared tensor methods preserve the input element type.
-Dispatch with Int64 or UInt64 elements requires shader Int64 support. Float64
-arithmetic requires a device that meets its numerical requirements.
+checked integer arithmetic. For the same operation on CPU or GPU storage, use `tensor.map_to`,
+`tensor.zip_to` and `tensor.outer_map`, which infer the output element type
+and keep results in the input or left allocation domain. The same-type
+`map` and `zip_with` tensor methods accept admitted scalar callbacks for
+all seven element types. A zip admission alone does not establish the
+availability of a device reduction or scan.
+Dispatch with Int64 or UInt64 elements requires shader Int64 support. The
+native Metal image path currently refuses these wide callbacks with
+`Unavailable`. Integer bitwise operations on UInt64 are not admitted by the
+compiler and report `UnsupportedFunction`. Float64 arithmetic requires a
+device that meets its numerical requirements.
 
 <!-- guide: check requires an available GPU device -->
 ```linea
@@ -459,7 +607,8 @@ fn main() -> Result[UInt8, gpu.GpuError] {
 The captureless lambda calls two ordinary functions. Preparing the pipeline
 validates the whole call graph and retains the inputs. When `complete()` runs,
 one GPU dispatch calls both functions and stores the final UInt32 results.
-Use `gpu.outer_map` with the same callable for immediate completion.
+Use `tensor.outer_map` with the same callable for immediate completion in
+the input storage domain, or `gpu.outer_map` for the device-specific form.
 
 Use `gpu.elementwise(body)` to select a callable once for several pairs of
 inputs. Its `prepare_zip` and `prepare_outer` methods create independent
@@ -528,6 +677,7 @@ GPU request.
 // Run one numerical pipeline on host, system-device and arena-device storage.
 import std.gpu
 import std.io
+import std.mem
 import std.tensor
 import std.testing
 
@@ -557,14 +707,13 @@ fn compute[S: tensor.Storage[Float32]](left: tensor.Matrix[Float32, S], right: t
 }
 
 fn biased_product[S: tensor.BroadcastStorage[Float32]](left: tensor.Matrix[Float32, S], right: tensor.Matrix[Float32, S], sink bias: tensor.Vector[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: left, right, bias) {
+    defer bias.release()
+    defer let product = left.matmul(right)?
     let columns = bias.dimensions()[0]
-    defer let row = bias.reshape([UInt64(1), columns]) else |original| {
-        original.release()
+    if columns != 1 && columns != product.dimensions()[1] {
         return .Err(S.shape_error())
     }
-    defer let product = left.matmul(right)?
-    defer let expanded = row.broadcast_to(product.dimensions())?
-    product.zip_with(expanded, add)
+    product.zip_broadcast(bias, add)
 }
 
 fn main() -> Result[UInt8, PipelineError] {
@@ -748,6 +897,11 @@ element, `tape.backward(node)` starts with a gradient of one. For a tensor
 output, `tape.backward_seeded(node, seed)` takes the gradient of each
 output element from a tensor with the same dimensions.
 Use `gradients.value(input_node)` to recover an input's gradient.
+When several outputs share work, call `tape.backward_many(seeds.as_slice())`.
+Each `tensor.GradientSeed` holds an output node number, its shape and a
+slice of upstream derivatives. The tape adds the seeds for each output
+before it walks the graph once. Use `&tape.detach(node)` to reuse a
+value as a new input while stopping gradients along that branch.
 Use `&tape.reshape(node, shape)` to change a node's dimensions without copying
 its forward values. The shape must keep the tape's rank and the node's element
 count. In `&tape.permute_axes(node, axes)`, each entry names the input axis
@@ -830,6 +984,10 @@ same node twice adds both contributions to that node.
 Backward uses the recorded probabilities to compute a vector–Jacobian product
 on each line. Compensated sums keep small contributions in the normalization
 and in the weighted gradient. The tape never constructs a full Jacobian matrix.
+Recorded operations inherit `tensor.Numerics.Accelerated` by default. Set
+`numerics: .Strict` when opening the tape for ordered algorithms, or
+`arithmetic: .Some(.Strict)` on one normalization for an override.
+The eager CPU normalization keeps its existing ordered arithmetic.
 Use `&tape.log_softmax(logits, axis)` for log probabilities or
 `&tape.cross_entropy(logits, axis, targets)` for one loss per line.
 Cross-entropy takes one UInt32 class index per line and keeps the class
@@ -841,6 +999,17 @@ custom pointwise function. For example, a squaring function returns
 backward. An ordinary function recorded with `tape.map` supplies a forward
 value. Differentiating a result that depends on it reports
 `UnsupportedDerivative`.
+
+For an ordinary scalar function such as `square(value)` returning
+`value * value`, call `tensor.scalar_grad(square, Float32(3.0))` to obtain
+the derivative, 6. Use `scalar_value_and_grad` to obtain the value and its
+derivative together. This CPU interface shares the existing rank-zero
+gradient tape. It admits Float32 and Float64 constants, scalar locals,
+addition, subtraction, multiplication and division along one acyclic
+return chain. Unsupported operations return `UnsupportedDerivative`
+without executing the callable. The recording callback APIs remain
+available for tensor objectives and operations with explicit derivative
+rules.
 
 ## Bounded device arenas
 
@@ -960,21 +1129,163 @@ host results with a high-precision reference and checks that the device
 returns the same bits. The check includes subnormal results and the
 boundaries for rounding to zero and infinity.
 
+## Normalize logits with softmax
+
+Call `logits.softmax(axis: 1)` to normalize each row of a matrix. The
+operation subtracts the largest logit in each row before exponentiating.
+This keeps the largest weight at one, even when exponentiating an original
+logit would overflow. CPU and resident GPU storage use a compensated sum so
+many small weights can contribute to the total. The output keeps the input
+shape and allocation domain.
+
+The softmax example constructs a shape-aware matrix in an execution context
+and prints its probabilities. Select `--device cpu`, `--device metal` or
+`--device vulkan` to execute the same application. The lower-level function
+below accepts either the system allocator or an open GPU device; its GPU
+test checks the resident result bit for bit against the host. [Softmax example](../../examples/tensor_softmax.lin)
+
+Run `zig build test-gpu-softmax` in the Nix shell to require the example
+and the standard library's independent reference check to pass on a
+physical GPU at `-O3`.
+Run `zig build test-gpu-tensor-foundation` to also require the resident
+exponential, axis reduction, and broadcast zip checks at `-O3`.
+The offline conformance check validates the emitted shader images for
+Vulkan 1.1.
+
+<!-- guide: excerpt examples/tensor_softmax.lin -->
+```linea
+fn class_probabilities[D: tensor.AllocationDomain](domain: D) -> Result[tensor.Matrix[Float32, D.Store], D.Store.Error] where D.Store: tensor.SoftmaxStorage[Float32], carries(.Ok: domain) {
+    defer let logits = tensor.matrix_in(domain, [[Float32(1000.0), 1001.0, 999.0], [20.0, 20.0, 20.0]])?
+    logits.softmax(axis: 1)
+}
+```
+
+The standard library tests check host probabilities against a 100-digit
+decimal reference to within an absolute error of 0.0000002 and compare
+resident probabilities with their host equivalents by exact bits. Both
+paths check a subnormal probability, positive zero weight, and normalization
+of skewed groups along a nontrailing axis.
+
+### Let each position see only its prefix
+
+A causal attention head compares each query to the keys up to and
+including its own position. A larger score gives that key's value more
+weight. In this example the keys are identical. The first query can see
+only the first value. The second can see both, so it takes their average.
+
+```linea
+import std.io
+import std.tensor
+
+fn main() -> UInt8 {
+    let queries = [[Float32(1.0)], [2.0]]
+    let keys = [[Float32(0.0)], [0.0]]
+    let values = [[Float32(2.0), 4.0], [6.0, 8.0]]
+    let head = tensor.causal_attention(queries, keys, values, 1.0)
+    io.println("{head.output[0][0]}, {head.output[0][1]}").unwrap()
+    io.println("{head.output[1][0]}, {head.output[1][1]}").unwrap()
+    0
+}
+```
+
+```text
+2.0, 4.0
+4.0, 6.0
+```
+
+The query and key widths must agree. The value width determines the
+output width. To differentiate the head, pass the original queries,
+keys and values, `head.weights`, the output gradients and the same
+scale to `tensor.causal_attention_backward`. Future positions have
+exactly zero probability and zero score gradient.
+
+### Train from class scores
+
+Suppose a classifier has two possible answers and gives both the same
+score. The probability of each answer is one half. Choosing class zero as
+the target makes its gradient negative, so subtracting the gradient
+increases the score of that class.
+
+```linea
+import std.io
+import std.tensor
+
+fn main() -> UInt8 {
+    let scores = tensor.fixed_matrix[1, 2, Float32]([Float32(8.0), 8.0].as_slice()).unwrap()
+    let result = tensor.mean_cross_entropy_with_gradient(scores, [UInt32(0)]).unwrap()
+    let target = result.gradient[0][0]
+    let other = result.gradient[0][1]
+    io.println("{target} {other}").unwrap()
+    0
+}
+```
+
+```text
+-0.5 0.5
+```
+
+Pass the raw scores, also called logits. The function subtracts the row
+maximum before exponentiating. It returns the mean loss and the gradient
+of that mean. An empty batch, an invalid class or a nonfinite score yields
+`None`. For a pending matrix, use
+`gpu.mean_cross_entropy_pending(device, scores, labels)`. Its loss and
+gradient are separate pending results. The gradient can feed another
+operation before the host reads the loss. Give the function one UInt32
+class index per row. The device reads the selected columns directly.
+For a batch of 64 rows and 256 classes the labels take 256 bytes.
+The gradient has the full shape of the score matrix.
+
+To hide future tokens in an attention matrix, give
+`scores.then_masked_softmax(mask, axis: 1)` an equal-shaped Float32 mask.
+Use zero for visible scores and one for hidden scores. A completely masked
+row returns positive zeros. Excluded scores are omitted from the compensated
+sum; a visible exponential that rounds to zero still participates. Invalid
+visible logits produce NaN at the kept positions while excluded positions
+remain positive zero. Save the resulting probabilities with `retain_output()`
+before advancing the chain. Pass that saved input to
+`upstream.then_softmax_backward(saved, axis: 1)` to differentiate through
+the probabilities. Masked positions have zero gradient. Both pending
+operations default to Accelerated; pass `arithmetic: .Strict` explicitly
+to retain the ordered implementation.
+
 ## Keep a matrix product on the device
+
+For fixed arrays, `tensor.fixed_matmul(left, right)` checks the shared
+dimension at compile time. The result is a nested array. For example, a
+single row of three features times a three-by-two matrix gives one row of
+two scores. With floating-point inputs, pass the two score derivatives
+as a one-by-two array to `tensor.fixed_matmul_backward(left, right, upstream)`.
+The returned pair has the same shapes as the two inputs.
+
+If each row of your weights describes one output feature, use
+`tensor.fixed_linear(input, weights)` instead. It reads weight rows
+directly. For the same example, the weights now have two rows of three
+features. `tensor.fixed_linear_backward(input, weights, upstream)` returns
+the weight derivative in that same two-by-three layout, after the input
+derivative.
+
+Matrix contractions accept a numerical policy. The default `.Accelerated`
+permits qualified full-precision Float32 matrix hardware and alternative
+accumulation order; `left.matmul(right, policy: .Strict)` requests the ordered,
+separately rounded product for reproducibility. The resident storage stays on
+its device and falls back to the strict product when acceleration is unavailable.
+The accelerated error contract allows bounded intermediate underflow while
+preserving normal input precision. It is described in
+[ADR 0364](../adr/0364-matrix-products-select-a-numerical-contract.md).
 
 For rank-two tensors, `left.matmul(right)` checks that the left column count
 equals the right row count and returns the completed output matrix or an error.
-Storage is row-major. Each output starts at positive zero and visits the shared
-dimension in order, rounding each product and sum separately. A zero shared
+Storage is row-major. With `.Strict`, each output starts at positive zero and
+visits the shared dimension in order, rounding each product and sum separately. A zero shared
 dimension produces positive zeros; zero output rows or columns produce an empty
 matrix.
 
 Use `batched_matmul` to multiply independent pairs of matrices. Both operands
 must have the same leading dimensions. For attention, dimensions such as
 `[batch, heads, time, width]` and `[batch, heads, width, time]` produce one
-`[time, time]` matrix for each batch and head. One device dispatch computes
-a nonempty resident product for Float32 or for Float64 on devices that
-support it. Resident integer tensors return `UnsupportedFunction`.
+`[time, time]` matrix for each batch and head. A resident product keeps the
+operands on the device, where the numerical policy determines the dispatch
+sequence. Float32 is supported, as is Float64 on devices that support it. Resident integer tensors return `UnsupportedFunction`.
 
 ```linea
 import std.io
@@ -1141,28 +1452,35 @@ submission, completion and download errors all travel through the GPU Result.
 
 Use `gpu.submit_map(input, body)` when the caller can keep working before
 it needs the GPU result. The pending result owns its storage. Calling
-`pending.then_map(next_body)` takes that pending result and queues another
+`pending.map(next_body)` takes that pending result and queues another
 ordinary numerical function on its output. Each of these calls infers the
 pending element type from the callable's return type, so a single chain can
 keep consecutive results in different representations.
 `pending.then_zip(right, body)` queues a binary operation with a second resident
 tensor of the same shape and carries any arena observation of that tensor
 through subsequent stages.
-`gpu.zip_pending(left, right, body)` joins two pending tensors of the same
+`left.zip(right, body)` joins two pending tensors of the same
 shape and device. It queues the binary operation on both results and
 retains their observations until completion. Its result uses the left
 allocation domain.
-Use `gpu.zip_pending_compiled(left, right, plan)` to reuse a compiled
+For two pending Float32 tensors and one shared scalar, use
+`weights.zip_uniform(gradients, tensor.sgd, rate)`.
+Each element gets its own weight and gradient and the same learning rate.
+The device receives the rate with the dispatch, saving a tensor full of
+identical values. If the gradient is a saved input, use
+`weights.zip_uniform_retained(saved, tensor.sgd, rate)` instead.
+
+Use `left.zip_compiled(right, plan)` to reuse a compiled
 elementwise plan at the join. A plan from `gpu.compile_zip_map` applies
 both callables in that dispatch.
 For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
 product with a resident right operand and maps each rounded result.
-If both matrices are pending, use `gpu.matmul_pending(left, right, body)`
+If both matrices are pending, use `left.matmul_map(right, body)`
 to queue the product without waiting for either input on the calling fiber.
-Use `gpu.batched_matmul_pending(left, right)` for independent matrix products
+Use `left.batched_matmul(right)` for independent matrix products
 on pending tensors with matching leading dimensions. The result can feed the
 next pending operation before either input completes.
-Use `gpu.matmul_pending_compiled(left, right, plan)` to reuse a compiled
+Use `left.matmul_compiled(right, plan)` to reuse a compiled
 matrix epilogue at that join.
 `pending.then_reduce_map(initial, map, combine)` uses the same ordered
 reduction as `gpu.reduce_map` and returns a
@@ -1174,7 +1492,7 @@ the final result even when a later fence completes.
 
 Use `gpu.prepare_pipeline(input)` to describe a computation before submitting
 device work. It borrows the input and starts with an empty description.
-`plan.then_map(body)` appends a map.
+`plan.map(body)` appends a map.
 `plan.then_reduce_map(initial, map, combine)` appends an ordered reduction.
 It yields a scalar that another map can read. `plan.then_zip(right, body)`
 appends a binary map over matching shapes, and
@@ -1207,6 +1525,227 @@ deferred vectors. Its callable receives the column element first. Append
 operations to the joined plan or use it as a branch of another join. One call to `submit()` queues the branches and their
 consumer in device order. Each branch can still use batched recording, and
 the joined output uses the left allocation domain.
+
+Use `then_permute_axes` to queue the same owned copy from a pending result
+and pass it to the next device operation.
+
+Call `then_gather_rows` on a pending matrix to look up rows from its result.
+Call `then_broadcast_to` to expand a pending result before the next
+queued computation. Its trailing-axis shape rules match `broadcast_to`.
+A pending result also supports `reshape`, which keeps its existing submission
+and allocation. An incompatible shape returns the original pending result in
+the error arm.
+Call `reshape_or_release` when the original geometry will not be retried.
+It settles the pending result on an incompatible extent and returns a
+`GpuError.Shape`. A successful reshape maintains the existing device
+allocation and submission dependencies.
+
+If you need the same result again later in the chain, `retain_output`
+saves a read-only input. Pass it to `then_zip_retained` after advancing the
+original chain. The saved input keeps the result on the device and carries
+its original storage dependencies.
+
+For a result that is still pending, `then_reduce_axes_keep_dims` queues the
+same seeded fold. It keeps the selected dimensions as singletons so a later
+operation can broadcast them over the original shape.
+
+For example, suppose you save a matrix and compute one mean per row.
+Call `means.then_broadcast_zip_retained(saved, center)` with a function
+that takes the mean first and the original value second, returning
+`value - mean`. With four rows and ten columns, the device reads four
+means directly while calculating forty centered values. The saved matrix
+determines the result shape. Both inputs must have the same rank.
+
+For a second consumer, call `saved.reduce_axes_keep_dims(axes, initial, body)`
+on an input saved by `retain_output()`. For example, a bias gradient sums the
+rows of a matrix while the original chain uses that matrix in another product.
+The fold consumes the saved input and starts a new pending chain in the same
+allocation domain. The original chain can still advance. Both results depend
+on successful completion of the producer.
+
+Use `saved.map(body)` to start a separate elementwise calculation. For
+example, AdamW uses the gradient to update both its moving average and
+its average of squares. One branch can scale the saved gradient while
+the original chain computes the other contribution. Neither needs a
+copy through host memory.
+
+A saved input can also transpose a matrix with
+`saved.permute_axes([UInt64(1), 0])` or accumulate repeated row indices
+with `saved.scatter_add_rows(indices, rows)` on a Float32 matrix. Both
+operations create independent results. Use a fresh `retain_output()`
+for each consumer. To inspect an intermediate later, keep a saved input
+until the end and call `saved.wait()`. This gives you the original device
+tensor. Wait for every other consumer before downloading its contents.
+
+Use `pending.then_matmul_retained(right, body)` when the right matrix was
+saved with `retain_output`.
+Use `pending.then_batched_matmul_retained(right)` when the right tensor was
+saved with `retain_output`. Both operands must be on the same device. A saved
+result on the same submission chain must come from an earlier stage.
+
+## Limit a CPU update's gradient
+
+Suppose the loss has a slope gradient of 3 and a bias gradient of −4.
+Together they form a vector of length 5. To limit its length to 2.5,
+multiply both values by one half. Clamping each value separately would
+change the direction.
+
+For CPU tensors, collect both gradients with `tensor.GradientNorm.new()`
+and one `&norm.include(gradient.values())?` per tensor. Compute
+`let clip = norm.clip(2.5)?` once. Apply `clip.apply_to(&gradient)` to
+each tensor before the optimizer sees it. If you average gradients over
+several batches, measure and clip the average. This example assumes the
+gradients are already on the host.
+
+For a group of pending GPU gradients of the same rank, call
+`gpu.wait_gradient_norm(gradients.as_slice())?`. This waits for at most
+two numbers, the largest absolute gradient and the sum of squares after
+dividing by that number. The gradients stay on the device. Compute the
+clip once as above and pass each `gradient.then_clip(clip)?` result to
+the optimizer. Check the group before updating any parameters so a bad
+gradient cannot leave half the model updated.
+
+## Fit a line with resident AdamW
+
+Suppose you want a line `y = weight * x` to pass through (1, 3) and (2, 6).
+A slope of 3 fits both points. At any other slope the average squared error
+is `2.5 * (weight - 3)²`. Its derivative, `5 * (weight - 3)`, tells the
+optimizer how the error changes when you increase the slope.
+
+Adam tracks two moving averages, one of gradients and one of squared
+gradients. The first gives a direction and the second adjusts the size
+of the step. AdamW can also shrink weights independently of the gradient.
+Here `decay = 0.0` gives ordinary Adam. Start the slope and both averages
+at zero. Each call to `advance` computes the gradient from the current
+slope and queues an update. Only the final slope returns to the host.
+
+<!-- guide: check requires an available GPU device -->
+```linea
+import std.gpu
+import std.mem
+import std.tensor
+import std.io
+
+fn start(value: Float32) -> Float32 {
+    value
+}
+
+// Fit the slope of y = 3x to (1, 3) and (2, 6) by mean squared error.
+fn slope_gradient(weight: Float32) -> Float32 {
+    5.0 * (weight - 3.0)
+}
+
+alias State = gpu.PendingAdamW[mem.GpuBuffer, 1]
+
+fn advance(sink state: State, rule: tensor.AdamW) -> State where carries(state) {
+    let gradient = state.weights.retain_output().unwrap().map(slope_gradient).unwrap()
+    state.step(gradient, rule, 0.1).unwrap()
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    defer let device = gpu.Device.open().unwrap()
+    defer let zero = device.upload([Float32(0.0)].as_slice(), [UInt64(1)]).unwrap()
+    let initial: State = .{
+        weights = gpu.submit_map(zero, start).unwrap(),
+        first = gpu.submit_map(zero, start).unwrap(),
+        second = gpu.submit_map(zero, start).unwrap(),
+        steps = 0,
+    }
+    let rule: tensor.AdamW = .{
+        moments = .{ beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8 },
+        decay = 0.0,
+    }
+    let next = advance(advance(initial, rule), rule)
+    let { weights, first, second, steps } = next
+    defer let trained = weights.wait().unwrap()
+    first.release()
+    second.release()
+    defer let values = gpu.download(trained).unwrap()
+    let slope = values[0]
+    io.println("Slope after {steps} steps: {slope}")?
+    .Ok(0)
+}
+```
+
+After two steps the slope has moved from zero to about 0.2. Continue with
+all three pending tensors and the step count to keep training. The count
+determines how much Adam corrects for starting the averages at zero.
+`step` consumes its inputs even on failure. In application code, handle
+`gpu.UpdateError` and any error from settling the returned chains.
+
+The same count can set the learning rate. For example,
+`tensor.LearningRate.cosine(0.1, 0.01, 8, warmup: 2).unwrap()` starts
+at 0.05, reaches 0.1 on the second update and falls to 0.01 over eight
+more updates. Before moving the state into `step`, compute
+`let rate = schedule.at(state.steps)` and use `rate` in place of `0.1`.
+This calculation reads a host counter and leaves the weights and moments
+on the GPU. If you pause after the second update, restore the counter
+with the moments so that you resume at the first decay update.
+
+## Train a typed module
+
+A module specification describes its layers independently of the optimizer
+and execution device. The seeded dense constructor uses Xavier uniform
+initialization by default. A record deriving `nn.ModuleSpec` composes its
+fields in order. An unnamed layer uses the field's name for its canonical
+weight and bias in a saved model. Each adjacent feature dimension must match.
+The owning trainer builds the module's parameters, optimizer and selected
+execution device together.
+
+```linea
+import std.io
+import std.nn
+import std.tensor
+
+@derive(Release, nn.ModuleSpec)
+struct XorSpec {
+    hidden: nn.SeededDense[2, 4],
+    activation: nn.ReluSpec[nn.Features[4]],
+    output: nn.SeededDense[4, 2],
+}
+
+fn main() -> UInt8 {
+    let inputs = [[Float32(0.0), 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    let labels = [UInt32(0), 1, 1, 0]
+    let model = XorSpec {
+        hidden = nn.seeded_dense[2, 4](),
+        activation = nn.relu_spec[4](),
+        output = nn.seeded_dense[4, 2](),
+    }
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    let trainer = nn.train_model(model, optimizer, seed: 1).unwrap()
+    defer let trained = trainer.fit(inputs, labels, updates: 150).unwrap()
+    let report = trained.evaluate(inputs, labels).unwrap()
+    io.println("Correct classifications: {report.correct}").unwrap()
+    0
+}
+```
+
+```text
+Correct classifications: 4
+```
+
+For a simple sequence, importing `nn.ModuleSpec` with `use` also permits
+composition directly with `relu` and `then`. Explicit canonical names can
+retain their checkpoint meanings when the enclosing model structure changes.
+
+The same operations run when `train_model` receives `device: .Metal`,
+`device: .Vulkan` or `device: .Gpu`. Explicit GPU selection reports an
+unavailable device; `device: .Auto` tries the available GPU providers before
+using the CPU. A device is opened once and retained by the trainer. The
+trainer's `fit_batches` accepts a sampler that fills fixed-geometry input
+rows and labels, keeping the resident plan and reusable sample buffers across
+the updates in that segment. `evaluate_batches` uses a forward execution
+plan for held-out data. For exact continuation, `checkpoint` and
+`restore_model` preserve the optimizer's clock, moments, sampler state and
+numerical policy with the model's named parameters. A new fit segment
+reconstructs its execution resources using the restored canonical state.
+For a custom training loop, `with_training(inputs, labels, inout body)`
+lends a prepared session to the callback. Its `step` method reuses the
+same batch, and `step_batch` supplies new rows and labels with the same
+shape. The session stays live throughout that callback, preserving its
+execution resources. On success the updated model and the callback's owned
+result are returned together.
 
 ## Errors and verification
 
@@ -1292,3 +1831,78 @@ MVK_CONFIG_AUTO_GPU_CAPTURE_OUTPUT_FILE="$PWD/gpu_matrix.gputrace" \
 These settings are documented in the [MoltenVK runtime guide](https://github.com/KhronosGroup/MoltenVK/blob/main/Docs/MoltenVK_Runtime_UserGuide.md#debugging-your-moltenvk-application-using-metal-frame-capture).
 A CPU-only compiler build reports unavailable capability instead; see the
 [CPU-only build instructions](../cpu-only-build.md).
+
+## Select execution once for an ordinary numerical function
+
+The `std.tensor.execution` context uses the existing CPU and resident GPU
+pointwise implementations. A compiled plan borrows the opened context, and
+its owned arrays keep the selected storage. Prepare unchanged inputs once,
+reuse the plan, and request a host snapshot when the result is needed.
+
+```linea
+import std.io
+import std.tensor.execution
+
+fn square(value: Float32) -> Float32 where carries() {
+    value * value
+}
+
+fn main() -> UInt8 {
+    defer let context = execution.Context.open(.Cpu).unwrap()
+    defer let plan = context.compile[Float32, Float32](square).unwrap()
+    defer let input = context.input([Float32(2.0), 3.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let first = plan.run(input).unwrap()
+    defer let second = plan.run(first).unwrap()
+    defer let values = second.snapshot().unwrap()
+    io.println("{values[0]}, {values[1]}").unwrap()
+    0
+}
+```
+
+```text
+16.0, 81.0
+```
+
+Choose `.Metal`, `.Vulkan`, `.Gpu` or `.Auto` when opening the context.
+An unavailable explicit GPU choice returns an error. `.Auto` can select CPU
+when neither GPU provider is available. Unsupported functions or provider
+images return errors on compilation or execution. This pointwise context
+retains device storage between runs, with synchronization at completion.
+Matrix products and recorded differentiation inherit the context's
+Accelerated numerical policy unless `numerics: .Strict` was requested at
+construction. Use `arithmetic: .Some(.Strict)` to override only matrices.
+
+Two axes can also describe a grid. Define the calculation for one point,
+then apply it to every pair with `context.outer_map`. The result has one row
+per value of the second axis and one column per value of the first axis.
+
+```linea
+import std.io
+import std.tensor.execution
+
+fn distance_squared(x: Float32, y: Float32) -> Float32 where carries() {
+    x * x + y * y
+}
+
+fn main() -> UInt8 {
+    defer let context = execution.Context.open(.Cpu).unwrap()
+    defer let columns = context.input([Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(3)]).unwrap()
+    defer let rows = context.input([Float32(4.0), 5.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let grid = context.outer_map(columns, rows, distance_squared).unwrap()
+    defer let values = grid.snapshot().unwrap()
+    io.println("{values[0]}, {values[5]}").unwrap()
+    0
+}
+```
+
+```text
+17.0, 34.0
+```
+
+For repeatedly rendered grids, `execution.OuterCache` retains host tile
+capacity and uploads the axes once for a selected device. Rebind changed
+coordinates through its scoped update callback and prepare a frame from the
+cache. The frame keeps the cache borrowed while it is usable. Its mapping
+methods reuse the supplied destination, with scalar or SIMD CPU traversal
+or resident GPU execution followed by explicit readback. The Mandelbrot
+example uses this interface for interactive, headless and ASCII rendering.

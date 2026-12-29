@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2289 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2928 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -22,6 +22,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    bench.benchmark report scales large per iteration durations
   ok    bench.benchmark schedule validates counts and rotates measured and warmup rounds
   ok    bench.benchmark statistics sort elapsed times and use the upper median
+  ok    checkpoint.optimizer archive preserves empty slots and signed zeros
+  ok    checkpoint.optimizer archive rejects missing unexpected aliased and invalid slots
+  ok    checkpoint.optimizer archive round trips all six group layouts without changing the clock
   ok    cli.bounded float fields reject infinite bounds and nonfinite arguments
   ok    cli.canonical text preserves refined and nested nominal defaults aliases and help
   ok    cli.canonical text validates typed nominal bounds and alias relationships
@@ -270,7 +273,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    env.checked variable lookup distinguishes absence from existing text
   ok    env.every entry has a name
   ok    env.every variable has a name and no equals sign in it
+  ok    env.host execution identity is stable within a process
   ok    env.raw arguments preserve existing storage and missing indices
+  ok    env.running executable identity is stable across independent reads
   ok    ffi.a view of nothing is lent at an address
   ok    ffi.an index past the count stops the program
   ok    ffi.bytes are copied from an address
@@ -393,6 +398,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.as_bytes returns the bytes the path was made from
   ok    fs.atomic cleanup retains primary close remove and parent errors
   ok    fs.atomic parent close failure preserves publication and skips removal
+  ok    fs.atomic parts keep staging files private until permissions are installed
+  ok    fs.atomic parts use arena scratch independently of payload size
+  ok    fs.atomic save joins parts and counts all bytes on publication failure
   ok    fs.atomic save preserves old contents on create conflict and replaces permissions
   ok    fs.atomic save rejects an observed nonregular destination before writing
   ok    fs.atomic save rejects special permission bits before io
@@ -416,6 +424,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.is_dir holds of a directory alone
   ok    fs.is_file holds of a regular file alone
   ok    fs.is_symlink holds of a link the walk does not follow
+  ok    fs.new output preflight rejects same parent aliases and existing destinations
   ok    fs.opening a file reads what was written
   ok    fs.opening a file takes its path scratch from an arena
   ok    fs.opening a path reports scratch allocation failure
@@ -425,6 +434,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.path errors are independent of released input bytes
   ok    fs.paths preserve non utf8 bytes and reject nul at its offset
   ok    fs.positional file reads and writes at offsets
+  ok    fs.preflight folds ASCII filenames only for case-insensitive directories
   ok    fs.reading a file accepts its exact byte limit
   ok    fs.reading a file allocates from the system allocator
   ok    fs.reading a file allocates its bytes from an arena
@@ -441,41 +451,202 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.skipping a directory's children leaves them out
   ok    fs.temporary names have a fixed ascii extent and a single terminator
   ok    fs.writing a file reports the bytes written
+  ok    gpu.AdamW denominator separates invalid variance from finite bias correction overflow
+  ok    gpu.GPU element count checks native byte width after scalar and empty dimensions
+  GPU   gpu.GPU finite scalar predicate retains resident Boolean results across IEEE boundaries
+  GPU   gpu.GPU generic tensor maps and zips admit integer and Boolean callbacks
+  GPU   gpu.GPU outer map preserves empty geometry and refuses foreign devices
+  GPU   gpu.GPU outer map shares the CPU algorithm and chains resident output
+  ok    gpu.GPU runtime error conversion preserves successful and failure payloads
+  GPU   gpu.GPU typed tensor map and zip share an algorithm and preserve mixed resident output
   ok    gpu.SIMD CPU ordinary bodies and independent scalar component oracles agree
   GPU   gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits
+  GPU   gpu.accelerated GELU replay preserves guarded values and bounds ordinary rounding
+  GPU   gpu.accelerated causal softmax replay honors supplied mask and exceptional adjoint
+  GPU   gpu.accelerated layer normalization retains ordered exceptional row and adjoint results
+  GPU   gpu.accelerated masked softmax preserves ordered finite row statistics
+  GPU   gpu.accelerated softmax adjoint agrees with an independent row dot
   GPU   gpu.an arena handle copies rows directly without changing their bits
   GPU   gpu.an arena opens without committing bytes and rejects a zero budget reservation
+  ok    gpu.compact broadcast repetitions distinguish complete rows and trailing runs
   GPU   gpu.compiled maps preserve composition reduction and product order
   GPU   gpu.compiled zip maps the ordered difference and refuses unequal shapes
   GPU   gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies
+  GPU   gpu.consuming pending reshape settles both invalid head geometries and retains the producer
   GPU   gpu.deferred compiled matrix epilogue runs after the complete dot product
   GPU   gpu.deferred compiled matrix join applies its epilogue to both mapped inputs
   GPU   gpu.deferred compiled reduction applies the seed to mapped values
   GPU   gpu.deferred compiled zip joins both mapped branches in operand order
   GPU   gpu.deferred compiled zip maps the difference after its predecessor
+  GPU   gpu.dependent uniform zip preserves the rounded intermediate and weight
+  GPU   gpu.device identity survives reopening on the same execution configuration
+  GPU   gpu.device split map retains both result generations for independent consumers
+  GPU   gpu.dropout device bypass avoids submission and enabled masks check extents
+  GPU   gpu.dropout device keeps Philox masks resident for both directions
+  GPU   gpu.dropout device matches exact masks for extreme probabilities
+  GPU   gpu.dropout offsets retain all lanes across a workgroup and high counter carry
+  GPU   gpu.dropout queued attention retains original probabilities for score gradients
+  GPU   gpu.dropout queued backward rejects a different shape even on bypass
+  GPU   gpu.dropout queued forward and backward share one mask or bypass both
+  ok    gpu.execution device requests parse and CPU selection opens no GPU
+  GPU   gpu.explicit execution device requests report the actual selected backend
+  GPU   gpu.fixed matrix downloads decode arena booleans and empty matrices
+  GPU   gpu.fixed matrix downloads reuse host storage and check both dimensions before reading
+  GPU   gpu.gpu completion keeps arena storage live until settlement
+  GPU   gpu.gpu completion without a result preserves both queued consumers
+  GPU   gpu.gpu completion without a result settles an unconsumed operation
+  GPU   gpu.grouped gradient means preserve order shape and independently rounded values
+  GPU   gpu.layer normalization backward preserves the original operands on native refusal
+  GPU   gpu.learning rate uses completed resident Adam steps without downloading moments
+  GPU   gpu.managed attention cache prefill append reset and retained publication
+  GPU   gpu.masked pending softmax omits excluded compensation terms and preserves visible zero weights
   GPU   gpu.matrix dimensions follow nested array lengths
+  GPU   gpu.matrix execution plan bounds and recycles leased workspaces
+  GPU   gpu.matrix program warmup deduplicates shapes and includes reverse products
+  ok    gpu.matrix replay recycling preserves empty host storage capacity
+  ok    gpu.matrix retirement buckets preserve empty buckets and sorted slots
+  ok    gpu.matrix retirement schedule assigns every shared operand and retained output once
+  ok    gpu.matrix selection inherits recorded arithmetic unless explicitly overridden
   GPU   gpu.opening a device reports unavailable capability or owns a device
+  GPU   gpu.paired finite checks preserve both retained inputs and reject exceptional words
+  GPU   gpu.parameter groups keep the restored schedule in resident Adam moments
   GPU   gpu.pending batched products preserve batch order and reject oversized results
+  GPU   gpu.pending broadcast expands an embedding row before a resident map
+  GPU   gpu.pending broadcast zip consumes two live branches with compact row factors
+  GPU   gpu.pending broadcast zip preserves nontrailing expansion and rejects incompatible axes
+  GPU   gpu.pending broadcast zip repeats compact values over a trailing suffix in operand order
   GPU   gpu.pending compiled matrix epilogue runs after the complete dot product
   GPU   gpu.pending compiled matrix join applies its epilogue to both mapped inputs
   GPU   gpu.pending compiled reduction applies the seed to mapped values
   GPU   gpu.pending compiled zip joins both mapped branches in operand order
   GPU   gpu.pending compiled zip maps the difference after its predecessor
+  GPU   gpu.pending left transposed products preserve rectangular batched layouts and fallback
   GPU   gpu.pending maps publish the final result after dependent dispatch
+  GPU   gpu.pending multi-uniform zip retains both producers and rejects incompatible shapes
+  GPU   gpu.pending ordinary matrix product preserves policy and rectangular geometry
+  GPU   gpu.pending reshape returns the same operation on a shape error
   GPU   gpu.pending row gather stages host indices before a dependent map
   GPU   gpu.pending row scatter stages indices and accumulates in source order
+  GPU   gpu.pending uniform zip preserves operand order and the runtime scalar
+  GPU   gpu.pending uniform zip reads an earlier value of its own advancing chain
+  GPU   gpu.pending uniform zip refuses equal counts with incompatible shapes
+  GPU   gpu.pending uniform zip rejects a saved shape mismatch without consuming the producer
+  GPU   gpu.prepared matrix transposes are reused only for the exact source storage
   GPU   gpu.projected uploads hold device inputs through pending zip settlement
+  GPU   gpu.queued Adam moment upload retains bitwise snapshots after host changes and release
+  GPU   gpu.queued Adam moments reject incompatible destinations before changing them
+  GPU   gpu.queued Adam moments resume CPU training and preserve the clock and orientation
+  GPU   gpu.queued AdamW marks unrepresentable stored variance on the affected weights
+  GPU   gpu.queued AdamW preserves two resident moments across consecutive steps
+  GPU   gpu.queued AdamW rejects invalid settings and inconsistent shapes
+  GPU   gpu.queued AdamW resolves gradients around epsilon against a Float64 reference
+  GPU   gpu.queued AdamW scales a large gradient before the square overflows
+  GPU   gpu.queued affine layer normalization and its three gradients match the reference
+  GPU   gpu.queued blocked matrix sums preserve retained producers and grouping
+  GPU   gpu.queued causal softmax backward keeps masked gradients at zero
+  GPU   gpu.queued causal softmax normalizes large logits and leaves masked positions at zero
+  GPU   gpu.queued cross entropy from large logits returns the mean loss and scaled gradients
+  GPU   gpu.queued cross entropy marks nonfinite logits without contaminating other row gradients
+  GPU   gpu.queued cross entropy matches the CPU gradient on asymmetric class rows
+  GPU   gpu.queued cross entropy preserves finite means of extreme row losses
+  GPU   gpu.queued cross entropy preserves tiny losses and both signed gradients
+  GPU   gpu.queued cross entropy stages one index per row and preserves single class failures
+  GPU   gpu.queued layer normalization preserves mixed magnitude adjoints
+  GPU   gpu.queued layer normalization rejects invalid epsilon and incompatible backward rows
+  GPU   gpu.queued masked softmax handles interior axes and fully masked lines
+  GPU   gpu.queued masked softmax retains small weights around a dominant score
+  GPU   gpu.queued optimizer detects invalid moments without replacing the CPU checkpoint
+  GPU   gpu.queued optimizer follows all six CPU rules through schedule and restoration
+  GPU   gpu.queued optimizer publishes a complete group only after the last download validates
+  GPU   gpu.queued optimizer rejects incompatible clocks shapes rates and rules before publication
+  GPU   gpu.queued retained branches preserve the source and scatter duplicate rows in order
+  GPU   gpu.queued retained broadcasts read the saved row across rank changes
+  GPU   gpu.queued retained invalid permutations and indices leave the producer usable
+  GPU   gpu.queued retained reduction rejects repeated axes and leaves the producer usable
+  GPU   gpu.queued retained reductions branch without consuming the original chain
+  GPU   gpu.queued saved maps leave the producer available for advancement
+  GPU   gpu.queued uniform pairs preserve argument order and producer advancement
   GPU   gpu.raw byte downloads preserve the complete device representation
+  GPU   gpu.ready starts independent pending chains from immutable resident storage
+  GPU   gpu.recorded Strict masked softmax does not fold excluded padding
   GPU   gpu.reset permits another epoch after the last observation
   GPU   gpu.resident Float32 logarithm matches CPU bits and a decimal oracle
+  GPU   gpu.resident GELU map and backward zip preserve preactivation signs and tails
   GPU   gpu.resident batched matmul isolates batch offsets and initializes empty contractions
   GPU   gpu.resident batched matmul rejects mismatched storage and overflowing output bytes
   GPU   gpu.resident broadcast zip aligns trailing axes and preserves operand order
   GPU   gpu.resident casts round integer ties to even and preserve shape
+  GPU   gpu.resident classification preserves ties and rejects nonfinite scores anywhere in a row
+  GPU   gpu.resident compensated sums preserve ordered Float32 prefixes
+  ok    gpu.resident finite checks accept empty submissions without a device
+  GPU   gpu.resident finite checks preserve pending ownership across mixed shapes
+  GPU   gpu.resident finite checks retain early and late failures across lanes
+  GPU   gpu.resident finite checks retain failures across 1, 64 and 1024 lanes
+  GPU   gpu.resident fused GELU pullback preserves separate slope and multiplication bits
+  GPU   gpu.resident generic tensor outer map preserves types and shape
+  GPU   gpu.resident global clipping accepts empty groups and zero gradients
+  GPU   gpu.resident global clipping combines an odd number of tensors
+  GPU   gpu.resident global clipping combines different shapes and keeps the original chains
+  GPU   gpu.resident global clipping measures a subnormal without squaring it directly
+  GPU   gpu.resident global clipping preserves arena loans and handles empty tensors
+  GPU   gpu.resident global clipping rejects nonfinite gradients before updates
+  GPU   gpu.resident global clipping returns allocation failure without losing the gradient
+  GPU   gpu.resident global clipping scales before squaring and avoids a vanishing multiplier
+  GPU   gpu.resident gradient peak preserves first NaN in the historical fold order
+  GPU   gpu.resident gradient peak preserves unaligned subnormal magnitude
+  GPU   gpu.resident matrix normalization branches preserve their source through both pullbacks
+  GPU   gpu.resident matrix program replays exact mean division and empty group adjoints
+  GPU   gpu.resident matrix program replays planned axis sums and seeded adjoints
+  GPU   gpu.resident matrix pullback combines tied lookup and projection gradients for repeated tokens
+  GPU   gpu.resident matrix pullback excludes nonfinite seeds across two softmax axes
+  GPU   gpu.resident matrix pullback rebinds affine normalization and skips detached statistics
+  GPU   gpu.resident matrix pullback rebinds class labels and scales a transposed mean loss
+  GPU   gpu.resident matrix pullback rebinds weights and computes the shared residual derivative
+  GPU   gpu.resident matrix pullback reduces a broadcast bias after exact GELU
+  GPU   gpu.resident matrix pullback replays causal attention with shared queries and keys
+  GPU   gpu.resident matrix pullback reuses a fresh attention dropout mask in both passes
+  GPU   gpu.resident matrix pullback reverses packed column gathers and scatters in an arena
+  GPU   gpu.resident matrix pullback splits and rejoins two causal heads on device
+  GPU   gpu.resident matrix pullback validates arena labels before queuing row losses
+  GPU   gpu.resident matrix retained pair reads a matrix twice and leaves its original chain usable
+  GPU   gpu.resident matrix saved concatenation and broadcast preserve order and shared producers
+  GPU   gpu.resident multihead prefill and advance publish each head together
+  GPU   gpu.resident prefix products read only live cache rows in either layout
+  GPU   gpu.resident queued clipping handles empty zero and invalid groups
+  GPU   gpu.resident queued clipping includes every lane of a large aligned gradient
+  GPU   gpu.resident queued clipping preserves a normal product with a tiny factor
+  GPU   gpu.resident queued clipping shares one multiplier across independent shapes
+  GPU   gpu.resident row class losses retain extreme and tiny losses without gradients
+  GPU   gpu.resident row overwrite copies multiple workgroups and a partial tail
+  GPU   gpu.resident row overwrite preserves prefix suffix and wide element bits
+  GPU   gpu.resident row softmax matches host bits and handles exceptional values
+  GPU   gpu.resident scalar collection writes ordered slots and reuses its buffer
+  GPU   gpu.resident seeded matrix contraction preserves live ordered accumulators
+  GPU   gpu.resident selected matrix replay keeps requested values and settles shared inputs
+  GPU   gpu.resident stacked matrix replay can read one batched producer twice
+  GPU   gpu.resident strided copy preserves large tiled packed and fallback layouts
   GPU   gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes
   GPU   gpu.resident tensor broadcast preserves wide bits across an interior axis
+  GPU   gpu.retained dense result combines compact columns without advancing either producer
+  GPU   gpu.selected matrix replay fuses disjoint padded adjoints with exact zero addition
+  GPU   gpu.selected matrix replay opts into blocked broadcast adjoints
+  GPU   gpu.selected matrix replay reads a permuted column slice directly
+  GPU   gpu.selected matrix replay shares GELU slope only with an exclusive source slot
+  GPU   gpu.selected preparation skips exclusive binding transposes and preserves pinned ones
+  GPU   gpu.selected transposed product outputs preserve rounded rectangular contractions
+  GPU   gpu.selected warmup distinguishes stacked transposes and inherits the resolved arithmetic
+  GPU   gpu.shared uniform zip preserves both independently rounded results
+  GPU   gpu.single target batch mean preserves the ordered rounded scale and divide
+  GPU   gpu.softmax adjoint rejected rows preserve exact ordered rounding
+  GPU   gpu.target accumulation consumes invalid pending inputs without publishing a mean
+  GPU   gpu.target accumulation queues an uneven mean before one resident step
   GPU   gpu.typed resident Boolean masks preserve logical values and device words
+  GPU   gpu.uniform zip program preserves three published rounded results
   GPU   gpu.upload preserves raw bits and checks zero dimensions before overflow
+  ok    hash.SHA-256 empty and abc known answers
+  ok    hash.SHA-256 padding and multi-block known answers
+  ok    hash.SHA-256 stream partitions preserve the complete digest
+  ok    hash.SHA-256 words preserve the byte order and the entire digest
   ok    hash.boolean hashes distinguish values
   ok    hash.boolean queries match only the same value
   ok    hash.equal arrays hash equally
@@ -1448,6 +1619,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.a release log holds its codes in release order
   ok    mem.a reservation larger than the first chunk is handed out whole
   ok    mem.a rewound arena hands out its slab again zeroed
+  ok    mem.a scoped view lends exactly the requested part of its parent
   ok    mem.a shared log allocator is shared by tasks that allocate at once
   ok    mem.a shared log counts a dropped arena buffer as outstanding
   ok    mem.a shared log counts only successful acquisitions
@@ -1493,6 +1665,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.as_slice views only the live elements
   ok    mem.attempts count refused acquisitions too
   ok    mem.availability distinguishes an image token from an absent image
+  ok    mem.bounded window grows into its final slot before evicting
+  ok    mem.bounded window with one slot replaces only its oldest value
   ok    mem.closing a descriptor the process lacks reports an error
   ok    mem.columnar backing allocation checks extent before acquiring
   ok    mem.columnar backing relocation moves only live fields into the new geometry
@@ -1534,12 +1708,14 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.from_fn lends an initializer the caller keeps
   ok    mem.from_fn takes an initializer that changes a lent count
   ok    mem.get borrows an element or answers none past the end
+  ok    mem.invalid windows leave storage unchanged
   ok    mem.last borrows the last element or answers none when empty
   ok    mem.length counts the viewed elements
   ok    mem.live_bytes counts what is acquired and not disposed
   ok    mem.load traps at a misaligned offset
   ok    mem.load traps past the end
   ok    mem.load_byte traps past the end
+  ok    mem.native CPU matrix provider initializes only a complete admitted vector
   ok    mem.one handle serves more than one allocation
   ok    mem.open policies have the runtime's codes
   ok    mem.open records into the backing the caller chooses
@@ -1554,6 +1730,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.releasing a slice leaves its storage owned
   ok    mem.replace returns the previous owner and installs the new one
   ok    mem.report answers status 1
+  ok    mem.reserved float tail publishes only after a successful fill
+  ok    mem.resident classification bounds cover the last invocation without allocating buffers
+  ok    mem.resident snapshots reuse their caller's allocator and settle failed growth
   ok    mem.rewinding gives back every chunk but the first
   ok    mem.settling a refused push releases the value and keeps the reason
   ok    mem.slice iteration collects observations and transformed values
@@ -1562,8 +1741,11 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.slice iteration handles empty and single element subspans
   ok    mem.slice iteration observes affine and linear elements without copying or settling
   ok    mem.slice iteration retains order and independent observations
+  ok    mem.slice storage identity distinguishes equal values and subspans
   ok    mem.slices equal by their elements
   ok    mem.slices order by their first different element
+  ok    mem.slot lease keeps its table alive after owner release
+  ok    mem.slot leases are bounded, identify their owner and recover on release
   ok    mem.socket reads reject a range past the buffer
   ok    mem.sort keeps sorted input and reverses descending input
   ok    mem.sort orders integers ascending
@@ -1695,11 +1877,160 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    net.the handler reads from each connection and names its peer
   ok    net.transient accept failures are retried until a connection is served
   ok    net.zero workers closes the listener and returns
+  ok    nn.AdamW convenience preserves the common moment policy and explicit zero decay
+  ok    nn.CPU indexed forward retains selected intermediate and root from one recording
+  ok    nn.CPU indexed inference retains authoritative weights and replays new coordinates
+  ok    nn.CPU recorded dense input rebinds while immutable parameters remain authoritative
+  ok    nn.CPU trainer applies one global clipping norm to independent parameters
+  ok    nn.CPU trainer collects tied model adjoints and target-weighted losses
+  ok    nn.CPU trainer disabled clipping preserves the unscaled update
+  ok    nn.CPU trainer refuses first middle and last optimizer failure before group publication
+  ok    nn.CPU trainer scratch allocation failures never publish a partial group
+  ok    nn.CPU training plan reuses graph bindings and publishes tied updates
+  ok    nn.accumulated indexed fit publishes one progress event per effective update
+  ok    nn.alias lookup preserves canonical slots independently of alias ordering
+  ok    nn.anonymous root chain assigns structural child names and preserves explicit names
+  ok    nn.archived batch geometry preserves accumulation and refuses invalid counts
+  ok    nn.attention projections differentiate keys and queries independently
+  ok    nn.autoregressive CPU generation agrees with repeated full-prefix inference
+  ok    nn.autoregressive generation refuses invalid prompt sampling and draw ranges
+  GPU   nn.autoregressive resident generation agrees with repeated full-prefix inference
+  ok    nn.batched feed-forward preserves ReLU and GELU outputs and slopes
+  ok    nn.cached CPU append transfers each logits root independently
+  ok    nn.cached CPU decoder composes two heads over an independent model definition
+  GPU   nn.cached resident decoder composes two heads over an independent model definition
+  GPU   nn.classification batch metrics refresh resident features and targets with one plan
+  ok    nn.classification evaluation rejects nonfinite scores and resolves configurable ties
+  GPU   nn.classification evaluation retains logits and loss from the same CPU and resident model
+  ok    nn.compiled parameter slots reject other graphs generations and registration orders
+  ok    nn.composed layers share persistent parameters across recordings
+  ok    nn.construction rolls back nested registrations aliases and streams
+  ok    nn.decoder dropout rejects impossible geometry before allocating streams
+  ok    nn.decoder layer profile pools centered residuals and counts activation zeros
+  ok    nn.decoder window admission bounds the packed projection independently of activations
+  ok    nn.derived nested models preserve explicit hierarchical parameter paths and tied slots
+  ok    nn.direct canonical parameter aliases and values reject mismatched handles
+  ok    nn.eager gradients reject foreign and expired recordings
+  ok    nn.empty module stack is an identity with no parameters or random streams
+  ok    nn.evaluation windows reject invalid geometry and keep sampled starts
+  ok    nn.exact GELU differentiates biased negative input and zero
+  ok    nn.four sixteen-channel heads retain separate causal probabilities and gradients
+  ok    nn.gradient workspace reuses adjoints across resets and rejects invalid results
+  ok    nn.graph numerics record inherited operations and independent overrides
+  ok    nn.graph planning preserves explicit and default matrix arithmetic
+  ok    nn.graph values reject foreign and expired recording identities
+  ok    nn.homogeneous module stack preserves order names and random streams
+  ok    nn.indexed CPU microbatches publish one clipped effective update
+  GPU   nn.indexed GPU microbatches publish one clipped effective update at either replay depth
+  ok    nn.indexed checkpoint validates typed application and execution state before restore
+  GPU   nn.indexed forward plan refreshes class labels and refuses invalid samples before mutation
+  GPU   nn.indexed forward plan snapshots current weights and replays changing coordinates
+  ok    nn.indexed geometry requires whole batches and a representable effective count
+  GPU   nn.indexed resident row-loss failure after admission settles the replay and invalidates the plan
+  GPU   nn.indexed supervised fit shares sampled updates and complete state on CPU and GPU
+  ok    nn.indexed window scorer refuses empty and overflowing layouts
+  ok    nn.indexed window scoring preserves ordered rows, skips nonfinite context and pads tails
+  GPU   nn.joined resident trainer uploads the authoritative model instead of captured weights
+  ok    nn.last attention agrees with every causal row when context and width differ
+  ok    nn.layer normalization composes affine parameters without changing the numerical rule
+  ok    nn.linear declaration infers dimensions and rolls back a conflicting bias
+  ok    nn.linear records output-major weights and broadcast bias
+  ok    nn.model binding failures leave the previous complete schema unpublished
+  ok    nn.model optimizer rejects swapped identities and conflicting groups
+  ok    nn.model parameter identity survives recordings and tied weights share one gradient
+  ok    nn.model weight file and byte convenience preserve aliases and reject partial input
+  ok    nn.named parameters register aliases once and reject conflicting identities
+  ok    nn.named state dictionaries load by identity and preserve tied storage
+  ok    nn.nested UTF-8 scopes reuse path storage and restore names after a child refusal
+  ok    nn.one-window attention packs three heads without changing dropout or adjoints
+  ok    nn.output projection gradients agree with the independent reference
+  ok    nn.owned parameter names are independently retained and refusal publishes no entry
+  ok    nn.owned typed module trainer declares layers and retains optimizer clock
+  ok    nn.packed QKV cache projections preserve token-major ranges and graph identity
+  ok    nn.packed causal attention preserves independent windows and head order
+  ok    nn.packed tied CPU decoder preserves cached append and rolling position reset
+  GPU   nn.packed tied resident decoder preserves cached append and rolling position reset
+  ok    nn.parameter bindings retry every actual registry allocation refusal
+  ok    nn.parameter builder preserves scoped names exact leaf streams and tied identities
+  ok    nn.parameter builder refuses wrong source extent without publishing storage
+  ok    nn.parameter builder restores scoped identities after a refused component
+  ok    nn.parameter slice registration checks dynamic shape and owns copied values
+  ok    nn.persistent affine layer uses rectangular output-major weights and checked bias
+  ok    nn.planning exposes shape without materializing a primal
+  ok    nn.position broadcasting accumulates one adjoint per window
+  ok    nn.pre-norm Transformer block preserves named graph order and seeded adjoints
+  ok    nn.prepared CPU classification records once and exactly matches repeated eager batches
+  ok    nn.prepared CPU evaluation refuses nonfinite logits and eager-only callback without fallback
+  ok    nn.prepared predictors reuse one model snapshot for individual and batched queries
+  ok    nn.projected attention applies independent head masks in both directions
+  ok    nn.projected attention requires exactly one square per head
+  GPU   nn.queued feed forward computes every adjoint
+  ok    nn.reference loss finite differences agree with known logit gradients
+  GPU   nn.resident indexed forward takes two selected outputs and recycles one replay
+  GPU   nn.resident indexed later-root refusal preserves the next selected replay
+  GPU   nn.resident indexed window scoring excludes nonfinite padding but refuses scored rows
+  GPU   nn.resident plan inherits strict recording and permits deliberate override
+  GPU   nn.resident plan maps a parameter after a constant input
+  GPU   nn.resident predictors remain reusable after rejected inputs
+  GPU   nn.resident projected attention matches every CPU projection adjoint
+  GPU   nn.resident projected head reuses its cache and matches independent attention
+  GPU   nn.resident recorded dense input takes a pending producer without host readback
+  GPU   nn.resident strict recorded derivative retains the live contraction seed
+  GPU   nn.resident trainer disabled clipping still rejects nonfinite gradients
+  GPU   nn.resident trainer refuses nonfinite loss before publishing any weight
+  GPU   nn.resident trainer reports target-weighted unequal microbatch losses
+  GPU   nn.resident training plan owns non-prefix bindings and reuses both replay depths
+  GPU   nn.resident training plan validates a replacement model and device
+  ok    nn.runtime causal head geometry matches static forward and seeded adjoints
+  ok    nn.runtime-head Transformer block keeps static model values and gradients
+  ok    nn.scoped changing CPU batches agree exactly with direct supervised fit
+  GPU   nn.scoped changing GPU batches agree exactly with direct supervised fit
+  ok    nn.scoped module steps preserve one training plan and canonical optimizer clock
+  ok    nn.scoped parameter construction restores paths and streams after refusal
+  ok    nn.seeded linear declarations use deterministic independent streams
+  ok    nn.separate attention projections preserve packed values and adjoints
+  ok    nn.shape-only model bindings avoid a captured primal and execute authoritative weights
+  ok    nn.stable loss handles large logits and averages per-token losses
+  ok    nn.stable loss refuses empty, invalid, or nonfinite rows
+  ok    nn.stable loss retains representable means across extreme gaps
+  ok    nn.standalone anonymous dense specifications use the root default name
+  ok    nn.state dictionary failures leave every existing parameter unchanged
+  ok    nn.supervised checkpoint restores moments, sampling cursor and exact CPU continuation
+  GPU   nn.supervised minibatches refresh features and labels without changing the compiled model
+  ok    nn.supervised trainer retains optimizer clock and supports resumed CPU batches
+  ok    nn.the feed-forward sublayer propagates active gradients and zeros inactive ones
+  ok    nn.trainer reduces window losses in ordered Float64 with checked counts
+  ok    nn.training loss and gradients match the independent Float64 fixture
+  ok    nn.training measurement checks absolute clocks and boundaries
+  ok    nn.two block decoder agrees with independent Float64 logits and every finite difference
+  ok    nn.typed dense layers reuse tied parameters and accumulate one adjoint
+  ok    nn.typed model predicts a fresh query and loads weights with fresh moments
+  ok    nn.typed model rejects a multirow prediction from a custom module
+  ok    nn.typed module composition verifies widths and executes a shared dense model
+  ok    nn.typed module trainer and evaluator infer feature dimensions without graph callbacks
+  ok    nn.typed trainer file checkpoint restores moments and sampling after bounded read
+  ok    nn.window sampler separates accepted selections and raw cursor transitions
+  ok    num.XorShift64 reconstructs rejected draws and full-width counts without replay
+  ok    num.absolute comparison retains native subtraction versus promoted moments
   ok    num.both float types add from zero and multiply from one
+  ok    num.epoch sampler covers every index once and restores across boundaries
+  ok    num.epoch sampler rejects malformed persisted state
   ok    num.every integer type adds from zero and multiplies from one
   ok    num.fixed array map accepts the same scalar body with a SIMD request
   ok    num.fixed array map preserves shape order and source values
   ok    num.fixed empty array map does not invoke its body
+  ok    num.floating comparison distinguishes bits ULP positions and nonfinite validity
+  ok    num.next-element windows reuse buffers and preserve exact sampled cursor
+  ok    num.online moments distinguish sample and population variance
+  ok    num.ordered difference retains finite sums zero reference and first nonfinite index
+  ok    num.paired rows preserve residual energy and signed independently centered covariance
+  ok    num.paired rows refuse nonfinite and mismatched observations without partial publication
+  ok    num.sampling rejects empty ranges without advancing the stream
+  ok    num.sampling skips the incomplete upper interval
+  ok    num.sampling window batches continue after restoring the saved state
+  ok    num.sampling window ranges check bounds before consuming randomness
+  ok    num.shuffle preserves records and consumes one bounded draw per swap
+  ok    num.window cover scores each element once even at the integer limit
   ok    openapi.YAML escapes non-printable scalars in keys and values
   ok    openapi.YAML keeps numeric keys, empty containers and Unicode line separators
   ok    openapi.colliding anonymous schemas keep distinct references and reuse equal entries
@@ -1816,7 +2147,28 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    result.unwrap_or returns ok or the eager fallback
   ok    result.unwrap_or_else calls only for err
   ok    result.unwrap_or_else takes a fallback that changes a lent count
+  ok    safetensors.a new builder emits an empty archive
+  ok    safetensors.an empty archive has no metadata
+  ok    safetensors.archive refuses overlap gaps duplicate names overflow and malformed metadata
+  ok    safetensors.archive refuses truncated headers and unused data
+  ok    safetensors.borrowed elements decode unaligned float bits and check indices
+  ok    safetensors.borrowed elements distinguish a scalar from an empty tensor
+  ok    safetensors.byte tensor refuses the wrong length before inserting the name
+  ok    safetensors.encoded length includes padding and packed tensors
+  ok    safetensors.encoded parts expose a complete header for an empty archive
+  ok    safetensors.finished archives align the payload and exclude padding from tensor offsets
+  ok    safetensors.matrix encoding preserves NaN payloads and negative zero in little endian order
+  ok    safetensors.matrix reads independent little endian signed data
+  ok    safetensors.metadata survives escaping and duplicate keys are refused
+  ok    safetensors.owned values preserve integer extremes booleans and subnormals
+  ok    safetensors.payload reservation preserves offsets and prevents growth for the planned bytes
+  ok    safetensors.segmented output matches the contiguous archive byte for byte
+  ok    safetensors.serialized archive length includes the prefix and padding
+  ok    safetensors.tensor bytes require exact shape dtype and name regardless of header order
+  ok    safetensors.tensor count excludes metadata and includes zero-length tensors
+  ok    safetensors.typed tensors handle scalar and empty shapes in one archive
   ok    scalar.Float32 exponential preserves special values and endpoint rounding
+  ok    scalar.Float32 exponential shares normal range bits at every exponent boundary
   ok    scalar.Float32 logarithm preserves special values and resolves neighbors of one
   ok    scalar.a float32 absolute value drops the sign and keeps everything else
   ok    scalar.a float32 nan is equal to nothing including itself
@@ -1827,9 +2179,11 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    scalar.ceil rounds up and keeps the sign of a negative fraction
   ok    scalar.cosine uses radians and preserves special values
   ok    scalar.float32 bits are its ieee encoding
+  ok    scalar.float32 finiteness classifies every exponent boundary and either sign
   ok    scalar.float32 from_bits keeps every bit
   ok    scalar.float32 total order ranks every class
   ok    scalar.float64 bits are its ieee encoding
+  ok    scalar.float64 finiteness classifies every exponent boundary and either sign
   ok    scalar.float64 from_bits keeps every bit
   ok    scalar.float64 total order ranks every class
   ok    scalar.floor rounds down and keeps zero infinity and nan
@@ -1930,14 +2284,60 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    task.map preserves deterministic order
   ok    task.map starts the next item as soon as one finishes
   ok    task.map_in takes its results and tasks from its allocator
+  ok    task.paired view workers preserve both disjoint outputs after preparation refusal
+  ok    task.paired view workers split unequal units and preserve fallback order
   ok    task.releasing a client leaves its owner serving
   ok    task.releasing an owner joins its task
+  ok    tensor.AdamW parameter group constructors validate defaults and explicit schedules
+  ok    tensor.Biased GELU matches scalar bits for mixed lanes and a partial packet
   ok    tensor.CPU argmax refuses a plan for a different storage length
+  ok    tensor.CPU attention cache refuses empty and overflowing storage shapes
   ok    tensor.CPU axis reduction refuses a plan for a different storage length
+  ok    tensor.CPU broadcast repeats whole compact sources and preserves interleaved rows
+  ok    tensor.CPU column-block products preserve the ordered scalar result across batches and tails
+  ok    tensor.CPU column-block tape product matches the ordered scalar fold
+  ok    tensor.CPU column-block wide products retain Float64 precision and empty contractions
+  ok    tensor.CPU concat copies complete and empty blocks with one output allocation
   ok    tensor.CPU concat validates each source length independently
   ok    tensor.CPU constructors infer matrices and copy slices without borrowing their data
+  ok    tensor.CPU forward plan accepts an unused output-shaped seed and retains input output
+  ok    tensor.CPU forward plan admits a shared transposed operand and refuses exceptional input
+  ok    tensor.CPU forward plan applies broadcast strides without changing operand order
+  ok    tensor.CPU forward plan copies irregular grouped rows and slices without reordering elements
+  ok    tensor.CPU forward plan fills parallel dropout masks with the exact keyed stream
+  ok    tensor.CPU forward plan keeps transposed producers live and respects retained operands
+  ok    tensor.CPU forward plan parallel GELU adjoints retain scalar bits and reject broadcast
+  ok    tensor.CPU forward plan parallel GELU and masked rows preserve scalar bits
+  ok    tensor.CPU forward plan parallel softmax adjoints preserve exclusions and reduction order
+  ok    tensor.CPU forward plan preserves packed products and shape operations
+  ok    tensor.CPU forward plan reads exclusive row-group slices and preserves retained layouts
+  ok    tensor.CPU forward plan refuses adjoint programs
+  ok    tensor.CPU forward plan replays exact means and empty groups
+  ok    tensor.CPU forward plan retains exceptional masked probabilities and nontrailing loss
+  ok    tensor.CPU indexed forward snapshots bindings and leaves invalid samples retryable
+  ok    tensor.CPU matrix default admits normal inputs and preserves exceptional strict fallback
+  ok    tensor.CPU multihead attention reuses the same packed projection layout
+  ok    tensor.CPU multihead cache refuses empty and overflowing packed layouts
   ok    tensor.CPU outputs preserve allocator refusal and can outlive the input vector
   ok    tensor.CPU pad refuses a plan for a different storage length
+  ok    tensor.CPU paired contiguous traversal preserves scalar operations and results
+  ok    tensor.CPU pointwise SIMD preserves exceptional arithmetic and broadcast operand order
+  ok    tensor.CPU policy products preserve wide shared operands and reject mismatched shapes
+  ok    tensor.CPU replay pairs GELU only with an exclusive preactivation
+  ok    tensor.CPU replay partitions complete rows with independent grain sizes
+  ok    tensor.CPU replay preserves GELU activation and slope across worker tails
+  ok    tensor.CPU replay reduces independent output lanes without regrouping
+  ok    tensor.CPU replay transfers exclusive reshape outputs and retains observable sources
+  ok    tensor.CPU replay transposes irregular matrices and independent planes
+  ok    tensor.CPU resident-style attention cache prefill append and reset reuse the ordered oracle
+  ok    tensor.CPU seeded matrix contraction preserves ordered live accumulators and empty seeds
+  ok    tensor.CPU selected forward clears observations when an owned root run is refused
+  ok    tensor.CPU selected forward refresh preserves immutable inputs and recovers refused samples
+  ok    tensor.CPU training computes independent layer gradients in original row order
+  ok    tensor.CPU training normalization preserves its activation across a GELU consumer
+  ok    tensor.CPU training replay joins disjoint padded gradients and retains pinned intermediates
+  ok    tensor.CPU training replay preserves resident nonfinite class loss refusal
+  ok    tensor.CPU training replay retains scalar loss and adjoints with refreshed weights and dropout windows
   ok    tensor.CPU windows reject mismatched sources and kernels before allocation
   ok    tensor.Fourier Bluestein preserves extreme impulses on adjacent lines
   ok    tensor.Fourier complex tone selects the positive frequency and inverts at unit amplitude
@@ -1945,41 +2345,202 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.Fourier real transforms retain the last imaginary bin for odd lengths
   ok    tensor.Fourier transforms normalize both axes independently
   ok    tensor.Fourier workspace bounds include Bluestein padding
+  ok    tensor.GELU and its slope agree with independent Gaussian quadrature
+  ok    tensor.GELU bounded exponential matches the general expression at both tail boundaries
+  ok    tensor.GELU combined rule matches both scalar paths at branch boundaries and throughout the tails
+  ok    tensor.GELU preserves small negative tails and defines limiting values
+  ok    tensor.GELU tape and explicit backward use the preactivation and signed seeds
   ok    tensor.LU factorization and direct solve preserve a pivoted system
   ok    tensor.LU factors solve a matrix and a transposed vector without refactoring
   ok    tensor.QR reconstructs a tall column with a zero leading entry
+  ok    tensor.ReLU selects positive values and clears inactive derivatives
+  ok    tensor.ReLU tape rule gates distinct upstream seeds at and around zero
+  ok    tensor.SGD uses the signed gradient without changing a zero gradient weight
+  ok    tensor.SIMD outer map tiles retain direct destination and partial-row results
+  ok    tensor.SIMD outer tile preserves the ordinary scalar callback
+  ok    tensor.accelerated CPU tape products and adjoints retain full precision and strict control
+  ok    tensor.accelerated GELU has strict eager value and pullback fallback
+  ok    tensor.activation RMS pools slices and refuses a nonfinite suffix atomically
   ok    tensor.argmax plan counts strided lines across an interior axis
+  ok    tensor.attention backward excludes future positions and matches a two-choice derivative
+  ok    tensor.attention cache matches causal rows and retains independent key and value widths
+  ok    tensor.attention cache reset hides stale rows and zero capacity refuses every append
+  ok    tensor.attention distribution excludes singleton entropy and rejects invalid visible mass
+  ok    tensor.attention dropout differentiates through dropped logits and retained values
+  ok    tensor.attention dropout keeps the softmax and ignores future multipliers
+  ok    tensor.attention dropout replays a seeded mask for a numerical derivative
+  ok    tensor.attention dropout validates the full square mask in both passes
+  ok    tensor.attention excludes future positions from prefix outputs
+  ok    tensor.attention keeps independent key and value widths
+  ok    tensor.attention prefix excludes masked keys and values with different feature widths
   ok    tensor.axis reduction plan counts groups even when the selected axis is empty
   ok    tensor.axis scan plan preserves line geometry across an interior axis
   ok    tensor.batched matmul keeps an empty result with huge preceding batch extents
   ok    tensor.batched matmul preserves leading geometry and isolates groups
+  ok    tensor.bias ReLU adds before gating and maps in input order
+  ok    tensor.blocked Float64 product pullbacks retain incoming adjoints
+  ok    tensor.blocked matrix sums specify grouping independently of ordered folds
   ok    tensor.broadcast plan distinguishes the source length from the expanded length
   ok    tensor.broadcast zip expands a vector on the left over matrix rows
   ok    tensor.broadcast zip places an equal-shape result in the left allocator without copies
+  ok    tensor.categorical sampling bounds a runtime choice before truncating mass
+  ok    tensor.categorical sampling ranks ties and renormalizes the nucleus
+  ok    tensor.categorical sampling rejects invalid distributions and draws
+  ok    tensor.causal attention row preserves distance variance peak ties and lag mass
+  ok    tensor.causal attention separates self previous and recent mass across arbitrary lag ranges
   ok    tensor.cholesky factors reproduce a symmetric positive-definite matrix
   ok    tensor.cholesky reports asymmetric and nonpositive inputs
   ok    tensor.cholesky reuses one factor for matrix and vector solutions
+  ok    tensor.class loss rejects invalid observations
+  ok    tensor.class loss resolves dominant targets and opposite finite extremes
+  ok    tensor.combine rows accumulates weighted microbatches without changing the inputs
   ok    tensor.compiled CPU map reduction takes a fresh seed on every run
   ok    tensor.compiled CPU matrix products apply the epilogue once per output
   ok    tensor.compiled CPU pointwise chains round at the intermediate type
   ok    tensor.compiled CPU zip and map preserve operand order and require equal shapes
   ok    tensor.concat plan includes trailing dimensions in both block lengths
+  ok    tensor.cross entropy accumulates a finite mean across repeated maximum losses
+  ok    tensor.cross entropy gradients match fixed rows across a strided class axis
+  ok    tensor.cross entropy preserves small competing weights in either order
+  ok    tensor.cross entropy requires samples and classes
+  ok    tensor.dropout mask checks extents before allocation and propagates refusal
+  ok    tensor.dropout mask threshold rounds toward the next representable draw
+  ok    tensor.dropout offsets preserve recorded derivatives at a partial block
+  ok    tensor.dropout offsets replay uneven partitions of the physical batch
+  ok    tensor.dropout replays a partial Philox block and scales both passes
+  ok    tensor.dropout tape bypass retains node identity and checks the input
+  ok    tensor.dropout tape reuses the exact forward mask for unrelated seeds
+  ok    tensor.dropout validates rates and bypasses storage in evaluation and at zero
   ok    tensor.element count handles scalar empty and overflowing dimensions
+  ok    tensor.execution.CPU function differentiation inherits numerical execution policy
+  GPU   tensor.execution.execution context recorded differentiation retains GPU inputs and results
+  ok    tensor.execution.execution context recorded differentiation uses CPU tape
+  ok    tensor.execution.fixed and runtime-row matrices retain checked shapes on CPU
+  GPU   tensor.execution.fixed and runtime-row matrices retain checked shapes on GPU
+  ok    tensor.execution.ordinary CPU outer context reuses tiles and writes directly
+  GPU   tensor.execution.ordinary GPU outer context reuses resident axes and explicitly reads back
+  ok    tensor.execution.ordinary execution context reuses CPU pointwise functions and typed values
+  GPU   tensor.execution.ordinary execution context reuses resident functions and rejects mixed devices
+  GPU   tensor.execution.resident function differentiation inherits numerical execution policy
+  ok    tensor.fixed linear backward sums weight contributions across rows
+  ok    tensor.fixed linear covers complete Float64 groups and integer rows
+  ok    tensor.fixed linear packs tall inputs with bitwise strict products and a tail
+  ok    tensor.fixed linear preserves ordered sums across output groups and tails
+  ok    tensor.fixed linear projects rectangular weights in output order
+  ok    tensor.fixed linear rounds products before adding in groups and tails
+  ok    tensor.fixed matmul backward contracts different axes with a nonuniform seed
+  ok    tensor.fixed matmul contracts in source order with rectangular and shared operands
+  ok    tensor.fixed matmul handles empty contractions and empty gradient reductions
+  ok    tensor.fixed matmul keeps strict rounding across contiguous columns
+  ok    tensor.fixed matmul preserves zero dimensions and returns positive zero for empty sums
+  ok    tensor.fixed matrix preserves float bits and empty dimensions
+  ok    tensor.fixed matrix preserves row order and rejects missing or trailing elements
+  ok    tensor.fixed row gather preserves source order and refuses invalid indices
+  ok    tensor.fixed row plans check empty rows and empty selections
+  ok    tensor.fixed row scatter sums repeated destinations in source order
+  ok    tensor.fixed transpose exchanges rectangular axes and copies every bit
+  ok    tensor.fixed transpose retains the other dimension of an empty matrix
+  ok    tensor.function-level recording refuses reset replacement and invalid worker policy
+  ok    tensor.function-level recording rejects invalid targets and nonscalar objectives
+  ok    tensor.function-level recording returns scalar values and selected owned adjoints
   ok    tensor.gather and additive scatter preserve column order and zero untouched coordinates
+  ok    tensor.global gradient clipping carries compensation across tensor boundaries
+  ok    tensor.global gradient clipping handles empty zero and already bounded gradients
+  ok    tensor.global gradient clipping preserves direction across ranks before momentum
+  ok    tensor.global gradient clipping preserves ordered compensated state bitwise
+  ok    tensor.global gradient clipping rejects nonfinite slices without a partial contribution
+  ok    tensor.global gradient clipping widens before squaring and scaling
   ok    tensor.gradient plans preserve both source and output geometry
   ok    tensor.gradient tape accumulates matrix products with shared operands
+  ok    tensor.gradient tape accumulates repeated and dependent output seeds
   ok    tensor.gradient tape accumulates repeated inputs across broadcast axes
+  ok    tensor.gradient tape and eager products train a binary classifier with the same logits
+  ok    tensor.gradient tape borrows shape checked primal and adjoint slices
+  ok    tensor.gradient tape detaches a branch without disconnecting the original path
   ok    tensor.gradient tape differentiates stable equal logits at a large offset
   ok    tensor.gradient tape differentiates the scalar elementary chain
+  ok    tensor.gradient tape layer normalization differentiates Float64 rows at independent scales
+  ok    tensor.gradient tape layer normalization preserves mixed magnitude adjoints
+  ok    tensor.gradient tape layer normalization shares fixed row statistics and accumulates branches
+  ok    tensor.gradient tape layer normalization validates epsilon and distinguishes empty axes
+  ok    tensor.gradient tape masked softmax ignores excluded logits and seeds across rows
+  ok    tensor.gradient tape matrix liveness retains a softmax mask up to its consumer
+  ok    tensor.gradient tape matrix program binds only reachable indices and shares them with reverse
+  ok    tensor.gradient tape matrix program counts shared slots once and separates seed and reverse
+  ok    tensor.gradient tape matrix program differentiates a shared normalization once
+  ok    tensor.gradient tape matrix program keeps detached inputs and refuses missing rules
+  ok    tensor.gradient tape matrix program orders targets independently of floating point inputs
+  ok    tensor.gradient tape matrix program rebinds biased activations and reduces both broadcast gradients
+  ok    tensor.gradient tape matrix program recomputes primals and accumulates shared parameter paths
+  ok    tensor.gradient tape matrix program reserves one binding per active dropout site
+  ok    tensor.gradient tape matrix program retains only reachable masks after reset
+  ok    tensor.gradient tape matrix program reuses both original operands in transposed product pullbacks
+  ok    tensor.gradient tape matrix program shares causal masks only for equal extents
+  ok    tensor.gradient tape matrix program shares transposed primals across products
+  ok    tensor.gradient tape matrix program sums repeated concatenation paths into a slice
+  ok    tensor.gradient tape matrix program sums scaled paths over both axes and rejects stale custom slopes
+  ok    tensor.gradient tape mean cross entropy handles strided classes and seeded gradients
+  ok    tensor.gradient tape mean cross entropy keeps masked targets infinite and invalid lines local
+  ok    tensor.gradient tape mean cross entropy preserves extreme and tiny losses
+  ok    tensor.gradient tape mean cross entropy rejects missing and invalid targets before recording
+  ok    tensor.gradient tape preserves tiny categorical losses and target gradients
   ok    tensor.gradient tape preserves zero divisor gradients across overflow
+  ok    tensor.gradient tape pullback diagnoses reachable opaque maps and accepts empty seeds for empty nodes
   ok    tensor.gradient tape rejects missing rules only on the selected path
+  ok    tensor.gradient tape replays a vector Jacobian without crossing a detached or constant path
+  ok    tensor.gradient tape replays the reachable pullback with fresh and repeated seeds
   ok    tensor.gradient tape restores coordinates through padding and permutation
   ok    tensor.gradient tape routes pooling and reduction adjoints
+  ok    tensor.gradient tape slices accept empty boundaries and leave excluded adjoints zero
+  ok    tensor.gradient tape slices accumulate overlapping windows at source coordinates
+  ok    tensor.gradient tape storage counts aliased values once and keeps results independent
   ok    tensor.gradient tape sums duplicate axis and row coordinates
+  ok    tensor.gradient tape validates every seed before traversal
+  ok    tensor.host row softmax handles extreme logits and normalizes every row
+  ok    tensor.host tensor numerical assertions check shape and all values
+  ok    tensor.indexed forward recording verifies ordered coordinates and labels and keeps a scalar seed
+  ok    tensor.indexed forward union retains independent later roots without adjoints
+  ok    tensor.indexed forward validates independent later gather coordinates
+  ok    tensor.input-only attention pullback preserves masked and ordinary adjoints
+  ok    tensor.keyed random Kaiming scales a rectangular classifier by input width
+  ok    tensor.keyed random Xavier uses both fans without overflowing their sum
+  ok    tensor.keyed random allocated initialization checks extent and matches fixed storage
   ok    tensor.keyed random allocation checks byte extent before reserving storage
+  ok    tensor.keyed random batches reproduce dropout across uneven splits and resume
+  ok    tensor.keyed random batches validate the entire reservation before splitting
+  ok    tensor.keyed random blocks support out of order reads and high counter bits
+  ok    tensor.keyed random fixed initialization spans rows and separates streams
+  ok    tensor.keyed random normal initializer matches independent Box Muller pairs
+  ok    tensor.keyed random offsets preserve both initializer distributions
+  ok    tensor.keyed random offsets select absolute lanes across blocks and streams
   ok    tensor.keyed random prefixes agree across shapes and partial blocks
   ok    tensor.keyed random seed zero matches the Philox known answer
   ok    tensor.keyed random stream selection preserves both seed words and the original key
+  ok    tensor.keyed random uniform initializer preserves scaled Philox prefixes
+  ok    tensor.layer normalization constant features produce the bias and a zero gain gradient
+  ok    tensor.layer normalization forward and backward agree with a decimal reference
+  ok    tensor.layer normalization preserves mixed magnitude adjoints on constant rows
+  ok    tensor.layer normalization refuses invalid epsilon
+  ok    tensor.learning rate accepts constant and warmup only schedules and rejects invalid rates
+  ok    tensor.learning rate follows restored steps when minimizing a scalar quadratic
+  ok    tensor.learning rate preserves the final nonzero cosine sample at large counts
+  ok    tensor.learning rate reaches the peak once and clamps after cosine decay
+  ok    tensor.matrix product adjoints combine both uses of the same matrix
+  ok    tensor.matrix product adjoints preserve batch isolation and contraction order
+  ok    tensor.matrix program axis sums preserve ordered totals singleton zero and empty axes
+  ok    tensor.matrix program fuses the GELU pullback without materializing a slope tensor
+  ok    tensor.matrix program lowers planned rank two axis sums and broadcasts seeded adjoints
+  ok    tensor.matrix program observations identify reachable primal slots and aliases
+  ok    tensor.matrix program records exact axis means and seeded adjoints including empty groups
+  ok    tensor.matrix program resets causal rows per plane and caches masks by both extents
+  ok    tensor.matrix program retains compact operands for implicit broadcast products and adjoints
+  ok    tensor.matrix program selected inputs omit an unused broadcast adjoint without changing the requested result
+  ok    tensor.matrix program selected inputs preserve repeated paths and exclude detached inputs
+  ok    tensor.matrix program shape-only inputs retain no host primal and lower ordered scalar sums
+  ok    tensor.matrix program stacks rectangular products and isolates each VJP plane
+  ok    tensor.mixed rank tape broadcasts a vector and restores a flat seed through reshape
+  ok    tensor.mixed rank tape copies a bias slice once and restores a batched reduction
+  ok    tensor.mixed rank tape preserves scalars and zero extents and rejects oversized ranks
   ok    tensor.named kept maximum canonicalizes NaN and selects positive zero on a zero tie
   ok    tensor.named kept sum preserves the axis and seeds empty groups with positive zero
   ok    tensor.named maximum reduces rows with negative and infinite values
@@ -1989,17 +2550,81 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.named scans handle exceptional values and empty shapes
   ok    tensor.named scans keep shape and follow independent axis lines
   ok    tensor.named sum reduces selected axes in row-major order
+  ok    tensor.observed attention captures visible logits in row order without changing dropout output
+  ok    tensor.observed attention reports no logits for an empty sequence
+  ok    tensor.one class has zero loss and zero gradient
+  ok    tensor.opposite finite logits preserve a representable mean loss
+  ok    tensor.optimizer Adam and decoupled decay match a two step Float64 reference
+  ok    tensor.optimizer Adam preserves updates when only the corrected square overflows
+  ok    tensor.optimizer RMSProp keeps squares and places epsilon outside the root
+  ok    tensor.optimizer dimensions and Adam settings survive reset independently of the buffers
+  ok    tensor.optimizer distinguishes momentum Nesterov and plain descent across steps
+  ok    tensor.optimizer fixed clipping shares one multiplier across scheduled and explicit updates
+  ok    tensor.optimizer fixed clipping validates scaled candidates before committing
+  ok    tensor.optimizer fixed failures preserve weights moments and counter
+  ok    tensor.optimizer fixed matrices share every rule with CPU tensors across two steps
+  ok    tensor.optimizer fixed scheduled updates honor rectangular and square transposed moments
+  ok    tensor.optimizer moment transpose preserves rectangular state and clock
+  ok    tensor.optimizer refuses an overflowing stored AdamW moment before publishing any element
+  ok    tensor.optimizer refuses invalid settings mismatched shapes and overflowing counters before mutation
+  ok    tensor.optimizer refuses nonfinite gradients and invalid restored moments without mutation
+  ok    tensor.optimizer restores both moments and reset starts a fresh bias correction
+  ok    tensor.optimizer workspace preserves all rules and ordered failure across workers
   ok    tensor.ordering by magnitude keeps equal keys in source order
   ok    tensor.ordering plans preserve the interior stride and distinguish output length
   ok    tensor.ordering rejects mismatched storage even for zero selections
   ok    tensor.ordering strided lines keeps earlier coordinates on ties
+  ok    tensor.ordinary CPU matrix products retain independently ordered rows under automatic scheduling
+  ok    tensor.ordinary scalar arithmetic records exact primal and repeated adjoints
+  ok    tensor.ordinary scalar math preserves native exceptional values and explicit derivative domains
+  ok    tensor.ordinary scalar math records native primal and existing tape derivatives
+  ok    tensor.ordinary scalar negation preserves noncanonical NaNs and subnormal sign bits
+  ok    tensor.ordinary scalar recording refuses unsupported bodies without evaluating them
+  ok    tensor.outer map writes pre-sized CPU tiles with a partial final tile and worker ranges
   ok    tensor.pad plan places the source at the lower edges
+  ok    tensor.paired GELU initialization refuses missing capacity before publishing either tail
+  ok    tensor.parallel blocked product pullbacks preserve both live seeds and ordered batched tails
+  ok    tensor.parallel class losses preserve ordered scalar bits and reject invalid workers
+  ok    tensor.parallel eager GELU preserves scalar bits across partial partitions and recording reuse
+  ok    tensor.parameter groups reject invalid rules and missing schedules
+  ok    tensor.parameter groups separate weight decay and rates without sharing moments
+  ok    tensor.parameter slots check the last representable offset
+  ok    tensor.parameter slots preserve named state across repeated solver stages
   ok    tensor.permutation plan maps output coordinates to input strides
+  ok    tensor.plan-only matrix recording checks shapes and preserves its mode after reset
+  ok    tensor.plan-only matrix recording retains leaves and compiles the eager graph
+  ok    tensor.recorded causal attention differentiates scale with disabled dropout
+  ok    tensor.recorded causal attention keeps future derivatives zero and sums repeated uses
+  ok    tensor.recorded causal attention uses the original softmax for a dropped key
+  ok    tensor.recorded causal attention validates all nodes before recording
+  ok    tensor.recorded dropout validates physical geometry even at its first window
+  ok    tensor.relative random offsets preserve stream and reject wraparound
+  ok    tensor.reusable gradient tape rejects stale results after validation and traversal failures
+  ok    tensor.reusable gradient tape resets recording without disturbing a completed result
+  ok    tensor.row and axis indices share the same checked bound
+  ok    tensor.row class losses keep exact Float64 extremes and isolate invalid rows
   ok    tensor.row gather checks every index even with zero columns
   ok    tensor.row gather plan keeps repeated indices and distinguishes source and result lengths
   ok    tensor.row scatter adds duplicate destinations in source order from positive zero
   ok    tensor.row scatter plan checks destination indices and counts source and result elements
+  ok    tensor.row softmax propagates nonfinite rows and retains empty shape
+  ok    tensor.selected matrix layouts combine exclusive column slice and row groups
+  ok    tensor.selected matrix layouts consume exclusive leading binding transposes
+  ok    tensor.selected matrix layouts consume exclusive transposed product outputs
+  ok    tensor.selected matrix layouts join disjoint padded slice adjoints
+  ok    tensor.selected matrix layouts preserve both transposed producer lifetimes
+  ok    tensor.selected matrix layouts preserve overlapping and incomplete padded adjoints
+  ok    tensor.selected matrix layouts retain original producers and pinned transpose outputs
+  ok    tensor.selected matrix layouts split only exclusive GELU preactivations
   ok    tensor.slice plan uses source strides and a flat element offset
+  ok    tensor.softmax normalizes a nontrailing axis and refuses an invalid axis
+  ok    tensor.softmax settles intermediates on allocation refusal
+  ok    tensor.strict matrix program keeps all three seeded adjoint dependencies
+  ok    tensor.target accumulation averages uneven means before a single optimizer step
+  ok    tensor.target accumulation borrows gradient values and validates shape and extent
+  ok    tensor.target accumulation leaves every lane unchanged after weighted overflow
+  ok    tensor.target accumulation matches one physical cross entropy bias gradient through clipping
+  ok    tensor.target accumulation rejects empty overflowing and incompatible additions transactionally
   ok    tensor.tensor adoption checks storage length and accessors retain the shape
   ok    tensor.tensor argmax keeps the first maximum and optionally retains the axis
   ok    tensor.tensor axis reductions drop only selected dimensions and preserve seeded sums
@@ -2011,11 +2636,18 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.tensor max pool keeps the first maximum in overlapping windows
   ok    tensor.tensor mean pool divides the ordered Float32 sum by the tap count
   ok    tensor.tensor numerical operations share shapes and complete their values
+  ok    tensor.tensor outer map preserves mixed element types and row-major shape
+  ok    tensor.tensor outer map preserves zero axis extents
+  ok    tensor.tensor outer map uses the left allocator and settles refusal without changing axes
   ok    tensor.tensor pad fills asymmetric edges around the source
   ok    tensor.tensor permutation owns the transposed values after release
+  ok    tensor.tensor recording inherits numerical policy and independent operation overrides
   ok    tensor.tensor reshape handles scalar and empty shapes without allocating element storage
   ok    tensor.tensor reshape moves the same values across ranks and returns the original on refusal
   ok    tensor.tensor slice owns a window across source row boundaries
+  ok    tensor.tensor view borrows an owned CPU tensor without copying its values
+  ok    tensor.tensor view preserves dimensions and observes existing storage
+  ok    tensor.tensor view validates scalars empty shapes and overflow
   ok    tensor.typed CPU Float64 tensors preserve precision across products and casts
   ok    tensor.typed CPU broadcast promotes before combining different ranks
   ok    tensor.typed CPU conversion settles the selected allocator on refusal
@@ -2024,7 +2656,10 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.typed CPU integers retain exact bits through checked operations
   ok    tensor.typed CPU mixed zip builds and computes Boolean masks
   ok    tensor.typed CPU promotion checks integer and floating representability
+  ok    tensor.typed tensor map and zip preserve the left allocator and shape
   ok    tensor.uniform binds a runtime value and CPU closures keep their captures
+  ok    tensor.uniform byte logits preserve the log correction and target gradient
+  ok    tensor.visible logit RMS preserves ordered score energy and sticky refusal
   ok    tensor.window plan counts only complete windows at the requested strides
   ok    testing.a failure displays the caller's message
   ok    testing.a new recorder holds nothing
@@ -2040,6 +2675,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    testing.an assertion checks its condition and preserves the message
   ok    testing.an equality answers and carries what it was given
   ok    testing.an error is accepted and a success is reported
+  ok    testing.assert_close checks arrays and slices with ordered relative L2
+  ok    testing.assert_close preserves native and promoted absolute thresholds
+  ok    testing.assert_close refuses nonfinite observations including matching NaN bits
   ok    testing.byte reads a written byte and nothing past the end
   ok    testing.each_allocation_failure accepts a run that completes despite the refusal
   ok    testing.each_allocation_failure reports a body that allocates nothing
@@ -2124,6 +2762,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.line ending normalization preserves UTF-8 and every logical break
   ok    text.lines have no empty final line
   ok    text.lines split at newlines and drop the terminator
+  ok    text.lossy UTF8 preserves valid runs and replaces only maximal malformed prefixes
   ok    text.new owned text is empty system text
   ok    text.owned text accepts unallocated queries
   ok    text.owned text append failure preserves complete text
@@ -2294,4 +2933,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2255 passed, 0 failed
+  non-GPU: 2713 passed, 0 failed

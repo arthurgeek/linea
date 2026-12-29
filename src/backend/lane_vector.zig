@@ -5,6 +5,7 @@ const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const lanes = @import("lane_functions.zig");
 const floating = @import("floating.zig");
+const runtime_symbols = @import("../support/runtime_symbols.zig");
 const address_bounds = @import("address_bounds.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
 
@@ -39,6 +40,37 @@ pub fn writeScopedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, 
     try w.writeAll("@linea.lanes.");
     if (namespace) |scope| try w.print("f{d}.b{d}.", .{ scope.function.index(), scope.header.index() });
     try w.print("r{d}.w{d}", .{ recipe.index(), width });
+}
+
+fn writeSqrtSymbol(w: *std.Io.Writer, width: u32, namespace: ?Namespace) std.Io.Writer.Error!void {
+    try w.writeAll("@linea.lanes.sqrt.");
+    if (namespace) |scope| try w.print("f{d}.b{d}.", .{ scope.function.index(), scope.header.index() });
+    try w.print("w{d}", .{width});
+}
+
+/// The packet helper owns its scratch slot for one invocation, including when
+/// a lifted caller executes inside a loop. Its width comes from target planning.
+pub fn needsSqrtPacket(module: *const mir.Module, report: *const lanes.Report) bool {
+    for (report.recipes) |recipe| {
+        const f = module.functionOf(recipe.function);
+        const plan = &report.plans[recipe.plan.index()];
+        for (plan.blocks) |block| for (f.instsOf(block)) |id| {
+            if (!plan.omits(id) and f.tagOf(id) == .float_math and f.floatMathOf(id).operation == .sqrt) return true;
+        };
+    }
+    return false;
+}
+
+fn emitSqrtPacket(w: *std.Io.Writer, width: u32, namespace: ?Namespace) std.Io.Writer.Error!void {
+    try w.writeAll("  func.func private ");
+    try writeSqrtSymbol(w, width, namespace);
+    try w.print("(%values: vector<{d}xf64>) -> vector<{d}xf64> attributes {{llvm.linkage = #llvm.linkage<internal>}} {{\n", .{ width, width });
+    try w.print("    %width = arith.constant {d} : i64\n", .{width});
+    try w.writeAll("    %storage = llvm.alloca %width x f64 {alignment = 8 : i64} : (i64) -> !llvm.ptr\n");
+    try w.print("    llvm.store %values, %storage {{alignment = 8 : i64}} : vector<{d}xf64>, !llvm.ptr\n", .{width});
+    try w.print("    func.call @{s}(%storage, %storage, %width) : (!llvm.ptr, !llvm.ptr, i64) -> ()\n", .{runtime_symbols.math_sqrt_packet_signature.symbol});
+    try w.print("    %roots = llvm.load %storage {{alignment = 8 : i64}} : !llvm.ptr -> vector<{d}xf64>\n", .{width});
+    try w.print("    func.return %roots : vector<{d}xf64>\n  }}\n", .{width});
 }
 
 pub fn writePairedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, namespace: Namespace) std.Io.Writer.Error!void {
@@ -234,6 +266,7 @@ pub const PairedReduction = struct {
 
 pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, integer_count: bool, reduction: PairedReduction) Error!void {
     if (!canPairDivergent(module, report, root)) return error.UnsupportedRecipe;
+    if (needsSqrtPacket(module, report)) try emitSqrtPacket(w, width, namespace);
     for (report.recipes, 0..) |*recipe, index| {
         if (report.plans[recipe.plan.index()].may_iterate) continue;
         var function = try Function.init(gpa, w, module, report, recipe, width, namespace, false);
@@ -567,6 +600,7 @@ fn emitIn(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, 
     if (!bounded) for (report.plans) |plan| {
         if (plan.divergent != null) return error.UnsupportedRecipe;
     };
+    if (needsSqrtPacket(module, report)) try emitSqrtPacket(w, width, namespace);
     for (report.recipes, 0..) |*recipe, ordinal| {
         var function = try Function.init(gpa, w, module, report, recipe, width, namespace, bounded);
         defer function.deinit();
@@ -592,6 +626,7 @@ pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?Capa
                 .check => lanes.packetCheck(f, id) or lanes.boundsCheck(f, id),
                 .load_indirect => plan.staticRead(id) != null,
                 .int_to_float, .float_extend, .float_truncate, .bit_cast => true,
+                .float_math => f.floatMathOf(id).operation == .sqrt,
                 .float_to_int => f.typeOf(id).integerInfo() != null,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => lanes.scalarValue(f.typeOf(f.binaryOf(id).lhs)),
                 else => false,
@@ -1684,6 +1719,18 @@ const Function = struct {
                 self.values[id.index()] = tested.value;
                 try recordFailure(&operations, &self.failed, self.active, tested.failure);
                 return;
+            },
+            .float_math => {
+                const math = self.f.floatMathOf(id);
+                std.debug.assert(math.operation == .sqrt);
+                const operand = self.values[math.lhs.index()].?;
+                try self.w.print("    {s} = func.call ", .{result.text()});
+                if (role == .varying) {
+                    try writeSqrtSymbol(self.w, self.width, self.namespace);
+                    try self.w.print("({s}) : (vector<{d}xf64>) -> vector<{d}xf64>\n", .{ operand.text(), self.width, self.width });
+                } else {
+                    try self.w.print("@{s}({s}) : (f64) -> f64\n", .{ runtime_symbols.math_functions[@intFromEnum(math.operation)].symbol, operand.text() });
+                }
             },
             .call, .call_indirect => {
                 const call = self.report.calls[self.recipe.call_ids[id.index()].?.index()];

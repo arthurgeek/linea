@@ -1,0 +1,279 @@
+import std.mem
+import std.tensor
+import std.testing
+
+alias CachePending = Pending[mem.GpuBuffer, Float32, 2]
+alias CacheJob = mem.GpuJob[mem.GpuBuffer]
+alias CacheMatrix = tensor.Matrix[Float32, Storage]
+
+@derive(Release)
+struct CacheBuffers {
+    keys: mem.GpuBuffer,
+    values: mem.GpuBuffer,
+}
+
+@copyable
+struct CacheGeometry {
+    device: UInt64,
+    capacity: UInt64,
+    key_width: UInt64,
+    value_width: UInt64,
+    visible: UInt64,
+}
+
+@(opaque, linear, derive(Release))
+struct ResidentAttentionCache {
+    geometry: CacheGeometry,
+    buffers: Option[CacheBuffers],
+}
+
+fn allocate_cache_buffer(device: Device, rows: UInt64, columns: UInt64) -> Result[mem.GpuBuffer, GpuError] {
+    let count = element_count[Float32, 2]([rows, columns]) else {
+        return .Err(.Shape)
+    }
+    if count > UInt64(UInt32.max) {
+        return .Err(.Shape)
+    }
+    device.resource.allocate(count * 4).map_err(|sink code| runtime_error(code))
+}
+
+impl ResidentAttentionCache {
+    pub fn open(device: Device, capacity: UInt64, key_width: UInt64, value_width: UInt64) -> Result[Self, GpuError] where carries() {
+        if capacity == 0 || key_width == 0 || value_width == 0 {
+            return .Err(.Shape)
+        }
+        defer let keys = allocate_cache_buffer(device, capacity, key_width)?
+        let values = allocate_cache_buffer(device, capacity, value_width)?
+        .Ok(.{ geometry = .{ device = device.instance(), capacity, key_width, value_width, visible = 0 }, buffers = .Some(.{ keys, values }) })
+    }
+
+    /// Last published cursor. Check valid before using a failed or queued cache.
+    pub fn length(self: Self) -> UInt64 {
+        self.geometry.visible
+    }
+
+    pub fn valid(self: Self) -> Bool {
+        self.buffers.is_some()
+    }
+
+    /// Discard the live prefix; no old physical word is cleared or read.
+    /// An invalidated cache has lost its owners and must be reconstructed.
+    pub fn reset(inout self: Self) -> Result[(), GpuError] {
+        if !self.valid() {
+            return .Err(.Busy)
+        }
+        self.geometry.visible = 0
+        .Ok(())
+    }
+
+    /// Queue a block of new K/V rows and attend one query to the whole
+    /// new prefix. One row is the incremental form; multiple rows prefill.
+    /// Validation refusal leaves this cache untouched. After admission,
+    /// the returned advance owns its buffers and this cache is invalid.
+    pub fn queue(inout self: Self, device: Device, sink query: CachePending, sink keys: CachePending, sink values: CachePending, scale: Float32, policy: tensor.MatrixArithmetic = .Accelerated, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[AttentionCacheAdvance, GpuError] where carries() {
+        defer let q = query
+        defer let k = keys
+        defer let v = values
+        let geometry = copy(self.geometry)
+        if !self.valid() {
+            return .Err(.Busy)
+        }
+        if geometry.device != device.instance() || !q.job.belongs_to(device.resource) {
+            return .Err(.Runtime(-22))
+        }
+        if q.dimensions() != [UInt64(1), geometry.key_width] || !scale.is_finite() {
+            return .Err(.Shape)
+        }
+        let CachePrefixPublication { geometry: next_geometry, keys: stored_keys, values: stored_values } = &self.queue_prefill(device, k, v)?
+        defer let key_store = stored_keys
+        defer let value_store = stored_values
+        let visible = next_geometry.visible
+        let saved_keys: PendingInput[mem.GpuBuffer, Float32, 2] = .{
+            job = key_store.retain_output().map_err(|sink code| runtime_error(code))?,
+            shape = [geometry.capacity, geometry.key_width],
+            inputs = .{},
+        }
+        let scores = q.then_matmul_prefix(saved_keys, visible, .RowsTransposed, policy)?
+        let scaled = scores.then_map_uniform_pair(scale_cache_score, scale, 0.0)?
+        let default_softmax: tensor.SoftmaxArithmetic = if policy == .Strict {
+            .Strict
+        } else {
+            .Accelerated
+        }
+        let normalization = copy(softmax).unwrap_or(default_softmax)
+        defer let probabilities = scaled.then_softmax_with_policy(1, normalization)?
+        let saved_values: PendingInput[mem.GpuBuffer, Float32, 2] = .{
+            job = value_store.retain_output().map_err(|sink code| runtime_error(code))?,
+            shape = [geometry.capacity, geometry.value_width],
+            inputs = .{},
+        }
+        let output = probabilities.then_matmul_prefix(saved_values, visible, .Rows, policy)?
+        .Ok(.{ geometry = next_geometry, keys = key_store, values = value_store, output })
+    }
+
+    /// Copy selected projected rows into private resident cache storage
+    /// without repeating the attention calculation. Validation precedes
+    /// mutation; the publication token owns both asynchronous stores.
+    pub fn queue_prefill(inout self: Self, device: Device, sink keys: CachePending, sink values: CachePending) -> Result[CachePrefixPublication, GpuError] where carries() {
+        defer let k = keys
+        defer let v = values
+        let geometry = copy(self.geometry)
+        let key_shape = k.dimensions()
+        let value_shape = v.dimensions()
+        let incoming = key_shape[0]
+        if !self.valid() {
+            return .Err(.Busy)
+        }
+        if geometry.device != device.instance() || !k.job.belongs_to(device.resource) || !v.job.belongs_to(device.resource) {
+            return .Err(.Runtime(-22))
+        }
+        if incoming == 0 || incoming > geometry.capacity - geometry.visible || key_shape[1] != geometry.key_width || value_shape != [incoming, geometry.value_width] {
+            return .Err(.Shape)
+        }
+        let CacheBuffers { keys: target_keys, values: target_values } = mem.replace(&self.buffers, .None).unwrap()
+        let Pending { job: key_job, shape: _, inputs: _ } = k
+        let Pending { job: value_job, shape: _, inputs: _ } = v
+        defer let unused_values = target_values
+        defer let value_source = value_job
+        defer let key_store = key_job.store_words_into(target_keys, geometry.visible * geometry.key_width).map_err(|sink code| runtime_error(code))?
+        let value_store = value_source.store_words_into(unused_values, geometry.visible * geometry.value_width).map_err(|sink code| runtime_error(code))?
+        .Ok(.{ geometry = .{ device = geometry.device, capacity = geometry.capacity, key_width = geometry.key_width, value_width = geometry.value_width, visible = geometry.visible + incoming }, keys = key_store, values = value_store })
+    }
+
+    // This synchronous convenience uses the same queued advance. Managed
+    // multi-layer inference can retain the publication token and advance
+    // the output's dependency without a per-layer host wait.
+    pub fn append(inout self: Self, device: Device, sink query: CachePending, sink keys: CachePending, sink values: CachePending, scale: Float32, policy: tensor.MatrixArithmetic = .Accelerated, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[CacheMatrix, GpuError] where carries() {
+        let advance = &self.queue(device, query, keys, values, scale, policy, softmax: softmax)?
+        let (next, output) = advance.wait()?
+        let old = mem.replace(&self, next)
+        old.release()
+        .Ok(output)
+    }
+}
+
+fn scale_cache_score(value: Float32, scale: Float32, _unused: Float32) -> Float32 {
+    value * scale
+}
+
+@(opaque, linear, derive(Release))
+struct CachePrefixPublication {
+    geometry: CacheGeometry,
+    keys: CacheJob,
+    values: CacheJob,
+}
+
+impl CachePrefixPublication {
+    pub fn finish(sink self: Self) -> Result[ResidentAttentionCache, GpuError] where carries() {
+        let CachePrefixPublication { geometry, keys, values } = self
+        publish_cache(geometry, keys, values)
+    }
+}
+
+@(opaque, linear, derive(Release))
+struct AttentionCacheAdvance {
+    geometry: CacheGeometry,
+    keys: CacheJob,
+    values: CacheJob,
+    output: CachePending,
+}
+
+@(opaque, linear, derive(Release))
+struct AttentionCachePublication {
+    geometry: CacheGeometry,
+    keys: CacheJob,
+    values: CacheJob,
+    observed: Completion[mem.GpuBuffer],
+}
+
+fn publish_cache(geometry: CacheGeometry, sink keys: CacheJob, sink values: CacheJob) -> Result[ResidentAttentionCache, GpuError] {
+    defer let pending_values = values
+    defer let key_buffer = keys.wait().map_err(|sink code| runtime_error(code))?
+    let value_buffer = pending_values.wait().map_err(|sink code| runtime_error(code))?
+    .Ok(.{ geometry = copy(geometry), buffers = .Some(.{ keys = key_buffer, values = value_buffer }) })
+}
+
+impl AttentionCacheAdvance {
+    pub fn wait(sink self: Self) -> Result[(ResidentAttentionCache, CacheMatrix), GpuError] where carries() {
+        let AttentionCacheAdvance { geometry, keys, values, output } = self
+        defer let saved_keys = keys
+        defer let saved_values = values
+        defer let result = output.wait()?
+        let cache = publish_cache(geometry, saved_keys, saved_values)?
+        .Ok((cache, result))
+    }
+
+    /// Preserve the attention output's completion independently of the
+    /// continuing chain. Settle the token only after the complete
+    /// inference step succeeds; otherwise release it and rebuild.
+    pub fn split(sink self: Self) -> Result[(CachePending, AttentionCachePublication), GpuError] where carries() {
+        defer let advance = self
+        let observer = advance.output.retain_output()?.dependency().into_completion()
+        let AttentionCacheAdvance { geometry, keys, values, output } = advance
+        .Ok((output, .{ geometry, keys, values, observed = observer }))
+    }
+}
+
+impl AttentionCachePublication {
+    pub fn finish(sink self: Self) -> Result[ResidentAttentionCache, GpuError] where carries() {
+        let AttentionCachePublication { geometry, keys, values, observed } = self
+        defer let saved_keys = keys
+        defer let saved_values = values
+        observed.wait()?
+        publish_cache(geometry, saved_keys, saved_values)
+    }
+}
+
+test "managed attention cache prefill append reset and retained publication" {
+    defer let device = compiled_test_device()?
+    defer var cache = ResidentAttentionCache.open(device, capacity: 4, key_width: 2, value_width: 2).unwrap()
+    // Populate obsolete rows with nonfinite values, then reset the cursor.
+    let nan = Float32.from_bits(2143289344)
+    let inf = Float32.from_bits(2139095040)
+    defer let rejected = device.matrix([[nan, inf], [inf, nan], [nan, inf], [inf, nan]]).unwrap()
+    defer let query = device.matrix([[Float32(1.0), 2.0]]).unwrap()
+    defer let obsolete = &cache.append(device, ready(query).unwrap(), ready(rejected).unwrap(), ready(rejected).unwrap(), scale: 0.25).unwrap()
+    &cache.reset().unwrap()
+    testing.assert_eq(cache.length(), UInt64(0), "reset retained stale rows")?
+    defer let rows = device.matrix([[Float32(3.0), 4.0], [5.0, 6.0]]).unwrap()
+    let pending = &cache.queue(device, ready(query).unwrap(), ready(rows).unwrap(), ready(rows).unwrap(), scale: 0.25, policy: .Strict).unwrap()
+    let (output, publication) = pending.split().unwrap()
+    defer let token = publication
+    defer let queued = output
+    testing.assert(!cache.valid(), "queued cache published before retirement")?
+    defer let observed = queued.wait().unwrap()
+    defer let host = download(observed).unwrap()
+    let table = [[Float32(3.0), 4.0], [5.0, 6.0], [nan, inf], [inf, nan]]
+    let reference = tensor.attend_prefix([Float32(1.0), 2.0], table, table, 2, 0.25).unwrap()
+    for column in UInt64(0)..2 {
+        testing.assert((host[column] - reference.output[column]).abs() <= 0.00001, "obsolete cache suffix was read")?
+    }
+    let next = token.finish().unwrap()
+    let old = mem.replace(&cache, next)
+    old.release()
+    testing.assert_eq(cache.length(), UInt64(2), "prefill did not publish the live prefix")?
+    defer let other = Device.open().unwrap()
+    defer let foreign = other.matrix([[Float32(1.0), 2.0]]).unwrap()
+    let refused = &cache.queue(device, ready(query).unwrap(), ready(foreign).unwrap(), ready(query).unwrap(), scale: 0.25)
+    match refused {
+        Ok(advance) => {
+            advance.release()
+            return testing.assert(false, "foreign key was admitted")
+        },
+        Err(error) => testing.assert_eq(error, GpuError.Runtime(-22), "unexpected foreign key error")?,
+    }
+    testing.assert(cache.valid(), "validation refusal invalidated the cache")?
+    testing.assert_eq(cache.length(), UInt64(2), "validation refusal advanced the cursor")?
+    let too_many = &cache.queue(device, ready(query).unwrap(), ready(rejected).unwrap(), ready(rejected).unwrap(), scale: 0.25)
+    match too_many {
+        Ok(advance) => {
+            advance.release()
+            return testing.assert(false, "over-capacity append was admitted")
+        },
+        Err(error) => testing.assert_eq(error, GpuError.Shape, "wrong capacity error")?,
+    }
+    testing.assert(cache.valid(), "capacity refusal invalidated the cache")?
+    testing.assert_eq(cache.length(), UInt64(2), "capacity refusal changed the cursor")?
+    defer let next_row = &cache.append(device, ready(query).unwrap(), ready(query).unwrap(), ready(query).unwrap(), scale: 0.25).unwrap()
+    testing.assert_eq(cache.length(), UInt64(3), "incremental append did not advance exactly one row")?
+}

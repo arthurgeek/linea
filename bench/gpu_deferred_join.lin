@@ -57,14 +57,14 @@ fn compare(device: gpu.Device, rows: UInt64, inner: UInt64, columns: UInt64) -> 
                     gpu.map(product, encode)?
                 },
                 1 => {
-                    defer let first = gpu.submit_map(left, shift)?.then_map(double)?
-                    let second = gpu.submit_map(right, shift)?.then_map(double)?
-                    gpu.matmul_pending(first, second, shift)?.then_map(encode)?.wait()?
+                    defer let first = gpu.submit_map(left, shift)?.map(double)?
+                    let second = gpu.submit_map(right, shift)?.map(double)?
+                    first.matmul_map(second, shift)?.map(encode)?.wait()?
                 },
                 _ => {
-                    defer let first = gpu.prepare_map(left, shift)?.then_map(double)?
-                    let second = gpu.prepare_map(right, shift)?.then_map(double)?
-                    gpu.matmul_deferred(first, second, shift)?.then_map(encode)?.submit()?.wait()?
+                    defer let first = gpu.prepare_map(left, shift)?.map(double)?
+                    let second = gpu.prepare_map(right, shift)?.map(double)?
+                    gpu.matmul_deferred(first, second, shift)?.map(encode)?.submit()?.wait()?
                 },
             }
             let nanoseconds = start.elapsed().nanoseconds()

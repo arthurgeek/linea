@@ -10,7 +10,7 @@ fn extend(sink pending: gpu.Pending[mem.GpuArenaView, Float32, 1], remaining: UI
     if remaining == 0 {
         return pending
     }
-    extend(pending.then_map(increment).unwrap(), remaining - 1)
+    extend(pending.map(increment).unwrap(), remaining - 1)
 }
 
 fn main() -> UInt8 {

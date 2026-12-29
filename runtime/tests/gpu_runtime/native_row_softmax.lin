@@ -1,0 +1,175 @@
+// Independent Float64 reference for the generated resident masked row shader.
+import std.env
+import std.gpu
+import std.io
+import std.mem
+
+fn sample(row: UInt64, column: UInt64, width: UInt64) -> Float32 {
+    match row % 8 {
+        0 => Float32.from_bits(4286578688),
+        1 => if column == 0 {
+            Float32.from_bits(2139095040)
+        } else {
+            -1.0
+        },
+        2 => if column == width - 1 {
+            Float32.from_bits(2141266757)
+        } else {
+            2.0
+        },
+        3 => Float32.from_bits(
+            if column % 2 == 0 {
+                UInt32(1)
+            } else {
+                2147483649
+            },
+        ),
+        4 => Float32.from_bits(
+            if column % 2 == 0 {
+                UInt32(2139095039)
+            } else {
+                4286578687
+            },
+        ),
+        5 => if column == 0 {
+            0.0
+        } else {
+            -104.0 + Float32(column % 9)
+        },
+        6 => if column % 3 == 0 {
+            0.0
+        } else {
+            -80.0
+        },
+        _ => (Float32((row * 7919 + column * 3571) % 200001) - 100000.0) / 10000.0,
+    }
+}
+
+fn exclusion(row: UInt64, column: UInt64, width: UInt64, causal: Bool) -> Float32 {
+    let masked = if causal {
+        column > row % width
+    } else {
+        row % 8 == 0 || (row % 8 == 2 && column % 3 == 0)
+    }
+    if masked {
+        Float32.from_bits(
+            if column % 2 == 0 {
+                UInt32(4288679937)
+            } else {
+                1065353216
+            },
+        )
+    } else {
+        Float32.from_bits(
+            if column % 2 == 0 {
+                UInt32(0)
+            } else {
+                2147483648
+            },
+        )
+    }
+}
+
+fn excluded(mask: Float32) -> Bool {
+    mask.to_bits() & 2147483647 != 0
+}
+
+fn reference_matches(input: mem.Slice[Float32], mask: mem.Slice[Float32], output: mem.Slice[Float32], rows: UInt64, width: UInt64) -> Bool {
+    let negative_infinity = Float64.from_bits(18442240474082181120)
+    var error_square = Float64(0.0)
+    var reference_square = Float64(0.0)
+    for row in UInt64(0)..rows {
+        let base = row * width
+        var maximum = negative_infinity
+        var invalid = false
+        for column in UInt64(0)..width {
+            let index = base + column
+            if excluded(mask[index]) {
+                continue
+            }
+            let word = input[index].to_bits()
+            if word & 2147483647 > 2139095040 || word == 2139095040 {
+                invalid = true
+            } else {
+                let value = Float64(input[index])
+                if value > maximum {
+                    maximum = value
+                }
+            }
+        }
+        var sum = Float64(0.0)
+        if !invalid && maximum != negative_infinity {
+            for column in UInt64(0)..width {
+                let index = base + column
+                if !excluded(mask[index]) {
+                    sum += (Float64(input[index]) - maximum).exp()
+                }
+            }
+        }
+        for column in UInt64(0)..width {
+            let index = base + column
+            let actual = output[index].to_bits()
+            if invalid {
+                if actual != 2143289344 {
+                    return false
+                }
+                continue
+            }
+            if sum == 0.0 || excluded(mask[index]) || input[index].to_bits() == 4286578688 {
+                if actual != 0 {
+                    return false
+                }
+                continue
+            }
+            let expected = (Float64(input[index]) - maximum).exp() / sum
+            let rounded = Float32(expected).to_bits()
+            if rounded != 0 && rounded < 8388608 && actual != rounded {
+                return false
+            }
+            let observed = Float64(output[index])
+            let error = (observed - expected).abs()
+            if !(observed >= 0.0 && observed <= 1.0) || (error > 2e-7 && error > 2e-6 * expected) {
+                return false
+            }
+            error_square += error * error
+            reference_square += expected * expected
+        }
+    }
+    error_square <= 4e-12 * reference_square
+}
+
+fn exercise(device: gpu.Device, width: UInt64, causal: Bool) -> Bool {
+    let rows = 32 * width + 1
+    let shape = [rows, width]
+    let count = rows * width
+    defer let values = mem.Vec.from_fn(count, [width] |index| sample(index / width, index % width, width)).unwrap()
+    defer let masks = mem.Vec.from_fn(count, [width, causal] |index| exclusion(index / width, index % width, width, causal)).unwrap()
+    defer let input = device.upload(values.as_slice(), shape).unwrap()
+    defer let mask = device.upload(masks.as_slice(), shape).unwrap()
+    defer let normalized = gpu.ready(input).unwrap().then_masked_softmax(mask, 1, .Accelerated).unwrap().wait().unwrap()
+    defer let probabilities = gpu.download(normalized).unwrap()
+    reference_matches(values.as_slice(), masks.as_slice(), probabilities.as_slice(), rows, width)
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open_backend(.Metal) {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    for width in [UInt64(1), 2, 3, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256] {
+        for causal in [false, true] {
+            if !exercise(device, width, causal) {
+                io.eprintln("native row softmax width={width} causal={causal} failed reference")
+                return 1
+            }
+        }
+    }
+    io.println("native_masked_row_softmax=passed,geometries=30").unwrap()
+    0
+}

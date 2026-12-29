@@ -1,110 +1,537 @@
-// Prepare shifted byte-token batches from disjoint parts of a corpus.
+// Canonical decoder application. All modes share its model and parameters.
+import std.cli
+import std.env
+import std.fmt
+import std.fs
+import std.gpu
+import std.hash
 import std.io
+import std.json
 import std.mem
-import std.testing
+import std.nn
+import std.safetensors
+import std.tensor
+import std.text
+import decoder_archive
 
-use mem.Lender
+use decoder_archive.ArchiveKind
+use decoder_archive.Dataset
+use decoder_archive.DatasetError
+use decoder_archive.DatasetSplit
+use decoder_archive.DecoderGeometry
+use decoder_archive.DecoderGroups
+use decoder_archive.DecoderModel
+use decoder_archive.DecoderTrainingState
+use decoder_archive.DecoderVocabulary
+use decoder_archive.DecoderWeightsState
+use decoder_archive.DigestWords
+use decoder_archive.ModelInfo
+use decoder_archive.TrainError
+use decoder_archive.TrainingConfig
+use decoder_archive.Transition
+use decoder_archive.application_schema
+use decoder_archive.architecture
+use decoder_archive.archive_limit
+use decoder_archive.archived_config
+use decoder_archive.build_decoder
+use decoder_archive.corpus_limit
+use decoder_archive.fresh_config
+use decoder_archive.inspect_model
+use decoder_archive.parameter_names
+use decoder_archive.shakespeare_alphabet
+use decoder_archive.weights_schema
 
-@(copyable)
-struct TrainingWindow[let context: UInt64] {
-    tokens: [UInt32; context],
-    targets: [UInt32; context],
+@derive(Display, Release, From[TrainError], From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[safetensors.ArchiveError], From[fs.ReadFileReason], From[fs.FsFailure], From[fs.PathError], From[gpu.GpuError], From[nn.ExecutionIdentityError], From[mem.Oom], From[io.IoError])
+enum AppError {
+    Train(TrainError),
+    Dataset(DatasetError),
+    Training(nn.TrainingError),
+    Checkpoint(nn.CheckpointError),
+    Archive(safetensors.ArchiveError),
+    File(fs.ReadFileReason),
+    Save(fs.FsFailure),
+    Path(fs.PathError),
+    Gpu(gpu.GpuError),
+    Execution(nn.ExecutionIdentityError),
+    Allocation(mem.Oom),
+    Output(io.IoError),
+    Configuration,
+    Identity,
+    RawOutput,
 }
 
-struct BatchSampler {
-    state: UInt64,
+@derive(Release)
+enum CommandOutcome {
+    Exit(UInt8),
+    Usage(cli.CliError),
 }
 
-impl BatchSampler {
-    fn seeded(seed: UInt64) -> Self {
-        .{
-            state = if seed == 0 {
-                UInt64(1)
-            } else {
-                seed
-            },
+fn load_dataset(path: Str, config: TrainingConfig) -> Result[Dataset, AppError] {
+    defer let bytes = fs.read_file(fs.Path.from_str(path)?, max_bytes: corpus_limit).settled()?
+    .Ok(Dataset.new(bytes.as_slice(), config.geometry.vocabulary, config.geometry.context, split: config.split)?)
+}
+
+fn report_json[T: json.Encode](report: T) -> Result[String, AppError] {
+    defer var encoded = String.new()
+    let _ = json.encode(&encoded, report) else |reason| {
+        return match reason {
+            Writer(error) => .Err(.Allocation(error)),
+            _ => .Err(.Configuration),
         }
     }
+    .Ok(encoded)
+}
 
-    fn next(inout self: Self) -> UInt64 {
-        var word = self.state
-        word = word ^ (word << 13)
-        word = word ^ (word >> 7)
-        word = word ^ (word << 17)
-        self.state = word
-        word
+fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, report_every: UInt64, destination: Str, export_path: Option[Str], device: Option[gpu.Device], identity: Str, measure_from: Option[UInt64] = .None, starting_archive: Option[DigestWords] = .None) -> Result[UInt8, AppError] {
+    defer let initial = session
+    if steps > UInt64.max - initial.completed {
+        return .Err(.Configuration)
     }
-
-    // The generator has one state for each nonzero word. Discard the
-    // incomplete interval so every window has the same number of choices.
-    fn window_start(inout self: Self, starts: UInt64) -> UInt64 {
-        let limit = UInt64.max - UInt64.max % starts
-        var sample = (&self.next()) - 1
-        while sample >= limit {
-            sample = (&self.next()) - 1
+    var interval: Option[nn.TrainingInterval] = match read measure_from {
+        Some(warmup) => {
+            if report_every != 0 {
+                return .Err(.Configuration)
+            }
+            let measurement = nn.TrainingInterval.new(initial.completed, steps, warmup, initial.config.batch, initial.config.geometry.context) else {
+                return .Err(.Configuration)
+            }
+            .Some(measurement)
+        },
+        None => .None,
+    }
+    io.println("execution {identity} numerics {initial.config.numerics.name()} matrix {initial.config.arithmetic.name()}")?
+    var progress = inout [report_every, inout interval] |update: UInt64, loss: Float32, multiplier: Float64| -> Result[(), TrainError] {
+        if report_every > 0 && (update == 1 || update % report_every == 0) {
+            io.println("update {update} loss {loss:.6} gradient multiplier {multiplier:.6}")?
         }
-        sample % starts
-    }
-}
-
-fn split_bytes(corpus: mem.Slice[UInt8], training_bytes: UInt64) -> Option[(mem.Slice[UInt8], mem.Slice[UInt8])] where carries(.Some: corpus) {
-    let training = corpus.subspan(0, training_bytes)?
-    let validation = corpus.subspan(training_bytes, corpus.length() - training_bytes)?
-    .Some((training, validation))
-}
-
-fn sample_batch[let context: UInt64, let size: UInt64](region: mem.Slice[UInt8], inout sampler: BatchSampler) -> Option[[TrainingWindow[context]; size]] {
-    if context == 0 || region.length() <= context {
-        return .None
-    }
-    let zero: [UInt32; context] = mem.filled(0)
-    var batch: [TrainingWindow[context]; size] = mem.filled(TrainingWindow[context] { tokens = copy(zero), targets = zero })
-    let starts = region.length() - context
-    for example in UInt64(0)..size {
-        let start = &sampler.window_start(starts)
-        for time in UInt64(0)..context {
-            batch[example].tokens[time] = UInt32(region[start + time])
-            batch[example].targets[time] = UInt32(region[start + time + 1])
+        if !nn.TrainingInterval.record(&interval, update) {
+            return .Err(.Configuration)
         }
+        .Ok(())
     }
-    .Some(batch)
-}
-
-test "batches are seeded and targets are shifted by one raw byte" {
-    let corpus = [UInt8(0), 128, 255, 3, 4, 240, 241, 242, 243, 244]
-    let (training, validation) = split_bytes(corpus.as_slice(), 5).unwrap()
-    var training_sampler = BatchSampler.seeded(42)
-    var validation_sampler = BatchSampler.seeded(42)
-    let train = sample_batch[3, 2](training, &training_sampler).unwrap()
-    let valid = sample_batch[3, 2](validation, &validation_sampler).unwrap()
-    testing.assert_eq(train[0].tokens, [UInt32(128), 255, 3], "first window did not preserve raw token IDs")?
-    testing.assert_eq(train[0].targets, [UInt32(255), 3, 4], "first target window is out of alignment")?
-    testing.assert_eq(train[1].tokens, [UInt32(0), 128, 255], "seeded sampling changed the second offset")?
-    testing.assert_eq(train[1].targets, [UInt32(128), 255, 3], "second training target is out of alignment")?
-    testing.assert_eq(valid[0].tokens, [UInt32(241), 242, 243], "validation reached the training region")?
-    testing.assert_eq(valid[0].targets, [UInt32(242), 243, 244], "first validation target is out of alignment")?
-    testing.assert_eq(valid[1].tokens, [UInt32(240), 241, 242], "validation changed the second seeded offset")?
-    testing.assert_eq(valid[1].targets, [UInt32(241), 242, 243], "validation reached beyond its region")?
-}
-
-test "batch creation refuses regions with no next-byte target" {
-    let corpus = [UInt8(0), 1, 2]
-    var sampler = BatchSampler.seeded(0)
-    testing.assert(split_bytes(corpus.as_slice(), 4).is_none(), "a split exceeded the corpus")?
-    testing.assert(sample_batch[3, 1](corpus.as_slice(), &sampler).is_none(), "a full context without a next byte became a window")?
-    testing.assert(sample_batch[0, 1](corpus.as_slice(), &sampler).is_none(), "an empty context became a window")?
-    let batch = sample_batch[2, 1](corpus.as_slice(), &sampler).unwrap()
-    testing.assert_eq(batch[0].targets, [UInt32(1), 2], "the only complete window was lost")?
-}
-
-fn main() -> Result[UInt8, io.IoError] {
-    let corpus = "The moon follows the evening sun. The stars return when the evening grows quiet. Rain crosses an empty lane. The wind moves the reeds beside the river."
-    let (training, validation) = split_bytes(corpus.as_bytes(), 80).unwrap()
-    var training_sampler = BatchSampler.seeded(42)
-    var validation_sampler = BatchSampler.seeded(43)
-    let train = sample_batch[64, 2](training, &training_sampler).unwrap()
-    let valid = sample_batch[64, 1](validation, &validation_sampler).unwrap()
-    io.println("Training: {training.length()} bytes, 2 windows of 64 transitions. First pair: {train[0].tokens[0]} -> {train[0].targets[0]}.")?
-    io.println("Validation: {validation.length()} bytes, 1 window of 64 transitions. First pair: {valid[0].tokens[0]} -> {valid[0].targets[0]}.")?
+    defer let trained = initial.train(dataset, steps, device, &progress)?
+    trained.save(fs.Path.from_str(destination)?, identity, policy: .CreateNew)?
+    match read interval {
+        Some(measurement) => {
+            defer let timing = decoder_archive.training_receipt(trained.config, trained.digest, identity, trained.cursor, trained.completed, measurement, starting_archive)?
+            defer let encoded = report_json(timing)?
+            io.println("timing {encoded.view()}")?
+        },
+        None => (),
+    }
+    io.println("saved {trained.completed} updates to {destination}")?
+    match read export_path {
+        Some(path) => {
+            export_model(trained, fs.Path.from_str(path)?, identity)?
+            io.println("exported model weights to {path}")?
+        },
+        None => (),
+    }
     .Ok(0)
+}
+
+fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) -> Result[CommandOutcome, AppError] where carries() {
+    let { corpus, destination, steps, report_every, measure_from, overrides, continuation, resume, initialize, export_path } = invocation
+    let checkpoint = fs.Path.from_str(destination)?
+    let export_file: Option[fs.Path] = match read export_path {
+        Some(path) => .Some(fs.Path.from_str(path)?),
+        None => .None,
+    }
+    fs.check_new_files(checkpoint, second: export_file)?
+    let source = if resume.is_some() {
+        copy(resume)
+    } else {
+        copy(initialize)
+    }
+    defer let bytes: Option[mem.Vec[UInt8]] = match read source {
+        Some(path) => .Some(fs.read_file(fs.Path.from_str(path)?, max_bytes: archive_limit).settled()?),
+        None => .None,
+    }
+    defer let archive: Option[safetensors.Archive] = match read bytes {
+        Some(data) => .Some(safetensors.Archive.open(data.as_slice())?),
+        None => .None,
+    }
+    let source_digest: Option[DigestWords] = if initialize.is_some() || continuation == .Numerical || (resume.is_some() && measure_from.is_some()) {
+        let digest = match read bytes {
+            Some(data) => hash.sha256(data.as_slice()),
+            None => .None,
+        }
+        let hash_words = digest else {
+            return .Err(.Identity)
+        }
+        .Some(DigestWords.from_digest(hash_words))
+    } else {
+        .None
+    }
+    let base = match read archive {
+        Some(saved) => {
+            if resume.is_some() {
+                defer let header = nn.inspect_indexed_checkpoint[DecoderTrainingState](saved, application_schema)?
+                archived_config(header)?
+            } else {
+                defer let metadata = nn.inspect_state_dict_metadata[DecoderWeightsState](saved, weights_schema)?
+                if !metadata.valid() {
+                    return .Err(.Configuration)
+                }
+                var fresh = fresh_config()
+                fresh.geometry = copy(metadata.architecture)
+                fresh.initial_weights = copy(source_digest)
+                fresh
+            }
+        },
+        None => fresh_config(),
+    }
+    let config = overrides.resolve(base, request, archived: resume.is_some()) else |error| {
+        return .Ok(.Usage(error))
+    }
+    if !config.geometry.checkpoint_fits() {
+        return .Ok(.Usage(.InvalidValue("model and optimizer exceed the supported checkpoint size or header limits")))
+    }
+    if initialize.is_some() && base.geometry != config.geometry {
+        return .Ok(.Usage(.InvalidValue("initial weights must match the requested architecture")))
+    }
+    defer let dataset = load_dataset(corpus, config)?
+    defer let device = request.device.open()?
+    defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
+    let session = match read archive {
+        Some(saved) => if resume.is_some() {
+            resume_decoder(config, dataset, saved, identity.view(), continuation, parent: source_digest)?
+        } else {
+            initialize_from_weights(config, dataset, saved)?
+        },
+        None => DecoderSession.fresh(config, dataset)?,
+    }
+    let status = train_session(session, dataset, steps, report_every, destination, export_path, device, identity.view(), measure_from: measure_from, starting_archive: source_digest)?
+    .Ok(.Exit(status))
+}
+
+@derive(json.Encode, Release)
+struct EvaluationProvenance {
+    schema_version: UInt64,
+    application_schema: Str,
+    archive_kind: Str,
+    archive_version: Str,
+    source_execution_identity: Str,
+    source_numerics: Str,
+    source_matrix_arithmetic: Str,
+    lineage: Option[Transition],
+    vocabulary: Str,
+    split: Str,
+    sampled: Bool,
+    checkpoint_sha256: Str,
+    corpus_sha256: Str,
+    backend: Str,
+    device_identity: Str,
+    numerics: Str,
+    matrix_arithmetic: Str,
+    numerics_overridden: Bool,
+    matrix_overridden: Bool,
+    model_context: UInt64,
+    evaluation_context: UInt64,
+    physical_batch: UInt64,
+    effective_batch: UInt64,
+    source_updates: UInt64,
+    windows: UInt64,
+    seed: UInt64,
+    targets: UInt64,
+    loss: Float64,
+    validation: nn.EvaluationSpec,
+    training_probe: Option[nn.TrainingProbe],
+}
+
+fn backend_name(device: Option[gpu.Device]) -> Result[Str, AppError] {
+    match read device {
+        None => .Ok("cpu"),
+        Some(selected) => {
+            let hardware = selected.execution_identity() else {
+                return .Err(.Identity)
+            }
+            .Ok(match hardware.backend {
+                Metal => "metal",
+                Vulkan => "vulkan",
+            })
+        },
+    }
+}
+
+fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, bytes: mem.Slice[UInt8], protocol: Option[Str]) -> Result[UInt8, AppError] {
+    let { corpus, span, samples, seed, training_seed, profile, provenance } = invocation
+    let config = resolve_policy(info.config, request, archived: true)
+    defer let dataset = load_dataset(corpus, config)?
+    defer let device = request.device.open()?
+    defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
+    if dataset.digest != info.digest {
+        return .Err(.Configuration)
+    }
+    defer let model = restore_model(config, archive, info.kind)?
+    defer let windows = nn.EvaluationWindows.new(dataset.validation(), span.unwrap_or(config.geometry.context), samples: samples, seed: seed)?
+    let regions = config.evaluation_regions(dataset, include_training: training_seed.is_some())?
+    let (result, elapsed) = evaluate_decoder(config, model.parameters, model.layers, regions, windows, device, training_seed: training_seed, timed: protocol.is_some())?
+    let mean = result.loss
+    if profile {
+        let (start, skip) = windows.at(0).unwrap()
+        let ids = dataset.validation().subspan(start, windows.span()).unwrap()
+        defer let profiles = model.layers.profile(model.parameters, ids, 1, windows.span(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
+        io.println("profile validation start {start} context {windows.span()} first scored query {skip}")?
+        for layer in UInt64(0)..profiles.length() {
+            let row = profiles.as_slice().get(layer).unwrap()
+            io.println("layer {layer} activation RMS {row.activation_rms:.6} zeros {row.activation_zeros} of {row.activation_count}")?
+            for (name, branch) in [("attention", copy(row.attention)), ("feed", copy(row.feed_forward))] {
+                io.println("{name} residual RMS {branch.left_rms:.6} variance {branch.left_variance:.6} branch RMS {branch.right_rms:.6} variance {branch.right_variance:.6} covariance {branch.covariance:.6}")?
+            }
+        }
+    }
+    let checkpoint_hash = hash.sha256(bytes) else {
+        return .Err(.Identity)
+    }
+    defer let checkpoint = fmt.render_owned("{text.hex_encoded(checkpoint_hash.as_slice())}")?
+    defer let data = fmt.render_owned("{text.hex_encoded(dataset.digest.as_slice())}")?
+    let indexed = info.kind == .Indexed
+    let backend = backend_name(device)?
+    defer let receipt = EvaluationProvenance {
+        schema_version = 4,
+        application_schema = if indexed {
+            application_schema
+        } else {
+            weights_schema
+        },
+        archive_kind = if indexed {
+            "training"
+        } else {
+            "weights"
+        },
+        archive_version = if indexed {
+            "3-indexed"
+        } else {
+            "1"
+        },
+        source_execution_identity = info.identity.view(),
+        source_numerics = info.config.numerics.name(),
+        source_matrix_arithmetic = info.config.arithmetic.name(),
+        lineage = nn.copy_lineage(info.lineage)?,
+        vocabulary = config.geometry.vocabulary.name(),
+        split = config.split.name(),
+        sampled = samples != 0,
+        checkpoint_sha256 = checkpoint.view(),
+        corpus_sha256 = data.view(),
+        backend,
+        device_identity = identity.view(),
+        numerics = config.numerics.name(),
+        matrix_arithmetic = config.arithmetic.name(),
+        numerics_overridden = request.numerics.is_some(),
+        matrix_overridden = request.matrix.is_some(),
+        model_context = config.geometry.context,
+        evaluation_context = windows.span(),
+        physical_batch = config.batch.physical(),
+        effective_batch = config.batch.effective(),
+        source_updates = info.source_updates,
+        windows = windows.length(),
+        seed,
+        targets = windows.targets(),
+        loss = mean,
+        validation = copy(result.spec),
+        training_probe = copy(result.training),
+    }
+    defer let encoded = report_json(receipt)?
+    match provenance {
+        Some(path) => fs.save_atomic(fs.Path.from_str(path)?, encoded.view().as_bytes(), policy: .CreateNew)?,
+        None => (),
+    }
+    io.println("provenance {encoded.view()}")?
+    // Both supported vocabularies map each accepted input byte to one token.
+    match read result.training {
+        Some(probe) => io.println("training targets {probe.targets} loss {probe.loss:.6} gap in bits per byte {result.gap_bits_per_byte(windows.targets(), probe.targets).unwrap():.6}")?,
+        None => (),
+    }
+    io.println("validation targets {windows.targets()} loss {mean:.6} perplexity {result.perplexity():.6} bits per byte {result.bits_per_byte(windows.targets()).unwrap():.6}")?
+    io.println("execution {identity.view()} numerics {config.numerics.name()} matrix {config.arithmetic.name()}")?
+    match read protocol {
+        Some(plan) => {
+            let workload = if samples == 0 {
+                "evaluation_full"
+            } else {
+                "evaluation_sampled"
+            }
+            report_inference(plan, workload, config, device, identity.view(), dataset.digest, checkpoint_hash, result.spec, windows.targets(), elapsed)?
+        },
+        None => (),
+    }
+    .Ok(0)
+}
+
+// Inspect and construct the canonical registry before transactionally
+// loading only model weights. The optimizer tensors are not decoded or restored.
+fn restore_model(config: TrainingConfig, archive: safetensors.Archive, kind: ArchiveKind) -> Result[DecoderModel, AppError] {
+    architecture(config.geometry).check_archive(archive, parameter_names, kind, archive_limit)?
+    let DecoderModel { parameters, layers } = build_decoder(config.geometry, DecoderGroups.v9(), nn.ZeroParameterSource {})?
+    defer let definition = layers
+    defer var model = parameters
+    match kind {
+        Indexed => {
+            defer let _state: DecoderTrainingState = &model.load_indexed_checkpoint_weights(archive, application_schema, [config] |state: DecoderTrainingState, clock: UInt64| state.valid(config, clock))?
+        },
+        Weights => {
+            let geometry = copy(config.geometry)
+            defer let _state: DecoderWeightsState = &model.load_state_dict_with_metadata(archive, weights_schema, [geometry] |state: DecoderWeightsState| state.matches_geometry(geometry))?
+        },
+    }
+    .Ok(.{ parameters = model, layers = definition })
+}
+
+fn generate_command(sink invocation: GenerationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, archive_bytes: mem.Slice[UInt8], protocol: Option[Str]) -> Result[CommandOutcome, AppError] where carries() {
+    let config = copy(info.config)
+    let vocabulary = config.geometry.vocabulary
+    let { prompt, count, seed, sampling } = invocation
+    let selected = resolve_policy(config, request, archived: true)
+    defer let tokens = vocabulary.encode_tokens(prompt.as_bytes())?
+    if tokens.length() == 0 {
+        return .Ok(.Usage(.InvalidValue("prompt must contain at least one token")))
+    }
+    defer let device = request.device.open()?
+    defer let model = restore_model(config, archive, info.kind)?
+    let key = tensor.RandomKey.from_seed(seed)
+    let (generated, timing) = if protocol.is_some() {
+        let (measured, clock) = nn.generate_tokens_timed(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
+        (measured, Option.Some(clock))
+    } else {
+        let generated = nn.generate_tokens(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
+        let no_timing: Option[nn.GenerationTiming] = .None
+        (generated, no_timing)
+    }
+    defer generated.release()
+    defer var bytes = mem.Vec.filled(generated.length(), UInt8(0))?
+    for index in UInt64(0)..generated.length() {
+        bytes[index] = vocabulary.token_byte(generated[index]).unwrap()
+    }
+    var output = io.stdout()
+    let _ = io.write_all(&output, bytes.as_slice()) else |failure| {
+        let reason = copy(failure.reason) else {
+            return .Err(.RawOutput)
+        }
+        return .Err(.Output(reason))
+    }
+    match read timing {
+        Some(clock) => {
+            let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
+            defer identity.release()
+            let digest = hash.sha256(archive_bytes) else {
+                return .Err(.Identity)
+            }
+            let inputs: GenerationInputs = .{ prompt, count, seed, top_k = sampling.top_k, top_p = Float64(sampling.top_p), temperature = Float64(sampling.temperature) }
+            let workload = if clock.rolling {
+                "generation_rolling"
+            } else {
+                "generation_cached"
+            }
+            report_inference(copy(protocol).unwrap(), workload, selected, device, identity.view(), info.digest, digest, inputs, clock.tokens, clock.elapsed_ns)?
+        },
+        None => (),
+    }
+    .Ok(.Exit(0))
+}
+
+fn describe_checkpoint(info: ModelInfo) -> Result[UInt8, AppError] {
+    let config = copy(info.config)
+    let geometry = copy(config.geometry)
+    io.println("vocabulary {geometry.vocabulary.name()} ({geometry.vocabulary.size()} symbols)")?
+    io.println("context {geometry.context} layers {geometry.depth} width {geometry.width} heads {geometry.heads} feed {geometry.feed} tied {geometry.tied}")?
+    let kind = if info.kind == .Indexed {
+        "training checkpoint"
+    } else {
+        "weights only"
+    }
+    io.println("{kind}, source updates {info.source_updates}, parameter slots {info.slots}, aliases {info.aliases}, source batch {config.batch.physical()}/{config.batch.effective()}")?
+    let admission = info.admission()
+    io.println("archive readable {admission.readable} model restoration {admission.model_restoration} training continuation {admission.training_continuation} checkpoint output {admission.checkpoint_output}")?
+    io.println("source corpus sha256 {text.hex_encoded(info.digest.as_slice())} split {config.split.name()}")?
+    io.println("source execution {info.identity.view()} numerics {config.numerics.name()} matrix {config.arithmetic.name()}")?
+    match read info.lineage {
+        Some(history) => {
+            let parent = history.parent_sha256.digest()
+            io.println("numerical continuation {history.sequence} at update {history.update} from checkpoint sha256 {text.hex_encoded(parent.as_slice())}")?
+            io.println("previous execution {history.source_identity.view()} strict numerics {history.source_strict} strict matrix {history.source_strict_matrix}")?
+        },
+        None => (),
+    }
+    match read config.initial_weights {
+        Some(origin) => {
+            let digest = origin.digest()
+            io.println("initialized from weights sha256 {text.hex_encoded(digest.as_slice())}")?
+        },
+        None => (),
+    }
+    .Ok(0)
+}
+
+fn report_command(schema: cli.ArgumentSchema[DecoderArguments], args: env.Args, sink result: CommandOutcome) -> UInt8 {
+    match result {
+        Exit(status) => status,
+        Usage(error) => schema.report(args, error),
+    }
+}
+
+fn main() -> Result[UInt8, AppError] {
+    let args = env.args()
+    defer let schema = cli.argument_schema[DecoderArguments]() else |error| {
+        io.eprintln("error: {error}")
+        return .Ok(1)
+    }
+    defer let parsed = schema.parse_process(args) else |status| {
+        return .Ok(status)
+    }
+    let selected = match read parsed.command {
+        Some(command) => borrow command,
+        None => {
+            defer let usage = schema.usage() else |error| {
+                io.eprintln("error: {error}")
+                return .Ok(1)
+            }
+            io.print("{usage}")?
+            return .Ok(0)
+        },
+    }
+    let policy = policy_request(parsed.globals) else |error| {
+        return .Ok(schema.report(args, error))
+    }
+    match read *selected {
+        Train(values) => {
+            let invocation = TrainingInvocation.decode(values) else |error| {
+                return .Ok(schema.report(args, error))
+            }
+            .Ok(report_command(schema, args, train_command(invocation, policy)?))
+        },
+        Evaluate(values) => {
+            defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?
+            defer let archive = safetensors.Archive.open(bytes.as_slice())?
+            defer let info = inspect_model(archive, verify_values: false)?
+            let invocation = EvaluationInvocation.decode(values) else |error| {
+                return .Ok(schema.report(args, error))
+            }
+            let protocol = timing_protocol(option_view(values.timings)) else |error| {
+                return .Ok(schema.report(args, error))
+            }
+            if protocol.is_some() && invocation.training_seed.is_some() {
+                return .Ok(schema.report(args, .InvalidValue("--timings cannot be combined with --training-probe")))
+            }
+            evaluate_command(invocation, policy, archive, info, bytes.as_slice(), protocol)
+        },
+        Generate(values) => {
+            defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?
+            defer let archive = safetensors.Archive.open(bytes.as_slice())?
+            defer let info = inspect_model(archive, verify_values: false)?
+            let invocation = GenerationInvocation.decode(values, info.config.geometry.vocabulary) else |error| {
+                return .Ok(schema.report(args, error))
+            }
+            let protocol = timing_protocol(option_view(values.timings)) else |error| {
+                return .Ok(schema.report(args, error))
+            }
+            .Ok(report_command(schema, args, generate_command(invocation, policy, archive, info, bytes.as_slice(), protocol)?))
+        },
+        Describe(values) => {
+            defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?
+            defer let archive = safetensors.Archive.open(bytes.as_slice())?
+            defer let info = inspect_model(archive, verify_values: true)?
+            describe_checkpoint(info)
+        },
+    }
 }

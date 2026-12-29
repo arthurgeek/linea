@@ -1,0 +1,9 @@
+import std.tensor.execution
+
+fn main() -> UInt8 {
+    defer let context = execution.Context.open(.Cpu).unwrap()
+    defer let left = context.matrix([[Float32(1.0), 2.0]]).unwrap()
+    defer let right = context.matrix([[Float32(1.0)], [2.0], [3.0]]).unwrap()
+    defer let product = left.matmul(right, on: context).unwrap()
+    UInt8(product.dimensions()[0])
+}

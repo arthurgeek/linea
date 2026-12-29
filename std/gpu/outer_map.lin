@@ -1,0 +1,107 @@
+import std.mem
+import std.tensor
+import std.testing
+
+use tensor.OuterMapKernel
+
+impl[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element] tensor.OuterMapStorage[L, R, T, Resident[B, R]] for Resident[B, L] {
+    type OutputStore = Resident[B, T]
+
+    fn map_outer(self: Self, rows: Resident[B, R], shape: [UInt64; 2], body: fn(column: L, row: R) -> T where carries()) -> Result[Resident[B, T], GpuError] where carries(.Ok: self) {
+        if shape != [rows.element_count(), self.element_count()] {
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_binary_typed(body)
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        match mem.GpuJob.outer(self.buffer, rows.buffer, kernel, mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+fn mixed_cartesian(column: Float32, row: UInt32) -> UInt32 where carries() {
+    column.to_bits() ^ row
+}
+
+fn unsupported_cartesian(column: Float32, row: UInt32) -> UInt32 where carries() {
+    UInt32(column) * 10 + row
+}
+
+test "resident generic tensor outer map preserves types and shape" {
+    defer let device = compiled_test_device()?
+    defer let columns = device.upload([Float32(2.0), 3.0, 4.0].as_slice(), [UInt64(3)]).unwrap()
+    defer let rows = device.upload([UInt32(5), 6].as_slice(), [UInt64(2)]).unwrap()
+    defer let mapped = tensor.outer_map(columns, rows, mixed_cartesian).unwrap()
+    defer let actual = download(mapped).unwrap()
+    testing.assert_eq(mapped.dimensions(), [UInt64(2), 3], "wrong resident Cartesian dimensions")?
+    testing.assert_eq(actual.as_slice(), [UInt32(1073741829), 1077936133, 1082130437, 1073741830, 1077936134, 1082130438].as_slice(), "wrong resident Cartesian values")?
+    // A mixed-type signature must not bypass the existing device admission
+    // for checked floating conversions and integer arithmetic.
+    match tensor.outer_map(columns, rows, unsupported_cartesian) {
+        Err(UnsupportedFunction) => .Ok(()),
+        Err(_) => testing.assert(false, "unsupported callback reported the wrong error"),
+        Ok(value) => {
+            value.release()
+            testing.assert(false, "outer map admitted an unsupported scalar callback")
+        },
+    }
+}
+
+@copyable
+struct ShadePair {}
+
+impl tensor.OuterMapKernel[Float32, Float32, UInt32] for ShadePair {
+    fn apply(column: Float32, row: Float32) -> UInt32 where carries() {
+        (column * 10.0 + row).to_bits()
+    }
+}
+
+fn shade_grid[S: tensor.OuterMapStorage[Float32, Float32, UInt32, S]](columns: tensor.Vector[Float32, S], rows: tensor.Vector[Float32, S]) -> Result[tensor.Matrix[UInt32, S.OutputStore], S.Error] where S.OutputStore: tensor.Storage[UInt32], carries(.Ok: columns) {
+    let shade: fn(column: Float32, row: Float32) -> UInt32 where carries() = ShadePair.apply
+    tensor.outer_map(columns, rows, shade)
+}
+
+fn mark_color(value: UInt32) -> UInt32 where carries() {
+    value ^ 1
+}
+
+test "GPU outer map shares the CPU algorithm and chains resident output" {
+    defer let device = compiled_test_device()?
+    let x = [Float32(1.0), 2.0, 3.0]
+    let y = [Float32(4.0), 5.0]
+    defer let cpu_x = tensor.from_slice(x.as_slice(), [x.length()]).unwrap()
+    defer let cpu_y = tensor.from_slice(y.as_slice(), [y.length()]).unwrap()
+    defer let cpu_image = shade_grid(cpu_x, cpu_y).unwrap()
+    defer let dx = device.upload(x.as_slice(), [x.length()]).unwrap()
+    defer let dy = device.upload(y.as_slice(), [y.length()]).unwrap()
+    defer let image = shade_grid(dx, dy).unwrap()
+    defer let marked = map(image, mark_color).unwrap()
+    defer let downloaded = download(marked).unwrap()
+    defer let expected = cpu_image.map(mark_color).unwrap()
+    testing.assert_eq(marked.dimensions(), expected.dimensions(), "GPU outer map changed output shape")?
+    testing.assert_eq(downloaded.as_slice(), expected.values(), "CPU/GPU outer map differs")
+}
+
+test "GPU outer map preserves empty geometry and refuses foreign devices" {
+    defer let device = compiled_test_device()?
+    defer let foreign = Device.open().unwrap()
+    defer let columns = device.upload([Float32(2.0), 3.0].as_slice(), [UInt64(2)]).unwrap()
+    let no_rows: [UInt32; 0] = []
+    defer let empty = device.upload(no_rows.as_slice(), [UInt64(0)]).unwrap()
+    defer let rows = foreign.upload([UInt32(4), 5].as_slice(), [UInt64(2)]).unwrap()
+    defer let mapped = tensor.outer_map(columns, empty, mixed_cartesian).unwrap()
+    testing.assert_eq(mapped.dimensions(), [UInt64(0), 2], "empty GPU Cartesian extent changed")?
+    defer let host = download(mapped).unwrap()
+    testing.assert_eq(host.length(), UInt64(0), "empty GPU Cartesian map generated cells")?
+    match tensor.outer_map(columns, rows, mixed_cartesian) {
+        Err(_) => {},
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "foreign-device Cartesian axes were accepted")
+        },
+    }
+    .Ok(())
+}

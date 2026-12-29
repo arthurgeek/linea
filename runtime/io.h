@@ -47,6 +47,8 @@ long linea_random_bytes(unsigned long at, unsigned long len);
 long linea_random_words(unsigned long *high, unsigned long *low);
 /* Path extents include exactly one terminating NUL. At-relative names are
  * single components. Every failure is a negated errno, captured immediately. */
+long linea_executable_open(void);
+long linea_executable_validate(int fd);
 long linea_open_parent(unsigned long at, unsigned long extent);
 /* Policies: 0 reads and follows symlinks; 1 exclusively creates; 2 creates or
  * truncates. Both writing policies refuse a final symlink. */
@@ -112,6 +114,7 @@ long linea_dir_open_up(unsigned long stream, unsigned long *parent);
  * time, leaving both birth words 0; or a negated errno. A device and inode
  * identify a directory only while something holds it open: once it is closed
  * and removed, a new directory may be given the same inode. */
+long linea_dir_case_insensitive(unsigned long stream);
 long linea_dir_identity(unsigned long stream, unsigned long *device, unsigned long *inode,
                         unsigned long *birth_seconds, unsigned long *birth_nanoseconds);
 /* Closes the stream and its descriptor; the handle is invalid afterwards,

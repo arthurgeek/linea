@@ -1,0 +1,8 @@
+error[T-Arity]: expected 1 argument(s), found 2
+  --> tests/decl/prepared_indexed_training_refuses_replacement.lin:28:13
+   |
+28 |     let _ = &prepared.step(&sample, &forward)?
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the wrong number of arguments
+  ::: std/nn/prepared_training.lin
+L  |     pub fn step[E: Owned + Release + From[TrainingError], S: inout fn(offset: UInt64, inout ids: mem.Vec[UInt32, mem.Sys ...
+   |            ---- declared here

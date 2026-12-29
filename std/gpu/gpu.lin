@@ -11,6 +11,7 @@ pub enum GpuError {
     Runtime(Int64),
     Shape,
     UnsupportedFunction,
+    Busy,
 }
 
 fn runtime_error(code: Int64) -> GpuError {
@@ -21,6 +22,77 @@ fn runtime_error(code: Int64) -> GpuError {
     } else {
         .Runtime(code)
     }
+}
+
+@(copyable, derive(Equatable, Equivalent, Display, Debug, Release))
+pub enum ExecutionBackend {
+    Vulkan,
+    Metal,
+}
+
+@(copyable, derive(Equatable, Equivalent, Display, Debug, Release))
+pub enum MatrixProvider {
+    Auto,
+    Mps,
+    Vulkan,
+    Generated,
+}
+
+@(copyable, derive(Equatable, Equivalent, Display, Debug, Release))
+pub enum Float32Mode {
+    Software,
+    Guarded,
+    Native,
+}
+
+@(copyable, derive(Equatable, Equivalent, Display, Debug, Release))
+pub enum Float32Request {
+    Auto,
+    Software,
+    Guarded,
+}
+
+fn matrix_provider_from_word(word: UInt64) -> Option[MatrixProvider] {
+    match word {
+        0 => .Some(.Auto),
+        1 => .Some(.Mps),
+        2 => .Some(.Vulkan),
+        3 => .Some(.Generated),
+        _ => .None,
+    }
+}
+
+/// Actual device and immutable runtime execution configuration. Physical
+/// identifiers are independent of the process-local profiling identity.
+@(copyable, derive(Equatable, Equivalent, Debug, Release))
+pub struct ExecutionDeviceIdentity {
+    backend: ExecutionBackend,
+    matrix_provider: MatrixProvider,
+    resolved_matrix_provider: MatrixProvider,
+    float32_mode: Float32Mode,
+    physical: [UInt64; 2],
+    driver_version: UInt64,
+    requested_float32_mode: Float32Request,
+    interop_available: Bool,
+}
+
+/// One explicitly sampled diagnostic interval. Backing storage counts cover
+/// runtime-owned buffers. Device allocation metrics come from Metal, when
+/// available, and have a separate scope from process resident memory.
+@(copyable, derive(Release))
+struct DeviceStorageObservation {
+    host_ns: UInt64,
+    allocated_bytes: UInt64,
+    live_bytes: UInt64,
+    interval_peak_allocated_bytes: UInt64,
+    interval_peak_live_bytes: UInt64,
+    allocations: UInt64,
+    reuses: UInt64,
+    reused_bytes: UInt64,
+    active_submissions: UInt64,
+    interval_peak_submissions: UInt64,
+    metal_allocated_bytes: Option[UInt64],
+    metal_recommended_working_set_bytes: Option[UInt64],
 }
 
 @(opaque, linear)
@@ -37,6 +109,73 @@ impl Device {
         }
     }
 
+    /// With runtime capture and LINEA_PROFILE_STORAGE_INTERVALS=1, take
+    /// a consistent runtime storage snapshot and reset the interval peaks.
+    /// This observation does not wait for pending GPU commands.
+    pub fn take_storage_observation(self: Self) -> Result[DeviceStorageObservation, GpuError] {
+        let words = self.resource.take_storage_observation() else |code| {
+            return .Err(runtime_error(code))
+        }
+        .Ok(
+            .{
+                host_ns = words[0],
+                allocated_bytes = words[1],
+                live_bytes = words[2],
+                interval_peak_allocated_bytes = words[3],
+                interval_peak_live_bytes = words[4],
+                allocations = words[5],
+                reuses = words[6],
+                reused_bytes = words[7],
+                active_submissions = words[8],
+                interval_peak_submissions = words[9],
+                metal_allocated_bytes = if words[10] == 1 {
+                    .Some(words[11])
+                } else {
+                    .None
+                },
+                metal_recommended_working_set_bytes = if words[10] == 1 {
+                    .Some(words[12])
+                } else {
+                    .None
+                },
+            },
+        )
+    }
+
+    // Process-local device instance for validating resident plan bindings.
+    // Unlike execution_identity, separately opened devices do not compare equal.
+    internal fn instance(self: Self) -> UInt64 {
+        self.resource.instance()
+    }
+
+    /// Unknown physical identities cannot establish cross-process replay.
+    pub fn execution_identity(self: Self) -> Option[ExecutionDeviceIdentity] {
+        let words = self.resource.execution_identity()
+        if words[3] == 0 && words[4] == 0 {
+            return .None
+        }
+        let backend = match words[0] {
+            0 => ExecutionBackend.Vulkan,
+            1 => ExecutionBackend.Metal,
+            _ => return .None,
+        }
+        let provider = matrix_provider_from_word(words[1])?
+        let resolved = matrix_provider_from_word(words[8])?
+        let mode = match words[2] {
+            0 => Float32Mode.Software,
+            1 => Float32Mode.Guarded,
+            2 => Float32Mode.Native,
+            _ => return .None,
+        }
+        let request = match words[6] {
+            0 => Float32Request.Auto,
+            1 => Float32Request.Software,
+            2 => Float32Request.Guarded,
+            _ => return .None,
+        }
+        .Some(.{ backend, matrix_provider = provider, resolved_matrix_provider = resolved, float32_mode = mode, physical = [words[3], words[4]], driver_version = words[5], requested_float32_mode = request, interop_available = words[7] == 1 })
+    }
+
     test "opening a device reports unavailable capability or owns a device" {
         match Device.open() {
             Ok(device) => device.release(),
@@ -46,6 +185,15 @@ impl Device {
             },
         }
         .Ok(())
+    }
+
+    test "device identity survives reopening on the same execution configuration" {
+        defer let first = Device.open() else |_| {
+            return .Err(testing.skip("GPU device unavailable"))
+        }
+        defer let second = Device.open().unwrap()
+        let identity = first.execution_identity().unwrap()
+        testing.assert_eq(second.execution_identity(), .Some(identity), "physical GPU and execution configuration changed")
     }
 
     pub fn upload[T: Element, let rank: UInt64](self: Self, values: mem.Slice[T], shape: [UInt64; rank]) -> Result[tensor.Tensor[T, rank, Storage[T]], GpuError] {
@@ -140,6 +288,12 @@ impl tensor.AllocationDomain for Device {
 
 impl tensor.RandomDomain for Device {
     fn uniform_samples(self: Self, key: tensor.RandomKey, count: UInt64) -> Result[Storage, GpuError] where carries() {
+        completed(self.uniform_job(key, count)?)
+    }
+}
+
+impl Device {
+    fn uniform_job(self: Self, key: tensor.RandomKey, count: UInt64) -> Result[mem.GpuJob[mem.GpuBuffer], GpuError] where carries() {
         if count > UInt64(UInt32.max) {
             return .Err(.Shape)
         }
@@ -147,7 +301,32 @@ impl tensor.RandomDomain for Device {
             Ok(value) => value,
             Err(code) => return .Err(runtime_error(code)),
         }
-        random_samples(buffer, key)
+        random_job(buffer, key)
+    }
+
+    /// Queue row-major Philox draws followed by inverted dropout scaling.
+    /// Save a read-only dependency before consuming this mask in the forward zip.
+    pub fn dropout_mask_pending[let rank: UInt64](self: Self, rule: tensor.Dropout, key: tensor.RandomKey, shape: [UInt64; rank]) -> Result[Option[Pending[mem.GpuBuffer, Float32, rank]], GpuError] where carries() {
+        if !rule.enabled() {
+            return .Ok(.None)
+        }
+        let count = tensor.float_count(shape) else {
+            return .Err(.Shape)
+        }
+        if count > UInt64(UInt32.max) {
+            return .Err(.Shape)
+        }
+        let buffer = match self.resource.allocate(count * 4) {
+            Ok(value) => value,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        let (seed, stream, offset) = key.parameters()
+        let (threshold, multiplier) = rule.mask_parameters()
+        let job = match mem.gpu_random_dropout_mask(buffer, seed, stream, offset, threshold, multiplier) {
+            Ok(value) => value,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        .Ok(.Some(.{ job, shape = copy(shape), inputs = .{} }))
     }
 }
 
@@ -212,10 +391,7 @@ impl Arena {
     }
 
     pub fn reset(inout self: Self) -> Result[(), GpuError] {
-        match &self.resource.reset() {
-            Ok(_) => .Ok(()),
-            Err(code) => .Err(runtime_error(code)),
-        }
+        (&self.resource.reset()).map_err(|sink code| runtime_error(code))
     }
 
     test "reset permits another epoch after the last observation" {
@@ -301,16 +477,13 @@ impl tensor.RandomDomain for ArenaHandle {
             Ok(value) => value,
             Err(code) => return .Err(runtime_error(code)),
         }
-        random_samples(buffer, key)
+        completed(random_job(buffer, key)?)
     }
 }
 
-fn random_samples[B: mem.GpuResidentBuffer](sink buffer: B, key: tensor.RandomKey) -> Result[Resident[B, Float32], GpuError] where carries(.Ok: buffer) {
-    let (seed, stream) = key.parameters()
-    match mem.gpu_random_uniform(buffer, seed, stream) {
-        Ok(job) => completed(job),
-        Err(code) => .Err(runtime_error(code)),
-    }
+fn random_job[B: mem.GpuResidentBuffer](sink buffer: B, key: tensor.RandomKey) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: buffer) {
+    let (seed, stream, offset) = key.parameters()
+    mem.gpu_random_uniform(buffer, seed, stream, offset).map_err(|sink code| runtime_error(code))
 }
 
 // The sealed element contract admits only the types the device storage ABI
@@ -331,15 +504,130 @@ impl Element for Int64 {}
 
 impl Element for Float64 {}
 
-fn element_count[T: Element, let rank: UInt64](shape: [UInt64; rank]) -> Option[UInt64] {
-    match tensor.element_count(shape) {
-        Some(count) => if count <= UInt64.max / mem.gpu_size[T]() {
-            .Some(count)
-        } else {
-            .None
-        },
-        None => .None,
+fn output_bytes[T: Element](count: UInt64) -> Option[UInt64] {
+    let size = mem.gpu_size[T]()
+    if count > UInt64.max / size {
+        return .None
     }
+    .Some(count * size)
+}
+
+fn element_count[T: Element, let rank: UInt64](shape: [UInt64; rank]) -> Option[UInt64] {
+    let count = tensor.element_count(shape)?
+    if count > UInt64.max / mem.gpu_size[T]() {
+        return .None
+    }
+    .Some(count)
+}
+
+test "GPU element count checks native byte width after scalar and empty dimensions" {
+    testing.assert_eq(element_count[Float32, 0]([]), .Some(UInt64(1)), "scalar element count")?
+    testing.assert_eq(element_count[Float64, 3]([UInt64.max, 2, 0]), .Some(UInt64(0)), "empty extent avoids prior multiplication overflow")?
+    testing.assert_eq(element_count[Float32, 2]([UInt64.max, 2]), .None, "overflowed shape")?
+    let count = UInt64.max / mem.gpu_size[UInt32]()
+    testing.assert_eq(element_count[UInt32, 1]([count]), .Some(count), "four-byte element admitted")?
+    testing.assert_eq(element_count[UInt64, 1]([count]), .None, "eight-byte extent refused")
+}
+
+test "GPU runtime error conversion preserves successful and failure payloads" {
+    let success: Result[UInt64, Int64] = .Ok(17)
+    testing.assert_eq(success.map_err(|sink code| runtime_error(code)), .Ok(UInt64(17)), "success changed")?
+    let unavailable: Result[UInt64, Int64] = .Err(-19)
+    testing.assert_eq(unavailable.map_err(|sink code| runtime_error(code)), .Err(GpuError.Unavailable), "unavailable mapping")?
+    let allocation: Result[UInt64, Int64] = .Err(-12)
+    testing.assert_eq(allocation.map_err(|sink code| runtime_error(code)), .Err(GpuError.Allocation), "allocation mapping")?
+    let other: Result[UInt64, Int64] = .Err(-77)
+    testing.assert_eq(other.map_err(|sink code| runtime_error(code)), .Err(GpuError.Runtime(-77)), "raw failure code retained")
+}
+
+// Refresh a complete, exclusively owned input allocation without allocating
+// another device buffer. The execution plan invalidates itself if this fails.
+internal fn overwrite_input[T: Element, let rank: UInt64](inout value: tensor.Tensor[T, rank, Storage[T]], values: mem.Slice[T]) -> Result[(), GpuError] {
+    if element_count[T, rank](value.dimensions()) != .Some(values.length()) {
+        return .Err(.Shape)
+    }
+    var update = inout [values] |inout storage: Storage[T]| -> Result[(), GpuError] where carries() {
+        mem.gpu_copy_slice(&storage.buffer, values).map_err(|sink error| runtime_error(error))
+    }
+    &value.update_storage(&update)
+}
+
+// Overwrite consecutive matrix rows from a resident matrix on the same
+// device instance. Bounds and width are checked before any submission.
+// Empty ranges are shape-checked no-ops, including across device instances.
+// On execution failure the changed range may be incomplete; its caller
+// must discard or restore that range before reading it again.
+pub fn overwrite_rows[T: Element, S: mem.GpuResidentBuffer, D: mem.GpuResidentBuffer](inout destination: tensor.Matrix[T, Resident[D, T]], source: tensor.Matrix[T, Resident[S, T]], first: UInt64) -> Result[(), GpuError] where carries() {
+    let dimensions = destination.dimensions()
+    let supplied = source.dimensions()
+    let rows = dimensions[0]
+    let columns = dimensions[1]
+    let incoming = supplied[0]
+    let width = supplied[1]
+    if columns != width || first > rows || incoming > rows - first {
+        return .Err(.Shape)
+    }
+    if incoming == 0 || width == 0 {
+        return .Ok(())
+    }
+    // Tensor dimensions already match storage, including its native word
+    // representation (Booleans use one word; wide scalars use two).
+    let words = mem.gpu_size[T]() / 4
+    let start = first * columns * words
+    let input = source.storage()
+    var store = inout [input, start] |inout storage: Resident[D, T]| -> Result[(), GpuError] where carries() {
+        mem.gpu_store_words(input.buffer, &storage.buffer, start).map_err(|sink error| runtime_error(error))
+    }
+    &destination.update_storage(&store)
+}
+
+// The right operand consists of a visible prefix and its unused capacity.
+// A physically contiguous row prefix admits a single matrix product; a
+// packed multi-head table needs separate head strides and is not admitted.
+@copyable
+pub enum PrefixLayout {
+    Rows,
+    RowsTransposed,
+}
+
+struct PrefixProduct {
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+    transposed: Bool,
+}
+
+fn prefix_product(a: [UInt64; 2], b: [UInt64; 2], visible: UInt64, layout: PrefixLayout) -> Option[PrefixProduct] {
+    if visible > b[0] {
+        return .None
+    }
+    let (inner, columns, transposed) = match layout {
+        Rows => (visible, b[1], false),
+        RowsTransposed => (b[1], visible, true),
+    }
+    if a[1] != inner || element_count[Float32, 2]([a[0], columns]).is_none() {
+        return .None
+    }
+    .Some(.{ rows = a[0], inner, columns, transposed })
+}
+
+/// Multiply by the visible rows of a resident Float32 matrix. Rows treats
+/// the prefix as [visible, width]; RowsTransposed treats it as [width, visible].
+/// The suffix is never read, including nonfinite contents. The result owns
+/// its usual output allocation and neither operand is copied or transferred.
+pub fn matmul_prefix[B: mem.GpuResidentBuffer](left: tensor.Matrix[Float32, Resident[B]], right: tensor.Matrix[Float32, Resident[B]], visible: UInt64, layout: PrefixLayout = .Rows, policy: tensor.MatrixArithmetic = .Accelerated) -> Result[tensor.Matrix[Float32, Resident[B]], GpuError] where carries(.Ok: left) {
+    let product = prefix_product(left.dimensions(), right.dimensions(), visible, layout) else {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_matrix[Float32]()
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let result: Resident[B, Float32] = match mem.GpuJob.batched_matmul_direct(left.storage().buffer, right.storage().buffer, kernel, 1, product.rows, product.inner, product.columns, output_bytes: 4, transpose_right: product.transposed, accelerated: policy == .Accelerated) {
+        Ok(job) => completed(job)?,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    tensor.Tensor.from_storage(result, [product.rows, product.columns])
 }
 
 // Storage owns a device allocation; shape and operations belong to std.tensor.
@@ -363,15 +651,14 @@ impl[B: mem.GpuResidentBuffer, T: Element] Resident[B, T] {
     fn gather_job(self: Self, plan: tensor.RowGatherPlan) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: self) {
         let element_bytes = mem.gpu_size[T]()
         let source_bytes = self.buffer.resident_bytes()
-        let count = plan.length()
-        if source_bytes % element_bytes != 0 || source_bytes / element_bytes != plan.source_length() || count > UInt64.max / element_bytes {
+        if source_bytes % element_bytes != 0 || source_bytes / element_bytes != plan.source_length() {
+            return .Err(.Shape)
+        }
+        let bytes = output_bytes[T](plan.length()) else {
             return .Err(.Shape)
         }
         let dimensions = plan.source_dimensions()
-        match mem.GpuJob.gather_rows(self.buffer, plan.indices(), dimensions[0], dimensions[1], count * element_bytes, element_bytes) {
-            Ok(job) => .Ok(job),
-            Err(code) => .Err(runtime_error(code)),
-        }
+        mem.GpuJob.gather_rows(self.buffer, plan.indices(), dimensions[0], dimensions[1], bytes, element_bytes).map_err(|sink code| runtime_error(code))
     }
 }
 
@@ -416,10 +703,13 @@ impl[B: mem.GpuResidentBuffer, T: Element] Resident[B, T] {
 
     fn copy_strided[let rank: UInt64](self: Self, shape: [UInt64; rank], strides: [UInt64; rank], count: UInt64, first: UInt64) -> Result[Self, GpuError] where carries(.Ok: self) {
         let element_bytes = mem.gpu_size[T]()
-        if count > UInt64.max / element_bytes {
+        if self.buffer.resident_bytes() % element_bytes != 0 {
             return .Err(.Shape)
         }
-        match mem.GpuJob.copy_strided(self.buffer, shape, strides, count * element_bytes, element_bytes, first) {
+        let bytes = output_bytes[T](count) else {
+            return .Err(.Shape)
+        }
+        match mem.GpuJob.copy_strided(self.buffer, shape, strides, bytes, element_bytes, first) {
             Ok(job) => completed(job),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -473,24 +763,52 @@ test "resident Float32 logarithm matches CPU bits and a decimal oracle" {
     }
 }
 
+fn axis_reduce_kernel[T: Element, B: tensor.BinaryBody](body: B) -> Option[mem.GpuKernel] where B.Element == T {
+    let kernel = tensor.device_binary(body)
+    if mem.gpu_size[T]() != 4 || !kernel.is_available() {
+        return .None
+    }
+    .Some(kernel)
+}
+
 impl[B: mem.GpuResidentBuffer, T: Element] tensor.AxisReductionStorage[T] for Resident[B, T] {
     fn reduce_axes[let rank: UInt64, C: tensor.BinaryBody](self: Self, plan: tensor.AxisReductionPlan[rank], initial: T, body: C) -> Result[Self, GpuError] where C.Element == T {
-        let kernel = tensor.device_binary(body)
-        if mem.gpu_size[T]() != 4 || !kernel.is_available() {
+        let kernel = axis_reduce_kernel[T, C](body) else {
             return .Err(.UnsupportedFunction)
         }
+        self.run_axis_reduction(plan, kernel, mem.gpu_bits(initial), compensated: false)
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element] Resident[B, T] {
+    fn run_axis_reduction[let rank: UInt64](self: Self, plan: tensor.AxisReductionPlan[rank], kernel: mem.GpuKernel, initial_bits: UInt64, compensated: Bool) -> Result[Self, GpuError] {
         let input_shape = plan.input_dimensions()
-        if tensor.element_count(input_shape) != .Some(self.buffer.resident_bytes() / 4) {
+        let source_bytes = self.buffer.resident_bytes()
+        if source_bytes % 4 != 0 || tensor.element_count(input_shape) != .Some(source_bytes / 4) {
             return .Err(.Shape)
         }
-        let count = plan.length()
-        if count > UInt64.max / 4 {
+        let bytes = output_bytes[T](plan.length()) else {
             return .Err(.Shape)
         }
-        match mem.GpuJob.reduce_axes(self.buffer, kernel, input_shape, plan.dimensions(), count * 4, mem.gpu_bits(initial)) {
+        match mem.GpuJob.reduce_axes(self.buffer, kernel, input_shape, plan.dimensions(), bytes, initial_bits, compensated) {
             Ok(job) => completed(job),
             Err(code) => .Err(runtime_error(code)),
         }
+    }
+}
+
+internal trait SoftmaxElement: Element {}
+
+impl SoftmaxElement for Float32 {}
+
+impl[B: mem.GpuResidentBuffer, T: SoftmaxElement] tensor.SoftmaxStorage[T] for Resident[B, T] {
+    fn sum_softmax_weights[let rank: UInt64](self: Self, plan: tensor.AxisReductionPlan[rank]) -> Result[Self, GpuError] {
+        let add: fn(left: Float32, right: Float32) -> Float32 = tensor.add_elements
+        let kernel = tensor.device_binary(add)
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        self.run_axis_reduction(plan, kernel, 0, compensated: true)
     }
 }
 
@@ -588,13 +906,13 @@ impl WindowElement for Float32 {}
 
 impl[B: mem.GpuResidentBuffer, T: WindowElement] tensor.MaxPoolStorage[T] for Resident[B, T] {
     fn max_pool_windows[let rank: UInt64](self: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
-        self.pool_windows(plan, false)
+        self.pool_windows(plan, mean: false)
     }
 }
 
 impl[B: mem.GpuResidentBuffer, T: WindowElement] tensor.MeanPoolStorage[T] for Resident[B, T] {
     fn mean_pool_windows[let output_rank: UInt64](self: Self, plan: tensor.WindowPlan[output_rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
-        self.pool_windows(plan, true)
+        self.pool_windows(plan, mean: true)
     }
 }
 
@@ -687,6 +1005,194 @@ impl[B: mem.GpuResidentBuffer, T: ArgmaxElement] tensor.ArgmaxStorage[T] for Res
     }
 }
 
+// One UInt32 per row. UInt32.max flags any nonfinite score. A valid
+// coordinate is always smaller because the runtime bounds the element count.
+internal fn classify_rows[B: mem.GpuResidentBuffer](logits: tensor.Matrix[Float32, Resident[B, Float32]], last: Bool) -> Result[tensor.Tensor[UInt32, 1, Resident[B, UInt32]], GpuError] where carries(.Ok: logits) {
+    let shape = logits.dimensions()
+    let job = match mem.GpuJob.classify_rows((*logits.storage()).buffer, shape[0], shape[1], last) {
+        Ok(value) => value,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    let result: Resident[B, UInt32] = completed(job)?
+    tensor.Tensor.from_storage(result, [shape[0]])
+}
+
+test "resident classification preserves ties and rejects nonfinite scores anywhere in a row" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    let scores = [
+        Float32(-3.0),
+        -2.0,
+        -2.0,
+        -9.0,
+        Float32.from_bits(2147483648),
+        0.0,
+        -1.0,
+        -2.0,
+        Float32.from_bits(1),
+        0.0,
+        Float32.from_bits(2),
+        -1.0,
+        Float32.from_bits(2143289344),
+        2.0,
+        3.0,
+        4.0,
+        Float32(1.0),
+        2.0,
+        Float32.from_bits(2139095040),
+        4.0,
+        Float32(4.0),
+        2.0,
+        3.0,
+        Float32.from_bits(4286578688),
+    ]
+    defer let input = device.upload(scores.as_slice(), [UInt64(6), 4]).unwrap()
+    defer let first = classify_rows(input, false).unwrap()
+    defer let last = classify_rows(input, true).unwrap()
+    defer let a = download(first).unwrap()
+    defer let b = download(last).unwrap()
+    testing.assert(a.as_slice() == [UInt32(1), 0, 2, UInt32.max, UInt32.max, UInt32.max].as_slice(), "first class or finite check")?
+    testing.assert(b.as_slice() == [UInt32(2), 1, 2, UInt32.max, UInt32.max, UInt32.max].as_slice(), "last class or finite check")?
+    defer var wide = mem.Vec.filled(8192, Float32(-1.0)).unwrap()
+    wide[4095] = 2.0
+    wide[4096] = 2.0
+    defer let logits = device.upload(wide.as_slice(), [UInt64(2), 4096]).unwrap()
+    defer let classes = classify_rows(logits, false).unwrap()
+    defer let indices = download(classes).unwrap()
+    testing.assert(indices.as_slice() == [UInt32(4095), 0].as_slice(), "class indices across row boundaries")
+}
+
+test "resident prefix products read only live cache rows in either layout" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    let nan = Float32.from_bits(2143289344)
+    let inf = Float32.from_bits(2139095040)
+    let original = [Float32(3.0), 4.0, nan, inf, inf, nan, nan, inf]
+    let inserted = [Float32(5.0), 6.0]
+    let query_data = [Float32(1.0), 2.0]
+    defer var cache = device.upload(original.as_slice(), [UInt64(4), 2]).unwrap()
+    defer let update = device.upload(inserted.as_slice(), [UInt64(1), 2]).unwrap()
+    defer let query = device.upload(query_data.as_slice(), [UInt64(1), 2]).unwrap()
+    defer let cpu_query = tensor.matrix([[Float32(1.0), 2.0]]).unwrap()
+    defer let cpu_cache = tensor.matrix([[Float32(3.0), 4.0], [5.0, 6.0]]).unwrap()
+    defer let cpu_transposed = tensor.matrix([[Float32(3.0), 5.0], [4.0, 6.0]]).unwrap()
+    for policy in [tensor.MatrixArithmetic.Strict, .Accelerated] {
+        defer let initial = matmul_prefix(query, cache, 1, .RowsTransposed, policy).unwrap()
+        defer let initial_host = download(initial).unwrap()
+        testing.assert_eq(initial_host.as_slice(), [Float32(11.0)].as_slice(), "unwritten suffix entered query-key product")?
+    }
+    overwrite_rows(&cache, update, 1).unwrap()
+    for policy in [tensor.MatrixArithmetic.Strict, .Accelerated] {
+        defer let keys = matmul_prefix(query, cache, 2, .RowsTransposed, policy).unwrap()
+        defer let expected_keys = cpu_query.matmul(cpu_transposed, policy).unwrap()
+        defer let host_keys = download(keys).unwrap()
+        testing.assert_eq(keys.dimensions(), [UInt64(1), 2], "query-key prefix shape changed")?
+        testing.assert_eq(host_keys.as_slice(), expected_keys.values(), "query-key prefix differs from independent compact product")?
+        defer let values = matmul_prefix(query, cache, 2, .Rows, policy).unwrap()
+        defer let expected_values = cpu_query.matmul(cpu_cache, policy).unwrap()
+        defer let host_values = download(values).unwrap()
+        testing.assert_eq(values.dimensions(), [UInt64(1), 2], "probability-value prefix shape changed")?
+        testing.assert_eq(host_values.as_slice(), expected_values.values(), "probability-value prefix differs from independent compact product")?
+        defer let scaled = keys.map(|score: Float32| score * 0.25).unwrap()
+        defer let probabilities = scaled.softmax(axis: 1).unwrap()
+        defer let attended = matmul_prefix(probabilities, cache, 2, .Rows, policy).unwrap()
+        defer let observed = download(attended).unwrap()
+        let table = [[Float32(3.0), 4.0], [5.0, 6.0], [nan, inf], [inf, nan]]
+        let reference = tensor.attend_prefix(query_data, table, table, 2, 0.25).unwrap()
+        for column in UInt64(0)..2 {
+            testing.assert((observed[column] - reference.output[column]).abs() <= 0.00001, "live attention differs from independent prefix row")?
+        }
+        let beyond = match matmul_prefix(query, cache, 5, .RowsTransposed, policy) {
+            Ok(result) => {
+                result.release()
+                false
+            },
+            Err(error) => error == .Shape,
+        }
+        testing.assert(beyond, "prefix past capacity was admitted")?
+        let wrong = match matmul_prefix(query, cache, 1, .Rows, policy) {
+            Ok(result) => {
+                result.release()
+                false
+            },
+            Err(error) => error == .Shape,
+        }
+        testing.assert(wrong, "wrong left contraction width was admitted")?
+    }
+    defer let other = Device.open().unwrap()
+    defer let foreign = other.upload(original.as_slice(), [UInt64(4), 2]).unwrap()
+    let refused = match matmul_prefix(query, foreign, 1, .RowsTransposed, .Strict) {
+        Ok(result) => {
+            result.release()
+            false
+        },
+        Err(error) => error == .Runtime(-22),
+    }
+    testing.assert(refused, "prefix product admitted a separately opened device")?
+    defer let empty = matmul_prefix(query, cache, 0, .RowsTransposed, .Strict).unwrap()
+    testing.assert_eq(empty.dimensions(), [UInt64(1), 0], "empty transposed prefix has wrong shape")?
+    let no_scores: [Float32; 0] = []
+    defer let scores = device.upload(no_scores.as_slice(), [UInt64(1), 0]).unwrap()
+    defer let zero = matmul_prefix(scores, cache, 0, .Rows, .Strict).unwrap()
+    defer let zero_host = download(zero).unwrap()
+    testing.assert_eq(zero_host.as_slice(), [Float32(0.0), 0.0].as_slice(), "empty sum touched excluded rows")?
+}
+
+test "resident row overwrite preserves prefix suffix and wide element bits" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    let original = [UInt64(1), 2, 3, 4, 5, 6, 7, 8]
+    let added = [UInt64.max, UInt64(9223372036854775807) + 1, 0, 99]
+    defer var target = device.upload(original.as_slice(), [UInt64(4), 2]).unwrap()
+    defer let source = device.upload(added.as_slice(), [UInt64(2), 2]).unwrap()
+    testing.assert_eq(overwrite_rows(&target, source, 3), .Err(GpuError.Shape), "out of capacity store was accepted")?
+    overwrite_rows(&target, source, 1).unwrap()
+    defer let actual = download(target).unwrap()
+    let expected = [original[0], original[1], added[0], added[1], added[2], added[3], original[6], original[7]]
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "row overwrite changed adjacent or wide words")?
+    defer let untouched = download(source).unwrap()
+    testing.assert_eq(untouched.as_slice(), added.as_slice(), "row overwrite changed source")?
+    defer let other = Device.open().unwrap()
+    defer let foreign = other.upload(added.as_slice(), [UInt64(2), 2]).unwrap()
+    testing.assert_eq(overwrite_rows(&target, foreign, 1), .Err(GpuError.Runtime(-22)), "another device instance was accepted")?
+    defer let after = download(target).unwrap()
+    testing.assert_eq(after.as_slice(), expected.as_slice(), "refusal changed the destination")?
+}
+
+test "resident row overwrite copies multiple workgroups and a partial tail" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    var values: [UInt32; 130] = mem.filled(UInt32(0))
+    for i in UInt64(0)..130 {
+        values[i] = UInt32(i) + 1
+    }
+    let zeros: [UInt32; 260] = mem.filled(UInt32(0))
+    defer var target = device.upload(zeros.as_slice(), [UInt64(4), 65]).unwrap()
+    defer let source = device.upload(values.as_slice(), [UInt64(2), 65]).unwrap()
+    overwrite_rows(&target, source, 1).unwrap()
+    defer let actual = download(target).unwrap()
+    for i in UInt64(0)..260 {
+        let expected = if i < 65 || i >= 195 {
+            UInt32(0)
+        } else {
+            values[i - 65]
+        }
+        testing.assert_eq(actual.as_slice()[i], expected, "multi-workgroup row store changed a word")?
+    }
+}
+
 test "resident tensor broadcast preserves wide bits across an interior axis" {
     defer let device = match Device.open() {
         Ok(value) => value,
@@ -766,6 +1272,76 @@ test "resident broadcast zip aligns trailing axes and preserves operand order" {
     testing.assert_eq(empty_output.length(), UInt64(0), "an empty broadcast zip exposed an element")?
 }
 
+test "resident row softmax matches host bits and handles exceptional values" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    let negative_infinity = Float32.from_bits(4286578688)
+    let logits = tensor.softmax_reference_logits()
+    defer let output = {
+        defer let input = device.matrix(logits).unwrap()
+        match input.softmax(axis: 2) {
+            Err(error) => testing.assert_eq(error, GpuError.Shape, "resident softmax accepted an invalid axis")?,
+            Ok(value) => {
+                value.release()
+                return testing.assert(false, "resident softmax accepted an invalid axis")
+            },
+        }
+        input.softmax(axis: 1).unwrap()
+    }
+    defer let actual = download(output).unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(5), 3], "resident softmax changed the input shape")?
+    tensor.check_softmax_reference(actual.as_slice())?
+    defer let cpu_logits = tensor.matrix(logits).unwrap()
+    defer let expected = cpu_logits.softmax(axis: 1).unwrap()
+    for index in UInt64(0)..15 {
+        testing.assert_eq(actual[index].to_bits(), expected.values()[index].to_bits(), "resident softmax differs from CPU bits")?
+    }
+
+    defer let skewed = tensor.skewed_softmax_logits()
+    let skewed_shape = [UInt64(100001), 2]
+    defer let skewed_input = device.upload(skewed.as_slice(), skewed_shape).unwrap()
+    defer let normalized = skewed_input.softmax(axis: 0).unwrap()
+    defer let skewed_host = download(normalized).unwrap()
+    tensor.check_skewed_softmax(skewed_host.as_slice())?
+    defer let skewed_cpu = tensor.from_slice(skewed.as_slice(), skewed_shape).unwrap()
+    defer let skewed_expected = skewed_cpu.softmax(axis: 0).unwrap()
+    for index in UInt64(0)..skewed_host.length() {
+        testing.assert_eq(skewed_host[index].to_bits(), skewed_expected.values()[index].to_bits(), "skewed resident softmax differs from CPU bits")?
+    }
+
+    let positive_infinity = Float32.from_bits(2139095040)
+    let nan = Float32.from_bits(4290772993)
+    defer let nonfinite_input = device.matrix([[positive_infinity, 1.0], [negative_infinity, negative_infinity], [nan, 1.0]]).unwrap()
+    defer let nonfinite_output = nonfinite_input.softmax(axis: 1).unwrap()
+    defer let nonfinite = download(nonfinite_output).unwrap()
+    testing.assert_eq(nonfinite.length(), UInt64(6), "resident softmax lost a nonfinite row")?
+    for index in UInt64(0)..6 {
+        testing.assert_eq(nonfinite[index].to_bits(), UInt32(2143289344), "undefined resident row lost its canonical NaN")?
+    }
+
+    let empty: [Float32; 0] = []
+    let empty_shape = [UInt64.max, 0, UInt64.max]
+    defer let empty_input = device.upload(empty.as_slice(), empty_shape).unwrap()
+    defer let empty_output = empty_input.softmax(axis: 1).unwrap()
+    defer let empty_host = download(empty_output).unwrap()
+    testing.assert_eq(empty_output.dimensions(), empty_shape, "resident softmax changed an empty axis")?
+    testing.assert_eq(empty_host.length(), UInt64(0), "resident softmax exposed a value in an empty row")?
+
+    defer var arena = Arena.open(device, byte_limit: 65536).unwrap()
+    let large: [Float32; 12288] = mem.filled(1000.0)
+    let confined = arena.handle().upload(large.as_slice(), [UInt64(1), 12288]).unwrap()
+    match confined.softmax(axis: 1) {
+        Err(error) => testing.assert_eq(error, GpuError.Allocation, "resident softmax reported the wrong allocation failure")?,
+        Ok(_) => return testing.assert(false, "resident softmax exceeded the arena's allocation cap"),
+    }
+    defer let source = download(confined).unwrap()
+    testing.assert_eq(source[0], Float32(1000.0), "resident softmax changed the refused input")?
+    &arena.reset().unwrap()
+}
+
 impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] {
     type Error = GpuError
 
@@ -792,7 +1368,7 @@ impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] 
     }
 
     fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, GpuError] where B.Element == T {
-        let kernel = tensor.device_binary(body)
+        let kernel = tensor.device_zip(body)
         if !kernel.is_available() {
             return .Err(.UnsupportedFunction)
         }
@@ -807,17 +1383,22 @@ impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] 
         match mem.GpuJob.reduce(self.buffer, kernel, mem.gpu_bits(initial), mem.gpu_size[T]()) { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
     }
 
-    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, GpuError] {
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: tensor.MatrixArithmetic) -> Result[Self, GpuError] {
         let kernel = mem.gpu_matrix[T]()
         if !kernel.is_available() {
             return .Err(.UnsupportedFunction)
         }
-        match mem.GpuJob.matmul(self.buffer, right.buffer, kernel, rows, inner, columns, mem.gpu_size[T]()) { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
+        let pending = if policy == .Accelerated {
+            mem.GpuJob.batched_matmul(self.buffer, right.buffer, kernel, 1, rows, inner, columns, mem.gpu_size[T](), true)
+        } else {
+            mem.GpuJob.matmul(self.buffer, right.buffer, kernel, rows, inner, columns, mem.gpu_size[T]())
+        }
+        match pending { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
     }
 }
 
 impl[R: mem.GpuResidentBuffer, T: Element] tensor.BatchedMatmulStorage[T] for Resident[R, T] {
-    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, GpuError] where carries(.Ok: self, right) {
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: tensor.MatrixArithmetic) -> Result[Self, GpuError] where carries(.Ok: self, right) {
         let left_count = element_count[T, 3]([batches, rows, inner]) else {
             return .Err(.Shape)
         }
@@ -832,7 +1413,7 @@ impl[R: mem.GpuResidentBuffer, T: Element] tensor.BatchedMatmulStorage[T] for Re
         if !kernel.is_available() {
             return .Err(.UnsupportedFunction)
         }
-        match mem.GpuJob.batched_matmul(self.buffer, right.buffer, kernel, batches, rows, inner, columns, size) {
+        match mem.GpuJob.batched_matmul(self.buffer, right.buffer, kernel, batches, rows, inner, columns, size, policy == .Accelerated) {
             Ok(job) => completed(job),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -1245,37 +1826,232 @@ pub fn matmul_map[B: mem.GpuResidentBuffer, I: Element, T: Element](
     compiled.run_product(left, right, shape, left_shape[1])
 }
 
+/// Scan a resident vector with an associative operation, preserving operand
+/// order. The operation must be total and associative on all intermediate
+/// values. The seed is applied once, even when it is not an identity.
+pub fn associative_scan[B: mem.GpuResidentBuffer](
+    input: tensor.Vector[UInt32, Resident[B, UInt32]],
+    initial: UInt32,
+    combine: fn(left: UInt32, right: UInt32) -> UInt32 where carries(),
+    exclusive: Bool = false,
+) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: input) {
+    let kernel = mem.gpu_scan_function(combine)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let job = match mem.GpuJob.scan_words((*input.storage()).buffer, kernel, initial, exclusive) {
+        Ok(value) => value,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    let result: Resident[B, UInt32] = completed(job)?
+    tensor.Tensor.from_storage(result, input.dimensions())
+}
+
+fn selection_word(value: Bool) -> UInt32 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+fn count_selected(left: UInt32, right: UInt32) -> UInt32 {
+    // The device admits at most UInt32.max / 4 words. Addition modulo 2^30
+    // is associative and exact for every prefix of this Boolean mask.
+    (left % 1073741824 + right % 1073741824) % 1073741824
+}
+
+fn valid_selection[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Bool {
+    let length = input.dimensions()[0]
+    length == selected.dimensions()[0] && length <= 1073741823 && mem.gpu_share_device((*input.storage()).buffer, (*selected.storage()).buffer)
+}
+
+fn selection_ranks[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: selected) {
+    if !valid_selection(input, selected) {
+        return .Err(.Shape)
+    }
+    defer let flags = map(selected, selection_word)?
+    associative_scan(flags, 0, count_selected)
+}
+
+fn compact_prefix[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], ranks: tensor.Vector[UInt32, Resident[B, UInt32]], count: UInt64) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: input) {
+    let job = match mem.GpuJob.compact_words((*input.storage()).buffer, (*ranks.storage()).buffer, count) {
+        Ok(value) => value,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    let result: Resident[B, UInt32] = completed(job)?
+    tensor.Tensor.from_storage(result, [count])
+}
+
+fn selection_count[B: mem.GpuResidentBuffer](ranks: tensor.Vector[UInt32, Resident[B, UInt32]]) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: ranks) {
+    let length = ranks.dimensions()[0]
+    if length != 0 {
+        return ranks.slice([length - 1], [UInt64(1)])
+    }
+    // An empty input has no final rank. Supply its known zero on this device.
+    defer var zero = (*ranks.storage()).buffer.sized_like(4) else |code| {
+        return .Err(runtime_error(code))
+    }
+    mem.gpu_copy_slice(&zero, [UInt32(0)].as_slice()).map_err(|sink code| runtime_error(code))?
+    let count: Resident[B, UInt32] = .{ buffer = zero }
+    tensor.Tensor.from_storage(count, [UInt64(1)])
+}
+
+/// Keep selected words in source order. Both vectors must have the same
+/// length and device. Only the final count crosses to the host to size the
+/// result. The returned vector remains resident.
+pub fn compact[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: input) {
+    defer let ranks = selection_ranks(input, selected)?
+    if input.dimensions()[0] == 0 {
+        return compact_prefix(input, ranks, 0)
+    }
+    defer let last = selection_count(ranks)?
+    defer let count = download(last)?
+    compact_prefix(input, ranks, UInt64(count[0]))
+}
+
+/// A stable selection with the original capacity and a resident count.
+/// Only the first count words are selected. Remaining words contain zero.
+@(opaque, derive(Release))
+struct CompactedWords[B: mem.GpuResidentBuffer] {
+    buffer: tensor.Vector[UInt32, Resident[B, UInt32]],
+    count: tensor.Vector[UInt32, Resident[B, UInt32]],
+}
+
+impl[B: mem.GpuResidentBuffer] CompactedWords[B] {
+    pub fn words(self: Self) -> borrow tensor.Vector[UInt32, Resident[B, UInt32]] where borrows(self) {
+        borrow self.buffer
+    }
+
+    pub fn count(self: Self) -> borrow tensor.Vector[UInt32, Resident[B, UInt32]] where borrows(self) {
+        borrow self.count
+    }
+
+    /// Read the logical count and return an exactly sized resident vector.
+    pub fn materialize(self: Self) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: self) {
+        defer let count = download(self.count)?
+        self.buffer.slice([UInt64(0)], [UInt64(count[0])])
+    }
+}
+
+/// A queued compaction owns the capacity buffer and its terminal count
+/// publication. Releasing an unused job settles the whole chain.
+@(opaque, derive(Release))
+struct PendingCompaction[B: mem.GpuResidentBuffer] {
+    buffer: tensor.Vector[UInt32, Resident[B, UInt32]],
+    count: mem.GpuJob[B],
+}
+
+impl[B: mem.GpuResidentBuffer] PendingCompaction[B] {
+    /// Wait for the count publication, which follows the scatter. Neither
+    /// the selected words nor their count need host readback.
+    pub fn complete(sink self: Self) -> Result[CompactedWords[B], GpuError] where carries(.Ok: self) {
+        let PendingCompaction { buffer, count } = self
+        defer let words = buffer
+        let scalar: Resident[B, UInt32] = completed(count)?
+        let length: tensor.Vector[UInt32, Resident[B, UInt32]] = tensor.Tensor.from_storage(scalar, [UInt64(1)])?
+        .Ok(.{ buffer = words, count = length })
+    }
+}
+
+/// Enqueue a stable selection, including the resident count, without a
+/// host wait between the map, scan, scatter and count stages.
+pub fn compact_pending[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[PendingCompaction[B], GpuError] where carries(.Ok: input, selected) {
+    if !valid_selection(input, selected) {
+        return .Err(.Shape)
+    }
+    let map = compile_pointwise[Bool, UInt32](selection_word)?
+    let scan = mem.gpu_scan_function(count_selected)
+    if !scan.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let (destination, count) = match mem.GpuJob.compact_pending((*input.storage()).buffer, (*selected.storage()).buffer, map.kernel, scan) {
+        Ok(pair) => pair,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    defer let pending_count = count
+    let words: Resident[B, UInt32] = .{ buffer = destination }
+    let buffer: tensor.Vector[UInt32, Resident[B, UInt32]] = tensor.Tensor.from_storage(words, input.dimensions())?
+    .Ok(.{ buffer, count = pending_count })
+}
+
+/// Keep the count on the device for a downstream resident consumer.
+pub fn compact_resident[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[CompactedWords[B], GpuError] where carries(.Ok: input, selected) {
+    compact_pending(input, selected)?.complete()
+}
+
 /// Copy tensor elements into an independently owned, typed host vector.
 pub fn download[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]]) -> Result[mem.Vec[T, mem.SystemAllocator], GpuError] {
     let downloaded: Result[mem.Vec[T, mem.SystemAllocator], Int64] = mem.Vec.gpu_download((*value.storage()).buffer)
-    match downloaded {
-        Ok(values) => .Ok(values),
-        Err(code) => .Err(runtime_error(code)),
-    }
+    downloaded.map_err(|sink code| runtime_error(code))
 }
 
 /// Replace the destination with a typed snapshot, reusing its capacity.
 pub fn download_into[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]], inout destination: mem.Vec[T, mem.SystemAllocator]) -> Result[(), GpuError] {
-    match &destination.gpu_download_into((*value.storage()).buffer) {
-        Ok(_) => .Ok(()),
-        Err(code) => .Err(runtime_error(code)),
+    download_into_in(value, &destination)
+}
+
+internal fn download_into_in[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator](value: tensor.Tensor[T, rank, Resident[B, T]], inout destination: mem.Vec[T, A]) -> Result[(), GpuError] {
+    (&destination.gpu_download_into((*value.storage()).buffer)).map_err(|sink code| runtime_error(code))
+}
+
+/// Download a resident matrix into an independent fixed array. Reuse scratch
+/// across calls. A shape mismatch leaves scratch untouched.
+pub fn download_matrix[let rows: UInt64, let columns: UInt64, T: Element + tensor.CpuArithmetic + Owned, B: mem.GpuResidentBuffer](value: tensor.Matrix[T, Resident[B, T]], inout scratch: mem.Vec[T, mem.SystemAllocator]) -> Result[[[T; columns]; rows], GpuError] where carries() {
+    if value.dimensions() != [rows, columns] {
+        return .Err(.Shape)
     }
+    download_into(value, &scratch)?
+    .Ok(tensor.fixed_matrix[rows, columns, T](scratch.as_slice()).unwrap())
+}
+
+test "fixed matrix downloads reuse host storage and check both dimensions before reading" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed"),
+    }
+    defer var scratch: mem.Vec[Float32] = mem.Vec.new()
+    defer let values = device.matrix([[Float32.from_bits(2147483648), Float32.from_bits(2143289345)], [1.0, 2.0]]).unwrap()
+    let first = download_matrix[2, 2, Float32, mem.GpuBuffer](values, &scratch).unwrap()
+    defer let small = device.matrix([[Float32(4.0), 5.0]]).unwrap()
+    testing.assert(download_matrix[2, 1, Float32, mem.GpuBuffer](small, &scratch).is_err(), "accepted swapped dimensions")?
+    testing.assert_eq(scratch.length(), UInt64(4), "wrong shape changed scratch")?
+    let second = download_matrix[1, 2, Float32, mem.GpuBuffer](small, &scratch).unwrap()
+    testing.assert_eq(second, [[Float32(4.0), 5.0]], "wrong row")?
+    defer let storage = scratch.into_row_allocation()
+    testing.assert(storage.capacity() >= 4, "lost capacity")?
+    testing.assert_eq(first[0][0].to_bits(), UInt32(2147483648), "overwrote negative zero")?
+    testing.assert_eq(first[0][1].to_bits(), UInt32(2143289345), "lost NaN payload")
+}
+
+test "fixed matrix downloads decode arena booleans and empty matrices" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed"),
+    }
+    defer let arena = Arena.open(device, 65536).unwrap()
+    defer var scratch: mem.Vec[Bool] = mem.Vec.new()
+    let flags = [[true, false, true]]
+    let input = arena.handle().matrix(flags).unwrap()
+    let result = download_matrix[1, 3, Bool, mem.GpuArenaView](input, &scratch).unwrap()
+    testing.assert_eq(result, flags, "Boolean words")?
+    let rows: [[Bool; 3]; 0] = []
+    let empty = arena.handle().matrix(rows).unwrap()
+    let output = download_matrix[0, 3, Bool, mem.GpuArenaView](empty, &scratch).unwrap()
+    testing.assert_eq(output.length(), UInt64(0), "empty matrix")?
+    testing.assert_eq(scratch.length(), UInt64(0), "stale snapshot")
 }
 
 /// Copy the contiguous device representation in native byte order.
 pub fn download_bytes[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]]) -> Result[mem.Vec[UInt8, mem.SystemAllocator], GpuError] {
-    match mem.gpu_download_bytes((*value.storage()).buffer) {
-        Ok(bytes) => .Ok(bytes),
-        Err(code) => .Err(runtime_error(code)),
-    }
+    mem.gpu_download_bytes((*value.storage()).buffer).map_err(|sink code| runtime_error(code))
 }
 
 /// Replace the destination with the native-order bytes of the tensor.
 pub fn download_bytes_into[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]], inout destination: mem.Vec[UInt8, mem.SystemAllocator]) -> Result[(), GpuError] {
-    match &destination.gpu_download_bytes_into((*value.storage()).buffer) {
-        Ok(_) => .Ok(()),
-        Err(code) => .Err(runtime_error(code)),
-    }
+    (&destination.gpu_download_bytes_into((*value.storage()).buffer)).map_err(|sink code| runtime_error(code))
 }
 
 test "raw byte downloads preserve the complete device representation" {
@@ -1651,7 +2427,7 @@ test "typed resident Boolean masks preserve logical values and device words" {
     defer let host_right = download(selected_right).unwrap()
     testing.assert(host_right.as_slice() == chosen.as_slice(), "right-hand resident mask selection differs")?
     let pending = submit_map(mask, mask_identity).unwrap()
-    let packed = pending.then_map(mask_word).unwrap()
+    let packed = pending.map(mask_word).unwrap()
     defer let packed_tensor = packed.wait().unwrap()
     defer let packed_host = download(packed_tensor).unwrap()
     let mask_words = [UInt32(1), 0, 0, 1]
