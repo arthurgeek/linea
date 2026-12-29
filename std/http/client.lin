@@ -633,6 +633,30 @@ impl[A: Allocator] ClientRequest[A] {
         }
     }
 
+    test "refusing a replacement keeps the previous body and content type" {
+        let walked = testing.each_allocation_failure(
+            mem.system(),
+            |allocator| -> Result[(), ClientError] {
+                defer var request = ClientRequest.new_in(allocator, "POST", "https://example.test/notes")?.with_body("text/plain", "first".as_bytes())?
+                let media = "application/vnd.example.long-replacement-media-type+json; charset=utf-8"
+                let bytes = "a longer replacement body that exceeds the original buffer capacity".as_bytes()
+                let result = &request.put_body(media, bytes)
+                if result.is_ok() {
+                    if request.header("Content-Type") != .Some(media) || request.body.as_slice() != bytes {
+                        return .Err(.InvalidRequest)
+                    }
+                } else {
+                    if request.header("Content-Type") != .Some("text/plain") || request.body.as_slice() != "first".as_bytes() {
+                        return .Err(.InvalidRequest)
+                    }
+                }
+                result
+            },
+            |error| error == ClientError.Allocation,
+        )
+        testing.assert(walked.is_ok(), "replacing an entity left the request inconsistent")
+    }
+
     test "a body replaces the one before it" {
         defer let request = ClientRequest.new("POST", "http://example.test/notes").unwrap().with_body("text/plain", "first".as_bytes()).unwrap().with_body("text/plain; charset=utf-8", "second".as_bytes()).unwrap()
         testing.assert_eq(request.header("Content-Type"), Option.Some("text/plain; charset=utf-8"), "the content type was not replaced")?
