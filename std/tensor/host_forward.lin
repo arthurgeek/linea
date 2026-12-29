@@ -378,12 +378,14 @@ impl CpuMatrixForwardPlan {
                     MeanCrossEntropy(args) => {
                         let input = self.matrix_at(args[0])
                         let target = labels.subspan(self.label_offsets[args[1]], input.dimensions()[0]).unwrap()
-                        defer let value = host_cross_entropy(*input, target, finite_only: self.training)?
                         if self.program.gradient(args[2]).is_some() {
-                            let derivative = host_cross_entropy_derivative(*input, target)?
+                            let (loss, derivative) = host_training_loss(*input, target, self.workers)?
+                            defer let value = loss
                             &losses.push(derivative).settled().map_err(gradient_oom)?
+                            value
+                        } else {
+                            host_cross_entropy(*input, target, finite_only: self.training)?
                         }
-                        value
                     },
                     MeanCrossEntropyBackward(incoming) => {
                         defer let derivative = (&losses.pop()) else {
@@ -996,6 +998,54 @@ test "CPU training replay retains scalar loss and adjoints with refreshed weight
     }
     testing.assert((&plan.run([UInt32(0), 3].as_slice(), zero.as_slice(), physical: 2, offset: 0)).is_err(), "invalid gather accepted")?
     testing.assert(plan.output_at(output).is_none() && plan.output_at(gradient).is_none(), "failed execution published stale state")
+}
+
+test "CPU training preserves ordered class loss and unscaled adjoints across worker tails" {
+    let rows = UInt64(259)
+    defer let labels = mem.Vec.from_fn(rows, |i| UInt32(i % 65)).unwrap()
+    for width in [UInt64(65), 256] {
+        let count = rows * width
+        defer let input = cpu_matrix_from_vec(
+            mem.Vec.from_fn(
+                count,
+                [width] |i| {
+                    if i == 0 {
+                        return Float32.from_bits(2147483648)
+                    }
+                    if i == 1 {
+                        return Float32.from_bits(1)
+                    }
+                    if i == width + 1 {
+                        return Float32(80.0)
+                    }
+                    Float32(i % 127) / 32.0 - 2.0
+                },
+            ).unwrap(),
+            [rows, width],
+        ).unwrap()
+        defer let expected = host_cross_entropy(input, labels.as_slice(), finite_only: true).unwrap()
+        for workers in [task.Policy.Sequential, .Threads(3)] {
+            let (loss, gradient) = host_training_loss(input, labels.as_slice(), workers).unwrap()
+            defer let actual = loss
+            defer let adjoints = gradient
+            testing.assert_eq(actual.values()[0].to_bits(), expected.values()[0].to_bits(), "class loss changed")?
+            for row in UInt64(0)..rows {
+                let base = row * width
+                let target = UInt64(labels[row])
+                let scores = input.values().subspan(base, width).unwrap()
+                let maximum = class_maximum(scores, 0, 1, width, false).unwrap()
+                var line = class_gradient(scores, 0, 1, width, Float32(maximum))
+                for column in UInt64(0)..width {
+                    let probability = competing_probability(&line, scores[column], column == target)
+                    if column != target {
+                        testing.assert_eq(adjoints.values()[base + column].to_bits(), probability.to_bits(), "class probability changed")?
+                    }
+                }
+                testing.assert_eq(adjoints.values()[base + target].to_bits(), (0.0 - line.competitors).to_bits(), "target derivative changed")?
+            }
+        }
+    }
+    .Ok(())
 }
 
 test "CPU training replay preserves resident nonfinite class loss refusal" {

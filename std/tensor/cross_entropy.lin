@@ -11,6 +11,7 @@ struct CrossEntropy[let rows: UInt64, let classes: UInt64] {
 // A single strided class line. Keep the competing mass in Float64 for both
 // fixed batches and the gradient tape. The target never subtracts one from
 // a rounded probability.
+@(copyable, derive(Release))
 struct ClassLine {
     maximum: Float64,
     target_score: Float64,
@@ -115,28 +116,47 @@ struct ClassGradient[T: GradientFloat] {
     correction: T,
 }
 
+impl[T: GradientFloat] ClassGradient[T] {
+    fn new(maximum: T) -> Self {
+        .{ maximum = copy(maximum), total = T.cpu_zero(), competitors = T.cpu_zero(), correction = T.cpu_zero() }
+    }
+
+    fn include_weight(inout self: Self, weight: T, inout correction: T) {
+        let (next, lost) = compensated_add(self.total, correction, weight, add_gradient[T], subtract_gradient[T])
+        self.total = next
+        correction = lost
+    }
+
+    fn probability(inout self: Self, weight: T, is_target: Bool) -> T where carries() {
+        let probability = if is_target && self.total == self.total {
+            T.cpu_zero()
+        } else {
+            weight.gradient_divide(self.total)
+        }
+        let (next, lost) = compensated_add(self.competitors, self.correction, probability, add_gradient[T], subtract_gradient[T])
+        self.competitors = next
+        self.correction = lost
+        probability
+    }
+}
+
 fn class_gradient[T: GradientFloat + Owned](values: mem.Slice[T], origin: UInt64, stride: UInt64, width: UInt64, maximum: T) -> ClassGradient[T] where carries() {
-    var total = T.cpu_zero()
+    var line = ClassGradient.new(maximum)
     var correction = T.cpu_zero()
     for column in UInt64(0)..width {
         let weight = values[origin + column * stride].gradient_subtract(maximum).gradient_exp()
-        let (next, lost) = compensated_add(total, correction, weight, add_gradient[T], subtract_gradient[T])
-        total = next
-        correction = lost
+        &line.include_weight(weight, &correction)
     }
-    .{ maximum = copy(maximum), total, competitors = T.cpu_zero(), correction = T.cpu_zero() }
+    line
 }
 
 fn competing_probability[T: GradientFloat + Owned](inout line: ClassGradient[T], score: T, is_target: Bool) -> T where carries() {
-    let probability = if is_target && line.total == line.total {
+    let weight = if is_target && line.total == line.total {
         T.cpu_zero()
     } else {
-        score.gradient_subtract(line.maximum).gradient_exp().gradient_divide(line.total)
+        score.gradient_subtract(line.maximum).gradient_exp()
     }
-    let (next, lost) = compensated_add(line.competitors, line.correction, probability, add_gradient[T], subtract_gradient[T])
-    line.competitors = next
-    line.correction = lost
-    probability
+    &line.probability(weight, is_target)
 }
 
 /// Negative log probability in nats for one observed class, without

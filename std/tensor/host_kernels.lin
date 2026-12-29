@@ -537,31 +537,63 @@ fn host_softmax_pullback(incoming: HostMatrix, probability: HostMatrix, axis: UI
     cpu_matrix_from_vec(values, shape).map_err(gradient_error)
 }
 
-fn host_cross_entropy_derivative(input: HostMatrix, labels: mem.Slice[UInt32]) -> Result[HostMatrix, GradientError] {
+// Store the Float32 exponentials in the final adjoint while accumulating
+// their mass. The Float64 loss keeps its separate, ordered calculation.
+fn host_class_row(scores: mem.Slice[Float32], target: UInt64, base: UInt64, inout output: mem.View[Float32]) -> ClassLine {
+    let width = scores.length()
+    let stats = class_line(scores, 0, 1, width, target) else {
+        for column in UInt64(0)..width {
+            output[base + column] = Float32.from_bits(2143289344)
+        }
+        return .{ maximum = 0.0, target_score = 0.0, loss = Float64.from_bits(9221120237041090560) }
+    }
+    let maximum = Float32(stats.maximum)
+    var derivatives = ClassGradient.new(maximum)
+    var correction = Float32(0.0)
+    for column in UInt64(0)..width {
+        let weight = (scores[column] - maximum).exp()
+        output[base + column] = weight
+        &derivatives.include_weight(weight, &correction)
+    }
+    for column in UInt64(0)..width {
+        let weight = output[base + column]
+        output[base + column] = &derivatives.probability(weight, column == target)
+    }
+    output[base + target] = 0.0 - derivatives.competitors
+    stats
+}
+
+fn host_training_loss(input: HostMatrix, labels: mem.Slice[UInt32], workers: task.Policy) -> Result[(HostMatrix, HostMatrix), GradientError] {
     let shape = input.dimensions()
     let width = shape[1]
-    var values = mem.Vec.filled(input.values().length(), Float32(0.0)).map_err(gradient_oom)?
-    for row in UInt64(0)..shape[0] {
-        let base = row * width
-        let target = UInt64(labels[row])
-        let scores = input.values().subspan(base, width).unwrap()
-        if !finite_class_row(scores) {
-            for column in UInt64(0)..width {
-                values[base + column] = Float32.from_bits(2143289344)
+    let values = input.values()
+    let partition = cpu_class_losses.resolve(values.length(), width, workers)
+    defer var gradient: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), values.length()).map_err(gradient_oom)?
+    defer var rows = mem.Vec.filled(shape[0], ClassLine { maximum = 0.0, target_score = 0.0, loss = 0.0 }).map_err(gradient_oom)?
+    var fill = inout [values, width, labels, partition, inout rows] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        var save = inout [values, width, labels, partition, inout output] |inout _: mem.View[ClassLine], inout stats: mem.View[ClassLine]| {
+            let work = [values, width, labels] |inout part: mem.View[Float32], inout lines: mem.View[ClassLine], first: UInt64| {
+                for row in UInt64(0)..lines.length() {
+                    let index = first + row
+                    let scores = values.subspan(index * width, width).unwrap()
+                    lines[row] = host_class_row(scores, UInt64(labels[index]), row * width, &part)
+                }
             }
-            continue
+            task.for_each_view_pair(&output, &stats, width, work, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy, second_width: .Some(1))
         }
-        let maximum = class_maximum(input.values(), base, 1, width, true).unwrap()
-        var derivatives = class_gradient(input.values(), base, 1, width, Float32(maximum))
-        for column in UInt64(0)..width {
-            let probability = competing_probability(&derivatives, input.values()[base + column], column == target)
-            if column != target {
-                values[base + column] = probability
-            }
-        }
-        values[base + target] = 0.0 - derivatives.competitors
+        &rows.split(0, &save)
+        .Ok(())
     }
-    Tensor.from_storage(Cpu { values }, shape).map_err(gradient_error)
+    &gradient.initialize_reserved_tail(values.length(), &fill).map_err(gradient_oom)?
+    // Only independent rows run concurrently. Preserve the scalar loss
+    // fold, including its compensation, in the original batch order.
+    var losses = ClassLossSum.new()
+    for row in rows.as_slice() {
+        &losses.include(*row)
+    }
+    defer let loss = matrix([[Float32(losses.mean(shape[0]))]]).map_err(gradient_error)?
+    let derivative = cpu_matrix_from_vec(gradient, shape).map_err(gradient_error)?
+    .Ok((loss, derivative))
 }
 
 /// A fixed scalar loss and its selected adjoints. The program owns the same
