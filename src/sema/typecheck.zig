@@ -39950,9 +39950,9 @@ const Checker = struct {
         fn call(self: *Reachability, recorded: types_mod.NormalizedCall, scan: *Scan) !void {
             const c = self.checker;
             const target = c.recurrenceTarget(recorded) orelse return;
-            const own = try self.arguments(recorded.selection.own_args, scan);
-            defer c.gpa.free(own);
             if (c.dispatchedToSuppliers(recorded)) |implementation| {
+                const own = try self.arguments(recorded.selection.own_args, scan);
+                defer c.gpa.free(own);
                 const signature = target;
                 const receiver = try self.through(implementation.self_ty, scan);
                 const args = try self.arguments(implementation.args, scan);

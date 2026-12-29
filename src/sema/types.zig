@@ -9134,6 +9134,10 @@ pub const Typing = struct {
     /// **Bound:** one step. An instantiation says which declaration it came
     /// from and an array says it is one; nothing else belongs to a family.
     pub fn headOf(self: *const Typing, t: TypeId) Head {
+        return headOfIn(self, t);
+    }
+
+    fn headOfIn(self: anytype, t: TypeId) Head {
         if (self.instanceOf(t)) |i| return .{ .applied = i.decl };
         // Every array is a member of one family whatever it holds and however
         // long it is, for the reason every instantiation of a declaration is:
@@ -9167,7 +9171,13 @@ pub const Typing = struct {
     ///
     /// **Bound:** one step, the same index `instanceOf` is.
     pub fn appliedTo(self: *const Typing, t: TypeId) []const TypeId {
-        if (self.get(t) == .borrow) return (&self.pool[t.index()].borrow.referent)[0..1];
+        return appliedToIn(self, self.pool, t);
+    }
+
+    // A borrow's argument is a view into the pool itself. Both representations
+    // can answer without constructing a snapshot of the other tables.
+    fn appliedToIn(self: anytype, pool: []const Type, t: TypeId) []const TypeId {
+        if (self.get(t) == .borrow) return (&pool[t.index()].borrow.referent)[0..1];
         return self.argsOf(self.instanceOf(t) orelse return &.{});
     }
 
@@ -11405,13 +11415,13 @@ pub const Typing = struct {
         /// answers this too, so a lookup made while the pool is open finds what
         /// one made after it closes finds.
         pub fn headOf(self: *const Builder, t: TypeId) Head {
-            return self.view().headOf(t);
+            return headOfIn(self, t);
         }
 
         /// What a type applies to its head, read through the same routine the
         /// finished typing answers with, and for the same reason `headOf` is.
         pub fn appliedTo(self: *const Builder, t: TypeId) []const TypeId {
-            return self.view().appliedTo(t);
+            return appliedToIn(self, self.pool.items, t);
         }
 
         /// An interpolation with every piece substituted, interned on both
