@@ -9,7 +9,7 @@ import std.safetensors
 import std.testing
 import std.text
 
-@derive(Release, json.Decode[mem.SystemAllocator])
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
 struct EvaluationInputs {
     corpus: Observation,
     checkpoint: Observation,
@@ -17,7 +17,7 @@ struct EvaluationInputs {
 
 // One protocol describes one production workload. The phase digests bind
 // the short and sustained panels independently, including their exposure.
-@derive(Release, json.Decode[mem.SystemAllocator])
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
 struct ProductionPanel {
     schema_version: UInt64,
     architecture: decoder_archive.DecoderGeometry,
@@ -36,7 +36,7 @@ struct ProductionPanel {
     sustained: ProductionTrial,
 }
 
-@derive(Release, json.Decode[mem.SystemAllocator])
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
 struct ProductionTrial {
     linea_first: Bool,
     linea: Observation,

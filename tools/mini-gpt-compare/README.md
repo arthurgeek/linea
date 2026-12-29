@@ -26,6 +26,27 @@ observations with it, and check sustained workloads and numerical outputs
 separately. This comparator reads the versioned MiniGPT Linea receipt format.
 The completion transcript still uses its dedicated fixture verifier.
 
+## Assemble a panel from retained inputs
+
+Run `mini-gpt-compare --assemble-panel paths.json > panel.json` from
+the directory containing the evidence. The command reads the original
+adapter inputs and runs the production verifier before writing a panel.
+It keeps valid measurements that exceed the time limits. Use `--production`
+to check those limits.
+
+Set `schema_version` to 1. Supply five to 64 ordered `trials` and one
+`sustained` trial. Each trial contains `linea_first` and paths named
+`linea`, `torch` and `low_level`. Each path names the JSON input for
+`--adapt-training` or `--adapt-workload`, including the output of
+`--record-end-to-end`. Record the actual order of the runs. For either
+evaluation workload include `evaluation_inputs` as described below.
+Leave out that field for other workloads.
+
+The assembler computes the file digests, reads the identities, geometry,
+protocols and exposure from the measurements, and verifies the remaining
+trials against them. It refuses a repeated measurement, a missing file
+or mismatched evidence. The output is a schema-2 production panel.
+
 ## V9 production timing gate
 
 Run `mini-gpt-compare --production panel.json` for one workload and one

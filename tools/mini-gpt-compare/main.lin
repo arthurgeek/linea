@@ -190,6 +190,7 @@ fn main() -> UInt8 {
     &command.flag("workload", "--adapt-workload", "normalize an evaluation, generation or end-to-end measurement")
     &command.flag("prove", "--prove-workload", "compare independent scores or generation outputs for a measurement")
     &command.flag("record", "--record-end-to-end", "measure complete native training processes and verify the saved checkpoints")
+    &command.flag("assemble", "--assemble-panel", "assemble and verify a V9 panel from retained adapter inputs")
     &command.flag("matrix", "--matrix", "check coverage and individual production panels across the V9 workloads")
     &command.positional("manifest", "comparison manifest JSON")
     let args = env.args()
@@ -211,7 +212,7 @@ fn main() -> UInt8 {
         return 1
     }
     var modes = UInt64(0)
-    for mode in ["adapt", "workload", "prove", "prove_training", "production", "matrix", "record"] {
+    for mode in ["adapt", "workload", "prove", "prove_training", "production", "matrix", "record", "assemble"] {
         if matches.flag(mode) {
             modes += 1
         }
@@ -221,6 +222,9 @@ fn main() -> UInt8 {
     }
     if matches.flag("record") {
         return record_end_to_end(encoded)
+    }
+    if matches.flag("assemble") {
+        return assemble_panel(encoded)
     }
     if matches.flag("matrix") {
         return qualify_matrix(encoded)

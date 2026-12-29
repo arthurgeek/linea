@@ -1,0 +1,196 @@
+import decoder_archive
+import std.hash
+import std.io
+import std.json
+import std.mem
+import std.nn
+import std.testing
+
+@derive(Release, json.Decode[mem.SystemAllocator])
+struct TrialPaths {
+    linea_first: Bool,
+    linea: String,
+    torch: String,
+    low_level: String,
+}
+
+@derive(Release, json.Decode[mem.SystemAllocator])
+struct PanelPaths {
+    schema_version: UInt64,
+    trials: mem.Vec[TrialPaths],
+    sustained: TrialPaths,
+    evaluation_inputs: Option[EvaluationInputs],
+}
+
+// Read only enough of the retained evidence to populate the panel. The
+// production gate reopens the logs and validates all roles, including the
+// records used to obtain these fields.
+@derive(Release)
+struct PanelHeader {
+    identity: String,
+    protocol: String,
+    workload: String,
+    data_sha256: String,
+    architecture: decoder_archive.DecoderGeometry,
+    batch: nn.BatchGeometry,
+    units: UInt64,
+}
+
+fn header(identity: Str, protocol: Str, workload: Str, data: Str, architecture: decoder_archive.DecoderGeometry, batch: nn.BatchGeometry, units: UInt64) -> Option[PanelHeader] {
+    defer let executable = identity.to_owned() else |_| {
+        return .None
+    }
+    defer let phase = protocol.to_owned() else |_| {
+        return .None
+    }
+    defer let name = workload.to_owned() else |_| {
+        return .None
+    }
+    let data_sha256 = data.to_owned() else |_| {
+        return .None
+    }
+    .Some(.{ identity = executable, protocol = phase, workload = name, data_sha256, architecture = copy(architecture), batch = copy(batch), units })
+}
+
+fn panel_header(file: Observation) -> Option[PanelHeader] {
+    defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
+    defer let bytes = checked_log(file, &seen)?
+    let raw = Str.from_bytes(bytes.as_slice()) else |_| {
+        return .None
+    }
+    defer let input = json.decode[ReferenceInput](raw) else |error| {
+        error.release()
+        return .None
+    }
+    defer let evidence = checked_log(input.evidence, &seen)?
+    let report = Str.from_bytes(evidence.as_slice()) else |_| {
+        return .None
+    }
+    if input.schema_version == 1 {
+        defer let proof = json.decode[NumericalEvidence](report) else |error| {
+            error.release()
+            return .None
+        }
+        if proof.end_update <= proof.from_update || proof.end_update - proof.from_update > UInt64.max / 16384 {
+            return .None
+        }
+        let units = (proof.end_update - proof.from_update) * 16384
+        return header(proof.identity.view(), proof.protocol.view(), "training", proof.data_sha256.view(), proof.architecture, proof.batch, units)
+    }
+    if input.schema_version != 2 {
+        return .None
+    }
+    defer let proof = json.decode[WorkloadProof](report) else |error| {
+        error.release()
+        return .None
+    }
+    let contract = borrow proof.contract
+    header(contract.identity.view(), contract.protocol.view(), contract.workload.view(), contract.data_sha256.view(), contract.architecture, contract.batch, contract.units)
+}
+
+fn observe_path(path: Str) -> Option[Observation] {
+    defer let bytes = load(path)?
+    defer let log = path.to_owned() else |_| {
+        return .None
+    }
+    let log_sha256 = checkpoint_digest(hash.DigestWords.from_digest(hash.sha256(bytes.as_slice())?))?
+    .Some(.{ log, log_sha256 })
+}
+
+fn trial_files(paths: TrialPaths) -> Option[ProductionTrial] {
+    defer let linea = observe_path(paths.linea.view())?
+    defer let torch = observe_path(paths.torch.view())?
+    let low_level = observe_path(paths.low_level.view())?
+    .Some(.{ linea_first = paths.linea_first, linea, torch, low_level })
+}
+
+fn assemble(sink request: PanelPaths) -> Option[ProductionPanel] {
+    defer let paths = request
+    let count = paths.trials.length()
+    if paths.schema_version != 1 || count < 5 || count > 64 {
+        return .None
+    }
+    defer var trials: mem.Vec[ProductionTrial] = mem.Vec.new()
+    for trial in paths.trials.as_slice() {
+        let _ = &trials.push(trial_files(*trial)?).settled() else |_| {
+            return .None
+        }
+    }
+    defer let sustained = trial_files(paths.sustained)?
+    let first = borrow trials[0]
+    defer let linea = panel_header(first.linea)?
+    defer let torch = panel_header(first.torch)?
+    defer let low = panel_header(first.low_level)?
+    defer let long = panel_header(sustained.linea)?
+    defer let linea_identity = linea.identity.view().to_owned() else |_| {
+        return .None
+    }
+    defer let low_level_identity = low.identity.view().to_owned() else |_| {
+        return .None
+    }
+    defer let torch_identity = torch.identity.view().to_owned() else |_| {
+        return .None
+    }
+    defer let short_protocol = linea.protocol.view().to_owned() else |_| {
+        return .None
+    }
+    defer let sustained_protocol = long.protocol.view().to_owned() else |_| {
+        return .None
+    }
+    defer let workload = linea.workload.view().to_owned() else |_| {
+        return .None
+    }
+    let data_sha256 = linea.data_sha256.view().to_owned() else |_| {
+        return .None
+    }
+    let { schema_version, trials: original, sustained: last, evaluation_inputs } = paths
+    defer original.release()
+    defer last.release()
+    let _ = schema_version
+    defer let panel: ProductionPanel = .{
+        schema_version = 2,
+        architecture = copy(linea.architecture),
+        batch = copy(linea.batch),
+        data_sha256,
+        evaluation_inputs,
+        workload,
+        linea_identity,
+        torch_identity,
+        low_level_identity,
+        short_protocol,
+        sustained_protocol,
+        short_units = linea.units,
+        sustained_units = long.units,
+        trials,
+        sustained,
+    }
+    // Retain an honest over-budget panel so the matrix can report it.
+    let _ = production_ratios(panel)?
+    .Some(panel)
+}
+
+fn assemble_panel(encoded: Str) -> UInt8 {
+    let paths = json.decode[PanelPaths](encoded) else |error| {
+        error.release()
+        io.eprintln("invalid panel paths")
+        return 1
+    }
+    defer let panel = assemble(paths) else {
+        io.eprintln("invalid V9 panel inputs or mismatched measurements")
+        return 1
+    }
+    defer var output = String.new()
+    let _ = json.encode(&output, panel) else |error| {
+        error.release()
+        return 1
+    }
+    io.println(output.view()).unwrap()
+    0
+}
+
+test "panel assembly rejects incomplete series before opening measurements" {
+    let raw = r#"{"schema_version":1,"trials":[],"sustained":{"linea_first":true,"linea":"high","torch":"reference","low_level":"direct"}}"#
+    let plan = json.decode[PanelPaths](raw).unwrap()
+    defer let result = assemble(plan)
+    testing.assert(result.is_none(), "panel with no short trials accepted")
+}
