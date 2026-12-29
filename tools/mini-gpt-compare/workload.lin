@@ -157,7 +157,7 @@ fn measured_workload(raw: Str, proof: WorkloadProof, digest: Str, production: Bo
             if proof.artifacts.is_some() {
                 return false
             }
-            let (reference, result, values) = compare_invocations(runs, proof.contract, digest) else {
+            let (reference, result, values) = compare_invocations(runs, proof.contract, digest, proof.torch_version, proof.model_git_blob) else {
                 return false
             }
             defer reference.release()
@@ -180,13 +180,12 @@ fn measured_workload(raw: Str, proof: WorkloadProof, digest: Str, production: Bo
             if production && name == "generation_cached" && files.inputs.is_none() && !raw.starts_with("backend,") {
                 return false
             }
-            // A PyTorch checkpoint can use an independent binary format.
-            // Evaluation still rechecks recognized native score records.
-            let external = proof.contract.implementation.view() == "torch"
-            if external && name == "end_to_end" {
+            // Legacy external end-to-end logs remain readable for inspection.
+            // Production checks every retained checkpoint.
+            if !production && proof.contract.implementation.view() == "torch" && name == "end_to_end" {
                 return files.inputs.is_none() && linked_external_artifact(files.reference) && linked_external_artifact(files.result)
             }
-            compare_outputs(files, proof.contract, raw, external_score: external) == .Some(proof.compared_values)
+            compare_outputs(files, proof.contract, raw) == .Some(proof.compared_values)
         },
         None => {
             let name = proof.contract.workload.view()

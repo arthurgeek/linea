@@ -78,8 +78,9 @@ Normalized records contain `identity`, `protocol`, `architecture`, `batch`,
 `elapsed_ns` and `verified`. Both numerical policies must be
 `"accelerated"`. The adapter sets `verified` only after its independent
 numerical comparison. Retain the numerical comparison and machine isolation
-records alongside the logs. The comparator checks the recorded verification
-status and digests. It does not perform the numerical comparison itself.
+records alongside the logs. The production gate verifies retained outputs
+against the common reference. Standalone normalization can still read an
+independent report without all the files required for qualification.
 Normalized training records must contain the `origin` produced by
 `--adapt-training`. The production gate rereads both original files from
 the current directory and checks the role, environment, update interval,
@@ -247,16 +248,17 @@ only. Each performance comparison still requires actual timing from the
 same backend, including a separately supported PyTorch provider.
 
 Use `--prove-training` for the Linea role in a production panel. The
-low-level and PyTorch runners may use different checkpoint formats.
-For these roles include `artifacts.reference` and `artifacts.result` in
+low-level and PyTorch runners may provide independent reports for inspection.
+For production include `artifacts.reference` and `artifacts.result` in
 the independent numerical report. Each is a file record with `log` and
 `log_sha256`. Use the Strict checkpoint from the Linea proof as the
 common reference and each runner's own output as the result. Independent
 files may contain identical bytes. The adapter hashes each file with
-bounded scratch and verifies both claimed digests. The independent
-checker must still compare the actual values in the external formats.
-Reports without retained output files can be normalized for inspection,
-but cannot qualify a training panel.
+bounded scratch and verifies both claimed digests. For PyTorch production
+training, the result must be the Float32-only safetensors export described
+above. The panel rereads the tensors, compares every weight and moment
+with the Strict checkpoint and checks the reported count. Reports without
+retained outputs can be normalized for inspection, but cannot qualify a panel.
 
 ## Normalize evaluation, generation and end-to-end logs
 
@@ -395,6 +397,8 @@ on the same inputs.
   provenance file's `validation` object in its original field order.
   The comparison counts one mean validation loss. It accepts an absolute
   difference up to 0.000001 plus 0.00001 times the absolute reference loss.
+  A PyTorch result can supply a JSON object with just the finite, nonnegative
+  numeric field `mean_nats`. The checker applies the same tolerance.
 - For generation, use the complete raw output bytes from both runs.
   The comparison checks every byte. For rolling generation the measured
   exposure covers only the sustained interval after the first eviction,
@@ -417,12 +421,14 @@ on the same inputs.
   `offsets` and `source` file records as the training proof. The checker
   reopens the source weights and corpus and verifies the accepted offsets
   against the final cursor. High-level inputs may supply this manifest too.
-  This supports a short trial.
-- For sustained end-to-end Linea training, use the same schema-1
+  This supports a short trial. For PyTorch, supply the Strict checkpoint
+  and a Float32-only result as for training. The measurement wraps the
+  contract with `torch` and `model_git_blob`, as for evaluation.
+- For sustained end-to-end training, use the same schema-1
   `--prove-workload` request with `invocations` in place of `artifacts`.
   Give each of two to 64 separate runs its own `measurement` file record
-  and `artifacts` object with the Strict reference, distinct result path
-  and retained input manifest. Use the same protocol, executable, device,
+  and `artifacts` object with the Strict reference and a distinct result path.
+  Include the input manifest for each Linea run. Use the same protocol, executable, device,
   worker policy, geometry, batch, corpus, weights and offsets in each
   per-process timing JSON. Each records one unit and its own measured
   wall time. Independent deterministic invocations may produce the same
@@ -436,9 +442,9 @@ on the same inputs.
   shared reference digest, the sum of compared values and a SHA-256 over
   the ordered concatenation of the lowercase hexadecimal result digests.
   Retain the aggregate and all per-process files for `--adapt-workload`
-  and production verification. Both Linea roles require these retained
-  runs for a multi-invocation production panel. Other formats, including
-  PyTorch, still require independent external numerical reports.
+  and production verification. All three roles require these retained runs
+  for a multi-invocation panel. Each PyTorch measurement must identify the
+  same runtime version and model revision as the aggregate.
 
 The generated report retains both original file records. The production
 gate checks their digests and repeats the comparison. This command also

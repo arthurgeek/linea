@@ -1,3 +1,4 @@
+import checkpoint_metrics
 import decoder_archive
 import std.fs
 import std.hash
@@ -255,6 +256,18 @@ fn linked_external_artifact(record: Observation) -> Bool {
         return false
     }
     actual.view() == record.log_sha256.view()
+}
+
+// The panel also checks this reference digest against the complete,
+// independently validated Strict checkpoint from the native trial.
+fn torch_checkpoint_values(files: ComparedArtifacts) -> Option[UInt64] {
+    if files.inputs.is_some() || files.reference.log.view() == files.result.log.view() {
+        return .None
+    }
+    defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
+    defer let reference = checked_log(files.reference, &seen, limit: decoder_archive.archive_limit)?
+    defer let result = checked_log(files.result, &seen, limit: decoder_archive.archive_limit)?
+    checkpoint_metrics.matched_external_values(result.as_slice(), reference.as_slice())
 }
 
 fn reference_time(raw: Str, evidence: NumericalEvidence, measurement: Str) -> Option[MeasuredInterval] {

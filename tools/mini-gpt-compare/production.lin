@@ -196,7 +196,7 @@ fn qualified_workload_reference(proof: WorkloadProof) -> Option[ComparedReferenc
     if proof.artifacts.is_none() && proof.invocations.is_none() {
         return .None
     }
-    if contract.workload.view() == "end_to_end" && contract.units > 1 && contract.implementation.view() != "torch" && proof.invocations.is_none() {
+    if contract.workload.view() == "end_to_end" && contract.units > 1 && proof.invocations.is_none() {
         return .None
     }
     compared_reference(proof.reference_sha256.view(), proof.compared_values)
@@ -301,6 +301,12 @@ fn verified_training_reference(panel: ProductionPanel, input: ReferenceInput, ex
         }
         if role == "torch" {
             let _ = check_torch_build(&training, proof.torch_version, proof.model_git_blob)?
+            match read proof.artifacts {
+                Some(files) => if torch_checkpoint_values(files)? != proof.compared_values {
+                    return .None
+                },
+                None => return .None,
+            }
         }
     }
     let comparison = compared_reference(proof.reference_sha256.view(), proof.compared_values)?

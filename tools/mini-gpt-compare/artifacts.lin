@@ -285,34 +285,25 @@ fn generation_count(file: Observation, contract: ObservationContract, rolling: B
     .Some(selection.count)
 }
 
-// Only an independent checker's report may attest to an external score
-// format. A malformed native record must not bypass its numerical check.
-fn external_score_format(bytes: mem.Slice[UInt8]) -> Bool {
-    if bytes.length() == 0 {
-        return false
+// An independent score is a single mean in nats. Native provenance
+// must pass its full validation rather than falling back to this format.
+fn external_mean(raw: Str) -> Option[Float64] {
+    defer let parsed = json.parse(raw) else |_| {
+        return .None
     }
-    let raw = Str.from_bytes(bytes) else |_| {
-        return true
+    if parsed.members()?.count() != 1 {
+        return .None
     }
-    let content = raw.trim_ascii()
-    if content.length() == 0 {
-        return false
+    let value = parsed.get("mean_nats")?.as_float64() else |_| {
+        return .None
     }
-    if !content.starts_with(r#"{"#) {
-        return true
+    if !value.is_finite() || value < 0.0 {
+        return .None
     }
-    defer let parsed = json.parse(content) else |_| {
-        return false
-    }
-    for field in ["application_schema", "archive_kind", "validation", "checkpoint_sha256", "device_identity"] {
-        if parsed.get(field).is_some() {
-            return false
-        }
-    }
-    raw_number(parsed, "schema_version") != .Some(UInt64(4))
+    .Some(value)
 }
 
-fn compare_outputs(files: ComparedArtifacts, contract: ObservationContract, measurement: Str, external_score: Bool = false) -> Option[UInt64] {
+fn compare_outputs(files: ComparedArtifacts, contract: ObservationContract, measurement: Str) -> Option[UInt64] {
     if files.reference.log.view() == files.result.log.view() {
         return .None
     }
@@ -322,7 +313,13 @@ fn compare_outputs(files: ComparedArtifacts, contract: ObservationContract, meas
     }
     if name == "end_to_end" {
         let role = contract.implementation.view()
-        if contract.units != 1 || (role != "linea" && role != "low_level") {
+        if contract.units != 1 {
+            return .None
+        }
+        if role == "torch" {
+            return torch_checkpoint_values(files)
+        }
+        if role != "linea" && role != "low_level" {
             return .None
         }
         if role == "low_level" && (files.inputs.is_none() || !contract.identity.view().starts_with("execution-v1/")) {
@@ -376,13 +373,17 @@ fn compare_outputs(files: ComparedArtifacts, contract: ObservationContract, meas
             return .None
         }
     }
-    if external_score && external_score_format(result.as_slice()) {
-        return .Some(1)
-    }
     let actual_text = Str.from_bytes(result.as_slice()) else |_| {
         return .None
     }
-    let score = comparison_score(actual_text, expected, contract, measurement.starts_with("backend,"))?
+    let score = if contract.implementation.view() == "torch" {
+        match external_mean(actual_text) {
+            Some(mean) => mean,
+            None => comparison_score(actual_text, expected, contract, false)?,
+        }
+    } else {
+        comparison_score(actual_text, expected, contract, measurement.starts_with("backend,"))?
+    }
     let tolerance = 0.000001 + 0.00001 * expected.loss.abs()
     if !num.absolute_close_f64(expected.loss, score, tolerance) {
         return .None
@@ -403,9 +404,40 @@ fn same_invocation(measured: ObservationContract, aggregate: ObservationContract
     measured.data_sha256.view() == aggregate.data_sha256.view() && measured.weights_sha256.view() == aggregate.weights_sha256.view() && measured.inputs_sha256.view() == aggregate.inputs_sha256.view()
 }
 
+// A Torch clock also pins the independently measured build. Require
+// the same build for each process as for the aggregate.
+fn invocation_contract(raw: Str, role: Str, version: Option[String], blob: Option[String]) -> Option[ObservationContract] {
+    if role == "torch" {
+        defer let record = json.decode[TorchMeasurement](raw) else |error| {
+            error.release()
+            return .None
+        }
+        let expected_version = match read version {
+            Some(value) => value.view(),
+            None => return .None,
+        }
+        let expected_blob = match read blob {
+            Some(value) => value.view(),
+            None => return .None,
+        }
+        if expected_version != record.torch.view() || expected_blob != record.model_git_blob.view() {
+            return .None
+        }
+        let { contract, torch, model_git_blob } = record
+        defer torch.release()
+        defer model_git_blob.release()
+        return .Some(contract)
+    }
+    let measured = json.decode[ObservationContract](raw) else |error| {
+        error.release()
+        return .None
+    }
+    .Some(measured)
+}
+
 // Reopen one process at a time. Independent deterministic runs may have
 // identical checkpoint bytes, but each must publish its own result path.
-fn compare_invocations(invocations: mem.Vec[Invocation], aggregate: ObservationContract, measurement: Str) -> Option[(String, String, UInt64)] {
+fn compare_invocations(invocations: mem.Vec[Invocation], aggregate: ObservationContract, measurement: Str, version: Option[String], blob: Option[String]) -> Option[(String, String, UInt64)] {
     let count = invocations.length()
     if aggregate.workload.view() != "end_to_end" || count < 2 || count > 64 || count != aggregate.units {
         return .None
@@ -418,7 +450,7 @@ fn compare_invocations(invocations: mem.Vec[Invocation], aggregate: ObservationC
     for index in UInt64(0)..count {
         let run = borrow invocations[index]
         let files = borrow run.artifacts
-        if files.inputs.is_none() || files.reference.log_sha256.view() != reference || run.measurement.log_sha256.view() == measurement {
+        if (aggregate.implementation.view() != "torch" && files.inputs.is_none()) || files.reference.log_sha256.view() != reference || run.measurement.log_sha256.view() == measurement {
             return .None
         }
         for prior in UInt64(0)..index {
@@ -430,10 +462,7 @@ fn compare_invocations(invocations: mem.Vec[Invocation], aggregate: ObservationC
         let raw = Str.from_bytes(bytes.as_slice()) else |_| {
             return .None
         }
-        defer let measured = json.decode[ObservationContract](raw) else |error| {
-            error.release()
-            return .None
-        }
+        defer let measured = invocation_contract(raw, aggregate.implementation.view(), version, blob)?
         if !same_invocation(measured, aggregate) || measured.elapsed_ns > UInt64.max - duration {
             return .None
         }
@@ -481,7 +510,7 @@ fn proof_json(encoded: Str) -> Option[String] {
             if input.artifacts.is_some() {
                 return .None
             }
-            compare_invocations(runs, input.contract, measurement_sha256.view())?
+            compare_invocations(runs, input.contract, measurement_sha256.view(), torch_version, model_git_blob)?
         },
         None => match read input.artifacts {
             Some(files) => {
@@ -542,13 +571,13 @@ test "end-to-end invocations differ from their aggregate only in clock and count
     testing.assert(!same_invocation(measured, aggregate), "different physical batch accepted")
 }
 
-test "an external score cannot conceal malformed native provenance" {
-    testing.assert(external_score_format("pytorch validation score".as_bytes()), "external output refused")?
-    testing.assert(external_score_format(r#"{"mean_nats":3.2}"#.as_bytes()), "external JSON refused")?
-    testing.assert(!external_score_format("".as_bytes()), "empty external report accepted")?
-    testing.assert(!external_score_format(r#" {"#.as_bytes()), "malformed JSON accepted")?
-    testing.assert(!external_score_format(r#"{"schema_version":4}"#.as_bytes()), "incomplete native record accepted")?
-    testing.assert(!external_score_format(r#"{"mean_nats":3.2,"validation":{}}"#.as_bytes()), "mixed native and external fields accepted")
+test "an external validation score must contain an actual finite mean" {
+    testing.assert_eq(external_mean(r#"{"mean_nats":3.2}"#).unwrap(), Float64(3.2), "external mean refused")?
+    testing.assert(external_mean("pytorch validation score").is_none(), "opaque output accepted")?
+    testing.assert(external_mean(r#"{"mean_nats":-1.0}"#).is_none(), "negative mean accepted")?
+    testing.assert(external_mean(r#"{"mean_nats":"3.2"}"#).is_none(), "textual mean accepted")?
+    testing.assert(external_mean(r#"{"mean_nats":1e400}"#).is_none(), "overflowing mean accepted")?
+    testing.assert(external_mean(r#"{"mean_nats":3.2,"validation":{}}"#).is_none(), "mixed native and external fields accepted")
 }
 
 test "a native validation result binds the exact selection, archive and scored loss" {
