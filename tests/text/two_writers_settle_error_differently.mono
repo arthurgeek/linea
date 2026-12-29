@@ -159,6 +159,13 @@ pub enum Option[Str] {
 }
 
 @copyable
+@derive(Equatable, Equivalent, Debug, Release)
+pub enum Result[(),Oom] {
+    Ok(()),
+    Err(std.mem.Oom),
+}
+
+@copyable
 @derive(Debug, Release)
 pub struct WriteFailure[IoError] {
     kind: std.io.core.WriteFailureKind,
@@ -199,13 +206,6 @@ pub enum Option[Slice[UInt8]] {
 pub enum Option[UInt8] {
     None,
     Some(UInt8),
-}
-
-@copyable
-@derive(Equatable, Equivalent, Debug, Release)
-pub enum Result[(),Oom] {
-    Ok(()),
-    Err(std.mem.Oom),
 }
 
 @copyable
@@ -571,10 +571,10 @@ fn std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]];std.release;Releas
         None => {
             {}
         },
-        Some(_linea_derive_3643_1_0_0) => {
+        Some(_linea_derive_4042_1_0_0) => {
             {
                 {
-                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3643_1_0_0)
+                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_4042_1_0_0)
                 }
             }
         },
