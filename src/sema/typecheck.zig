@@ -39777,62 +39777,115 @@ const Checker = struct {
                 }
             }
             if (!self.found) return false;
-            return try self.unboundedFrom(root_source, true) or
-                try self.unboundedFrom(closed_source, false) or
-                try self.unboundedFrom(unbounded_source, null);
+            const graph = try Heights.build(self.checker.scratch, self.vertices, self.edges);
+            defer graph.deinit(self.checker.scratch);
+            return try self.unboundedFrom(graph, root_source, true) or
+                try self.unboundedFrom(graph, closed_source, false) or
+                try self.unboundedFrom(graph, unbounded_source, null);
         }
 
-        /// Maximum paths are finite unless a reachable positive cycle can
-        /// reach an output. Checked additions bound intermediate relaxations.
-        fn unboundedFrom(self: *Reachability, source: u32, check_positive: ?bool) !bool {
+        /// Index the deduplicated height edges once for the three source
+        /// queries. A round visits only outgoing edges of improved vertices.
+        const Heights = struct {
+            const Arc = struct { to: u32, weight: Weight };
+            starts: []usize,
+            arcs: []Arc,
+
+            fn build(gpa: std.mem.Allocator, count: u32, edges: std.AutoHashMapUnmanaged(Edge, Weight)) !Heights {
+                const starts = try gpa.alloc(usize, @as(usize, count) + 1);
+                errdefer gpa.free(starts);
+                @memset(starts, 0);
+                var entries = edges.iterator();
+                while (entries.next()) |entry| starts[entry.key_ptr.from + 1] += 1;
+                for (1..starts.len) |i| starts[i] += starts[i - 1];
+                const arcs = try gpa.alloc(Arc, edges.count());
+                errdefer gpa.free(arcs);
+                const cursor = try gpa.dupe(usize, starts[0..count]);
+                defer gpa.free(cursor);
+                entries = edges.iterator();
+                while (entries.next()) |entry| {
+                    const link = entry.key_ptr.*;
+                    arcs[cursor[link.from]] = .{ .to = link.to, .weight = entry.value_ptr.* };
+                    cursor[link.from] += 1;
+                }
+                return .{ .starts = starts, .arcs = arcs };
+            }
+
+            fn deinit(self: Heights, gpa: std.mem.Allocator) void {
+                gpa.free(self.arcs);
+                gpa.free(self.starts);
+            }
+
+            fn successors(self: Heights, vertex: u32) []const Arc {
+                return self.arcs[self.starts[vertex]..self.starts[vertex + 1]];
+            }
+        };
+
+        /// A maximum path can be simple unless a positive cycle can reach
+        /// its destination. Only an improved distance can relax an edge on
+        /// the next round. At most V-1 rounds cover every simple path.
+        fn unboundedFrom(self: *Reachability, graph: Heights, source: u32, check_positive: ?bool) !bool {
+            if (graph.successors(source).len == 0) return false;
             const gpa = self.checker.scratch;
             const no_path = std.math.minInt(i128);
             const distance = try gpa.alloc(i128, self.vertices);
             defer gpa.free(distance);
             @memset(distance, no_path);
             distance[source] = 0;
+            var active = try gpa.alloc(u32, self.vertices);
+            defer gpa.free(active);
+            var next = try gpa.alloc(u32, self.vertices);
+            defer gpa.free(next);
+            const marked = try gpa.alloc(bool, self.vertices);
+            defer gpa.free(marked);
+            @memset(marked, false);
+            active[0] = source;
+            var count: usize = 1;
             var rounds: u32 = 1;
-            while (rounds < self.vertices) : (rounds += 1) {
-                var changed = false;
-                var edges = self.edges.iterator();
-                while (edges.next()) |entry| {
-                    const e = entry.key_ptr.*;
-                    if (distance[e.from] == no_path) continue;
-                    const next = std.math.add(i128, distance[e.from], entry.value_ptr.*) catch return error.OutOfMemory;
-                    if (next > distance[e.to]) {
-                        distance[e.to] = next;
-                        changed = true;
+            while (rounds < self.vertices and count != 0) : (rounds += 1) {
+                var next_count: usize = 0;
+                for (active[0..count]) |from| {
+                    for (graph.successors(from)) |arc| {
+                        const candidate = std.math.add(Weight, distance[from], arc.weight) catch return error.OutOfMemory;
+                        if (candidate <= distance[arc.to]) continue;
+                        distance[arc.to] = candidate;
+                        if (marked[arc.to]) continue;
+                        marked[arc.to] = true;
+                        next[next_count] = arc.to;
+                        next_count += 1;
                     }
                 }
-                if (!changed) break;
+                for (next[0..next_count]) |vertex| marked[vertex] = false;
+                std.mem.swap([]u32, &active, &next);
+                count = next_count;
             }
-            const infinite = try gpa.alloc(bool, self.vertices);
-            defer gpa.free(infinite);
-            @memset(infinite, false);
-            var edges = self.edges.iterator();
-            while (edges.next()) |entry| {
-                const e = entry.key_ptr.*;
-                if (distance[e.from] == no_path) continue;
-                const next = std.math.add(i128, distance[e.from], entry.value_ptr.*) catch return error.OutOfMemory;
-                if (next > distance[e.to]) infinite[e.to] = true;
-            }
-            rounds = 0;
-            while (rounds < self.vertices) : (rounds += 1) {
-                var changed = false;
-                edges = self.edges.iterator();
-                while (edges.next()) |entry| {
-                    const e = entry.key_ptr.*;
-                    if (infinite[e.from] and !infinite[e.to]) {
-                        infinite[e.to] = true;
-                        changed = true;
+
+            // A further improvement witnesses a positive cycle. Follow its
+            // outgoing edges once, so a cycle elsewhere cannot reject a root.
+            var tail: usize = 0;
+            for (active[0..count]) |from| {
+                for (graph.successors(from)) |arc| {
+                    const candidate = std.math.add(Weight, distance[from], arc.weight) catch return error.OutOfMemory;
+                    if (candidate > distance[arc.to] and !marked[arc.to]) {
+                        marked[arc.to] = true;
+                        next[tail] = arc.to;
+                        tail += 1;
                     }
                 }
-                if (!changed) break;
+            }
+            var head: usize = 0;
+            while (head < tail) : (head += 1) {
+                for (graph.successors(next[head])) |arc| {
+                    if (marked[arc.to]) continue;
+                    marked[arc.to] = true;
+                    next[tail] = arc.to;
+                    tail += 1;
+                }
             }
             const output = self.frames.get(self.root).?;
             for ([_][]const Slot{ output.own_slots, output.impl_slots }) |slots| for (slots) |slot| for (slot.alternatives.items) |alternative_| {
                 const vertex = alternative_.vertex;
-                if (infinite[vertex]) return true;
+                if (marked[vertex]) return true;
                 if (check_positive) |positive| {
                     if (positive and distance[vertex] != no_path and distance[vertex] > 0) return true;
                 } else if (distance[vertex] != no_path) return true;

@@ -1438,7 +1438,10 @@ candidate edges) work and storage. Remaining roots use declaration-local
 exact-or-unknown dispatch frames and a sparse graph of parameter heights, retaining outer type heads
 across joins. Canonical implementation-key origins transfer those heights
 through unknown suppliers. A maximum-path analysis refuses unbounded reentry;
-finite closed specializations remain bounded. For V reached height vertices
+finite closed specializations remain bounded. The three height queries share
+an index of outgoing edges. Each round visits only vertices whose distance
+improved, and a final improvement seeds a single traversal to mark the
+destinations reachable from positive cycles. For V reached height vertices
 and E weighted edges, that analysis costs O(V * E) time and O(V + E) storage.
 Dispatch and type-DAG transfer costs are separate and use reached declarations,
 parameter slots and type alternatives. The graph ends with the check; later
