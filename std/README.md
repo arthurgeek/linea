@@ -1320,6 +1320,9 @@ For a request-only codec, implement `http.EntityEncoder` and
 `http.EntityDecoder` directly. The encoder can call
 `&request.put_body(media, bytes)` to replace the entity and its Content-Type
 together. `http.EntityRefusals` adds decoder-specific statuses to OpenAPI.
+A generated operation returns 500 if a decoder reports a status outside
+the contract. A decoder that declares 401 requires a bearer-protected
+operation. Its 401 response includes `WWW-Authenticate: Bearer`.
 Typed JSON and plain text accept an absent charset or a single explicit
 UTF-8 charset. Other media leave charset interpretation to the codec and
 still reject duplicate charset parameters. JSON-only manual registration

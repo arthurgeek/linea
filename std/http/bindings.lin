@@ -465,7 +465,16 @@ pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
             } else {
                 BoundCookies { values = Vec.new() }
             }
-            defer let input = decode(request, &body, borrow cookies, info)?
+            defer let input = decode(request, &body, borrow cookies, info) else |failure| {
+                if !info.can_refuse(failure.status()) {
+                    return .Err(Error.new(.InternalServerError))
+                }
+                var refusal = failure
+                if refusal.status() == .Unauthorized {
+                    &refusal.set_header(request, "WWW-Authenticate", "Bearer")?
+                }
+                return .Err(refusal)
+            }
             defer let output = invoke(&state, input)
             let success = info.success.as_status()
             var response = output.respond(request, success)?

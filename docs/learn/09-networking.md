@@ -2132,6 +2132,12 @@ use those same functions for requests and responses. Its `json.Schema`
 implementation describes the string on the wire. See the
 [round-trip example](../../tests/construction_derive/http_registration_guards.lin).
 
+List the decoder's additional refusal statuses in `refusals()`. If the
+decoder returns a status outside the operation's contract, the adapter
+answers 500. A format that declares 401 requires `@http.bearer` on the
+method. The adapter includes the bearer challenge even when the token
+passed verification and the decoder refused the body.
+
 For a POST, PUT or PATCH with two unannotated arguments, the first matches the
 captured path segment and the second is the JSON body. In the meter
 example, `PATCH /scale/2` with the JSON number `1` multiplies the total

@@ -8,6 +8,7 @@ import std.session
 import std.task
 
 use http.Api
+use http.EntityFormat
 
 fn empty(inout state: UInt64) -> UInt64 {
     state
@@ -236,6 +237,93 @@ impl VendorJsonApi for Store {
     }
 }
 
+struct Credentials {}
+
+alias Credential = http.WireEntity[UInt64, Credentials]
+
+impl http.EntityFormat[UInt64] for Credentials {
+    fn media() -> Str {
+        vendor_media
+    }
+
+    fn refusals() -> [Option[http.FailureCode]; 4] {
+        [.Some(http.FailureCode(401)), .None, .None, .None]
+    }
+
+    fn encode_wire[A: Allocator](value: UInt64, allocator: A) -> Result[Vec[UInt8, A], mem.Oom] {
+        RawCount.encode_wire(value, allocator)
+    }
+
+    fn decode_wire(bytes: mem.Slice[UInt8]) -> Result[UInt64, http.FailureCode] {
+        if Str.from_bytes(bytes).unwrap_or("") == "expired" {
+            return .Err(http.FailureCode(401))
+        }
+        RawCount.decode_wire(bytes)
+    }
+}
+
+impl json.Schema for Credentials {
+    fn describe[W: Writer](inout encoder: json.Encoder, inout writer: W, direction: json.SchemaDirection) -> Result[(), json.EncodeError[W.Error]] {
+        json.schema_describe[Str, W](&encoder, &writer, direction)
+    }
+}
+
+@derive(http.Api, openapi.Describe)
+trait Restricted {
+    @http.bearer
+    @http.post(path: "/private")
+    fn accept(item: Credential) -> UInt64
+}
+
+@derive(http.Contract)
+trait Unprotected {
+    @http.post(path: "/public")
+    fn accept(item: Credential) -> UInt64
+}
+
+impl Restricted for Store {
+    fn accept(item: Credential) -> UInt64 {
+        item.value
+    }
+}
+
+fn authorize(token: Str) -> Bool {
+    token == "valid"
+}
+
+fn check_refusals() -> Bool {
+    let public: UnprotectedContract = http.Contract.contract()
+    defer http.Contract.release_contract(public)
+    if public.accept.descriptor().is_ok() {
+        return false
+    }
+    let server: RestrictedApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(server)
+    defer var router = server.router(authorize: .Some(authorize)).unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var expired = exchange.request("POST", "/private", body: "expired", content_type: vendor_media).unwrap()
+    &expired.add_header("Authorization", "Bearer valid").unwrap()
+    let result = &expired.send(&router)
+    match read result {
+        Ok(_) => return false,
+        Err(problem) => if problem.status() != .Unauthorized || problem.header("WWW-Authenticate") != .Some("Bearer") {
+            return false
+        },
+    }
+    // The decoder's fallback can return 422, which the format omitted.
+    defer var malformed = exchange.request("POST", "/private", body: "invalid", content_type: vendor_media).unwrap()
+    &malformed.add_header("Authorization", "Bearer valid").unwrap()
+    if !http.expect_handler_error(&malformed.send(&router), .InternalServerError).is_ok() {
+        return false
+    }
+    defer let spec = openapi.generate[RestrictedDescribe](title: "Restricted", version: "1").unwrap()
+    defer let text = spec.json().unwrap()
+    defer let tree = json.parse(text.view()).unwrap()
+    let post = tree.get("paths").unwrap().get("/private").unwrap().get("post").unwrap()
+    let responses = post.get("responses").unwrap()
+    responses.get("401").unwrap().get("headers").unwrap().get("WWW-Authenticate").is_some() && responses.get("422").is_none()
+}
+
 struct InvalidResponse {}
 
 impl openapi.ResponseSchema for InvalidResponse {
@@ -246,6 +334,9 @@ impl openapi.ResponseSchema for InvalidResponse {
 }
 
 fn main() -> UInt8 {
+    if !check_refusals() {
+        return 33
+    }
     defer let nested_result = http.bind_empty[Result[Result[UInt64, Refused], Refused]]("/nested-result")
     if nested_result.descriptor().is_ok() {
         return 14

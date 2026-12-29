@@ -1197,6 +1197,13 @@ fn validate_operation(operation: OperationInfo) -> Result[OperationInfo, RouteEr
             if resolved.body.is_some() || !binding.required || !valid_entity_media(binding.media) {
                 return .Err(.InvalidPattern)
             }
+            if !resolved.protected {
+                for read refusal in binding.refusals {
+                    if refusal == .Some(FailureCode(401)) {
+                        return .Err(.InvalidPattern)
+                    }
+                }
+            }
             resolved.body = .Some(index)
         } else {
             if binding.name.length() == 0 || (binding.location != .Query && !valid_binding_name(binding.name, binding.location == .Header)) {
