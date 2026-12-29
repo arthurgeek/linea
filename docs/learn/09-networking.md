@@ -2077,11 +2077,12 @@ Use `http.PlainText` for a UTF-8 body that travels as `text/plain`.
 The typed client sends the text without JSON quoting. The server checks
 the media type before decoding the body. The client checks it again on
 the response, and OpenAPI describes both bodies as strings.
-For a JSON body the generated server expects one `Content-Type` header
-with `application/json`. It accepts valid parameters such as
-`charset=utf-8` and returns 415 for conflicting headers or malformed
-parameters. For a JSON success the typed client makes the same check
-before decoding. A different media type produces
+For a JSON body the generated server expects one `Content-Type` header.
+The default is `application/json`. Implement `http.EntityMedia` on the
+body type to use a vendor media type ending in `+json`. The server accepts
+an absent charset or a single UTF-8 charset. Conflicting headers, duplicate
+charsets and malformed parameters produce 415. For a JSON success the typed
+client makes the same check before decoding. A different media type produces
 `OperationError.Transport(.MalformedResponse)` even if the bytes parse as JSON.
 
 <!-- guide: excerpt tests/construction_derive/http_trait.lin -->
@@ -2096,6 +2097,22 @@ before decoding. A different media type produces
 The creation operation returns a JSON number with a required `Location`
 header. The client returns the number in `value` and an owned string in
 `header`. Both appear under the 201 response in the document.
+
+To use a different wire representation, put the format beside the value
+type. This service sends an integer as the bytes of `count=7`.
+
+<!-- guide: excerpt tests/construction_derive/http_registration_guards.lin -->
+```linea
+struct RawCount {}
+
+alias VendorRecord = http.WireEntity[UInt64, RawCount]
+```
+
+The format implements `http.EntityFormat[UInt64]`. It supplies the media
+type, the encoder, the decoder and the decoder's 422 refusal. Both sides
+use those same functions for requests and responses. Its `json.Schema`
+implementation describes the string on the wire. See the
+[round-trip example](../../tests/construction_derive/http_registration_guards.lin).
 
 For a POST, PUT or PATCH with two unannotated arguments, the first matches the
 captured path segment and the second is the JSON body. In the meter
@@ -2165,13 +2182,25 @@ unreadable body fails the outer call. A JSON success defaults to 200. For a crea
 operation, specify `status: 201` on `@http.post`.
 
 For a tagged JSON enum with several possible statuses, derive
-`http.FailureMapping` and implement `http.FailureStatuses`. For example,
-a missing artifact can return 404 and a stale revision can return 409.
-Map each zero-based variant ordinal to a distinct status in
-`status_at(index)`. The derive supplies the wire tag and selects the
-matching case for each value. The client checks the decoded variant
-against the response status. OpenAPI publishes only the matching variant
-for each status. If a malformed path and a domain error can both return
+`http.FailureMapping` and annotate each variant with `@http.failure_code`.
+
+<!-- guide: excerpt tests/construction_derive/http_trait.lin -->
+```linea
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema, http.FailureMapping)
+@json.tagged
+enum InvalidArtifact {
+    @http.failure_code(409)
+    Stale(UInt64),
+    @http.failure_code(400)
+    Invalid(UInt64),
+    @http.failure_code(409)
+    Conflict(UInt64),
+}
+```
+
+Two variants here share 409. OpenAPI uses `oneOf` for their two wire shapes.
+The client checks that the decoded variant matches the response status.
+If a malformed path and a domain error can both return
 400, the same OpenAPI response lists the plain-text refusal and the tagged
 JSON error under separate media types. The document also lists failures the
 HTTP adapter can produce on its own. A JSON body adds 413 for a size limit,

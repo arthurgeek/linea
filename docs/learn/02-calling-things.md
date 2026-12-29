@@ -1164,6 +1164,23 @@ second. The descriptor also provides `component.name` and
 walks the same fields in reverse order. There is no field value to borrow or
 move in this form.
 
+A template can share a condition with other templates through a regular
+function. For example, the following predicate selects a method with no
+arguments.
+
+<!-- guide: excerpt tests/construction_derive/trait_signature_only/provider/provider.lin -->
+```linea
+pub fn without_inputs(count: UInt64) -> Bool {
+    count == 0
+}
+```
+
+In a method traversal, `if without_inputs(method.parameter_count)` selects
+a branch during expansion. The same kind of call can supply a condition
+to `require`. The predicate uses read parameters of type `Bool` or `UInt64`
+and a single Boolean expression. A function with local statements runs
+as an ordinary call in an `if`.
+
 A type-only enum loop can likewise describe each declared case. For a
 payload-free enum, the template may construct the case using its descriptor.
 
