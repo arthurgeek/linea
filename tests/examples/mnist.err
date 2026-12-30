@@ -7,11 +7,24 @@ arguments:
   <dataset>          Directory with the four uncompressed MNIST IDX files
 
 options:
-  --cpu                     Train and evaluate on the CPU (default)
-  --gpu                     Train and evaluate on the selected GPU
-  --device <value>          Select cpu, gpu, metal, vulkan or auto
-  --updates <value>         Number of 100-image training updates (default: 1800)
-  --seed <value>            Nonzero initialization and sampling seed (default: 42)
-  --eval-batches <value>    Number of held-out 100-image batches (default: 100)
-  --resume <value>          Resume a complete supervised training checkpoint
-  --save <value>            Atomically save model, optimizer and sampler as SafeTensors
+  --cpu                             Equivalent to --device cpu
+  --gpu                             Equivalent to --device gpu
+  --device <value>                  Select cpu (default), gpu, metal, vulkan or auto
+  --updates <value>                 Number of 100-image training updates (default: 1800)
+  --seed <value>                    Nonzero initialization and sampling seed (default: 42)
+  --eval-batches <value>            Number of held-out 100-image batches (default: 100)
+  --resume <value>                  Resume a complete supervised training checkpoint
+  --save <value>                    Atomically save model, optimizer and sampler as SafeTensors
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+
+choices:
+  --device: cpu, gpu, metal, vulkan, auto
+
+expected values:
+  --updates: value in 1..=18446744073709551615
+  --seed: value in 1..=18446744073709551615
+  --eval-batches: value in 1..=100
+
+constraints:
+  --seed and --resume cannot be supplied together
