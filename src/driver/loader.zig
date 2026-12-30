@@ -864,7 +864,22 @@ pub fn resumableLibraryOf(gpa: std.mem.Allocator, io: std.Io, entry: []const u8,
     return resumableLibraryIn(gpa, &program);
 }
 
-/// `resumableLibraryOf` for a program held in memory.
+/// The conformance walk keeps snapshots for different sets of imports.
+/// Bound that set independently of whether a single command can resume.
+pub fn shareLibraryInWalk(program: *const Program) bool {
+    for (program.modules) |module| {
+        if (module.library) continue;
+        for (module.files) |file| {
+            const part = program.ast.partOfFile(file) orelse continue;
+            for (part.expr_start..part.expr_end) |i| {
+                if (program.ast.exprTag(node.ExprId.at(@intCast(i))) == .lambda) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// `resumableLibraryOf` for the conformance walk's in-memory cases.
 pub fn resumableLibraryOfMemory(gpa: std.mem.Allocator, entry: []const u8, files: []const InMemoryFile, purpose: Purpose) !?[]const []const u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -873,6 +888,7 @@ pub fn resumableLibraryOfMemory(gpa: std.mem.Allocator, entry: []const u8, files
     var sink = Sink.init(scratch);
     var interner: Interner = .empty;
     const program = loadFromMemory(scratch, &table, &sink, &interner, entry, files, purpose, false, .borrow) catch return null;
+    if (!shareLibraryInWalk(&program)) return null;
     return resumableLibraryIn(gpa, &program);
 }
 
@@ -8799,6 +8815,8 @@ test "slow: checked library resumes a program that derives, with the diagnostics
     const with_json = try CheckedLibrary.initFor(testing.allocator, &.{"std/json"});
     defer with_json.deinit();
     const texts = [_][]const u8{
+        "fn main() -> UInt8 { let held: UInt8 = 4; let f = [held] || held; f() }",
+        "import std.json\nfn main() -> UInt8 { let held: UInt8 = 4; let f = [held] || held; f() }",
         "@derive(Equatable, Debug)\nstruct Point { x: UInt8, y: UInt8 }\nfn main() -> UInt8 { let a: Point = .{ x = 1, y = 2 }; let b: Point = .{ x = 1, y = 2 }; if a == b { 0 } else { 1 } }",
         "@derive(Equatable)\nenum Shade { Light, Dark }\nfn main() -> UInt8 { if Shade.Light == Shade.Dark { 1 } else { 0 } }",
         "@derive(Equatable)\nstruct Holder { inner: Missing }\nfn main() -> UInt8 { 0 }",
@@ -8864,7 +8882,7 @@ test "slow: checked library resumes a program that derives, with the diagnostics
     }
 }
 
-test "an application resumes unless its own files hold a closure or a generated name" {
+test "an application resumes with closures unless its own files hold a generated name" {
     const prelude = try CheckedLibrary.init(testing.allocator);
     defer prelude.deinit();
     const with_io = try CheckedLibrary.initFor(testing.allocator, &.{"std/io"});
@@ -8873,7 +8891,7 @@ test "an application resumes unless its own files hold a closure or a generated 
         .{ .path = "main.lin", .text = "fn main() -> UInt8 { 0 }", .resumes = true },
         // `std.io` holds closures of its own, which are the library's.
         .{ .path = "main.lin", .text = "import std.io\nfn main() -> UInt8 { io.print(\"hi\\n\"); 0 }", .resumes = true },
-        .{ .path = "main.lin", .text = "fn main() -> UInt8 { let held: UInt8 = 0; let f = [held] || held; f() }", .resumes = false },
+        .{ .path = "main.lin", .text = "fn main() -> UInt8 { let held: UInt8 = 0; let f = [held] || held; f() }", .resumes = true },
         .{ .path = "main.lin", .text = "fn main() -> UInt8 { let _linea_trait_0: UInt8 = 0; _linea_trait_0 }", .resumes = false },
         .{ .path = "linea-derive-3.lin", .text = "fn main() -> UInt8 { 0 }", .resumes = false },
         .{ .path = "linea-derive-x.lin", .text = "fn main() -> UInt8 { 0 }", .resumes = true },
@@ -8888,6 +8906,7 @@ test "an application resumes unless its own files hold a closure or a generated 
         var names: Interner = .empty;
         const alone = try loadFromMemory(gpa, &table, &sink, &names, case.path, files, .program, true, .borrow);
         try testing.expectEqual(case.resumes, @import("../sema/resolve.zig").applicationMayResume(&alone));
+        try testing.expectEqual(std.mem.indexOf(u8, case.text, "||") == null, shareLibraryInWalk(&alone));
         var joined_table: FileTable = .empty;
         var joined_names: Interner = .empty;
         const prefix = if (std.mem.indexOf(u8, case.text, "import std.io") != null) with_io else prelude;

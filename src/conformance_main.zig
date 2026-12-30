@@ -23268,7 +23268,7 @@ const Libraries = struct {
         }
     };
 
-    /// The library `case` resumes from, as `linea check` would choose it.
+    /// The library `case` resumes from under the walk's snapshot budget.
     fn forCase(self: *Libraries, gpa: std.mem.Allocator, case: Case) !Lease {
         const modules = (try loader.resumableLibraryOfMemory(gpa, case.entry, try inputsOf(gpa, case), .program)) orelse
             return .{ .library = self.prelude, .owner = self };

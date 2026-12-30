@@ -170,27 +170,18 @@ fn loadsEveryLibraryModule(gpa: std.mem.Allocator, program: *const Program, libr
 ///
 /// A `_linea_trait_` identifier and a file named as a generated one
 /// (`linea-derive-N.lin`) would collide with the names a resumed expansion
-/// gives what it generates, which a fresh expansion numbers around them. An
-/// application holding a lambda of its own is checked with the library too.
-/// Its closures' symbols and capture environments are named by the
-/// declaration each lambda is written in and its place there, which a
-/// resumed check computes as a fresh one does. The rule stays because
-/// resuming such programs holds a checked library for each further set of
-/// imports: in a walk of `examples/` that set of libraries takes the
-/// conformance runner past the memory it allows itself.
+/// gives what it generates, which a fresh expansion numbers around them.
+/// Closures have stable identities within their declaring functions, even
+/// when resolution visits them in a different order after resumption.
 ///
 /// **Bound:** the program's modules, a scan of the file parts for each of
-/// the application's own files, and the tokens and expressions those files
-/// hold.
+/// the application's own files, and the tokens those files hold.
 pub fn applicationMayResume(program: *const Program) bool {
     const ast = &program.ast;
     for (program.modules) |module| {
         if (module.library) continue;
         for (module.files) |file| {
             const part = ast.partOfFile(file) orelse continue;
-            for (part.expr_start..part.expr_end) |i| {
-                if (ast.exprTag(ExprId.at(@intCast(i))) == .lambda) return false;
-            }
             for (part.token_start..part.token_end) |i| {
                 const tok = TokenId.at(@intCast(i));
                 if (ast.tokenTag(tok) == .identifier and std.mem.startsWith(u8, ast.tokenText(tok), "_linea_trait_")) return false;
@@ -22738,8 +22729,8 @@ test "library resolution continuation preserves bindings and diagnoses applicati
         for ([_]struct { text: []const u8, reusable: bool, derives: bool = false }{
             .{ .text = "fn main() -> UInt8 { identity(0) }", .reusable = true },
             .{ .text = "fn main() -> UInt8 { absent(0) }", .reusable = true },
-            .{ .text = "fn main() -> UInt8 { let callback = || UInt8(0); callback() }", .reusable = false },
-            .{ .text = "fn main() -> UInt8 { let value: UInt8 = 0; let callback = [held = value] || held; callback() }", .reusable = false },
+            .{ .text = "fn main() -> UInt8 { let callback = || UInt8(0); callback() }", .reusable = true },
+            .{ .text = "fn main() -> UInt8 { let value: UInt8 = 0; let callback = [held = value] || held; callback() }", .reusable = true },
             .{ .text = "struct Other {} impl Other { fn touch(_self: Self) -> UInt8 { 0 } } fn main() -> UInt8 { let _other: Other = .{}; identity(0) }", .reusable = true },
             .{ .text = "fn main() -> UInt8 { let _linea_trait_0 = 0; identity(0) }", .reusable = false },
             .{ .text = "trait Local {} template impl Local {} @derive(Local) struct Thing {}\nfn main() -> UInt8 { let _thing: Thing = .{}; identity(0) }", .reusable = true, .derives = true },

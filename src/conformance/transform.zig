@@ -2692,7 +2692,7 @@ test "transform typed fixture reuse preserves full diagnostics fallback shadows 
 /// The local tree already holds the application's syntax. Do not build a
 /// library-prefix candidate for source the canonical preflight refuses.
 fn postfixFixturePrefix(program: *const Program) ?*const loader.CheckedLibrary {
-    if (!resolve_mod.applicationMayResume(program)) return null;
+    if (!resolve_mod.applicationMayResume(program) or !loader.shareLibraryInWalk(program)) return null;
     return test_library.get();
 }
 

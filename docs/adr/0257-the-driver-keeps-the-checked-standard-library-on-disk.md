@@ -110,7 +110,7 @@ through it passes through a declaration the program adds, and the
 complete-template refill writes only the instantiations the program minted.
 
 **Resuming is decided before reading.** `canResume` refuses an application
-holding a closure, a `_linea_trait_` identifier, or a file named as a
+holding a `_linea_trait_` identifier or a file named as a
 generated one (`linea-derive-N.lin`), which `resolve.applicationMayResume`
 reads from the application's own syntax. The driver asks it of the
 application loaded alone (`loader.resumableLibraryOf`), which also names the
@@ -126,8 +126,11 @@ sessions use, so a command line, the runner and the editor resume one way.
 
 - A warm command skips checking the library wherever `canResume` admits the
   program. A program `canResume` refuses still loads and checks the library
-  afresh. Of the 51 roots under `examples/`, 32 resume; the other 19 each
-  hold a closure of their own.
+  afresh. A single command can resume an application with closures. Each
+  closure's symbol and captures use its declaring function and source
+  position. The conformance walk limits the set of shared snapshots by
+  skipping applications with closures when selecting libraries to retain
+  across cases. This bounds the runner's memory independently of eligibility.
 - Measured on a ReleaseFast compiler, best of seven, `linea check` takes
   0.076 s warm for `hello.lin` against 0.158 s with the cache off, 0.226 s
   against 0.434 s for `json_inventory.lin`, and 0.686 s against 1.103 s for
