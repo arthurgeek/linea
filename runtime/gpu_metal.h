@@ -22,7 +22,8 @@ uint64_t linea_metal_max_buffer_length(struct linea_metal_device *device);
 int linea_metal_memory_observation(struct linea_metal_device *device, uint64_t *allocated, uint64_t *recommended);
 /* Physical identity of the actual retained Metal device, sampled outside dispatch. */
 uint64_t linea_metal_device_identity(struct linea_metal_device *device, char *name, size_t capacity);
-/* Qualify the precise native Float32 profile on this device before use. */
+/* Return one for a qualified profile, zero for an unsupported profile, or
+ * a negative error if the probe itself could not complete. */
 int linea_metal_guarded_float32_supported(struct linea_metal_device *device);
 void *linea_metal_buffer_contents(struct linea_metal_device *device, void *buffer);
 void *linea_metal_buffer_new(struct linea_metal_device *device, uint64_t bytes);

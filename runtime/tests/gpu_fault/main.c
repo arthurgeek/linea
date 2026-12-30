@@ -55,6 +55,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define linea_park(park, timeout) test_gpu_park((park), (timeout))
 #define abort test_abort
 #define linea_metal_matrix_prepare test_metal_matrix_prepare
+#define linea_metal_open test_metal_open
 #define linea_metal_open_default test_metal_open_default
 #define linea_metal_guarded_float32_supported test_metal_guarded_float32_supported
 #define linea_metal_max_buffer_length test_metal_max_buffer_length
@@ -77,6 +78,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define linea_metal_mps_classified_prepare test_metal_mps_classified_prepare
 #include "../../gpu.c"
 #undef linea_metal_matrix_prepare
+#undef linea_metal_open
 #undef linea_metal_open_default
 #undef linea_metal_guarded_float32_supported
 #undef linea_metal_max_buffer_length
@@ -156,7 +158,7 @@ struct fake_state {
     unsigned queue_submits;
     unsigned metal_prepared, metal_committed, metal_waited, metal_dropped;
     unsigned mps_plans, mps_plan_drops, mps_committed, mps_layout;
-    int mps_enable_failure, mps_plan_failure, mps_prepare_failure;
+    int mps_enable_failure, mps_plan_failure, mps_prepare_failure, interop_failure;
     unsigned metal_classifier, metal_final;
     int metal_prepare_failure, metal_completion_failure;
     int native_batch_failure, native_pipeline_failure, native_buffer_failure, matrix_alloc_failure;
@@ -225,6 +227,11 @@ static struct native_object *native_object_new(size_t bytes) {
 }
 struct linea_metal_device *test_metal_open_default(void) {
     return (void *)&metal_fixture_device;
+}
+struct linea_metal_device *test_metal_open(void *device, void *event, int *failure) {
+    REQUIRE(device && event);
+    *failure = state.interop_failure;
+    return state.interop_failure ? NULL : test_metal_open_default();
 }
 int test_metal_guarded_float32_supported(struct linea_metal_device *device) {
     REQUIRE(device == (void *)&metal_fixture_device);
@@ -724,6 +731,7 @@ static size_t native_test_record(unsigned char *at, const char *name, uint32_t b
 static void native_float32_selection(void) {
     const struct { const char *mode; int probe, supported, admitted, error; } variants[] = {
         {NULL, 1, 1, 1, 0}, {NULL, 1, 0, 0, 0},
+        {NULL, 1, -ENOMEM, 0, -ENOMEM}, {"guarded", 1, -EIO, 0, -EIO},
         {"software", 0, 1, 0, 0}, {"guarded", 1, 1, 1, 0},
         {"guarded", 1, 0, 0, -ENODEV}, {"invalid", 0, 1, 0, -EINVAL},
     };
@@ -1474,7 +1482,26 @@ static void native_medium_matrix_padding(void) {
     clean();
 }
 
+static void VKAPI_CALL unexpected_export(VkDevice device, VkExportMetalObjectsInfoEXT *exports) {
+    (void)device;
+    (void)exports;
+    abort();
+}
+
 static void native_automatic_matrix_provider(void) {
+    reset();
+    struct gpu_device bridge = { .metal_export = unexpected_export, .metal_mps = 1,
+        .metal_device_object = &metal_fixture_device, .metal_event_object = &metal_fixture_device };
+    REQUIRE(pthread_mutex_init(&bridge.pipeline_lock, NULL) == 0);
+    state.interop_failure = -ENOMEM;
+    REQUIRE(metal_matrix_available(&bridge) == -ENOMEM && !bridge.metal_attempted);
+    state.interop_failure = -EIO;
+    REQUIRE(metal_matrix_available(&bridge) == -EIO && !bridge.metal_attempted);
+    state.interop_failure = 0;
+    state.mps_enable_failure = 1;
+    REQUIRE(metal_matrix_available(&bridge) == 0 && bridge.metal_attempted && !bridge.metal);
+    REQUIRE(pthread_mutex_destroy(&bridge.pipeline_lock) == 0);
+    clean();
     for (int unavailable = 0; unavailable <= 1; ++unavailable) {
         reset();
         REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);

@@ -8,6 +8,6 @@ int main(void) {
     if (!device) return 1;
     int passed = linea_metal_guarded_float32_supported(device);
     linea_metal_close(device);
-    if (passed) puts("native_guarded_float32=passed");
-    return passed ? 0 : 1;
+    if (passed == 1) puts("native_guarded_float32=passed");
+    return passed == 1 ? 0 : 1;
 }

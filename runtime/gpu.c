@@ -713,6 +713,7 @@ long linea_gpu_open_backend(unsigned long request) {
             d->metal_mps = linea_metal_enable_mps(d->metal);
         if (!float_profile || strcmp(float_profile, "software"))
             d->native_guarded = linea_metal_guarded_float32_supported(d->metal);
+        if (d->native_guarded < 0) { error = d->native_guarded; goto fail; }
         if (float_profile && !strcmp(float_profile, "guarded") && !d->native_guarded) goto fail;
         uint64_t maximum = linea_metal_max_buffer_length(d->metal);
         if (!maximum) goto fail;
@@ -3349,7 +3350,7 @@ static int metal_matrix_available(struct gpu_device *d) {
     if (!d->metal_attempted) {
         d->metal = linea_metal_open(d->metal_device_object, d->metal_event_object, &failure);
         d->metal_attempted = d->metal != NULL || failure == -ENODEV;
-        if (d->metal_mps && !linea_metal_enable_mps(d->metal)) {
+        if (d->metal && d->metal_mps && !linea_metal_enable_mps(d->metal)) {
             linea_metal_close(d->metal);
             d->metal = NULL;
             failure = -ENODEV;

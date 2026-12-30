@@ -634,11 +634,14 @@ int linea_metal_guarded_float32_supported(struct linea_metal_device *d) {
     uint32_t observed[sizeof expected / sizeof *expected][2] = {{0}};
     int failure;
     void *pipeline = linea_metal_pipeline_new(d, source, sizeof source - 1, "linea_float32_mode", &failure);
+    if (!pipeline) return failure == -ENODEV ? 0 : failure;
     void *left = linea_metal_buffer_new(d, sizeof input);
     void *right = linea_metal_buffer_new(d, sizeof observed);
     struct linea_metal_command *command = NULL;
-    int supported = 0;
-    if (!pipeline || !left || !right || !linea_metal_buffer_write(d, left, 0, input, sizeof input) ||
+    int supported = -ENOMEM;
+    if (!left || !right) goto done;
+    supported = -EIO;
+    if (!linea_metal_buffer_write(d, left, 0, input, sizeof input) ||
             !linea_metal_buffer_write(d, right, 0, observed, sizeof observed)) goto done;
     const struct linea_metal_binding bindings[] = {{left, 0, sizeof input, 0}, {right, 0, sizeof observed, 1}};
     const uint32_t groups[] = {1, 1, 1};
