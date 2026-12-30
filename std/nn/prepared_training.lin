@@ -564,18 +564,19 @@ impl[M: Module] ModuleTrainer[M] {
         var objective = inout [classes] |inout graph: Graph, prediction: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             &graph.cross_entropy(prediction, classes.as_slice())
         }
-        self.with_objective(inputs, .Some(copy(labels)), &objective, &body)
+        let trainer = self.for_objective(.Classification).map_err(|sink err| E.from(err))?
+        trainer.with_objective(inputs, .Some(copy(labels)), &objective, &body)
     }
 
     fn with_objective[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows, columns]) -> Result[R, E]](sink self: Self, inputs: [[Float32; columns]; rows], labels: Option[[UInt32; rows]], inout objective: O, inout body: F) -> Result[(Self, R), E] where M.Input == Features[columns], carries(.Ok: self) {
-        let ModuleTrainer { model, session, device, numerics, workers, clipping } = self
+        let ModuleTrainer { model, session, device, numerics, workers, clipping, objective: contract } = self
         defer let network = model
         defer let execution = device
         var scope = TrainingScope.new()
         defer var prepared = ModuleTrainingSession.prepare(session, network, &scope, execution, inputs, labels, &objective, numerics, workers, clipping).map_err(|sink err| E.from(err))?
         defer let result = &body(&prepared)?
         let published = prepared.finish().map_err(|sink err| E.from(err))?
-        .Ok((.{ model = network, session = published, device = execution, numerics, workers, clipping }, result))
+        .Ok((.{ model = network, session = published, device = execution, numerics, workers, clipping, objective = contract }, result))
     }
 }
 

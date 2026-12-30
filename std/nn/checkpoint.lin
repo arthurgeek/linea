@@ -328,9 +328,9 @@ impl SupervisedTrainer {
     /// identity must cover the sample values, labels, order and geometry.
     /// Backend selection is external; a cross-backend resume is a numerical
     /// continuation under the matching arithmetic contract.
-    pub fn checkpoint(self: Self, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64, numerics: Numerics = .Accelerated, clipping: GradientClipping = .Disabled, architecture: Str = "manual-v1") -> Result[safetensors.Encoded, CheckpointError] {
+    pub fn checkpoint(self: Self, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64, numerics: Numerics = .Accelerated, clipping: GradientClipping = .Disabled, architecture: Str = "manual-v1", objective: Str = "manual-v1") -> Result[safetensors.Encoded, CheckpointError] {
         let count = sampler.permutation().length()
-        if architecture.length() == 0 || !clipping.valid() || self.model.length() == 0 || !self.optimizer.matches_model(self.model) || batch_size == 0 || batch_size > count {
+        if architecture.length() == 0 || objective.length() == 0 || !clipping.valid() || self.model.length() == 0 || !self.optimizer.matches_model(self.model) || batch_size == 0 || batch_size > count {
             return .Err(.Contract)
         }
         if count > (UInt64.max - 96) / 8 {
@@ -341,6 +341,7 @@ impl SupervisedTrainer {
         &archive.reserve_payload(payload)?
         &archive.set_metadata("nn.training_checkpoint.version", "3")?
         &archive.set_metadata("nn.training_checkpoint.architecture", architecture)?
+        &archive.set_metadata("nn.training_checkpoint.objective", objective)?
         &archive.set_metadata("nn.training_checkpoint.numerics", numerical_contract(numerics))?
         self.write_checkpoint_parameters(&archive)?
         let (mode, limit) = clipping.checkpoint_words()
@@ -354,18 +355,21 @@ impl SupervisedTrainer {
     /// Restore against a declared model, expected data digest and geometry.
     /// Every weight, optimizer group and shuffled index must validate before
     /// the owned session is returned. A refused archive settles the model.
-    pub fn restore_checkpoint(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics = .Accelerated, clipping: GradientClipping = .Disabled, architecture: Str = "manual-v1") -> Result[(Self, num.EpochSampler), CheckpointError] {
-        let (session, sampler, _) = SupervisedTrainer.restore_training_state(model, archive, data_identity, sample_count, batch_size, numerics, .Some(copy(clipping)), false, architecture)?
+    pub fn restore_checkpoint(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics = .Accelerated, clipping: GradientClipping = .Disabled, architecture: Str = "manual-v1", objective: Str = "manual-v1") -> Result[(Self, num.EpochSampler), CheckpointError] {
+        let (session, sampler, _) = SupervisedTrainer.restore_training_state(model, archive, data_identity, sample_count, batch_size, numerics, .Some(copy(clipping)), false, architecture, objective)?
         .Ok((session, sampler))
     }
 
-    fn restore_training_state(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics, clipping: Option[GradientClipping], numerical_continuation: Bool, architecture: Str) -> Result[(Self, num.EpochSampler, GradientClipping), CheckpointError] {
+    fn restore_training_state(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics, clipping: Option[GradientClipping], numerical_continuation: Bool, architecture: Str, objective: Str) -> Result[(Self, num.EpochSampler, GradientClipping), CheckpointError] {
         defer let parameters = model
         let count = parameters.length()
         if parameters.constructing || count == 0 || count > (UInt64.max - 3) / 4 || archive.tensor_count() != count * 4 + 3 || archive.metadata("nn.training_checkpoint.version") != .Some("3") || archive.metadata("nn.training_checkpoint.numerics") != .Some(numerical_contract(numerics)) || batch_size == 0 || batch_size > sample_count {
             return .Err(.Contract)
         }
         if archive.metadata("nn.training_checkpoint.architecture") != .Some(copy(architecture)) {
+            return .Err(.Contract)
+        }
+        if objective.length() == 0 || archive.metadata("nn.training_checkpoint.objective") != .Some(copy(objective)) {
             return .Err(.Contract)
         }
         defer let identity = archive.values[UInt8, 1]("sampling.data_sha256", [UInt64(32)])?

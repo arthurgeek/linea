@@ -1121,6 +1121,16 @@ of squared residuals across all rows and output columns. For a custom loss,
 callback once with the graph, prediction and target. Return a scalar graph
 value, for example by reducing the elementwise loss with `&graph.mean(values)`.
 Both methods use the same prepared execution and optimizer as classification.
+An exact checkpoint binds the objective that produced its optimizer moments.
+Classification is the default when restoring. For regression, pass
+`objective: .MeanSquaredError` to `restore_model` or `restore_model_file`.
+For a custom loss, pass a stable `identity:` to `fit_objective` that includes
+the loss version and all gradient-affecting settings. Restore with
+`objective: nn.TrainingObjective.custom(identity).unwrap()`. Anonymous
+objectives can train a single segment and export weights. To deliberately
+reuse moments with a different objective, supply the original objective
+and `objective_continuation: .Some(new_objective)`. Loading weights starts
+a fresh optimizer and allows a new objective.
 Use `trainer.evaluate_regression(inputs, targets)` to compute mean absolute
 error, mean squared error and root mean squared error, exposed as `mae`,
 `mse` and `rmse`. The model runs on the selected device. The metrics use
