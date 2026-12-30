@@ -67,6 +67,7 @@
             _linea_root="$(dirname "$_linea_root")"
           done
           if [ -f "$_linea_root/flake.nix" ]; then
+            _linea_root="$(cd -P "$_linea_root" && pwd -P)"
             _linea_checkout=1
           else
             _linea_checkout=0
