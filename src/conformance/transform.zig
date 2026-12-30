@@ -2658,7 +2658,7 @@ test "transform typed fixture reuse preserves full diagnostics fallback shadows 
         .{ .text = "fn main() -> UInt8 { let = ; 0 }", .rejected = true, .loading_error = true },
         .{ .text = "fn main() -> UInt8 { true }", .rejected = true, .reused = true },
         .{ .text = "import std.uuid\nfn main() -> UInt8 { let _value: uuid.Missing = 0; 0 }", .rejected = true, .reused = false },
-        .{ .text = "fn main() -> UInt8 { let identity = |value: UInt8| value; identity(0) }", .reused = false },
+        .{ .text = "fn main() -> UInt8 { let identity = |value: UInt8| value; identity(0) }", .reused = true },
         .{ .text = "import std.env as process\nfn main() -> UInt8 { let given = process.args(); let process = given.count(); if process > 0 { 0 } else { 1 } }", .reused = true },
         .{ .text = "@derive(Equatable)\nstruct Pair { value: UInt8 }\nfn main() -> UInt8 { let pair: Pair = .{ value = 1 }; if pair == pair { 0 } else { 1 } }", .reused = true },
     };

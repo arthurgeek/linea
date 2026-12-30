@@ -9104,7 +9104,8 @@ test "slow: checked library reuse and fallback preserve emitted MLIR" {
     const cases = [_]Case{
         .{ .text = "fn main() -> UInt8 { var total: UInt8 = 0; while total < 3 { total += 1 }; total }", .reused = true },
         .{ .text = "fn main() -> UInt8 { let n = \"42\".parse[UInt8]().unwrap_or(0); n - 42 }", .reused = true },
-        .{ .text = "fn main() -> UInt8 { let held: UInt8 = 7; let apply = [held] || held; apply() }", .reused = false },
+        .{ .text = "fn main() -> UInt8 { let held: UInt8 = 7; let apply = [held] || held; apply() }", .reused = true },
+        .{ .text = "fn main() -> UInt8 { let _linea_trait_0: UInt8 = 0; _linea_trait_0 }", .reused = false },
         .{ .text = "@derive(Equatable)\nstruct Value {}\nfn main() -> UInt8 { let _value: Value = .{}; 0 }", .reused = true },
         .{ .text = "export fn square(num: Int32) -> Int32 { num * num }", .reused = true, .library = true },
         .{ .reused = true, .text =
@@ -10097,6 +10098,14 @@ test "slow: checked construction derives survive library reuse and fallback" {
             \\    let local: Local = ConstructSeed.seed(3)
             \\    if pair.first + pair.second == 14 && local.first == 3 && local.second == 3 { 0 } else { 1 }
             \\}
+        }), .reused = true },
+        .{ .text = try std.mem.concat(gpa, u8, &.{
+            files[library.files.len].text,
+            \\
+            \\fn main() -> UInt8 {
+            \\    let _linea_trait_0: Constructed[UInt8] = ConstructSeed.seed(3)
+            \\    _linea_trait_0.first + _linea_trait_0.second - 6
+            \\}
         }), .reused = false },
     };
     for (cases) |case| {
@@ -10116,6 +10125,9 @@ test "slow: checked construction derives survive library reuse and fallback" {
                 try prefix.checkProgram(gpa, measured.allocator(), &program, &names, &sink, .program);
             defer semantics.deinit(gpa);
             try testing.expectEqual(mode == 1 and case.reused, semantics.reused_library);
+            if (sink.hasErrors()) {
+                for (sink.items()) |diagnostic| std.debug.print("construction fixture ({d}): {s}\n", .{ mode, diagnostic.message });
+            }
             try testing.expect(!sink.hasErrors());
             try testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
             try testing.expect(scratch.reset(.free_all));
