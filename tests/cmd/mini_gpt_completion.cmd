@@ -61,6 +61,10 @@ and generation. The corpus is long enough for both regions at context 4.
   $ cmp improving.best.safetensors improving.step2.safetensors
   $ ./demo train corpus repeated --device cpu --steps 4 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --initialization-seed 1 --checkpoint-every 1 --evaluate-every 1 --keep-best > repeated.log
   $ cmp repeated.best.safetensors repeated.step4.safetensors
+  $ for curve in direct improving repeated; do awk '/^update [0-9]+ validation loss / {if (!seen++ || $5 < best) {best = $5; winner = $2; changes++}} END {print winner, changes}' "$curve.log"; done
+  1 1
+  2 2
+  4 3
   $ ./demo train corpus missing-evaluation --keep-best --device cpu > refusal 2>&1
   [64]
 
