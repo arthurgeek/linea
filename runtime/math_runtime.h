@@ -25,7 +25,7 @@ double linea_math_pow(double value, double exponent);
    unchanged. Flags select a transposed left (1) or right (2) operand. */
 unsigned long linea_cpu_matrix_admissions(void);
 int linea_cpu_matrix_available(unsigned long batches, unsigned long rows,
-    unsigned long inner, unsigned long columns);
+    unsigned long inner, unsigned long columns, unsigned long flags);
 int linea_cpu_matmul_f32(unsigned long left_at, unsigned long left_count,
     unsigned long right_at, unsigned long right_count, unsigned long output_at,
     unsigned long output_count, unsigned long batches, unsigned long rows,

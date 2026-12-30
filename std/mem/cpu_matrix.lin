@@ -3,7 +3,7 @@ import std.testing
 
 extern fn linea_cpu_matrix_admissions() -> UInt64
 
-extern fn linea_cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int32
+extern fn linea_cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Int32
 
 extern fn linea_cpu_matmul_f32(left: UInt64, left_count: UInt64, right: UInt64, right_count: UInt64, output: UInt64, output_count: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Int32
 
@@ -11,15 +11,15 @@ internal fn cpu_matrix_admissions() -> UInt64 {
     linea_cpu_matrix_admissions()
 }
 
-internal fn cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Bool {
-    linea_cpu_matrix_available(batches, rows, inner, columns) != 0
+internal fn cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64 = 0) -> Bool {
+    linea_cpu_matrix_available(batches, rows, inner, columns, flags) != 0
 }
 
 impl[A: Allocator] Storage[Float32, A] {
     // The storage owner supplies its checked byte extent, and the runtime
     // either initializes the complete result or declines without writing.
     fn try_accelerated_matrix(inout self: Self, left: Slice[Float32], right: Slice[Float32], count: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Bool where carries() {
-        if left.length() == 0 || right.length() == 0 || count == 0 || count > self.capacity() / 4 || !cpu_matrix_available(batches, rows, inner, columns) {
+        if left.length() == 0 || right.length() == 0 || count == 0 || count > self.capacity() / 4 || !cpu_matrix_available(batches, rows, inner, columns, flags) {
             return false
         }
         linea_cpu_matmul_f32(address.raw(slice_address(left)), left.length(), address.raw(slice_address(right)), right.length(), address.raw(self.address()), count, batches, rows, inner, columns, flags) != 0

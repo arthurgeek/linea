@@ -173,8 +173,8 @@ struct cpu_matrix_words {
 };
 
 static int cpu_matrix_geometry(unsigned long batches, unsigned long rows,
-        unsigned long inner, unsigned long columns, struct cpu_matrix_words *words) {
-    if (!batches || !rows || !inner || !columns || rows > INT_MAX ||
+        unsigned long inner, unsigned long columns, unsigned long flags, struct cpu_matrix_words *words) {
+    if (flags > 3 || !batches || !rows || !inner || !columns || rows > INT_MAX ||
         inner > (1ul << 20) || columns > INT_MAX) return 0;
     const unsigned long limit = SIZE_MAX / sizeof(float);
     if (rows > limit / inner || inner > limit / columns || rows > limit / columns)
@@ -182,10 +182,13 @@ static int cpu_matrix_geometry(unsigned long batches, unsigned long rows,
     const unsigned long left = rows * inner, right = inner * columns, output = rows * columns;
     if (batches > limit / left || batches > limit / right || batches > limit / output)
         return 0;
-    /* Do not pay library entry and operand admission costs for tiny
-     * contractions. The work count comparison is evaluated without overflow. */
-    if (output < ((1ul << 18) + inner - 1) / inner ||
-        batches * output < ((1ul << 24) + inner - 1) / inner) return 0;
+    /* A single row with a transposed right operand would otherwise copy
+     * the whole matrix before each projection. Its checked extent is also
+     * its work per plane. Ordinary rows already have a blocked traversal. */
+    if (rows == 1 && (flags & 2)) {
+        if (right < (1ul << 14)) return 0;
+    } else if (output < ((1ul << 18) + inner - 1) / inner ||
+               batches * output < ((1ul << 24) + inner - 1) / inner) return 0;
     *words = (struct cpu_matrix_words){ batches * left, batches * right, batches * output };
     return 1;
 }
@@ -234,10 +237,10 @@ static int cpu_ranges_overlap(unsigned long a, unsigned long a_words,
 #endif
 
 int linea_cpu_matrix_available(unsigned long batches, unsigned long rows,
-        unsigned long inner, unsigned long columns) {
+        unsigned long inner, unsigned long columns, unsigned long flags) {
 #if defined(__APPLE__) && defined(__aarch64__)
     struct cpu_matrix_words words;
-    if (!cpu_matrix_geometry(batches, rows, inner, columns, &words)) return 0;
+    if (!cpu_matrix_geometry(batches, rows, inner, columns, flags, &words)) return 0;
     const int saved_errno = errno;
     const int initialized = pthread_once(&cpu_matrix_once, load_cpu_matrix) == 0;
     errno = saved_errno;
@@ -247,6 +250,7 @@ int linea_cpu_matrix_available(unsigned long batches, unsigned long rows,
     (void)rows;
     (void)inner;
     (void)columns;
+    (void)flags;
     return 0;
 #endif
 }
@@ -259,13 +263,13 @@ int linea_cpu_matmul_f32(unsigned long left_at, unsigned long left_count,
     _Static_assert(sizeof(float) == sizeof(uint32_t) && FLT_MANT_DIG == 24 &&
         FLT_MAX_EXP == 128 && FLT_MIN_EXP == -125, "binary32 storage required");
     struct cpu_matrix_words words;
-    if (flags > 3 || !cpu_matrix_geometry(batches, rows, inner, columns, &words) ||
+    if (!cpu_matrix_geometry(batches, rows, inner, columns, flags, &words) ||
         left_count != words.left || right_count != words.right || output_count != words.output ||
         !checked_cpu_range(left_at, left_count) || !checked_cpu_range(right_at, right_count) ||
         !checked_cpu_range(output_at, output_count) ||
         cpu_ranges_overlap(left_at, left_count, output_at, output_count) ||
         cpu_ranges_overlap(right_at, right_count, output_at, output_count) ||
-        !linea_cpu_matrix_available(batches, rows, inner, columns)) return 0;
+        !linea_cpu_matrix_available(batches, rows, inner, columns, flags)) return 0;
     const float *a = (const float *)(uintptr_t)left_at, *b = (const float *)(uintptr_t)right_at;
     float *c = (float *)(uintptr_t)output_at;
     /* Classify every operand before writing any plane. A refused operation

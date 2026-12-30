@@ -329,7 +329,7 @@ fn host_product(left: HostMatrix, right: HostMatrix, planes: UInt64, arithmetic:
         } else {
             0
         })
-        if Float32.cpu_matrix_available(planes, plan.rows, plan.inner, plan.columns) {
+        if mem.cpu_matrix_available(planes, plan.rows, plan.inner, plan.columns, flags) {
             defer var output: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), plan.count).map_err(gradient_oom)?
             // A self-product with opposite orientations can select a much slower
             // native kernel when both input pointers coincide. Keep the layout

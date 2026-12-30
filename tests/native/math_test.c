@@ -366,13 +366,13 @@ static void cpu_matrix_provider(void) {
     enum { width = 512, words = width * width, batches = 2 };
     static float left[batches * words], right[batches * words], output[batches * words];
     const unsigned long a = (uintptr_t)left, b = (uintptr_t)right, c = (uintptr_t)output;
-    assert(!linea_cpu_matrix_available(1, 1, 1, 1));
-    assert(!linea_cpu_matrix_available(1, 512, 0, 512));
-    assert(!linea_cpu_matrix_available(1, 512, (1ul << 20) + 1, 512));
+    assert(!linea_cpu_matrix_available(1, 1, 1, 1, 0));
+    assert(!linea_cpu_matrix_available(1, 512, 0, 512, 0));
+    assert(!linea_cpu_matrix_available(1, 512, (1ul << 20) + 1, 512, 0));
 #if defined(__APPLE__) && defined(__aarch64__)
-    assert(linea_cpu_matrix_available(batches, width, width, width));
+    assert(linea_cpu_matrix_available(batches, width, width, width, 0));
 #else
-    assert(!linea_cpu_matrix_available(batches, width, width, width));
+    assert(!linea_cpu_matrix_available(batches, width, width, width, 0));
     assert(!linea_cpu_matmul_f32(a, batches * words, b, batches * words, c,
         batches * words, batches, width, width, width, 0));
     return;
@@ -453,7 +453,7 @@ static void cpu_matrix_provider(void) {
     /* An irregular contraction leaves a scalar classification tail. Both
        operands must be checked all the way through their last element. */
     enum { tail_width = 257, tail_words = tail_width * tail_width };
-    assert(linea_cpu_matrix_available(1, tail_width, tail_width, tail_width));
+    assert(linea_cpu_matrix_available(1, tail_width, tail_width, tail_width, 0));
     for (unsigned i = 0; i < tail_words; ++i) {
         left[i] = float_word(UINT32_C(0x3f800001) + i % 31);
         right[i] = i / tail_width == i % tail_width ? 1.0f : 0.0f;
@@ -472,6 +472,37 @@ static void cpu_matrix_provider(void) {
         1, tail_width, tail_width, tail_width, 0));
     assert(float_bits(output[tail_words - 1]) == last);
     assert(linea_cpu_matrix_admissions() == 4);
+
+    // One-row products use the same guarded provider for full-width
+    // projections. Check the size boundary, both layouts, plane offsets
+    // and refusal of a bad final word before any output becomes visible.
+    enum { inner = 128, columns = 128, plane = inner * columns };
+    assert(!linea_cpu_matrix_available(1, 1, 1, plane - 1, 2));
+    assert(!linea_cpu_matrix_available(1, 1, inner, columns, 0));
+    assert(!linea_cpu_matrix_available(1, 1, inner, columns, 1));
+    assert(!linea_cpu_matrix_available(1, 1, inner, columns, 4));
+    assert(linea_cpu_matrix_available(1, 1, inner, columns, 2));
+    assert(!linea_cpu_matrix_available(1, 2, inner, columns, 2));
+    for (unsigned i = 0; i < batches * inner; ++i)
+        left[i] = float_word(UINT32_C(0x3f800001) + i);
+    for (unsigned p = 0; p < batches; ++p) {
+        for (unsigned i = 0; i < plane; ++i)
+            right[p * plane + i] = (i / columns + p + 1) % inner == i % columns ? 1.0f : 0.0f;
+    }
+    for (unsigned flags = 2; flags <= 3; ++flags) {
+        assert(linea_cpu_matmul_f32(a, batches * inner, b, batches * plane, c,
+            batches * columns, batches, 1, inner, columns, flags));
+        for (unsigned p = 0; p < batches; ++p)
+            for (unsigned j = 0; j < columns; ++j)
+                assert(float_bits(output[p * columns + j]) ==
+                    float_bits(left[p * inner + (j + p + 1) % inner]));
+    }
+    right[batches * plane - 1] = float_word(UINT32_C(1));
+    for (unsigned i = 0; i < batches * columns; ++i) output[i] = -1.0f;
+    assert(!linea_cpu_matmul_f32(a, batches * inner, b, batches * plane, c,
+        batches * columns, batches, 1, inner, columns, 2));
+    for (unsigned i = 0; i < batches * columns; ++i) assert(output[i] == -1.0f);
+    assert(linea_cpu_matrix_admissions() == 6);
 }
 
 static void cpu_squared_sum(void) {

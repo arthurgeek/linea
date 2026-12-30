@@ -1114,6 +1114,22 @@ test "CPU forward plan admits a shared transposed operand and refuses exceptiona
     defer let transposed = exceptional.permute_axes([UInt64(1), 0]).unwrap()
     defer let reference = exceptional.matmul(transposed, .Strict).unwrap()
     testing.assert_eq(result.values(), reference.values(), "self-product refusal changed strict fallback")?
+
+    // A cached decoder projects one row against transposed weights. The
+    // ordinary layout of the same small product stays on the blocked path.
+    let columns = UInt64(65)
+    let words = width * columns
+    defer let row = from_slice(values.as_slice().subspan(width, width).unwrap(), [UInt64(1), width]).unwrap()
+    defer let weights = from_slice(values.as_slice().subspan(width, words).unwrap(), [columns, width]).unwrap()
+    defer let right = weights.permute_axes([UInt64(1), 0]).unwrap()
+    let start = cpu_matrix_admissions()
+    defer let expected = row.matmul(right, .Strict).unwrap()
+    defer let ordinary = row.matmul(right).unwrap()
+    testing.assert_eq(cpu_matrix_admissions(), start, "ordinary single-row product reached the provider")?
+    testing.assert_eq(ordinary.values(), expected.values(), "ordinary row changed the contraction")?
+    defer let projected = host_product(row, weights, 1, .Accelerated, .Sequential, shared_source: false, transpose_left: false, transpose_right: true).unwrap()
+    testing.assert_eq(cpu_matrix_admissions() - start, if available { UInt64(1) } else { 0 }, "transposed row provider selection")?
+    testing.assert_eq(projected.values(), expected.values(), "single-row projection changed the contraction")?
 }
 
 test "CPU forward plan parallel GELU and masked rows preserve scalar bits" {
