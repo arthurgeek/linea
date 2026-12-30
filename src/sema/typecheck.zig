@@ -39240,10 +39240,8 @@ const Checker = struct {
             cursor[owner[e].index()] += 1;
         }
 
-        const may_recur = try self.callsMayRecur(owner);
-        defer self.scratch.free(may_recur);
-        const component = try self.recurrenceComponents(owner);
-        defer self.scratch.free(component);
+        const graph = try self.recurrenceGraph(owner);
+        defer graph.deinit(self.scratch);
         // A supplier's paths depend only on its declared implementation.
         // Reuse them across growing calls, keeping each query's frame local.
         var origins: types_mod.ImplementationOriginCache = .{};
@@ -39252,16 +39250,12 @@ const Checker = struct {
         for (self.calls.items, 0..) |call, row| {
             const from = owner[call.at.index()];
             if (from == .none) continue;
-            if (!may_recur[from.index()]) continue;
+            if (!graph.canReturn(from, row)) continue;
             const to = switch (call.target) {
                 .declared => |decl| decl,
                 .closure_recovery, .array_view, .array_length, .closure, .indirect, .generic_callable, .erased => continue,
             };
 
-            // Even a constructor-growing edge cannot reenter its caller if
-            // the dispatch target lies outside the caller's component.
-            const target = self.recurrenceTarget(call) orelse continue;
-            if (component[from.index()] != component[target.index()]) continue;
             var grows = try self.instantiatesLarger(call.selection.own_args, from) or
                 try self.instantiatesLarger(call.selection.impl_args, from);
             if (call.selection.impl_args.len == 0) {
@@ -39271,7 +39265,7 @@ const Checker = struct {
                 }
             }
             if (!grows) continue;
-            if (!try self.reaches(call, from, starts, calls, component, &origins)) continue;
+            if (!try self.reaches(row, from, starts, calls, graph, &origins)) continue;
 
             const name = self.ast.tokenText(self.ast.declName(to));
             _ = if (row < written_calls) try self.report(
@@ -39362,32 +39356,61 @@ const Checker = struct {
         return self.builder.headOf(receiver);
     }
 
-    /// Removing sinks proves which declarations cannot reach any call cycle.
-    /// Calls with a fixed nominal head share one candidate node; unknown
-    /// receivers use the signature's complete supplier set. Candidate selection
-    /// ignores predicates, so retained roots still need the weighted query
-    /// where a cycle through them passes through this program's declarations.
-    /// Work and storage follow declarations, calls and distinct candidate edges.
-    fn callsMayRecur(self: *const Checker, owner: []const DeclId) ![]bool {
+    const RecurrenceGraph = struct {
+        call_targets: []u32,
+        starts: []u32,
+        targets: []u32,
+        component: []u32,
+        application: ?[]bool,
+
+        fn deinit(self: RecurrenceGraph, gpa: std.mem.Allocator) void {
+            gpa.free(self.call_targets);
+            gpa.free(self.starts);
+            gpa.free(self.targets);
+            gpa.free(self.component);
+            if (self.application) |present| gpa.free(present);
+        }
+
+        fn canReturn(self: RecurrenceGraph, root: DeclId, row: usize) bool {
+            const target = self.call_targets[row];
+            if (target == no_call) return false;
+            const group = self.component[root.index()];
+            if (self.application) |present| if (!present[group]) return false;
+            return self.component[target] == group;
+        }
+
+        fn suppliers(self: RecurrenceGraph, row: usize) []const u32 {
+            const target = self.call_targets[row];
+            return self.targets[self.starts[target]..self.starts[target + 1]];
+        }
+    };
+
+    /// Both the growing-call filter and the weighted walk use the same
+    /// conservative dispatch graph. A fixed nominal head cannot change
+    /// under substitution. Share its candidate node across calls and keep
+    /// the whole signature for unknown heads. Ignore predicates here.
+    fn recurrenceGraph(self: *const Checker, owner: []const DeclId) !RecurrenceGraph {
         const declarations = self.ast.declCount();
-        const Node = enum(u32) { _ };
-        const Edge = struct { from: Node, to: Node };
+        const Edge = struct { from: u32, to: u32 };
         const Dispatch = struct { signature: DeclId, head: types_mod.Head };
-        var dispatches: std.AutoHashMapUnmanaged(Dispatch, Node) = .empty;
+        var dispatches: std.AutoHashMapUnmanaged(Dispatch, u32) = .empty;
         defer dispatches.deinit(self.scratch);
         var edges: std.ArrayList(Edge) = .empty;
         defer edges.deinit(self.scratch);
-        for (self.calls.items) |call| {
+        const call_targets = try self.scratch.alloc(u32, self.calls.items.len);
+        errdefer self.scratch.free(call_targets);
+        for (self.calls.items, call_targets) |call, *destination| {
+            destination.* = no_call;
             const from = owner[call.at.index()];
             if (from == .none) continue;
             const target = self.recurrenceTarget(call) orelse continue;
-            var to: Node = @enumFromInt(target.index());
+            var to: u32 = @intCast(target.index());
             if (self.dispatchedToSuppliers(call)) |implementation| {
                 if (self.recurrenceHead(implementation.self_ty)) |head| {
                     const entry = try dispatches.getOrPut(self.scratch, .{ .signature = target, .head = head });
                     if (!entry.found_existing) {
                         const index = std.math.cast(u32, declarations + dispatches.count() - 1) orelse return error.OutOfMemory;
-                        entry.value_ptr.* = @enumFromInt(index);
+                        entry.value_ptr.* = index;
                         // Parameter-headed and default families remain
                         // candidates even when no concrete choice is justified
                         // in this scope.
@@ -39395,153 +39418,36 @@ const Checker = struct {
                         while (candidates.next()) |candidate| {
                             const row = self.builder.implementations[candidate];
                             const member = self.supply.memberOf(row.decl, target) orelse continue;
-                            try edges.append(self.scratch, .{ .from = entry.value_ptr.*, .to = @enumFromInt(member.index()) });
+                            try edges.append(self.scratch, .{ .from = entry.value_ptr.*, .to = @intCast(member.index()) });
                         }
                     }
                     to = entry.value_ptr.*;
                 }
             }
-            try edges.append(self.scratch, .{ .from = @enumFromInt(from.index()), .to = to });
+            destination.* = to;
+            try edges.append(self.scratch, .{ .from = @intCast(from.index()), .to = to });
         }
         for (0..declarations) |i| {
             const signature = DeclId.at(@intCast(i));
             for (self.supply.membersOf(signature)) |member| {
-                try edges.append(self.scratch, .{ .from = @enumFromInt(i), .to = @enumFromInt(member) });
+                try edges.append(self.scratch, .{ .from = @intCast(i), .to = member });
             }
         }
         const count = declarations + dispatches.count();
-        const outgoing = try self.scratch.alloc(u32, count);
-        defer self.scratch.free(outgoing);
-        @memset(outgoing, 0);
         const starts = try self.scratch.alloc(u32, count + 1);
-        defer self.scratch.free(starts);
+        errdefer self.scratch.free(starts);
         @memset(starts, 0);
-        for (edges.items) |edge| {
-            outgoing[@intFromEnum(edge.from)] += 1;
-            starts[@intFromEnum(edge.to) + 1] += 1;
-        }
+        for (edges.items) |edge| starts[edge.from + 1] += 1;
         for (1..count + 1) |i| starts[i] += starts[i - 1];
+        const targets = try self.scratch.alloc(u32, edges.items.len);
+        errdefer self.scratch.free(targets);
         const cursor = try self.scratch.dupe(u32, starts[0..count]);
         defer self.scratch.free(cursor);
-        const predecessors = try self.scratch.alloc(Node, edges.items.len);
-        defer self.scratch.free(predecessors);
         for (edges.items) |edge| {
-            predecessors[cursor[@intFromEnum(edge.to)]] = edge.from;
-            cursor[@intFromEnum(edge.to)] += 1;
+            targets[cursor[edge.from]] = edge.to;
+            cursor[edge.from] += 1;
         }
-        const pending = try self.scratch.alloc(Node, count);
-        defer self.scratch.free(pending);
-        var tail: usize = 0;
-        for (outgoing, 0..) |degree, i| if (degree == 0) {
-            pending[tail] = @enumFromInt(i);
-            tail += 1;
-        };
-        var head: usize = 0;
-        while (head < tail) : (head += 1) {
-            const removed = @intFromEnum(pending[head]);
-            for (predecessors[starts[removed]..starts[removed + 1]]) |from| {
-                const index = @intFromEnum(from);
-                outgoing[index] -= 1;
-                if (outgoing[index] == 0) {
-                    pending[tail] = from;
-                    tail += 1;
-                }
-            }
-        }
-        const result = try self.scratch.alloc(bool, declarations);
-        for (outgoing[0..declarations], result) |degree, *may_recur| may_recur.* = degree != 0;
-        if (self.retained == null) return result;
-
-        // A retained library's calls were held to [T-PolyRec] when it was
-        // checked, over the library's own edges. A cycle through one of them
-        // can differ now only where it passes through a declaration this
-        // program adds: one the library call reaches, and that reaches it
-        // back. Every other retained call keeps the library's verdict, so it
-        // is not queried again.
-        const successors = try self.scratch.alloc(Node, edges.items.len);
-        defer self.scratch.free(successors);
-        const forward = try self.scratch.alloc(u32, count + 1);
-        defer self.scratch.free(forward);
-        @memset(forward, 0);
-        for (edges.items) |edge| forward[@intFromEnum(edge.from) + 1] += 1;
-        for (1..count + 1) |i| forward[i] += forward[i - 1];
-        @memcpy(cursor, forward[0..count]);
-        for (edges.items) |edge| {
-            successors[cursor[@intFromEnum(edge.from)]] = edge.to;
-            cursor[@intFromEnum(edge.from)] += 1;
-        }
-        const from_application = try self.scratch.alloc(bool, count);
-        defer self.scratch.free(from_application);
-        const to_application = try self.scratch.alloc(bool, count);
-        defer self.scratch.free(to_application);
-        inline for (.{ .{ from_application, successors, forward }, .{ to_application, predecessors, starts } }) |walk| {
-            const seen = walk[0];
-            @memset(seen, false);
-            tail = 0;
-            for (0..declarations) |i| if (!self.isRetained(DeclId.at(@intCast(i)))) {
-                seen[i] = true;
-                pending[tail] = @enumFromInt(i);
-                tail += 1;
-            };
-            head = 0;
-            while (head < tail) : (head += 1) {
-                const at = @intFromEnum(pending[head]);
-                for (walk[1][walk[2][at]..walk[2][at + 1]]) |next| {
-                    if (seen[@intFromEnum(next)]) continue;
-                    seen[@intFromEnum(next)] = true;
-                    pending[tail] = next;
-                    tail += 1;
-                }
-            }
-        }
-        for (result, 0..) |*may_recur, i| {
-            if (self.isRetained(DeclId.at(@intCast(i))) and !(from_application[i] and to_application[i])) may_recur.* = false;
-        }
-        return result;
-    }
-
-    /// The strongly connected component of every declaration, numbered by
-    /// Tarjan's algorithm over a graph with an edge from a declaration to what
-    /// each call in its body reaches (`recurrenceTarget`) and from a signature
-    /// to every member supplying it. That holds every step `Reachability`
-    /// takes: a direct call to its target, a dispatched one to the chosen
-    /// member or to every member of its signature. A declaration outside the
-    /// root's component never calls back into it.
-    ///
-    /// Without this, each recurrence query walks everything its root reaches,
-    /// every supplier of every trait it calls included, so a library of many
-    /// implementations pays for all of them once per growing call. Work and
-    /// storage follow declarations, calls and supplied members.
-    fn recurrenceComponents(self: *const Checker, owner: []const DeclId) ![]u32 {
-        const count = self.ast.declCount();
-        const starts = try self.scratch.alloc(u32, count + 1);
-        defer self.scratch.free(starts);
-        @memset(starts, 0);
-        for (self.calls.items) |call| {
-            const from = owner[call.at.index()];
-            if (from == .none) continue;
-            if (self.recurrenceTarget(call) == null) continue;
-            starts[from.index() + 1] += 1;
-        }
-        for (0..count) |i| starts[i + 1] += @intCast(self.supply.membersOf(DeclId.at(@intCast(i))).len);
-        for (1..count + 1) |i| starts[i] += starts[i - 1];
-        const targets = try self.scratch.alloc(u32, starts[count]);
-        defer self.scratch.free(targets);
-        const cursor = try self.scratch.dupe(u32, starts[0..count]);
-        defer self.scratch.free(cursor);
-        for (self.calls.items) |call| {
-            const from = owner[call.at.index()];
-            if (from == .none) continue;
-            const target = self.recurrenceTarget(call) orelse continue;
-            targets[cursor[from.index()]] = @intCast(target.index());
-            cursor[from.index()] += 1;
-        }
-        for (0..count) |i| {
-            for (self.supply.membersOf(DeclId.at(@intCast(i)))) |member| {
-                targets[cursor[i]] = member;
-                cursor[i] += 1;
-            }
-        }
+        edges.clearAndFree(self.scratch);
 
         const unvisited = std.math.maxInt(u32);
         const order = try self.scratch.alloc(u32, count);
@@ -39599,7 +39505,16 @@ const Checker = struct {
                 low[parent] = @min(low[parent], low[v]);
             }
         }
-        return component;
+        // A checked library's verdict can change only on a cycle
+        // passing through a declaration introduced by the application.
+        const application = if (self.retained != null) try self.scratch.alloc(bool, components) else null;
+        if (application) |present| {
+            @memset(present, false);
+            for (0..declarations) |i| {
+                if (!self.isRetained(DeclId.at(@intCast(i)))) present[component[i]] = true;
+            }
+        }
+        return .{ .call_targets = call_targets, .starts = starts, .targets = targets, .component = component, .application = application };
     }
 
     /// Both own and implementation arguments use the same structural growth
@@ -39627,10 +39542,7 @@ const Checker = struct {
         root: DeclId,
         starts: []const u32,
         calls: []const ExprId,
-        /// `recurrenceComponents`: a call is followed only into the root's
-        /// component, since no declaration outside it calls back into the
-        /// root, so nothing recorded there reaches the root's parameters.
-        component: []const u32,
+        recurrence: RecurrenceGraph,
         frames: std.AutoHashMapUnmanaged(DeclId, Frame) = .empty,
         queue: std.ArrayList(DeclId) = .empty,
         origins: *types_mod.ImplementationOriginCache,
@@ -39783,7 +39695,7 @@ const Checker = struct {
 
         /// Exact slots widen once; each new sparse head alternative also
         /// schedules one coalesced visit of its declaration.
-        fn run(self: *Reachability, first: types_mod.NormalizedCall) !bool {
+        fn run(self: *Reachability, first: usize) !bool {
             const c = self.checker;
             const over = c.headParametersOf(self.root);
             const initial_own = try c.recurrenceParameters(self.root);
@@ -39822,7 +39734,7 @@ const Checker = struct {
                 defer scan.deinit();
                 for (self.calls[self.starts[declaration.index()]..self.starts[declaration.index() + 1]]) |id| {
                     const at = c.call_of[id.index()];
-                    if (at != no_call) try self.call(c.calls.items[at], &scan);
+                    if (at != no_call) try self.call(at, &scan);
                 }
             }
             if (!self.found) return false;
@@ -39992,12 +39904,11 @@ const Checker = struct {
             }
         }
 
-        fn call(self: *Reachability, recorded: types_mod.NormalizedCall, scan: *Scan) !void {
+        fn call(self: *Reachability, row_index: usize, scan: *Scan) !void {
+            if (!self.recurrence.canReturn(self.root, row_index)) return;
             const c = self.checker;
+            const recorded = c.calls.items[row_index];
             const target = c.recurrenceTarget(recorded) orelse return;
-            // A signature has edges to all its suppliers. If it cannot
-            // reach the root, none of those suppliers can return there.
-            if (!self.withRoot(target)) return;
             if (c.dispatchedToSuppliers(recorded)) |implementation| {
                 const own = try self.arguments(recorded.selection.own_args, scan);
                 defer c.scratch.free(own);
@@ -40025,7 +39936,7 @@ const Checker = struct {
                         }
                     }
                 }
-                for (c.supply.membersOf(signature)) |supplier| {
+                for (self.recurrence.suppliers(row_index)) |supplier| {
                     const member = DeclId.at(supplier);
                     if (!self.withRoot(member)) continue;
                     const frame = try self.enqueue(member, own, &.{});
@@ -40046,7 +39957,8 @@ const Checker = struct {
         }
 
         fn withRoot(self: *const Reachability, declaration: DeclId) bool {
-            return self.component[declaration.index()] == self.component[self.root.index()];
+            const component = self.recurrence.component;
+            return component[declaration.index()] == component[self.root.index()];
         }
 
         fn supplierArguments(self: *Reachability, member: DeclId, key: types_mod.CallImpl, frame: Frame, scan: *Scan) !void {
@@ -40280,14 +40192,14 @@ const Checker = struct {
 
     fn reaches(
         self: *Checker,
-        first: types_mod.NormalizedCall,
+        first: usize,
         root: DeclId,
         starts: []const u32,
         calls: []const ExprId,
-        component: []const u32,
+        graph: RecurrenceGraph,
         origins: *types_mod.ImplementationOriginCache,
     ) std.mem.Allocator.Error!bool {
-        var reachability: Reachability = .{ .checker = self, .root = root, .starts = starts, .calls = calls, .component = component, .origins = origins };
+        var reachability: Reachability = .{ .checker = self, .root = root, .starts = starts, .calls = calls, .recurrence = graph, .origins = origins };
         defer reachability.deinit();
         return reachability.run(first);
     }
