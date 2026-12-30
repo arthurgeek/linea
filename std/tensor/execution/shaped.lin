@@ -79,6 +79,18 @@ impl[T: tensor.CpuArithmetic + gpu.Element + Owned, let rows: UInt64, let column
 }
 
 impl[let rows: UInt64, let columns: UInt64] Matrix[Float32, rows, columns] {
+    pub fn scale(self: Self, factor: Float32) -> Result[Self, ExecutionError] {
+        .Ok(.{ values = self.values.scale(factor)? })
+    }
+
+    pub fn add(self: Self, right: Self) -> Result[Self, ExecutionError] {
+        .Ok(.{ values = self.values.add(right.values)? })
+    }
+
+    pub fn sum(self: Self) -> Result[Array[Float32, 0], ExecutionError] {
+        self.values.sum()
+    }
+
     pub fn softmax(self: Self, axis: UInt64) -> Result[Self, ExecutionError] {
         .Ok(.{ values = self.values.softmax(axis: axis)? })
     }
@@ -153,6 +165,12 @@ fn verify_shaped_matrices(context: Context) -> Result[(), testing.Failure] {
     testing.assert_eq(wide_transposed.to_array().unwrap(), [[UInt64.max, UInt64(1)], [UInt64(0), high_bit]], "transpose preserves wide integer bits")?
     defer let projected: Matrix[Float32, 3, 1] = values.matmul(weights, on: context).unwrap()
     testing.assert_eq(projected.to_array().unwrap(), [[Float32(5.0)], [11.0], [17.0]], "fixed-shape product")?
+    defer let scaled = projected.scale(0.5).unwrap()
+    defer let combined = scaled.add(projected).unwrap()
+    defer let total = combined.sum().unwrap()
+    testing.assert_eq(total.item().unwrap(), Float32(49.5), "matrix arithmetic and scalar observation")?
+    defer let invalid = values.as_array().add(projected.as_array())
+    testing.assert(invalid.is_err(), "addition silently broadcast unequal extents")?
     defer let batch = context.matrix_batch(rows.as_slice().subspan(0, 2).unwrap()).unwrap()
     defer let batch_projected: MatrixBatch[Float32, 1] = batch.matmul(weights, on: context).unwrap()
     testing.assert_eq(batch_projected.dimensions(), [UInt64(2), 1], "dynamic row shape")?

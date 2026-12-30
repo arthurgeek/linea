@@ -183,6 +183,31 @@ impl[T: tensor.CpuArithmetic + gpu.Element + Owned, let rank: UInt64] Array[T, r
 }
 
 impl[let rank: UInt64] Array[Float32, rank] {
+    /// Multiply each element on its existing device, preserving the shape.
+    pub fn scale(self: Self, factor: Float32) -> Result[Self, ExecutionError] {
+        let body = tensor.uniform(scale_element, factor)
+        match read self {
+            Host(value) => .Ok(.Host(value.map(body)?)),
+            Device(instance, value) => .Ok(.Device(instance, value.map(body)?)),
+        }
+    }
+
+    /// Require equal extents and a shared execution location.
+    pub fn add(self: Self, right: Self) -> Result[Self, ExecutionError] {
+        if self.dimensions() != right.dimensions() {
+            return .Err(.Gradient(.Shape))
+        }
+        self.zip_broadcast(right, tensor.add_elements)
+    }
+
+    /// Keep the scalar result resident until the caller requests its value.
+    pub fn sum(self: Self) -> Result[Array[Float32, 0], ExecutionError] {
+        match read self {
+            Host(value) => .Ok(.Host(value.reduce(0.0, tensor.add_elements)?)),
+            Device(instance, value) => .Ok(.Device(instance, value.reduce(0.0, tensor.add_elements)?)),
+        }
+    }
+
     /// Normalize along an arbitrary axis using the selected storage's
     /// existing stable softmax contract; the shape and domain are preserved.
     pub fn softmax(self: Self, axis: UInt64) -> Result[Self, ExecutionError] {
@@ -199,6 +224,23 @@ impl[let rank: UInt64] Array[Float32, rank] {
             Device(instance, value) => .Ok(.Device(instance, value.mean_keep_dims(axes)?)),
         }
     }
+}
+
+impl Array[Float32, 0] {
+    /// Explicit host observation of one scalar.
+    pub fn item(self: Self) -> Result[Float32, ExecutionError] {
+        match read self {
+            Host(value) => .Ok(value.values()[0]),
+            Device(_, value) => {
+                defer let scalar = gpu.download(value)?
+                .Ok(scalar[0])
+            },
+        }
+    }
+}
+
+fn scale_element(value: Float32, factor: Float32) -> Float32 where carries() {
+    value * factor
 }
 
 fn subtract(left: Float32, right: Float32) -> Float32 where carries() {
