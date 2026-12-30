@@ -10000,11 +10000,40 @@ const RequestValues = struct {
         last_edge: EdgeId = .none,
         last_seed: SeedId = .none,
     };
+    // Facts are dense ordinals in the one graph owned by this flow. Some
+    // nodes are implications without a runtime value, so keep holes explicit.
+    // A projection can ask for the same fact many times during closure.
+    const FactIndex = struct {
+        const absent: ValueId = @enumFromInt(std.math.maxInt(u32));
+        rows: std.ArrayList(ValueId) = .empty,
+
+        fn get(self: *const @This(), fact: RepresentationFacts.FactId) ?ValueId {
+            const index = fact.index();
+            if (index >= self.rows.items.len) return null;
+            const id = self.rows.items[index];
+            return if (id == absent) null else id;
+        }
+
+        fn put(self: *@This(), gpa: std.mem.Allocator, fact: RepresentationFacts.FactId, id: ValueId) !void {
+            const index: usize = fact.index();
+            if (index >= self.rows.items.len) {
+                const old = self.rows.items.len;
+                try self.rows.resize(gpa, index + 1);
+                @memset(self.rows.items[old..], absent);
+            }
+            std.debug.assert(id != absent and self.rows.items[index] == absent);
+            self.rows.items[index] = id;
+        }
+
+        fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+            self.rows.deinit(gpa);
+        }
+    };
     // A source projection observes a referent owned by its exact recipe,
     // logical context and seed kind. Observers keep separate value facts.
     projection_inputs: std.AutoHashMapUnmanaged(Seed, ValueId) = .empty,
     projection_progress: std.AutoArrayHashMapUnmanaged(Projection, ProjectionProgress) = .empty,
-    by_fact: std.AutoHashMapUnmanaged(RepresentationFacts.FactId, ValueId) = .empty,
+    by_fact: FactIndex = .{},
     nodes: std.MultiArrayList(Node) = .empty,
     topologies: std.MultiArrayList(Topology) = .empty,
     // Most projected values have one seed. A single indexed store avoids a
