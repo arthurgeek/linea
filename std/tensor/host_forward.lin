@@ -1196,6 +1196,80 @@ test "CPU forward plan parallel GELU and masked rows preserve scalar bits" {
     .Ok(())
 }
 
+fn compare_masked_softmax(input: HostMatrix, bits: mem.Slice[Bool], mask: mem.Slice[Float32], axis: UInt64) -> Result[(), testing.Failure] where carries() {
+    for policy in [Numerics.Strict, .Accelerated] {
+        defer var tape: GradientTape[Float32, 2] = GradientTape.new_with_policy(.Sequential, numerics: policy)
+        let leaf = &tape.input(input).unwrap()
+        let node = &tape.masked_softmax(leaf, axis, bits).unwrap()
+        defer let eager = tape.value(node).unwrap()
+        for workers in [task.Policy.Sequential, .Threads(2), .Threads(4)] {
+            defer let actual = host_softmax(input, axis, .Some(copy(mask)), workers, prefix: policy == .Accelerated).unwrap()
+            for i in UInt64(0)..bits.length() {
+                testing.assert_eq(actual.values()[i].to_bits(), eager.values()[i].to_bits(), "masked softmax changed a probability")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+test "bulk masked softmax preserves eager bits across packet boundaries and irregular masks" {
+    let key = RandomKey.from_seed(7129)
+    for width in [UInt64(3), 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+        let rows = 8192 / width + 1
+        let count = rows * width
+        testing.assert(cpu_softmax.bulk(count), "fixture missed bulk dispatch")?
+        defer var scores = mem.Vec.from_fn(count, [key] |i| key.uniform_block(i / 4)[i % 4] * 160.0 - 80.0).unwrap()
+        defer let excluded = mem.Vec.from_fn(
+            count,
+            [width] |i| {
+                let row = i / width
+                let column = i % width
+                if row == 0 {
+                    return true
+                }
+                if row == 1 {
+                    return column != 0
+                }
+                if row == 2 {
+                    return column == 1
+                }
+                row >= 8 && column > row % width
+            },
+        ).unwrap()
+        let bits = excluded.as_slice()
+        defer let mask = mem.Vec.from_fn(
+            count,
+            [bits] |i| if bits[i] {
+                Float32(1.0)
+            } else {
+                0.0
+            },
+        ).unwrap()
+        scores[0] = Float32.from_bits(2143289344)
+        scores[width + 1] = Float32.from_bits(2143289344)
+        scores[2 * width + 1] = Float32.from_bits(2143289344)
+        scores[3 * width] = Float32.from_bits(2143289344)
+        scores[4 * width] = Float32.from_bits(2139095040)
+        scores[5 * width] = Float32.from_bits(4286578688)
+        for column in UInt64(0)..width {
+            scores[6 * width + column] = if column == 0 {
+                Float32(0.0)
+            } else {
+                -1000.0
+            }
+            scores[7 * width + column] = -3.0
+        }
+        defer let input = from_slice(scores.as_slice(), [rows, width]).unwrap()
+        compare_masked_softmax(input, bits, mask.as_slice(), 1)?
+        compare_masked_softmax(input, bits, mask.as_slice(), 0)?
+        let short = width * 3
+        testing.assert(!cpu_softmax.bulk(short), "expected scalar traversal")?
+        defer let small = from_slice(scores.as_slice().subspan(0, short).unwrap(), [UInt64(3), width]).unwrap()
+        compare_masked_softmax(small, bits.subspan(0, short).unwrap(), mask.as_slice().subspan(0, short).unwrap(), 1)?
+    }
+    .Ok(())
+}
+
 test "CPU forward plan applies broadcast strides without changing operand order" {
     let rows = UInt64(137)
     let width = UInt64(71)
