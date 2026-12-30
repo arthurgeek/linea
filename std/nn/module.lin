@@ -7,6 +7,9 @@ import std.testing
 
 pub trait FeatureShape {
     fn width() -> UInt64
+
+    /// Number of consecutive matrix rows occupied by one example.
+    fn rows_per_sample() -> UInt64
 }
 
 @copyable
@@ -16,10 +19,48 @@ impl[let size: UInt64] FeatureShape for Features[size] {
     fn width() -> UInt64 {
         size
     }
+
+    fn rows_per_sample() -> UInt64 {
+        1
+    }
+}
+
+pub alias Scalar = Features[1]
+
+/// One row per time step, in sample order.
+@copyable
+pub struct Sequence[phantom let steps: UInt64, phantom let channels: UInt64] {}
+
+impl[let steps: UInt64, let channels: UInt64] FeatureShape for Sequence[steps, channels] {
+    fn width() -> UInt64 {
+        channels
+    }
+
+    fn rows_per_sample() -> UInt64 {
+        steps
+    }
+}
+
+/// One row per pixel, with channels contiguous and pixels in row-major order.
+@copyable
+pub struct Image[phantom let channels: UInt64, phantom let height: UInt64, phantom let pixels_across: UInt64] {}
+
+impl[let channels: UInt64, let height: UInt64, let pixels_across: UInt64] FeatureShape for Image[channels, height, pixels_across] {
+    fn width() -> UInt64 {
+        channels
+    }
+
+    fn rows_per_sample() -> UInt64 {
+        tensor.element_count([height, pixels_across]).unwrap_or(0)
+    }
 }
 
 fn feature_width[T: FeatureShape]() -> UInt64 {
     T.width()
+}
+
+fn sample_rows[T: FeatureShape]() -> UInt64 {
+    T.rows_per_sample()
 }
 
 // Hash each field separately so adjacent variable-length names cannot
@@ -52,11 +93,17 @@ pub trait Module: Release + ModuleArchitecture {
 
     fn forward[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
         let shape = graph.shape(input)?
-        if shape[1] != feature_width[Self.Input]() {
+        let input_rows = sample_rows[Self.Input]()
+        let output_rows = sample_rows[Self.Output]()
+        if input_rows == 0 || output_rows == 0 || shape[1] != feature_width[Self.Input]() || shape[0] % input_rows != 0 {
+            return .Err(.Shape)
+        }
+        let batch = shape[0] / input_rows
+        let rows = tensor.element_count([batch, output_rows]) else {
             return .Err(.Shape)
         }
         let output = self.record(&graph, bindings, input)?
-        if graph.shape(output)? != [shape[0], feature_width[Self.Output]()] {
+        if graph.shape(output)? != [rows, feature_width[Self.Output]()] {
             return .Err(.Shape)
         }
         .Ok(output)
@@ -68,6 +115,27 @@ pub trait Module: Release + ModuleArchitecture {
 
     fn relu(sink self: Self) -> Sequential[Self, Activation[Self.Output]] where carries(self) {
         Sequential.new(self, Activation[Self.Output] { operation = .Relu })
+    }
+}
+
+/// Select the final step of each sequence, preserving the batch dimension.
+@derive(Release)
+pub struct LastStep[phantom let steps: UInt64, phantom let channels: UInt64] {}
+
+impl[let steps: UInt64, let channels: UInt64] Module for LastStep[steps, channels] {
+    type Input = Sequence[steps, channels]
+    type Output = Features[channels]
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, _bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let _ = borrow self
+        let rows = graph.shape(input)?[0]
+        if steps == 0 || rows == 0 || rows % steps != 0 {
+            return .Err(.Shape)
+        }
+        // Keep the selection in the graph so replay needs only the features.
+        let batch = rows / steps
+        let by_step = &graph.swap_row_groups(input, batch, steps)?
+        &graph.slice(by_step, [rows - batch, UInt64(0)], [batch, channels])
     }
 }
 
@@ -234,6 +302,20 @@ pub fn evaluate_module_batches[let rows: UInt64, let columns: UInt64, M: Module,
         held.forward(&graph, bindings, input)
     }
     evaluate_classifier_batches(parameters, feature_width[M.Output](), batches, &sample, &forward, device: device, numerics: numerics, workers: workers, prepared: prepared, ties: ties)
+}
+
+test "logical module shapes preserve batch size across sequence reduction" {
+    defer let parameters = Parameters.new()
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = parameters.bind(&graph).unwrap()
+    let select = LastStep[2, 1] {}
+    defer let model = select.relu()
+    let input = &graph.input([Float32(9.0), -1.0, 7.0, 2.0].as_slice(), [UInt64(4), 1]).unwrap()
+    let output = model.forward(&graph, bindings, input).unwrap()
+    testing.assert_eq(graph.values(output, [UInt64(2), 1]).unwrap(), [Float32(0.0), 2.0].as_slice(), "last step per sample")?
+    let incomplete = &graph.input([Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(3), 1]).unwrap()
+    testing.assert(model.forward(&graph, bindings, incomplete).is_err(), "partial sequence admitted")
 }
 
 test "typed module composition verifies widths and executes a shared dense model" {

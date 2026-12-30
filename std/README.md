@@ -1060,7 +1060,19 @@ order. `DenseRows[inputs, outputs]`, `SeededDense[inputs, outputs]` and
 `ReluSpec[Features[width]]` are typed layer specifications; the existing
 constructors and `nn.relu_spec[width]()` initialize them. A record's `Built`
 associated type describes the composed model and statically checks adjacent
-features. Field order controls registration and random streams. Unnamed layers
+features. Each module checks the number of samples as well as the feature
+width. `Features[n]` uses one matrix row per sample, and `Scalar` is
+`Features[1]`. `Sequence[steps, channels]` uses one row per time step.
+`Image[channels, height, width]` stores each image in row-major pixel order
+with contiguous channels. For example, `LastStep[24, 8]` selects the final
+row of each 24-step sequence and produces `Features[8]` for a dense layer.
+For a model with sequence input and one feature row per sample, use
+`batch_predictor[batch]()` and pass `[batch][steps][channels]` data to
+`forward_sequences[outputs]`.
+These layouts apply to module recording. The fixed-array supervised helpers
+take one feature row per example.
+
+Field order controls registration and random streams. Unnamed layers
 take their canonical path from the enclosing field, with `0` and `1` for
 binary sequence children and `0` for a lone root. Explicit names retain their
 existing checkpoint identity. `nn.module_stack` composes a borrowed collection

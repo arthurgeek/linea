@@ -51,10 +51,13 @@ impl[M: Module] ModuleTrainer[M] {
     pub fn batch_predictor[let rows: UInt64](self: Self) -> Result[Predictor[M.Input, rows], TrainingError] where borrows(self), carries(.Ok: self) {
         let width = feature_width[M.Input]()
         let outputs = feature_width[M.Output]()
-        if rows == 0 || width == 0 || outputs == 0 {
+        let input_rows = tensor.element_count([rows, sample_rows[M.Input]()]) else {
             return .Err(.InvalidState)
         }
-        let shape = [rows, width]
+        if input_rows == 0 || width == 0 || outputs == 0 || sample_rows[M.Output]() != 1 {
+            return .Err(.InvalidState)
+        }
+        let shape = [input_rows, width]
         let count = tensor.element_count(shape) else {
             return .Err(.InvalidState)
         }
@@ -94,9 +97,7 @@ impl[Input: FeatureShape, let rows: UInt64] Predictor[Input, rows] {
     pub fn is_available(self: Self) -> Bool {
         self.inference.backend.is_some()
     }
-}
 
-impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
     fn validate_features(self: Self, features: mem.Slice[Float32]) -> Result[(), TrainingError] {
         if !self.is_available() {
             return .Err(.PredictorInvalidated)
@@ -109,14 +110,12 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
         .Ok(())
     }
 
-    /// Read the unclassified model output using the same prepared snapshot.
-    /// Refuse a mismatched output width before running the plan.
-    pub fn forward[let outputs: UInt64](inout self: Self, inputs: [[Float32; columns]; rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
+    fn forward_features[let outputs: UInt64](inout self: Self, features: mem.Slice[Float32]) -> Result[[[Float32; outputs]; rows], TrainingError] {
         if self.inference.output_shape() != [rows, outputs] {
             return .Err(.Graph(.Shape))
         }
         &self.observe(
-            inputs.as_slice().flatten(),
+            features,
             [] |values: mem.Slice[Float32]| -> Result[[[Float32; outputs]; rows], TrainingError] {
                 for value in copy(values) {
                     if !(*value).is_finite() {
@@ -129,43 +128,6 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
                 .Ok(output)
             },
         )
-    }
-
-    /// Return classes to the host. A checked, reusable download of the logits
-    /// avoids another device dispatch on small and unified-memory workloads.
-    pub fn predict_batch(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[[UInt32; rows], TrainingError] {
-        let classes = self.inference.output_shape()[1]
-        &self.observe(
-            inputs.as_slice().flatten(),
-            [classes, ties] |values: mem.Slice[Float32]| -> Result[[UInt32; rows], TrainingError] {
-                predict_rows[rows](values, classes, ties)
-            },
-        )
-    }
-
-    /// Keep the class indices on the GPU for another resident operation.
-    /// Use download_checked for host results. CPU predictors have no
-    /// resident output.
-    pub fn predict_resident(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[ResidentPredictions[rows], TrainingError] {
-        let features = inputs.as_slice().flatten()
-        self.validate_features(features)?
-        let active = mem.exchange(&self.inference.backend, .None) else {
-            return .Err(.PredictorInvalidated)
-        }
-        match active {
-            Cpu(cpu) => {
-                mem.exchange(&self.inference.backend, .Some(.Cpu(cpu))).release()
-                .Err(.InvalidState)
-            },
-            Gpu(resident) => {
-                var plan = resident
-                let result = match read *self.device {
-                    Some(device) => resident_classes[rows](&plan, device, features, ties),
-                    None => .Err(.InvalidState),
-                }
-                &self.restore_resident(plan, result)
-            },
-        }
     }
 
     fn restore_resident[T: Owned](inout self: Self, sink plan: IndexedForwardPlan, sink result: Result[T, TrainingError]) -> Result[T, TrainingError] {
@@ -199,6 +161,56 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
                 var plan = resident
                 let result = match read *self.device {
                     Some(device) => observe_resident(&plan, device, features, &self.download, read_output),
+                    None => .Err(.InvalidState),
+                }
+                &self.restore_resident(plan, result)
+            },
+        }
+    }
+}
+
+impl[let steps: UInt64, let channels: UInt64, let rows: UInt64] Predictor[Sequence[steps, channels], rows] {
+    pub fn forward_sequences[let outputs: UInt64](inout self: Self, inputs: [[[Float32; channels]; steps]; rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
+        &self.forward_features[outputs](inputs.as_slice().flatten().flatten())
+    }
+}
+
+impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
+    /// Read unclassified outputs from the prepared snapshot.
+    pub fn forward[let outputs: UInt64](inout self: Self, inputs: [[Float32; columns]; rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
+        &self.forward_features[outputs](inputs.as_slice().flatten())
+    }
+
+    /// Return classes to the host. A checked, reusable download of the logits
+    /// avoids another device dispatch on small and unified-memory workloads.
+    pub fn predict_batch(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[[UInt32; rows], TrainingError] {
+        let classes = self.inference.output_shape()[1]
+        &self.observe(
+            inputs.as_slice().flatten(),
+            [classes, ties] |values: mem.Slice[Float32]| -> Result[[UInt32; rows], TrainingError] {
+                predict_rows[rows](values, classes, ties)
+            },
+        )
+    }
+
+    /// Keep the class indices on the GPU for another resident operation.
+    /// Use download_checked for host results. CPU predictors have no
+    /// resident output.
+    pub fn predict_resident(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[ResidentPredictions[rows], TrainingError] {
+        let features = inputs.as_slice().flatten()
+        self.validate_features(features)?
+        let active = mem.exchange(&self.inference.backend, .None) else {
+            return .Err(.PredictorInvalidated)
+        }
+        match active {
+            Cpu(cpu) => {
+                mem.exchange(&self.inference.backend, .Some(.Cpu(cpu))).release()
+                .Err(.InvalidState)
+            },
+            Gpu(resident) => {
+                var plan = resident
+                let result = match read *self.device {
+                    Some(device) => resident_classes[rows](&plan, device, features, ties),
                     None => .Err(.InvalidState),
                 }
                 &self.restore_resident(plan, result)
@@ -247,6 +259,20 @@ fn predict_rows[let rows: UInt64](scores: mem.Slice[Float32], classes: UInt64, t
         result[row] = classification_argmax(scores.subspan(row * classes, classes).unwrap(), ties)?
     }
     .Ok(result)
+}
+
+test "logical module shapes replay sequence batches through a prepared predictor" {
+    var parameters = Parameters.new()
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    let projection = Dense.from_rows(&parameters, "output", [[Float32(2.0)]], [Float32(0.0)], optimizer).unwrap()
+    let select = LastStep[2, 1] {}
+    defer let model = ModuleTrainer.open(parameters, select.then(projection)).unwrap()
+    defer var predictor = model.batch_predictor[2]().unwrap()
+    let inputs = [[[Float32(3.0)], [1.0]], [[5.0], [4.0]]]
+    testing.assert_eq((&predictor.forward_sequences[1](inputs)).unwrap(), [[Float32(2.0)], [8.0]], "one prediction per sequence")?
+    testing.assert((&predictor.forward_sequences[2](inputs)).is_err(), "incorrect output width admitted")?
+    let next = [[[Float32(3.0)], [2.0]], [[5.0], [1.0]]]
+    testing.assert_eq((&predictor.forward_sequences[1](next)).unwrap(), [[Float32(4.0)], [2.0]], "replayed sequence inputs")
 }
 
 test "prepared predictors reuse one model snapshot for individual and batched queries" {

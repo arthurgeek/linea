@@ -173,6 +173,14 @@ impl Graph {
         .Ok(self.wrap(node))
     }
 
+    /// Exchange the two row dimensions in each consecutive group of
+    /// outer × inner rows. The feature columns stay together.
+    pub fn swap_row_groups(inout self: Self, input: Value, outer: UInt64, inner: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let node = &self.tape.swap_row_groups(source, outer, inner)?
+        .Ok(self.wrap(node))
+    }
+
     /// Gather rows from an existing recorded value using the same indexed
     /// binding as Embedding. This also admits independently indexed
     /// position tables and other non-token lookup data.
