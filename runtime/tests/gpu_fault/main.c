@@ -159,7 +159,7 @@ struct fake_state {
     int mps_enable_failure, mps_plan_failure, mps_prepare_failure;
     unsigned metal_classifier, metal_final;
     int metal_prepare_failure, metal_completion_failure;
-    int native_batch_failure, native_pipeline_failure;
+    int native_batch_failure, native_pipeline_failure, native_buffer_failure;
     int native_float32_capability, native_guarded_pipeline_failure, native_compensated_pipeline_failure;
     unsigned native_float32_probes;
     unsigned native_live, native_batch_prepared, native_batch_commands;
@@ -242,6 +242,7 @@ uint64_t test_metal_device_identity(struct linea_metal_device *device, char *nam
 }
 void *test_metal_buffer_new(struct linea_metal_device *device, uint64_t bytes) {
     REQUIRE(device == (void *)&metal_fixture_device && bytes <= SIZE_MAX);
+    if (state.native_buffer_failure) return NULL;
     return native_object_new((size_t)bytes);
 }
 void *test_metal_buffer_contents(struct linea_metal_device *device, void *buffer) {
@@ -1535,7 +1536,9 @@ static void explicit_backend_selection(void) {
 }
 
 static void native_matrix_retirement(void) {
-    enum { pipeline_refusal, prepare_refusal, accelerated_refusal, terminal_failure, success, chain, mps_plan_refusal, mps_refusal, mps_success, mps_chain, mps_terminal, mps_aligned32, mps_small_output, mps_unaligned, mps_left, mps_both, auto_plan_refusal, auto_prepare_refusal, auto_success };
+    enum { pipeline_refusal, prepare_refusal, accelerated_refusal, indirect_allocation_failure, terminal_failure, success, chain,
+           mps_plan_refusal, mps_refusal, mps_success, mps_chain, mps_terminal, mps_aligned32, mps_small_output,
+           mps_unaligned, mps_left, mps_both, auto_plan_refusal, auto_prepare_refusal, auto_allocation_failure, auto_success };
     for (unsigned scenario = pipeline_refusal; scenario <= auto_success; ++scenario) {
         reset();
         REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
@@ -1569,16 +1572,21 @@ static void native_matrix_retirement(void) {
         if (scenario == pipeline_refusal) state.native_pipeline_failure = 1;
         if (scenario == prepare_refusal) state.metal_prepare_failure = 1;
         if (scenario == accelerated_refusal) state.native_batch_failure = 1;
+        if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure) state.native_buffer_failure = 1;
         if (scenario == terminal_failure || scenario == mps_terminal) state.metal_completion_failure = 1;
         if (scenario == mps_plan_refusal || scenario == auto_plan_refusal) state.mps_plan_failure = 1;
         if (scenario == mps_refusal || scenario == auto_prepare_refusal) state.mps_prepare_failure = 1;
         if (scenario == chain || scenario == mps_chain) state.allow_completion = 0;
         long job = submit_batched_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output, (uintptr_t)&kernel, 1, rows, inner, columns,
             NULL, NULL, 0, layout, 1, 0);
-        if (scenario == pipeline_refusal || scenario == prepare_refusal || scenario == mps_plan_refusal || scenario == mps_refusal) {
+        if (scenario == pipeline_refusal || scenario == prepare_refusal || scenario == mps_plan_refusal || scenario == mps_refusal ||
+            scenario == accelerated_refusal || scenario == auto_prepare_refusal ||
+            scenario == indirect_allocation_failure || scenario == auto_allocation_failure) {
             REQUIRE(job < 0 && !state.metal_committed);
             if (scenario == mps_plan_refusal) REQUIRE(job == -ENODEV);
-            if (scenario == mps_refusal) REQUIRE(job == -EIO);
+            if (scenario == mps_refusal || scenario == accelerated_refusal || scenario == auto_prepare_refusal) REQUIRE(job == -EIO);
+            if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure) REQUIRE(job == -ENOMEM);
+            REQUIRE(!state.native_batch_commands);
             REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->in_flight == 0);
         } else {
             REQUIRE(job > 0);
@@ -1602,8 +1610,7 @@ static void native_matrix_retirement(void) {
             }
             REQUIRE(linea_gpu_wait((unsigned long)job) == ((scenario == terminal_failure || scenario == mps_terminal) ? -EIO : 0));
             linea_gpu_submission_drop((unsigned long)job);
-            if (scenario == accelerated_refusal || scenario == mps_unaligned ||
-                scenario == auto_plan_refusal || scenario == auto_prepare_refusal)
+            if (scenario == mps_unaligned || scenario == auto_plan_refusal)
                 REQUIRE(state.native_batch_prepared == 0 && state.native_batch_commands == 1);
             else REQUIRE(state.native_batch_prepared == ((scenario == chain || scenario == mps_chain) ? 2u : 1u));
             if (scenario == terminal_failure || scenario == mps_terminal)

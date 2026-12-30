@@ -3684,7 +3684,8 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
     }
     if (acquired == VK_ERROR_FEATURE_NOT_PRESENT)
         acquired = acquire_pipeline(d, classifier.source, classifier.bytes, "linea_matmul_classify_accelerated", &s->classifier);
-    if (acquired != VK_SUCCESS) return d->requested_matrix_provider == 1 ? (int)gpu_error(acquired) : 0;
+    if (acquired != VK_SUCCESS)
+        return acquired == VK_ERROR_FEATURE_NOT_PRESENT && d->requested_matrix_provider != 1 ? 0 : (int)gpu_error(acquired);
     int failure = -ENOMEM;
     if (s->profile) s->profile->metal.classifier_resources_ns = profile_clock() - classifier_started;
     const unsigned long alloc_started = s->profile ? profile_clock() : 0;
@@ -3754,7 +3755,7 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
         s->metal_command = linea_metal_batch_prepare(d->metal, commands, 3, label);
         if (s->profile) s->profile->metal.generated_prepare_ns = profile_clock() - started;
     }
-    if (!s->metal_command) goto reject;
+    if (!s->metal_command) { failure = -EIO; goto reject; }
     if (s->profile) {
         const struct gpu_pipeline observed = {
             .entry = s->metal_mps_used ? "linea_mps_matrix_product" : entries[1],
@@ -3772,7 +3773,7 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
     return 1;
 reject:
     discard_classified_resources(s);
-    return d->requested_matrix_provider == 1 ? failure : 0;
+    return failure == -ENODEV && d->requested_matrix_provider != 1 ? 0 : failure;
 }
 
 /* Native commands share the existing reservation, buffer pins, bounded
