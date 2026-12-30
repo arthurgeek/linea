@@ -79,7 +79,11 @@ For the same corpus, choose a suffix that starts at or after the archived
 training boundary. For a 90/10 training split, use `--split 10` or a
 smaller held-out percentage. An overlapping probe is rejected before
 scoring. Evaluation without a probe can still score the entire corpus.
-The provenance field `training_relationship` records whether regions of
+The receipt records the half-open evaluation byte range in
+`evaluation_start_byte` and `evaluation_end_byte`. The training prefix
+starts at byte zero and ends before `training_end_byte`, which is null
+when the original corpus is unavailable. The provenance field
+`training_relationship` records whether regions of
 the same source overlap. A different digest cannot establish independence
 because the two files may share material.
 Exact resume needs the original text to reproduce sampling. To start
@@ -167,8 +171,10 @@ update divisible by N. With destination `run`, update 500 writes
 `run.step500.safetensors`. Use `--evaluate-every N` to score the training
 split's held-out validation data at the same kind of boundary. Add
 `--keep-best` to save the lowest validation loss in this training segment
-to `run.best.safetensors`. The first save requires a new path. Later
-improvements replace that file atomically. The final checkpoint still
+to `run.best.safetensors`. The winning archive stays in memory until the
+segment completes. Publication creates the file atomically and refuses an
+existing destination, including one created during training. Periodic
+checkpoints are published at their scheduled updates. The final checkpoint still
 goes to the requested destination. The training plan stays prepared across
 these events. GPU validation reads the parameters. Optimizer moments are
 downloaded for resumable checkpoints, including a new best checkpoint.

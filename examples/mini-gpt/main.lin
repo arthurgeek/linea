@@ -247,6 +247,9 @@ struct EvaluationProvenance {
     source_matrix_arithmetic: Str,
     vocabulary: Str,
     validation_percent: UInt64,
+    evaluation_start_byte: UInt64,
+    evaluation_end_byte: UInt64,
+    training_end_byte: Option[UInt64],
     training_relationship: Str,
     sampled: Bool,
     checkpoint_sha256: Str,
@@ -315,9 +318,16 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     }
     let (tokens, digest, start) = load_evaluation(corpus, config.geometry.vocabulary, split)?
     defer let validation = tokens
-    let relationship = if digest != info.digest {
+    let end = start + validation.length()
+    let same_source = digest == info.digest
+    let boundary = if same_source {
+        training_boundary(end, config.split)
+    } else {
+        .None
+    }
+    let relationship = if !same_source {
         "different_source_unverified"
-    } else if start < training_boundary(start + validation.length(), config.split).unwrap() {
+    } else if start < copy(boundary).unwrap() {
         "same_source_overlap"
     } else {
         "same_source_disjoint"
@@ -339,6 +349,10 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     let reference = match read training {
         Some(source) => Option.Some(source.training()),
         None => .None,
+    }
+    let training_end = match read training {
+        Some(source) => Option.Some(source.training_count),
+        None => boundary,
     }
     defer let device = request.device.open()?
     defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
@@ -423,7 +437,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     let indexed = info.kind == .Indexed
     let backend = backend_name(device)?
     defer let receipt = EvaluationProvenance {
-        schema_version = 9,
+        schema_version = 10,
         application_schema = if indexed {
             application_schema
         } else {
@@ -444,6 +458,9 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         source_matrix_arithmetic = info.config.arithmetic.name(),
         vocabulary = config.geometry.vocabulary.name(),
         validation_percent = split,
+        evaluation_start_byte = start,
+        evaluation_end_byte = end,
+        training_end_byte = training_end,
         training_relationship = relationship,
         sampled = samples != 0,
         checkpoint_sha256 = checkpoint.view(),

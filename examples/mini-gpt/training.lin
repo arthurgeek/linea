@@ -10,9 +10,10 @@ import std.testing
 import std.io
 import std.task
 
-@derive(Display, Debug, Release, From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[mem.Oom], From[io.IoError], From[fs.PathError])
+@derive(Display, Debug, Release, From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[mem.Oom], From[io.IoError], From[fs.PathError], From[fs.FsFailure])
 enum TrainError {
     Path(fs.PathError),
+    Write(fs.FsFailure),
     Dataset(DatasetError),
     Training(nn.TrainingError),
     Checkpoint(nn.CheckpointError),
@@ -261,6 +262,10 @@ impl DecoderSession {
         var scope = nn.TrainingScope.new()
         defer var active = session.prepare_decoder(&scope, definition, config.batch, rule, config.dropout_seed, updates, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, clipping: config.clipping, replay_depth: config.replay_depth)?
         var best: Option[Float64] = .None
+        // Keep the winning archive private until this segment completes.
+        // The public path is created exactly once, even if another writer
+        // claims it between two improvements.
+        defer var winner: Option[safetensors.Encoded] = .None
         for offset in UInt64(0)..updates {
             var sample = inout [source, span, inout proposed] |_offset: UInt64, _microbatch: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), TrainError] {
                 proposed = source.sample(proposed, span, &ids, &targets)?
@@ -293,22 +298,27 @@ impl DecoderSession {
                 continue
             }
             let snapshot = &active.snapshot()?
-            if improved.is_some() {
-                defer let path = schedule.best_name()?
-                let policy: fs.WritePolicy = if best.is_none() {
-                    .CreateNew
-                } else {
-                    .Replace
-                }
-                save_update(*snapshot, config, digest, proposed, update, fs.Path.from_str(path.view())?, schedule.identity, policy)?
-                best = improved
-            }
+            defer let state = config.state(proposed, update)
+            defer let encoded = snapshot.indexed_checkpoint(config.contract(digest, schedule.identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock))?
             if checkpoint {
                 defer let path = schedule.periodic_name(update)?
-                save_update(*snapshot, config, digest, proposed, update, fs.Path.from_str(path.view())?, schedule.identity, .CreateNew)?
+                fs.save_atomic_parts(fs.Path.from_str(path.view())?, encoded.parts().as_slice(), policy: .CreateNew, permissions: .Exact(384))?
+            }
+            if improved.is_some() {
+                mem.replace(&winner, .Some(encoded)).release()
+                best = improved
+            } else {
+                encoded.release()
             }
         }
-        let trained = active.finish()?.into_trainer()?
+        defer let trained = active.finish()?.into_trainer()?
+        match read winner {
+            Some(encoded) => {
+                defer let path = copy(events).unwrap().best_name()?
+                fs.save_atomic_parts(fs.Path.from_str(path.view())?, encoded.parts().as_slice(), policy: .CreateNew, permissions: .Exact(384))?
+            },
+            None => (),
+        }
         .Ok(.{ config, digest, layers = definition, trainer = trained, cursor = proposed, completed = completed + updates })
     }
 

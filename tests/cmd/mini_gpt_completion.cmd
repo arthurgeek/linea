@@ -94,6 +94,12 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   1
   $ grep -c '"training_relationship":"same_source_disjoint"' eval.json
   1
+  $ grep -c '"evaluation_start_byte":94,"evaluation_end_byte":104,"training_end_byte":94' eval.json
+  1
+  $ cp corpus duplicate
+  $ ./demo evaluate resumed duplicate --device cpu --training-probe corpus > refusal 2>&1
+  [1]
+  $ ./demo evaluate resumed duplicate --device cpu --split 10 --training-probe corpus > matched.log
   $ ./demo evaluate resumed corpus --device cpu --training-probe corpus --provenance overlap.json > refusal 2>&1
   [1]
   $ test ! -e overlap.json
@@ -101,6 +107,8 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   [1]
   $ ./demo evaluate resumed corpus --device cpu --provenance overlap.json > overlap.log
   $ grep -c '"training_relationship":"same_source_overlap"' overlap.json
+  1
+  $ grep -c '"evaluation_start_byte":0,"evaluation_end_byte":104,"training_end_byte":94' overlap.json
   1
   $ grep -c '"profile":{"population":"all_queries","attention_population":"all_queries","distributed":false,"windows":\[{"index":0,"start":0,"first_scored_query":0}\],"attention_queries_per_head":4}' eval.json
   1
