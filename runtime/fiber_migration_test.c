@@ -9,6 +9,7 @@
 #include "clock.h"
 #include "profile.h"
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 /* A saved fiber stays alive until every producer has joined. These tests
@@ -672,7 +673,31 @@ static void check_runtime_gpu_profile(void) {
     assert(unlink(path) == 0);
 }
 
+static void check_relative_profile_destination(void) {
+    char directory[] = "/tmp/linea-profile-cwd.XXXXXX";
+    assert(mkdtemp(directory));
+    const int original = open(".", O_RDONLY);
+    assert(original >= 0 && chdir(directory) == 0);
+    assert(linea_profile_open("trace.json", 0, "[]") == 0);
+    assert(fchdir(original) == 0);
+    assert(linea_profile_close() == 0);
+    assert(chdir(directory) == 0);
+    assert(unlink("trace.json") == 0);
+    assert(linea_profile_open("trace.json", 0, "[]") == 0);
+    const int other = open("trace.json", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(other >= 0 && write(other, "x", 1) == 1 && close(other) == 0);
+    assert(fchdir(original) == 0);
+    assert(linea_profile_close() != 0);
+    assert(chdir(directory) == 0);
+    struct stat file;
+    assert(stat("trace.json", &file) == 0 && file.st_size == 1);
+    assert(unlink("trace.json") == 0);
+    assert(fchdir(original) == 0 && close(original) == 0);
+    assert(rmdir(directory) == 0);
+}
+
 int main(void) {
+    check_relative_profile_destination();
     check_runtime_gpu_profile();
     check_runtime_profile_failure("LINEA_PROFILE_RUNTIME_TRACE", 0);
     check_runtime_profile_failure("LINEA_PROFILE_RUNTIME_SUMMARY", 0);

@@ -41,6 +41,10 @@ linea profile -O3 work.lin --trace trace.json
 ```
 
 The program prints the same answer and the profiler writes `trace.json`.
+Relative paths use the working directory at trace startup. Publication
+requires a filesystem that supports hard links in the destination directory.
+The profiler links the completed file into place without overwriting an
+existing trace.
 The file is a Chrome Trace Event JSON document. Open it in a trace viewer
 such as Perfetto. Find the `host.call` lane and inspect a `square` or
 `sum_squares` interval. Its arguments identify the original source file,

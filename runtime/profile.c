@@ -112,22 +112,40 @@ unsigned long profile_clock(void) {
     return (unsigned long)now.tv_sec * scale + (unsigned long)now.tv_nsec;
 }
 
+/* Bind relative names at open, before the application can change directory.
+ * The destination need not exist, so resolve only the working directory. */
+static char *profile_destination(const char *path) {
+    if (!path || !*path) return NULL;
+    if (*path == '/') return strdup(path);
+    char *directory = getcwd(NULL, 0);
+    if (!directory) return NULL;
+    char *destination = NULL;
+    if (asprintf(&destination, "%s/%s", directory, path) < 0) destination = NULL;
+    free(directory);
+    return destination;
+}
+
 static int profile_open(const char *path, int gpu, const char *shader_manifest, int summary, int runtime_only) {
+    char *destination = profile_destination(path);
+    if (!destination) return 1;
     struct stat existing;
-    if (lstat(path, &existing) == 0 || errno != ENOENT) {
+    if (lstat(destination, &existing) == 0 || errno != ENOENT) {
+        free(destination);
         fputs("linea profile: cannot create trace\n", stderr);
         return 1;
     }
     const char suffix[] = ".tmp.XXXXXX";
-    const size_t length = strlen(path);
-    if (length > SIZE_MAX - sizeof(suffix)) return 1;
-    char *staging = malloc(length + sizeof(suffix));
-    char *destination = strdup(path);
-    if (!staging || !destination) {
-        free(staging); free(destination);
+    const size_t length = strlen(destination);
+    if (length > SIZE_MAX - sizeof(suffix)) {
+        free(destination);
         return 1;
     }
-    memcpy(staging, path, length);
+    char *staging = malloc(length + sizeof(suffix));
+    if (!staging) {
+        free(destination);
+        return 1;
+    }
+    memcpy(staging, destination, length);
     memcpy(staging + length, suffix, sizeof(suffix));
     const int fd = mkstemp(staging);
     if (fd < 0) {
