@@ -1027,17 +1027,6 @@ For decoder training, construct a checked batch with
 work, effective accumulation and dropout addressing. The count-based
 `fit_decoder` validates both counts and delegates to that path.
 
-`nn.TrainingInterval.new` accepts the starting optimizer clock, the
-number of updates, a positive warmup shorter than the full segment, the
-batch and the target count per sample. It checks target-count and clock
-overflow up front. Call `observe` after each completed update, or use
-`nn.TrainingInterval.record` with an optional interval to support disabled
-measurement. `finish` requires all expected updates in sequence and
-positive elapsed time. `nn.TrainingTiming[T, C]` carries the resulting interval,
-execution identity, starting archive digest, application state and resolved
-training contract in a versioned JSON receipt. `nn.AdamWProfile.from_group`
-records the exact optimizer settings and schedule of an AdamW parameter group.
-
 `tensor.Initializer.sample_values_in` creates a checked row-major owned
 vector with the same random sequence as `samples_in`. For direct parameter
 construction, `Parameters.register_owned_parameter` transfers an owned name
