@@ -121,8 +121,19 @@ device results resident. See the [tensor chapter](../docs/learn/15-gpu-tensors.m
 - [sensor_regression.lin](sensor_regression.lin) predicts two noisy continuous readings from three inputs using changing batches. The training mean is the baseline. The independent test stream contains 37 readings. Run `linea run examples/sensor_regression.lin -- --device cpu`. The default run reports training-mean MSE 1.0056 and held-out RMSE 0.0133.
 - [temporal_classifier.lin](temporal_classifier.lin) learns a shared filter on successive two-channel changes. Each pair ends at the same observation, so a last-step classifier can only get one of the pair right. Run `linea run examples/temporal_classifier.lin -- --device cpu`. The default run reports 50% for the baseline and 100% for the temporal model.
 
-Both commands support `--help`, `--steps` and explicit device selection. The
-reference output files use the default CPU settings.
+The XOR examples accept `--steps` or `-n` with a positive update count. For
+example, run `linea run examples/xor_basic.lin -- --cpu -n 150`. The interactive
+classifier also accepts a pair of literal bits, as in
+`linea run examples/nn_classifier.lin -- --device cpu 1 0`.
+
+For MNIST, use `linea run examples/mnist/ -- ./data --updates 100 --save first.safetensors`.
+Continue with `--resume first.safetensors --save next.safetensors`. The checkpoint
+supplies the sampler state, so an explicit `--seed` conflicts with `--resume`.
+Use `--eval-batches` to select 1 to 100 held-out batches of 100 images.
+
+XOR and MNIST default to CPU. Choose one of `--cpu`, `--gpu` or `--device`.
+Use `--help` for the available options or `--generate-completions fish` to
+generate shell completions.
 
 ## TCP servers
 
