@@ -9125,6 +9125,8 @@ const RequestTypeUses = struct {
     body_scopes: std.AutoHashMapUnmanaged(InstanceId, RequestLogicalScopes.Id) = .empty,
     implementation_origins: ImplementationOriginCache = .{},
     normalized: std.AutoHashMapUnmanaged(Query, Id) = .empty,
+    read_frames: std.ArrayList(Frame) = .empty,
+    read_results: std.ArrayList(Id) = .empty,
     admission_values: std.AutoHashMapUnmanaged(RequestPatterns.Admission, RequestValueId) = .empty,
     pending_admissions: std.ArrayList(RequestPatterns.Admission) = .empty,
     admission_cursor: usize = 0,
@@ -9139,6 +9141,8 @@ const RequestTypeUses = struct {
         self.body_scopes.deinit(gpa);
         self.implementation_origins.deinit(gpa);
         self.normalized.deinit(gpa);
+        self.read_frames.deinit(gpa);
+        self.read_results.deinit(gpa);
         self.admission_values.deinit(gpa);
         self.pending_admissions.deinit(gpa);
         self.admission_environments.deinit(gpa);
@@ -9615,10 +9619,13 @@ const RequestTypeUses = struct {
         if (self.normalized.get(root.query(context))) |known| return known;
 
         const ast = &flow.program.ast;
-        var pending: std.ArrayList(Frame) = .empty;
-        defer pending.deinit(flow.gpa);
-        var results: std.ArrayList(Id) = .empty;
-        defer results.deinit(flow.gpa);
+        // Alias and associated-type expansion schedules children on this
+        // worklist. Keep only the peak stack capacity across independent roots.
+        const pending = &self.read_frames;
+        const results = &self.read_results;
+        std.debug.assert(pending.items.len == 0 and results.items.len == 0);
+        defer pending.clearRetainingCapacity();
+        defer results.clearRetainingCapacity();
         try pending.append(flow.gpa, root);
         while (pending.pop()) |frame| {
             const ref = frame.written;
