@@ -616,14 +616,48 @@ pub fn verifyEmitted(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !?Fai
 /// against the Vulkan 1.1 environment the runtime requests. Emission itself
 /// performs no I/O; this is the driver-owned boundary that runs every tool.
 /// The caller owns intermediate paths and retains failed inputs for diagnosis.
+/// Keep only output paths opened by this preparation. Reserve the path
+/// before opening the file so allocation failure cannot orphan an artifact.
+pub const GpuFiles = struct {
+    paths: std.ArrayList([]const u8) = .empty,
+
+    pub fn deinit(self: *GpuFiles, gpa: std.mem.Allocator) void {
+        for (self.paths.items) |path| gpa.free(path);
+        self.paths.deinit(gpa);
+    }
+
+    fn open(self: *GpuFiles, gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.Io.File {
+        try self.paths.ensureUnusedCapacity(gpa, 1);
+        const owned = try gpa.dupe(u8, path);
+        errdefer gpa.free(owned);
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        self.paths.appendAssumeCapacity(owned);
+        return file;
+    }
+
+    pub fn write(self: *GpuFiles, gpa: std.mem.Allocator, io: std.Io, path: []const u8, data: []const u8) !void {
+        const file = try self.open(gpa, io, path);
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+    }
+
+    fn toolOutput(self: *GpuFiles, gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+        const file = try self.open(gpa, io, path);
+        file.close(io);
+    }
+};
+
 pub fn gpuImage(
     gpa: std.mem.Allocator,
     io: std.Io,
     source_path: []const u8,
     checked_path: []const u8,
     image_path: []const u8,
+    files: ?*GpuFiles,
 ) !?Failure {
+    if (files) |owned| try owned.toolOutput(gpa, io, checked_path);
     if (try checkGpuSource(gpa, io, source_path, checked_path)) |failure| return failure;
+    if (files) |owned| try owned.toolOutput(gpa, io, image_path);
     return serializeGpuImage(gpa, io, checked_path, image_path);
 }
 
@@ -645,8 +679,11 @@ pub fn gpuStructuredImage(
     source_path: []const u8,
     checked_path: []const u8,
     image_path: []const u8,
+    files: ?*GpuFiles,
 ) !?Failure {
+    if (files) |owned| try owned.toolOutput(gpa, io, checked_path);
     if (try lowerStructuredGpuSource(gpa, io, source_path, checked_path)) |failure| return failure;
+    if (files) |owned| try owned.toolOutput(gpa, io, image_path);
     return serializeGpuImage(gpa, io, checked_path, image_path);
 }
 
@@ -684,10 +721,11 @@ pub fn selectGpuEntry(
     bytes: []const u8,
     entry: []const u8,
     image_path: []const u8,
+    files: ?*GpuFiles,
 ) !?Failure {
     const selected = try @import("../backend/gpu/spirv_binary.zig").selectComputeEntry(gpa, bytes, entry);
     defer gpa.free(selected);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = image_path, .data = selected });
+    if (files) |owned| try owned.write(gpa, io, image_path, selected) else try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = image_path, .data = selected });
     return validateGpuImage(gpa, io, image_path);
 }
 
@@ -700,8 +738,10 @@ pub fn metalShader(
     entry: []const u8,
     selected_path: []const u8,
     metal_path: []const u8,
+    files: ?*GpuFiles,
 ) !?Failure {
-    if (try selectGpuEntry(gpa, io, bytes, entry, selected_path)) |failure| return failure;
+    if (try selectGpuEntry(gpa, io, bytes, entry, selected_path, files)) |failure| return failure;
+    if (files) |owned| try owned.toolOutput(gpa, io, metal_path);
     const args = @import("../backend/gpu/metal_image.zig").converterArgs(selected_path, metal_path);
     return runTool(gpa, io, .metal_shader_converter, &args);
 }
@@ -742,9 +782,9 @@ test "GPU images are serialized and checked against Vulkan" {
     for ([_][]const u8{ kernel, staged, aggregate }, 0..) |program, index| {
         try tmp.dir.writeFile(io, .{ .sub_path = "kernel.mlir", .data = program });
         const failure = if (index == 0)
-            try gpuImage(gpa, io, input, checked, image)
+            try gpuImage(gpa, io, input, checked, image, null)
         else
-            try gpuStructuredImage(gpa, io, input, checked, image);
+            try gpuStructuredImage(gpa, io, input, checked, image, null);
         if (failure) |failed| {
             defer gpa.free(failed.output);
             std.debug.print("{s}: {s}\n", .{ failed.tool.command(), failed.output });
@@ -760,7 +800,7 @@ test "GPU images are serialized and checked against Vulkan" {
         try testing.expect(bytes.len >= 20);
         try testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, bytes[0..4], .little));
         if (index == 0) {
-            const selection = try selectGpuEntry(gpa, io, bytes, "linea_map_other", image);
+            const selection = try selectGpuEntry(gpa, io, bytes, "linea_map_other", image, null);
             if (selection) |failed| {
                 defer gpa.free(failed.output);
                 std.debug.print("{s}: {s}\n", .{ failed.tool.command(), failed.output });
@@ -769,7 +809,7 @@ test "GPU images are serialized and checked against Vulkan" {
             if (Tool.metal_shader_converter.enabled()) {
                 const metal_path = try std.fs.path.join(gpa, &.{ source, "kernel.metal" });
                 defer gpa.free(metal_path);
-                if (try metalShader(gpa, io, bytes, "linea_map_other", image, metal_path)) |failed| {
+                if (try metalShader(gpa, io, bytes, "linea_map_other", image, metal_path, null)) |failed| {
                     defer gpa.free(failed.output);
                     std.debug.print("{s}: {s}\n", .{ failed.tool.command(), failed.output });
                     return error.UnexpectedGpuToolFailure;
@@ -791,7 +831,7 @@ test "GPU images are serialized and checked against Vulkan" {
         \\}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "kernel.mlir", .data = no_entry });
-    const refused = (try gpuImage(gpa, io, input, checked, image)) orelse return error.ExpectedGpuValidationFailure;
+    const refused = (try gpuImage(gpa, io, input, checked, image, null)) orelse return error.ExpectedGpuValidationFailure;
     defer gpa.free(refused.output);
     try testing.expectEqual(Tool.spirv_val, refused.tool);
     try testing.expect(!refused.missing);

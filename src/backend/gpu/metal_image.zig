@@ -108,36 +108,82 @@ fn logicalBinding(image: []const u8, variable: []const u8) !?u2 {
     return if (set == @as(?u32, 0)) binding else null;
 }
 
-/// The translator may remove unused resources or assign a compact binding
-/// index. Validate every translated binding, and require the ordinary output
-/// and push constant. Return no admission for an unrecognized ABI.
+/// Only the requested entry's complete parameter list can describe its ABI.
+/// The generated interface contains no comments, strings or nested functions.
+fn parameters(source: []const u8, name: []const u8) ?[]const u8 {
+    const prefix = "kernel void ";
+    const begin = std.mem.indexOf(u8, source, prefix) orelse return null;
+    const rest = source[begin + prefix.len ..];
+    if (!std.mem.startsWith(u8, rest, name)) return null;
+    const args = std.mem.trimStart(u8, rest[name.len..], " \t\r\n");
+    if (args.len == 0 or args[0] != '(') return null;
+    var depth: usize = 1;
+    for (args[1..], 1..) |byte, i| switch (byte) {
+        '(' => depth += 1,
+        ')' => {
+            depth -= 1;
+            if (depth == 0) return args[1..i];
+        },
+        '{', '}', ';', '/', '"', '\'' => return null,
+        else => {},
+    };
+    return null;
+}
+
+/// These fixed interfaces use both storage inputs. Ordinary translated
+/// callbacks can legitimately omit an unused input (e.g. a constant map).
+fn needsBothInputs(name: []const u8) bool {
+    const fixed = [_][]const u8{
+        matrix_classifier,   "linea_map_split",       "linea_gelu_pair",                     "linea_matmul_rows",
+        "linea_row_softmax", "linea_softmax_adjoint", "linea_batched_matmul_rhs_transposed",
+    };
+    for (fixed) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    return std.mem.startsWith(u8, name, "linea_layer_norm_");
+}
+
 pub fn bindingLayout(image: []const u8, source: []const u8, name: []const u8) !?u32 {
     if (image.len < spirv.header_bytes) return error.InvalidSpirv;
-    const begin = std.mem.indexOf(u8, source, "kernel void ") orelse return null;
-    const signature = std.mem.sliceTo(source[begin + "kernel void ".len ..], '\n');
-    if (!std.mem.startsWith(u8, signature, name) or signature.len <= name.len or signature[name.len] != '(')
-        return null;
+    const signature = parameters(source, name) orelse return null;
     var bindings: u32 = 0;
     var occupied: u32 = 0;
-    var at: usize = 0;
-    while (std.mem.indexOfPos(u8, signature, at, "[[buffer(")) |start| {
-        const digits = start + "[[buffer(".len;
-        const end = std.mem.indexOfPos(u8, signature, digits, ")]]") orelse return null;
-        const native = try std.fmt.parseInt(u5, signature[digits..end], 10);
-        if (native == 31 or occupied & (@as(u32, 1) << native) != 0) return null;
+    var args = std.mem.splitScalar(u8, signature, ',');
+    while (args.next()) |arg| {
+        const parameter = std.mem.trim(u8, arg, " \t\r\n");
+        const start = std.mem.indexOf(u8, parameter, "[[") orelse return null;
+        if (!std.mem.endsWith(u8, parameter, "]]")) return null;
+        const attribute = std.mem.trim(u8, parameter[start + 2 .. parameter.len - 2], " \t\r\n");
+        if (attribute.len == 0 or std.mem.indexOfAny(u8, attribute, "[]") != null) return null;
+        if (!std.mem.startsWith(u8, attribute, "buffer")) {
+            if (std.mem.indexOfAny(u8, attribute, "()") != null or
+                std.mem.indexOf(u8, parameter[0..start], "device") != null or
+                std.mem.indexOf(u8, parameter[0..start], "constant") != null) return null;
+            continue;
+        }
+        const index = std.mem.trim(u8, attribute["buffer".len..], " \t\r\n");
+        if (index.len < 3 or index[0] != '(' or index[index.len - 1] != ')') return null;
+        const digits = std.mem.trim(u8, index[1 .. index.len - 1], " \t\r\n");
+        if (digits.len == 0 or digits.len > 2) return null;
+        var index_value: u8 = 0;
+        for (digits) |digit| {
+            if (!std.ascii.isDigit(digit)) return null;
+            index_value = index_value * 10 + (digit - '0');
+        }
+        if (index_value >= 31) return null;
+        const native: u5 = @intCast(index_value);
+        if (occupied & (@as(u32, 1) << native) != 0) return null;
         var last = start;
-        while (last > 0 and std.ascii.isWhitespace(signature[last - 1])) last -= 1;
+        while (last > 0 and std.ascii.isWhitespace(parameter[last - 1])) last -= 1;
         var first = last;
-        while (first > 0 and (std.ascii.isAlphanumeric(signature[first - 1]) or signature[first - 1] == '_')) first -= 1;
+        while (first > 0 and (std.ascii.isAlphanumeric(parameter[first - 1]) or parameter[first - 1] == '_')) first -= 1;
         if (first == last) return null;
-        const logical = (try logicalBinding(image, signature[first..last])) orelse return null;
+        const logical = (try logicalBinding(image, parameter[first..last])) orelse return null;
         const shift: u5 = @as(u5, logical) * 8;
         if ((bindings >> shift) & 255 != 0) return null;
         bindings |= (@as(u32, native) + 1) << shift;
         occupied |= @as(u32, 1) << native;
-        at = end + ")]]".len;
     }
     if (bindings & 0xff00 == 0 or bindings & 0xff000000 == 0) return null;
+    if (needsBothInputs(name) and (bindings & 0xff == 0 or bindings & 0xff0000 == 0)) return null;
     return bindings;
 }
 
@@ -184,6 +230,15 @@ test "native binding reflection handles compact reordered and omitted resources"
     const compact = "kernel void linea_map(device T& _output [[buffer(0)]], constant C& count [[buffer(1)]])";
     try t.expectEqual(@as(?u32, 0x02000103), try bindingLayout(&blob, source, "linea_map"));
     try t.expectEqual(@as(?u32, 0x02000100), try bindingLayout(&blob, compact, "linea_map"));
+    const multiline = "kernel void linea_map(device T& _output [[buffer(0)]], constant C& count [[buffer(1)]],\n  device T& _input [[buffer(2)]])";
+    try t.expectEqual(@as(?u32, 0x02000103), try bindingLayout(&blob, multiline, "linea_map"));
+    try t.expectEqual(null, try bindingLayout(&blob, multiline[0 .. multiline.len - 1], "linea_map"));
+    try t.expectEqual(null, try bindingLayout(&blob, "kernel void linea_map_split(device T& _output [[buffer(0)]], constant C& count [[buffer(1)]])", "linea_map_split"));
+    for ([_][]const u8{ "buffer(32)", "buffer(1)", "buffer(x)", "buffer(2", "buffer(2)]] [[buffer(3)", "thread_position_in_grid" }) |attr| {
+        const bad = try std.fmt.allocPrint(t.allocator, "kernel void linea_map(device T& _output [[buffer(0)]], constant C& count [[buffer(1)]],\n device T& _input [[{s}]])", .{attr});
+        defer t.allocator.free(bad);
+        try t.expectEqual(null, try bindingLayout(&blob, bad, "linea_map"));
+    }
     const classifier_source = @embedFile("matmul_classify_packed.metal");
     try t.expectEqual(@as(?u32, 0x04030201), try bindingLayout(&blob, classifier_source, matrix_classifier));
     try t.expectEqual(null, try bindingLayout(&blob, "kernel void linea_map(device T& _output [[buffer(0)]], device T& unknown [[buffer(1)]], constant C& count [[buffer(2)]])", "linea_map"));

@@ -5311,6 +5311,15 @@ static void split_map_owns_two_distinct_generations(void) {
     const long d = device(), input = buffer(d), first = buffer(d), second = buffer(d), joined = buffer(d);
     const long producer = linea_gpu_ready((uintptr_t)input);
     REQUIRE(producer > 0);
+    // Each refusal must leave the same producer available for the successful split below.
+    const unsigned long handles[] = {(uintptr_t)producer, (uintptr_t)input, (uintptr_t)first,
+        (uintptr_t)second, (uintptr_t)&split};
+    for (size_t missing = 0; missing < sizeof handles / sizeof *handles; ++missing) {
+        unsigned long args[5];
+        memcpy(args, handles, sizeof args);
+        args[missing] = 0;
+        REQUIRE(linea_gpu_map_split_retained(args[0], args[1], args[2], args[3], args[4], 16) == -EINVAL);
+    }
     REQUIRE(!linea_gpu_row_softmax_available((uintptr_t)input, 4));
     REQUIRE(linea_gpu_row_softmax_retained((uintptr_t)producer, (uintptr_t)producer,
         (uintptr_t)input, (uintptr_t)input, (uintptr_t)first, (uintptr_t)&split, 4, 1) == -ENODEV);

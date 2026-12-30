@@ -57,7 +57,7 @@ pub fn selectComputeEntry(gpa: std.mem.Allocator, image: []const u8, name: []con
     if (image.len < header_bytes or image.len % 4 != 0 or
         std.mem.readInt(u32, image[0..4], .little) != 0x07230203)
         return error.InvalidSpirv;
-    var selected: ?u32 = null;
+    var selected: ?Instruction = null;
     var instructions: Instructions = .{ .remaining = image[header_bytes..] };
     while (try instructions.next()) |inst| {
         if (inst.op() != .entry_point) continue;
@@ -66,7 +66,7 @@ pub fn selectComputeEntry(gpa: std.mem.Allocator, image: []const u8, name: []con
         const end = std.mem.indexOfScalar(u8, literal, 0) orelse return error.InvalidSpirv;
         if (!std.mem.eql(u8, literal[0..end], name)) continue;
         if (inst.word(1) != 5 or selected != null) return error.InvalidSpirv;
-        selected = inst.word(2);
+        selected = inst;
     }
     const entry = selected orelse return error.EntryNotFound;
     var output: std.ArrayList(u8) = .empty;
@@ -75,10 +75,10 @@ pub fn selectComputeEntry(gpa: std.mem.Allocator, image: []const u8, name: []con
     instructions = .{ .remaining = image[header_bytes..] };
     while (try instructions.next()) |inst| {
         switch (inst.op()) {
-            .entry_point => if (inst.word(2) != entry) continue,
+            .entry_point => if (inst.bytes.ptr != entry.bytes.ptr) continue,
             .execution_mode, .execution_mode_id => {
                 if (inst.bytes.len < 12) return error.InvalidSpirv;
-                if (inst.word(1) != entry) continue;
+                if (inst.word(1) != entry.word(2)) continue;
             },
             else => {},
         }
@@ -106,5 +106,11 @@ test "SPIR-V native shader selection preserves shared definitions and only selec
     try t.expectEqualSlices(u8, image[36..52], selected[20..36]);
     try t.expectEqualSlices(u8, image[64..], selected[36..]);
     try t.expectError(error.EntryNotFound, selectComputeEntry(t.allocator, &image, "c"));
+    // Two declarations may name the same function. Only the requested
+    // declaration survives, together with that function's execution modes.
+    std.mem.writeInt(u32, image[28..32], 8, .little);
+    const alias = try selectComputeEntry(t.allocator, &image, "b");
+    defer t.allocator.free(alias);
+    try t.expectEqualSlices(u8, selected, alias);
     try t.expectError(error.InvalidSpirv, selectComputeEntry(t.allocator, image[0 .. image.len - 1], "b"));
 }

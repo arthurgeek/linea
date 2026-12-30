@@ -4726,11 +4726,13 @@ long linea_gpu_row_layer_norm_retained(unsigned long predecessor, unsigned long 
 long linea_gpu_map_split_retained(unsigned long predecessor, unsigned long input,
                                   unsigned long output, unsigned long second,
                                   unsigned long kernel, unsigned long count) {
-    if (!predecessor) return -EINVAL;
+    if (!predecessor || !input || !output || !second || !kernel) return -EINVAL;
     struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)second;
+    if (prior->device != a->device || b->device != a->device || c->device != a->device)
+        return -EINVAL;
     struct gpu_kernel_selection image;
     long status = kernel_image(a->device, kernel, allow_split_map, &image);
     if (status < 0) return status;
