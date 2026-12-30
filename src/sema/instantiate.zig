@@ -10007,7 +10007,13 @@ const RequestValues = struct {
     // One cursor per demanded child, sized by actual projection keys. Child
     // identities and incident edge runs are append-only; new seeds still
     // schedule seedChild even when there are no new incident edges.
-    const ProjectionProgress = struct { child: ValueId, next_child: ChildId = .none, queued: bool = false, last_edge: EdgeId = .none };
+    const ProjectionProgress = struct {
+        child: ValueId,
+        next_child: ChildId = .none,
+        queued: bool = false,
+        last_edge: EdgeId = .none,
+        last_seed: SeedId = .none,
+    };
     // A source projection observes a referent owned by its exact recipe,
     // logical context and seed kind. Observers keep separate value facts.
     projection_inputs: std.AutoHashMapUnmanaged(Seed, ValueId) = .empty,
@@ -10029,6 +10035,7 @@ const RequestValues = struct {
     shape_work: if (@import("builtin").is_test) struct {
         projection_events: usize = 0,
         incident_visits: usize = 0,
+        seed_visits: usize = 0,
         max_degree: usize = 0,
     } else void = if (@import("builtin").is_test) .{} else {},
 
@@ -10288,19 +10295,24 @@ const RequestValues = struct {
         try self.scheduleChildren(flow, value);
     }
 
-    fn seedChild(self: *RequestValues, flow: *RequestFlow, value: ValueId, child: ValueId, key: Key) !void {
-        // Recursive seeding may grow the store or append to this value.
-        // Follow only the original run and never retain an element pointer.
-        var cursor = self.firstSeed(value);
-        if (cursor == .none) return;
+    fn seedChild(self: *RequestValues, flow: *RequestFlow, id: ChildId) !void {
+        const projection = self.projection_progress.keys()[id.index()];
+        const value = projection.value;
+        const progress = self.projection_progress.values()[id.index()];
         const last = self.topologies.items(.last_seed)[self.nodes.items(.topology)[value.index()].index()];
+        if (progress.last_seed == last) return;
+        // Reserve this prefix before recursion grows the store. A later seed
+        // schedules another turn, so each parent seed visits this child once.
+        self.projection_progress.values()[id.index()].last_seed = last;
+        var cursor = if (progress.last_seed == .none) self.firstSeed(value) else self.seeds.items[progress.last_seed.index()].next;
         while (cursor != .none) {
+            if (@import("builtin").is_test) self.shape_work.seed_visits += 1;
             const row = self.seeds.items[cursor.index()];
             cursor = if (cursor == last) .none else row.next;
             const supplied = row.seed;
             if (flow.outsideRequestSources(supplied.context)) continue;
-            const pattern = try childPattern(flow, self.typeOf(value), supplied, key) orelse continue;
-            try self.seedAt(flow, child, pattern, supplied.context, supplied.kind);
+            const pattern = try childPattern(flow, self.typeOf(value), supplied, projection.key) orelse continue;
+            try self.seedAt(flow, progress.child, pattern, supplied.context, supplied.kind);
         }
     }
 
@@ -10374,14 +10386,14 @@ const RequestValues = struct {
             break :regular made;
         };
         try (try self.childMapMut(flow.gpa, value)).put(flow.gpa, key, child);
-        try self.seedChild(flow, value, child, key);
+        const id: ChildId = @enumFromInt(self.projection_progress.getIndex(.{ .value = value, .key = key }).?);
+        try self.seedChild(flow, id);
         // Associated selection can intern substituted types while seeding.
         // Keep the TypeId and reacquire the immutable pool view afterwards.
         const after_seed = flow.out.pool.view();
         if (componentReceivesRootRequest(&after_seed, key, child_type))
             try flow.graph().connect(self.rootFact(value), self.rootFact(child));
-        const index = self.projection_progress.getIndex(.{ .value = value, .key = key }).?;
-        try self.schedule(flow, @enumFromInt(index));
+        try self.schedule(flow, id);
         return child;
     }
 
@@ -10514,7 +10526,7 @@ const RequestValues = struct {
             const projection = self.projection_progress.keys()[row];
             self.projection_progress.values()[row].queued = false;
             const child = self.projection_progress.values()[row].child;
-            try self.seedChild(flow, projection.value, child, projection.key);
+            try self.seedChild(flow, @enumFromInt(row));
             const tail = self.incidentTail(projection.value);
             if (@import("builtin").is_test) self.shape_work.max_degree = @max(self.shape_work.max_degree, self.incidentCount(projection.value));
             const previous = self.projection_progress.values()[row].last_edge;
@@ -14454,6 +14466,12 @@ fn projectionDeltaOwnership(gpa: std.mem.Allocator) !void {
     try testing.expect(flow.graph().lowerBound(flow.values.rootFact(a_child)));
     try testing.expect(flow.graph().lowerBound(flow.values.rootFact(c_child)));
     try testing.expect(!flow.graph().lowerBound(flow.values.rootFact(b_child)));
+    const seeded = flow.values.shape_work.seed_visits;
+    try flow.values.seed(&flow, a, parent, .at(1));
+    try flow.values.drain(&flow);
+    // Only the new parent seed reaches the child, and only its new seed
+    // reaches the grandchild. Neither projection replays the first context.
+    try testing.expectEqual(seeded + 2, flow.values.shape_work.seed_visits);
     // Another shape-only edge must create the complete descendant topology
     // without copying the earlier request across a logical call boundary.
     try flow.values.linkShape(&flow, a, d, .all);
