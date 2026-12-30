@@ -22,15 +22,26 @@ struct GradientProfile {
     norms: mem.Vec[Float64, mem.SystemAllocator],
     clipped: UInt64,
     overrun: Bool,
+    bounded: Bool,
 }
 
 impl GradientProfile {
     /// Collect exactly updates norms after skipping the initial observations.
     /// Storage depends only on the requested interval, not the warmup length.
     pub fn new(updates: UInt64, skip: UInt64 = 0) -> Result[Self, mem.Oom] {
+        GradientProfile.interval(updates, skip, false)
+    }
+
+    /// Observe one fixed interval of a longer training run. Once complete,
+    /// the observer stops requesting norm reductions and keeps its summary.
+    pub fn window(updates: UInt64, skip: UInt64 = 0) -> Result[Self, mem.Oom] {
+        GradientProfile.interval(updates, skip, true)
+    }
+
+    fn interval(updates: UInt64, skip: UInt64, bounded: Bool) -> Result[Self, mem.Oom] {
         defer var norms: mem.Vec[Float64] = mem.Vec.new()
         &norms.reserve(updates)?
-        .Ok(.{ expected = updates, remaining_skip = skip, norms, clipped = 0, overrun = false })
+        .Ok(.{ expected = updates, remaining_skip = skip, norms, clipped = 0, overrun = false, bounded })
     }
 
     pub fn summary(inout self: Self) -> Option[GradientSummary] {
@@ -60,7 +71,7 @@ impl TrainingObserver for GradientProfile {
 
 impl GradientObservation for GradientProfile {
     fn wants_gradient_norm(self: Self) -> Bool {
-        self.expected != 0
+        self.expected != 0 && (!self.bounded || self.norms.length() < self.expected)
     }
 
     fn gradient_norm(inout self: Self, norm: Float64, multiplier: Float64) {
@@ -69,7 +80,7 @@ impl GradientObservation for GradientProfile {
             return
         }
         if self.norms.length() == self.expected {
-            self.overrun = true
+            self.overrun = !self.bounded
             return
         }
         &self.norms.push(norm).unwrap()
@@ -111,4 +122,23 @@ test "gradient profile distinguishes incomplete intervals and actual clipping" {
     testing.assert_eq(result.maximum, Float64(100.0), "maximum")?
     &profile.gradient_norm(1.0, 1.0)
     testing.assert((&profile.summary()).is_none(), "overrun accepted")
+}
+
+test "gradient profile window stops requesting reductions after the selected updates" {
+    defer var profile = GradientProfile.window(2, skip: 1).unwrap()
+    var measured = UInt64(0)
+    for update in UInt64(0)..10 {
+        if profile.wants_gradient_norm() {
+            &profile.gradient_norm(Float64(update), 0.5)
+            measured += 1
+        }
+    }
+    testing.assert_eq(measured, UInt64(3), "requested a reduction outside the window")?
+    let result = (&profile.summary()).unwrap()
+    testing.assert_eq(result.updates, UInt64(2), "wrong window size")?
+    testing.assert_eq(result.clipped, UInt64(2), "wrong clipped count")?
+    testing.assert_eq(result.minimum, Float64(1.0), "included skipped update")?
+    testing.assert_eq(result.maximum, Float64(2.0), "included later update")?
+    defer var disabled = GradientProfile.window(0).unwrap()
+    testing.assert(!disabled.wants_gradient_norm() && (&disabled.summary()).is_none(), "disabled window")
 }
