@@ -5735,6 +5735,17 @@ const RequestSummaries = struct {
     const FactId = RepresentationFacts.FactId;
     const Input = union(enum) { value: u32, type_parameter: RepresentationFacts.TypeParameterKey, creator_result, schema: RepresentationFacts.SchemaInputId };
     const Port = struct { input: Input, path: []const ComponentProjection, fact: FactId, origin: OriginId };
+    const PathContext = struct {
+        pub fn hash(_: @This(), path: []const ComponentProjection) u64 {
+            var digest = std.hash.Wyhash.init(0);
+            for (path) |step| hashProjection(&digest, step);
+            return digest.final();
+        }
+
+        pub fn eql(_: @This(), a: []const ComponentProjection, b: []const ComponentProjection) bool {
+            return samePath(a, b);
+        }
+    };
     const Range = struct { start: usize, end: usize };
     const Output = struct { source: FactId, destination: FactId };
     const Call = struct { inputs: []const FactId = &.{}, outputs: std.ArrayList(Output) = .empty };
@@ -5744,6 +5755,9 @@ const RequestSummaries = struct {
     supports: Supports,
     roots: []SupportId = &.{},
     ports: std.ArrayList(Port) = .empty,
+    // A walk lends its mutable path only until the next step. Retain one
+    // immutable copy per distinct path, independent of input and origin.
+    port_paths: std.HashMapUnmanaged([]const ComponentProjection, void, PathContext, std.hash_map.default_max_load_percentage) = .empty,
     by_body: []Range = &.{},
     calls: []Call = &.{},
     body_calls: []std.ArrayList(usize) = &.{},
@@ -5774,8 +5788,10 @@ const RequestSummaries = struct {
 
         self.supports.deinit();
         self.gpa.free(self.roots);
-        for (self.ports.items) |port| self.gpa.free(port.path);
         self.ports.deinit(self.gpa);
+        var paths = self.port_paths.keyIterator();
+        while (paths.next()) |path| self.gpa.free(path.*);
+        self.port_paths.deinit(self.gpa);
         self.gpa.free(self.by_body);
         for (self.calls) |*call| {
             self.gpa.free(call.inputs);
@@ -5844,9 +5860,17 @@ const RequestSummaries = struct {
         }
     }
 
-    fn addPort(self: *RequestSummaries, input: Input, path: []const ComponentProjection, fact: FactId) !void {
+    fn retainPortPath(self: *RequestSummaries, path: []const ComponentProjection) ![]const ComponentProjection {
+        if (path.len == 0) return &.{};
+        if (self.port_paths.getKey(path)) |known| return known;
         const owned = try self.gpa.dupe(ComponentProjection, path);
         errdefer self.gpa.free(owned);
+        try self.port_paths.putNoClobber(self.gpa, owned, {});
+        return owned;
+    }
+
+    fn addPort(self: *RequestSummaries, input: Input, path: []const ComponentProjection, fact: FactId) !void {
+        const owned = try self.retainPortPath(path);
         try self.ports.append(self.gpa, .{ .input = input, .path = owned, .fact = fact, .origin = @enumFromInt(@as(u32, @intCast(self.ports.items.len + 1))) });
     }
 
@@ -11608,7 +11632,7 @@ const RequestViewEvaluator = struct {
         answer: Answer = .no,
         entered: bool = false,
         active: bool = false,
-        dependencies: std.ArrayList(Query) = .empty,
+        first: usize = 0,
         cursor: usize = 0,
     };
     gpa: std.mem.Allocator,
@@ -11619,6 +11643,11 @@ const RequestViewEvaluator = struct {
     results: std.AutoHashMapUnmanaged(Query, State) = .empty,
     active: std.AutoHashMapUnmanaged(ViewId, void) = .empty,
     seed_results: std.AutoHashMapUnmanaged(SeedQuery, Answer) = .empty,
+    // The top frame owns the suffix beginning at first. Popping it restores
+    // its parent's range. Keep only the peak live stack across queries.
+    frames: std.ArrayList(Frame) = .empty,
+    dependencies: std.ArrayList(Query) = .empty,
+    seed_path: std.ArrayList(SeedQuery) = .empty,
 
     fn deinit(self: *@This()) void {
         self.paths.deinit(self.gpa);
@@ -11626,6 +11655,9 @@ const RequestViewEvaluator = struct {
         self.results.deinit(self.gpa);
         self.active.deinit(self.gpa);
         self.seed_results.deinit(self.gpa);
+        self.frames.deinit(self.gpa);
+        self.dependencies.deinit(self.gpa);
+        self.seed_path.deinit(self.gpa);
     }
 
     fn prepend(self: *@This(), head: ComponentProjection, tail: PathId) !PathId {
@@ -11680,10 +11712,12 @@ const RequestViewEvaluator = struct {
         }
         const root: Query = .{ .view = id, .path = selected_path };
         if (self.results.get(root)) |known| return value(known);
-        var frames: std.ArrayList(Frame) = .empty;
+        const frames = &self.frames;
+        const dependencies = &self.dependencies;
+        std.debug.assert(frames.items.len == 0 and dependencies.items.len == 0);
         defer {
-            for (frames.items) |*frame| frame.dependencies.deinit(self.gpa);
-            frames.deinit(self.gpa);
+            frames.clearRetainingCapacity();
+            dependencies.clearRetainingCapacity();
             self.active.clearRetainingCapacity();
         }
         try frames.append(self.gpa, .{ .query = root });
@@ -11697,8 +11731,7 @@ const RequestViewEvaluator = struct {
                     // This is an unsupported equation cycle, not a proof of
                     // ordinary mode or of equality with an ancestor's value.
                     try self.results.put(self.gpa, query, .unknown);
-                    var leaving = frames.pop().?;
-                    leaving.dependencies.deinit(self.gpa);
+                    _ = frames.pop();
                     continue;
                 }
                 try self.active.put(self.gpa, query.view, {});
@@ -11713,47 +11746,50 @@ const RequestViewEvaluator = struct {
                     },
                     .input => merge(&frames.items[top].answer, try context.input(view.owner, view.parameter, view.ty, self, query.path)),
                     .forward => for (view.sources.items) |source| {
-                        try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
+                        try dependencies.append(self.gpa, .{ .view = source, .path = query.path });
                     },
                     .range => {
                         if (query.path == .root)
-                            try frames.items[top].dependencies.append(self.gpa, .{ .view = view.parent.?, .path = .root })
+                            try dependencies.append(self.gpa, .{ .view = view.parent.?, .path = .root })
                         else if (view.sources.items.len == 0)
                             merge(&frames.items[top].answer, null);
                         for (view.sources.items) |source|
-                            try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
+                            try dependencies.append(self.gpa, .{ .view = source, .path = query.path });
                     },
                     .selected => {
                         const path = try self.prepend(view.projection, query.path);
-                        try frames.items[top].dependencies.append(self.gpa, .{ .view = view.parent.?, .path = path });
+                        try dependencies.append(self.gpa, .{ .view = view.parent.?, .path = path });
                     },
                     .borrowed => {
                         if (view.parent) |target|
-                            try frames.items[top].dependencies.append(self.gpa, .{ .view = target, .path = query.path })
+                            try dependencies.append(self.gpa, .{ .view = target, .path = query.path })
                         else
                             merge(&frames.items[top].answer, null);
-                        for (view.sources.items) |source| try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
+                        for (view.sources.items) |source| try dependencies.append(self.gpa, .{ .view = source, .path = query.path });
                     },
                     .product => if (query.path != .root) {
                         const part = self.paths.items[@intFromEnum(query.path) - 1];
                         if (view.fields.get(part.head)) |child|
-                            try frames.items[top].dependencies.append(self.gpa, .{ .view = child, .path = part.tail })
+                            try dependencies.append(self.gpa, .{ .view = child, .path = part.tail })
                         else
                             merge(&frames.items[top].answer, null);
                     },
                 };
             }
-            if (frames.items[top].answer != .yes and frames.items[top].cursor < frames.items[top].dependencies.items.len) {
-                const child = frames.items[top].dependencies.items[frames.items[top].cursor];
+            if (frames.items[top].answer != .yes and frames.items[top].cursor < dependencies.items.len) {
+                const child = dependencies.items[frames.items[top].cursor];
                 if (@import("builtin").is_test) self.work.edges += 1;
                 if (self.results.get(child)) |known| {
                     merge(&frames.items[top].answer, value(known));
                     frames.items[top].cursor += 1;
-                } else try frames.append(self.gpa, .{ .query = child });
+                } else {
+                    const first = dependencies.items.len;
+                    try frames.append(self.gpa, .{ .query = child, .first = first, .cursor = first });
+                }
                 continue;
             }
-            var leaving = frames.pop().?;
-            defer leaving.dependencies.deinit(self.gpa);
+            const leaving = frames.pop().?;
+            dependencies.shrinkRetainingCapacity(leaving.first);
             if (leaving.active) {
                 const removed = self.active.remove(leaving.query.view);
                 std.debug.assert(removed);
@@ -11839,8 +11875,8 @@ const RequestViewContext = struct {
         var ty = source_ty;
         var remaining = path;
         var inherited = false;
-        var visited: std.ArrayList(RequestViewEvaluator.SeedQuery) = .empty;
-        defer visited.deinit(evaluator.gpa);
+        const visited = &evaluator.seed_path;
+        defer visited.clearRetainingCapacity();
         const answer: ?bool = result: while (true) {
             const query: RequestViewEvaluator.SeedQuery = .{
                 .pattern = current,
@@ -14204,6 +14240,84 @@ test "simd runtime schema input keys preserve logical and positional namespaces"
     try testing.expectEqual(@as(usize, 0), ordered[0].path.len);
     try testing.expectEqual(port, ordered[1].input);
     try testing.expectEqual(other_port, ordered[2].input);
+}
+
+fn sharedPortPaths(gpa: std.mem.Allocator) !void {
+    // No graph is needed to retain paths: only the pass allocator is used.
+    var flow: RequestFlow = undefined;
+    flow.gpa = gpa;
+    var summaries = RequestSummaries.init(&flow);
+    defer summaries.deinit();
+    var path = [_]ComponentProjection{ .element, .{ .type_argument = 0 } };
+    for (0..128) |i| {
+        try summaries.addPort(.{ .value = @intCast(i) }, &path, @enumFromInt(i));
+    }
+    path[1] = .{ .type_argument = 1 };
+    try summaries.addPort(.creator_result, &path, @enumFromInt(128));
+    try summaries.addPort(.creator_result, &.{}, @enumFromInt(129));
+    try testing.expectEqual(@as(usize, 2), summaries.port_paths.count());
+    const ports = summaries.ports.items;
+    try testing.expectEqual(@as(usize, 130), ports.len);
+    try testing.expectEqual(@as(u32, 0), ports[0].path[1].type_argument);
+    try testing.expectEqual(@as(u32, 1), ports[128].path[1].type_argument);
+    for (ports[0..128], 0..) |port, i| {
+        try testing.expect(port.path.ptr == ports[0].path.ptr);
+        try testing.expectEqual(i, @as(usize, @intFromEnum(port.fact)));
+        try testing.expectEqual(i + 1, @as(usize, @intFromEnum(port.origin)));
+    }
+}
+
+test "request port paths share spelling without sharing origins or borrowing a walk" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sharedPortPaths, .{});
+}
+
+fn viewStackOwnership(gpa: std.mem.Allocator) !void {
+    const Context = struct {
+        summaries: *RequestSummaries,
+
+        fn input(_: @This(), _: InstanceId, parameter: u32, _: TypeId, _: *RequestViewEvaluator, _: RequestViewEvaluator.PathId) !?bool {
+            return parameter == 1;
+        }
+
+        fn seed(_: @This(), _: TypeId, _: RequestValues.Seed, _: *RequestViewEvaluator, _: RequestViewEvaluator.PathId) !?bool {
+            return null;
+        }
+    };
+    var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
+    defer out.deinit();
+    var flow: RequestFlow = undefined;
+    flow.gpa = gpa;
+    flow.out = &out;
+    var summaries = RequestSummaries.init(&flow);
+    defer summaries.deinit();
+    const context: Context = .{ .summaries = &summaries };
+    var graph: RequestViewGraph = .{};
+    defer graph.deinit(gpa);
+    for (0..7) |i| _ = try graph.register(gpa, @enumFromInt(i), .at(0), .u8);
+    graph.input(@enumFromInt(0), 0);
+    graph.input(@enumFromInt(1), 1);
+    // The first child has its own dependencies. The second must still be
+    // visited after the child unwinds, even when it grows the shared stack.
+    try graph.forward(gpa, @enumFromInt(0), @enumFromInt(2));
+    try graph.forward(gpa, @enumFromInt(2), @enumFromInt(3));
+    try graph.forward(gpa, @enumFromInt(1), @enumFromInt(3));
+    try graph.forward(gpa, @enumFromInt(5), @enumFromInt(4));
+    try graph.forward(gpa, @enumFromInt(4), @enumFromInt(5));
+    try graph.forward(gpa, @enumFromInt(0), @enumFromInt(6));
+    graph.freeze();
+    var evaluator: RequestViewEvaluator = .{ .gpa = gpa, .graph = &graph };
+    defer evaluator.deinit();
+    const path = [_]ComponentProjection{.element};
+    try testing.expectEqual(@as(?bool, true), try evaluator.componentMode(@enumFromInt(3), &path, context));
+    try testing.expectEqual(@as(?bool, null), try evaluator.componentMode(@enumFromInt(4), &path, context));
+    try testing.expectEqual(@as(?bool, false), try evaluator.componentMode(@enumFromInt(6), &path, context));
+    try testing.expectEqual(@as(usize, 0), evaluator.frames.items.len);
+    try testing.expectEqual(@as(usize, 0), evaluator.dependencies.items.len);
+    try testing.expectEqual(@as(usize, 0), evaluator.active.count());
+}
+
+test "request view stack restores sibling ranges and releases failed allocations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, viewStackOwnership, .{});
 }
 
 fn projectionDeltaOwnership(gpa: std.mem.Allocator) !void {
