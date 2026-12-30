@@ -1,5 +1,6 @@
 // Model metadata and checkpoint verification shared by training and inference.
 import std.fs
+import std.fmt
 import std.hash
 import std.json
 import std.mem
@@ -186,11 +187,17 @@ fn admit(archive: safetensors.Archive, geometry: DecoderGeometry, kind: ArchiveK
 }
 
 /// Decode the same metadata for inspection and restoration.
-fn inspect_model(archive: safetensors.Archive, verify_values: Bool = false) -> Result[ModelInfo, nn.CheckpointError] {
-    if archive.metadata("nn.state_dict.application_schema") == .Some(weights_schema) {
+fn inspect_model(archive: safetensors.Archive, verify_values: Bool = false) -> Result[ModelInfo, AppError] {
+    let weights = archive.metadata("nn.state_dict.application_schema")
+    let training = archive.metadata("nn.training_checkpoint.application_schema")
+    if weights != .Some(weights_schema) && training != .Some(application_schema) {
+        let detected = weights.unwrap_or(training.unwrap_or("missing"))
+        return .Err(.UnsupportedSchema(fmt.render_owned("checkpoint schema {detected}, supported schemas {application_schema} and {weights_schema}")?))
+    }
+    if weights == .Some(weights_schema) {
         defer let state = nn.inspect_state_dict_metadata[DecoderWeightsState](archive, weights_schema)?
         if !state.valid() {
-            return .Err(.Contract)
+            return .Err(.Checkpoint(.Contract))
         }
         var config = fresh_config()
         config.geometry = copy(state.architecture)
@@ -200,10 +207,10 @@ fn inspect_model(archive: safetensors.Archive, verify_values: Bool = false) -> R
         config.numerics = state.numerics()
         config.arithmetic = state.arithmetic()
         let count = archive.metadata("nn.state_dict.alias_count") else {
-            return .Err(.Contract)
+            return .Err(.Checkpoint(.Contract))
         }
         let aliases = count.parse[UInt64]() else |_| {
-            return .Err(.Contract)
+            return .Err(.Checkpoint(.Contract))
         }
         admit(archive, config.geometry, .Weights, verify_values)?
         let identity = state.source_identity.view().to_owned()?

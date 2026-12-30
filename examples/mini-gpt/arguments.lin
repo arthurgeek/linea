@@ -33,9 +33,12 @@ struct TrainArguments {
     /// explicitly allow a changed execution policy on resume
     @cli.option("--numerical-continuation")
     continue_run: Bool,
-    /// bytes (default) or a string of distinct allowed bytes
+    /// bytes (default), auto (discover from the training prefix), or distinct allowed bytes
     @cli.option("--vocabulary")
     vocabulary: Option[String],
+    /// read the allowed bytes from a binary alphabet file
+    @cli.option("--vocabulary-file")
+    vocabulary_file: Option[String],
     /// percentage of the corpus reserved for validation (1–99, default 10)
     @cli.option("--split")
     split: Option[String],
@@ -119,9 +122,15 @@ struct EvaluationArguments {
     /// number of validation windows to profile together (default 1)
     @cli.option("--profile-windows")
     profile_windows: Option[String],
-    /// compare with training windows at matched query positions
+    /// select one central window from each equal-sized group of validation windows
+    @cli.option("--profile-distributed")
+    distributed: Bool,
+    /// percentage of the supplied corpus to score from the end (default 100)
+    @cli.option("--split")
+    split: Option[String],
+    /// original training corpus for a matched training probe
     @cli.option("--training-probe")
-    probe: Bool,
+    probe: Option[String],
     /// training probe seed (default: 23)
     @cli.option("--training-seed")
     training_seed: Option[String],

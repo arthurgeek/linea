@@ -33,23 +33,28 @@ impl text.Parse for DecoderVocabulary {
         if text == "bytes" {
             return .Ok(byte_vocabulary)
         }
-        var members: [UInt64; 4] = mem.filled(0)
-        for i in UInt64(0)..text.length() {
-            let byte = UInt64(text.byte(i).unwrap())
-            let bit = UInt64(1) << (byte % 64)
-            if (members[byte / 64] & bit) != 0 {
-                return .Err(.Syntax(i))
-            }
-            members[byte / 64] = members[byte / 64] | bit
-        }
-        if text.length() < 2 {
-            return .Err(.Syntax(0))
-        }
-        .Ok(.{ first = members[0], second = members[1], third = members[2], fourth = members[3] })
+        DecoderVocabulary.from_bytes(text.as_bytes(), distinct: true)
     }
 }
 
 impl DecoderVocabulary {
+    fn from_bytes(bytes: mem.Slice[UInt8], distinct: Bool = false) -> Result[Self, text.ParseError] {
+        var members: [UInt64; 4] = mem.filled(0)
+        for i in UInt64(0)..bytes.length() {
+            let byte = UInt64(bytes[i])
+            let bit = UInt64(1) << (byte % 64)
+            if distinct && (members[byte / 64] & bit) != 0 {
+                return .Err(.Syntax(i))
+            }
+            members[byte / 64] = members[byte / 64] | bit
+        }
+        let vocabulary = DecoderVocabulary { first = members[0], second = members[1], third = members[2], fourth = members[3] }
+        if vocabulary.size() < 2 {
+            return .Err(.Syntax(0))
+        }
+        .Ok(vocabulary)
+    }
+
     fn members(self: Self) -> [UInt64; 4] {
         [self.first, self.second, self.third, self.fourth]
     }
@@ -180,6 +185,10 @@ test "configurable byte alphabets preserve token identity and validate input" {
     defer let unknown = alphabet.encode_tokens("a@b".as_bytes())
     testing.assert(match read unknown { Err(UnknownSymbol(64, 1)) => true, _ => false }, "unlisted byte")?
     testing.assert("aa".parse[DecoderVocabulary]().is_err(), "duplicate alphabet member")?
+    let discovered = DecoderVocabulary.from_bytes([UInt8(255), 0, 255, 0].as_slice()).unwrap()
+    testing.assert_eq(discovered.size(), UInt64(2), "distinct discovered bytes")?
+    testing.assert_eq(discovered.token_byte(0).unwrap(), UInt8(0), "binary vocabulary")?
+    testing.assert(DecoderVocabulary.from_bytes("aa".as_bytes()).is_err(), "single-symbol alphabet")?
     defer let binary = byte_vocabulary.encode_tokens([UInt8(0), 128, 255].as_slice()).unwrap()
     testing.assert_eq(binary.as_slice(), [UInt32(0), 128, 255].as_slice(), "byte mode changed binary data")?
     testing.assert_eq(training_boundary(101, 10).unwrap(), UInt64(91), "rounded validation size")?

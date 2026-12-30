@@ -14,6 +14,12 @@ and generation. The corpus is long enough for both regions at context 4.
   $ ./demo describe first | sed -n '1,2p'
   vocabulary bytes (256 symbols)
   context 4 layers 2 width 4 heads 2 feed 8 tied true
+  $ ./demo train corpus auto --vocabulary auto --steps 0 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --device cpu > auto.log
+  $ ./demo describe auto | head -1
+  vocabulary alphabet (52 symbols)
+  $ printf 'bytes' > alphabet
+  $ ./demo train corpus conflict --vocabulary auto --vocabulary-file alphabet --steps 0 --device cpu > refusal 2>&1
+  [64]
   $ ./demo train corpus resumed --device cpu --steps 1 --resume first > resumed.log
   $ grep '^saved ' resumed.log
   saved 2 updates to resumed
@@ -23,8 +29,8 @@ and generation. The corpus is long enough for both regions at context 4.
 
 Weights alone must reproduce the checkpoint's scores and seeded sample.
 
-  $ ./demo evaluate first corpus --device cpu --training-probe > checkpoint.log
-  $ ./demo evaluate weights corpus --device cpu --training-probe --provenance weights.json > weights.log
+  $ ./demo evaluate first corpus --device cpu --split 10 --training-probe corpus > checkpoint.log
+  $ ./demo evaluate weights corpus --device cpu --split 10 --training-probe corpus --provenance weights.json > weights.log
   $ grep -c '"application_schema":"linea-causal-decoder-weights-4".*"archive_kind":"weights".*"archive_version":"1"' weights.json
   1
   $ grep -E '^(validation|training) targets ' checkpoint.log > checkpoint.scores
@@ -33,7 +39,7 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ ./demo generate first ABC --device cpu --tokens 8 --seed 42 > checkpoint.sample
   $ ./demo generate weights ABC --device cpu --tokens 8 --seed 42 --buffered > weights.sample
   $ cmp checkpoint.sample weights.sample
-  $ ./demo evaluate resumed corpus --device cpu --training-probe --profile --provenance eval.json > eval.log
+  $ ./demo evaluate resumed corpus --device cpu --split 10 --training-probe corpus --profile --provenance eval.json > eval.log
   $ grep -c '^layer ' eval.log
   2
   $ grep -c '^validation targets ' eval.log
@@ -44,10 +50,28 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   1
   $ grep -c 'gap_bits_per_token' eval.json
   1
+  $ grep -c '"profile":{"population":"all_queries","distributed":false,"windows":\[{"index":0,"start":0,"first_scored_query":0}\]}' eval.json
+  1
+  $ ./demo evaluate resumed corpus --device cpu --profile --profile-distributed --provenance distributed.json > distributed.log
+  $ grep -c '"profile":{"population":"all_queries","distributed":true,"windows":\[{"index":[1-9]' distributed.json
+  1
   $ printf 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' > other
   $ ./demo evaluate resumed other --device cpu --provenance other.json > other.log
-  $ grep -c '^validation targets ' other.log
+  $ grep -c '^validation targets 103 ' other.log
   1
+  $ ./demo evaluate resumed other --device cpu --split 10 --training-probe corpus > comparison.log
+  $ grep -c '^validation targets 9 ' comparison.log
+  1
+  $ grep -c '^training targets ' comparison.log
+  1
+  $ ./demo evaluate resumed other --device cpu --training-probe other > refusal 2>&1
+  [1]
+  $ printf ABC > short
+  $ ./demo evaluate resumed short --device cpu --context 2 > short.log
+  $ grep -c '^validation targets 2 ' short.log
+  1
+  $ ./demo evaluate resumed short --device cpu --context 5 > refusal 2>&1
+  [1]
   $ grep -c '"training_corpus_sha256":"[0-9a-f]*","corpus_sha256":"[0-9a-f]*"' other.json
   1
   $ ./demo train other wrong-corpus --device cpu --steps 1 --resume first > refusal 2>&1

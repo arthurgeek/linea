@@ -9,11 +9,23 @@ The default tokenizer accepts every byte. To restrict the vocabulary, pass
 `--vocabulary` with a string of distinct allowed bytes. Token IDs follow
 ascending byte order. The checkpoint records the alphabet and the decoder
 checks it when reading a corpus or prompt.
+Use `--vocabulary auto` to discover the alphabet from the training prefix.
+A byte found only in validation is rejected. Use `--vocabulary-file alphabet.bin`
+for a binary list of distinct bytes, including zero. Both forms require at
+least two symbols.
+
+From the checkout containing this example, enter `nix develop` and build
+the compiler and bundled standard library together. Use the checkout's
+executable explicitly when another Linea build is on your shell's path.
+Build MiniGPT once and reuse the executable. Each `linea run` compiles the
+program before passing it arguments, including `--help`.
 
 ```fish
-linea build -O3 examples/mini-gpt -o mini-gpt
+zig build -Drelease
+./zig-out/bin/linea build -O3 examples/mini-gpt -o mini-gpt
+./mini-gpt --help
 ./mini-gpt train corpus.txt step100.safetensors --device cpu --steps 100
-./mini-gpt evaluate step100.safetensors corpus.txt --device cpu --training-probe --provenance eval.json
+./mini-gpt evaluate step100.safetensors corpus.txt --device cpu --split 10 --training-probe corpus.txt --provenance eval.json
 ./mini-gpt generate step100.safetensors "Hello" --device cpu --tokens 512 --seed 42 --top-k 8 --temperature 1
 ```
 
@@ -58,13 +70,17 @@ For a short CPU trial, use a smaller geometry and a fresh destination.
 
 Evaluate any corpus that the checkpoint tokenizer can encode. The receipt
 records the original training digest and the digest of the supplied corpus.
-The validation region and optional training probe both come from the supplied
-corpus. Exact resume needs the original text to reproduce sampling. To start
+Evaluation scores the entire supplied file by default. Use `--split 10` to
+score only the last 10% of its bytes, rounded down. For a training probe,
+supply the original corpus with `--training-probe training.txt`. Its digest
+must match the checkpoint. The probe uses the archived training prefix.
+Exact resume needs the original text to reproduce sampling. To start
 training on a different corpus with existing weights, use `--init-from`.
 
-The default reserves the final 10% of bytes for validation, rounding down.
+Training reserves the final 10% of bytes for validation, rounding down.
 Use `--split 20` to reserve 20%. Training stores the percentage in the checkpoint.
-Both regions must contain at least one more symbol than the context.
+Both training regions must contain at least one more symbol than the model context.
+For evaluation only the selected region must exceed the requested context.
 Evaluation scores every held-out target once, including the overlapping
 final window. Use `--context` to shorten the context or `--samples` for
 deterministic windows with replacement. The training probe uses a separate
@@ -76,6 +92,11 @@ and probe seed. It also records the most recent numerical continuation.
 Use `--profile` to observe the first validation window, or add
 `--profile-windows N` to pool the first N selected windows, up to the
 physical batch size. Scoring still uses the entire requested selection.
+Add `--profile-distributed` to take one central window from each of N
+consecutive groups of the selected windows. The first groups receive any
+remainder. For sampled evaluation this uses the seeded draw order.
+The evaluation receipt records the window indices, starting offsets,
+first scored queries and the profiled query population.
 The profile includes all queries in those windows, including repeated
 prefixes. It reports per-layer activation and branch statistics and
 nearest-rank p50, p90 and p99 of the variance across features in each
@@ -91,7 +112,7 @@ storage.
 ```fish
 ./mini-gpt describe step100.safetensors
 ./mini-gpt train corpus.txt step200.safetensors --device cpu --resume step100.safetensors --steps 100
-./mini-gpt evaluate step200.safetensors corpus.txt --device cpu --context 128 --samples 200 --training-probe --profile
+./mini-gpt evaluate step200.safetensors corpus.txt --device cpu --context 128 --samples 200 --split 10 --training-probe corpus.txt --profile
 ```
 
 The application declares its commands and options with `std.cli` in

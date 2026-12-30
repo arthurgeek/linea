@@ -90,18 +90,6 @@ impl TrainingConfig {
         self.valid() && self.geometry.vocabulary == dataset.vocabulary && self.split == dataset.split && dataset.training().length() > self.geometry.context && dataset.validation().length() > self.geometry.context
     }
 
-    fn evaluation_regions(self: Self, dataset: Dataset, include_training: Bool) -> Result[nn.EvaluationRegions, TrainError] where borrows(dataset), carries(.Ok: dataset) {
-        if !self.accepts(dataset) {
-            return .Err(.Configuration)
-        }
-        let training = if include_training {
-            Option.Some(dataset.training())
-        } else {
-            .None
-        }
-        .Ok(nn.EvaluationRegions.new(dataset.validation(), training: training)?)
-    }
-
     fn contract(self: Self, digest: [UInt8; 32], identity: Str) -> nn.IndexedCheckpointContract where carries(identity) {
         .{
             application_schema = application_schema,
@@ -358,7 +346,7 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     testing.assert_eq(continued.cursor.draws(), direct.cursor.draws(), "resume lost rejected draws")?
     testing.assert_eq(continued.cursor.draws(), config.batch.effective() * 2, "effective batches advanced the wrong number of draws")?
     defer let windows = nn.EvaluationWindows.new(dataset.validation(), config.geometry.context).unwrap()
-    let regions = config.evaluation_regions(dataset, include_training: true).unwrap()
+    let regions = nn.EvaluationRegions.new(dataset.validation(), training: .Some(dataset.training())).unwrap()
     let expected_score = direct.evaluate(regions, windows, cpu_device, training_seed: .Some(23)).unwrap()
     let actual_score = continued.evaluate(regions, windows, device, training_seed: .Some(23)).unwrap()
     testing.assert(

@@ -29,6 +29,7 @@ enum AppError {
     Output(io.IoError),
     Configuration,
     Identity,
+    UnsupportedSchema(String),
     RawOutput,
 }
 
@@ -95,7 +96,7 @@ fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, 
 }
 
 fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) -> Result[CommandOutcome, AppError] where carries() {
-    let { corpus, destination, steps, report_every, profile_gradients, overrides, continuation, resume, initialize, export_path } = invocation
+    let { corpus, destination, steps, report_every, profile_gradients, overrides, vocabulary_file, continuation, resume, initialize, export_path } = invocation
     let checkpoint = fs.Path.from_str(destination)?
     let export_file: Option[fs.Path] = match read export_path {
         Some(path) => .Some(fs.Path.from_str(path)?),
@@ -144,8 +145,26 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
         },
         None => (),
     }
-    let config = overrides.resolve(base, request, archived: resume.is_some()) else |error| {
+    var config = overrides.resolve(base, request, archived: resume.is_some()) else |error| {
         return .Ok(.Usage(error))
+    }
+    defer let data = fs.read_file(fs.Path.from_str(corpus)?, max_bytes: corpus_limit).settled()?
+    if overrides.discover_vocabulary {
+        let count = training_boundary(data.length(), config.split).unwrap()
+        let vocabulary = DecoderVocabulary.from_bytes(data.as_slice().subspan(0, count).unwrap()) else |_| {
+            return .Ok(.Usage(.InvalidValue("automatic vocabulary needs at least two distinct training bytes")))
+        }
+        config.geometry.vocabulary = vocabulary
+    }
+    match read vocabulary_file {
+        Some(path) => {
+            defer let alphabet = fs.read_file(fs.Path.from_str(path)?, max_bytes: 256).settled()?
+            let vocabulary = DecoderVocabulary.from_bytes(alphabet.as_slice(), distinct: true) else |_| {
+                return .Ok(.Usage(.InvalidValue("--vocabulary-file needs at least two distinct bytes without duplicates")))
+            }
+            config.geometry.vocabulary = vocabulary
+        },
+        None => (),
     }
     if !config.geometry.checkpoint_fits() {
         return .Ok(.Usage(.InvalidValue("model and optimizer exceed the supported checkpoint size or header limits")))
@@ -153,7 +172,7 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     if initialize.is_some() && base.geometry != config.geometry {
         return .Ok(.Usage(.InvalidValue("initial weights must match the requested architecture")))
     }
-    defer let dataset = load_dataset(corpus, config)?
+    defer let dataset = Dataset.new(data.as_slice(), config.geometry.vocabulary, config.geometry.context, split: config.split)?
     defer let device = request.device.open()?
     defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
     let session = match read archive {
@@ -169,6 +188,31 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     }
     let status = train_session(session, dataset, steps, report_every, destination, export_path, device, identity.view(), profile_gradients: profile_gradients)?
     .Ok(.Exit(status))
+}
+
+@(copyable, derive(json.Encode, Release))
+struct ProfileWindow {
+    index: UInt64,
+    start: UInt64,
+    first_scored_query: UInt64,
+}
+
+@derive(json.Encode, Release)
+struct ProfileSelection {
+    population: Str,
+    distributed: Bool,
+    windows: mem.Vec[ProfileWindow, mem.SystemAllocator],
+}
+
+// Split the ordered selection into groups differing in size by at most one.
+// Each start and midpoint is bounded by total, even for very large selections.
+fn profile_index(index: UInt64, count: UInt64, total: UInt64) -> UInt64 {
+    let width = total / count
+    let extra = total % count
+    if index < extra {
+        return index * (width + 1) + (width + 1) / 2
+    }
+    index * width + extra + width / 2
 }
 
 @derive(json.Encode, Release)
@@ -203,6 +247,7 @@ struct EvaluationProvenance {
     loss: Float64,
     validation: nn.EvaluationSpec,
     training_probe: Option[nn.TrainingProbe],
+    profile: Option[ProfileSelection],
 }
 
 fn backend_name(device: Option[gpu.Device]) -> Result[Str, AppError] {
@@ -220,30 +265,73 @@ fn backend_name(device: Option[gpu.Device]) -> Result[Str, AppError] {
     }
 }
 
+// Evaluation encodes only the requested region. The full source digest
+// and the selected token identity are recorded separately.
+fn load_evaluation(path: Str, vocabulary: DecoderVocabulary, split: UInt64) -> Result[(mem.Vec[UInt32, mem.SystemAllocator], [UInt8; 32]), AppError] {
+    defer let bytes = fs.read_file(fs.Path.from_str(path)?, max_bytes: corpus_limit).settled()?
+    let digest = hash.sha256(bytes.as_slice()) else {
+        return .Err(.Identity)
+    }
+    let start = if split == 100 {
+        UInt64(0)
+    } else {
+        training_boundary(bytes.length(), split).unwrap()
+    }
+    let selected = bytes.as_slice().subspan(start, bytes.length() - start).unwrap()
+    .Ok((vocabulary.encode_tokens(selected)?, digest))
+}
+
 fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, bytes: mem.Slice[UInt8]) -> Result[UInt8, AppError] {
-    let { corpus, span, samples, seed, training_seed, profile, profile_windows, provenance } = invocation
+    let { corpus, span, samples, seed, split, probe, training_seed, profile, profile_windows, distributed, provenance } = invocation
     let config = resolve_policy(info.config, request, archived: true)
-    defer let dataset = load_dataset(corpus, config)?
+    let context = span.unwrap_or(config.geometry.context)
+    if context == 0 || context > config.geometry.context {
+        return .Err(.Configuration)
+    }
+    let (tokens, digest) = load_evaluation(corpus, config.geometry.vocabulary, split)?
+    defer let validation = tokens
+    defer let windows = nn.EvaluationWindows.new(validation.as_slice(), context, samples: samples, seed: seed)?
+    defer let training: Option[Dataset] = match probe {
+        Some(path) => {
+            defer let source = load_dataset(path, config)?
+            if source.digest != info.digest {
+                return .Err(.Identity)
+            }
+            .Some(source)
+        },
+        None => .None,
+    }
+    let reference = match read training {
+        Some(source) => Option.Some(source.training()),
+        None => .None,
+    }
     defer let device = request.device.open()?
     defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
     defer let model = restore_model(config, archive, info.kind)?
-    defer let windows = nn.EvaluationWindows.new(dataset.validation(), span.unwrap_or(config.geometry.context), samples: samples, seed: seed)?
     if profile && (profile_windows > windows.length() || profile_windows > config.batch.physical()) {
         return .Err(.Configuration)
     }
-    let regions = config.evaluation_regions(dataset, include_training: training_seed.is_some())?
+    let regions = nn.EvaluationRegions.new(validation.as_slice(), training: reference)?
     let result = evaluate_decoder(config, model.parameters, model.layers, regions, windows, device, training_seed: training_seed)?
     let mean = result.loss
-    if profile {
-        let (start, skip) = windows.at(0).unwrap()
+    defer let selection: Option[ProfileSelection] = if profile {
+        defer var chosen: mem.Vec[ProfileWindow] = mem.Vec.new()
+        &chosen.reserve(profile_windows)?
         defer var ids: mem.Vec[UInt32] = mem.Vec.new()
         &ids.reserve(profile_windows * windows.span())?
-        for index in UInt64(0)..profile_windows {
-            let (offset, _) = windows.at(index).unwrap()
-            &ids.append_slice(dataset.validation().subspan(offset, windows.span()).unwrap())?
+        for position in UInt64(0)..profile_windows {
+            let index = if distributed {
+                profile_index(position, profile_windows, windows.length())
+            } else {
+                position
+            }
+            let (start, first_scored_query) = windows.at(index).unwrap()
+            &chosen.push(.{ index, start, first_scored_query }).settled()?
+            &ids.append_slice(validation.as_slice().subspan(start, windows.span()).unwrap())?
         }
+        let first = copy(chosen[0])
         defer let profiles = model.layers.profile_details(model.parameters, ids.as_slice(), profile_windows, windows.span(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
-        io.println("profile validation start {start} context {windows.span()} first scored query {skip} windows {profile_windows}")?
+        io.println("profile validation start {first.start} context {windows.span()} first scored query {first.first_scored_query} windows {profile_windows}")?
         for layer in UInt64(0)..profiles.length() {
             let detail = profiles.as_slice().get(layer).unwrap()
             let row = copy(detail.summary)
@@ -266,17 +354,20 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
                 }
             }
         }
+        .Some(.{ population = "all_queries", distributed, windows = chosen })
+    } else {
+        .None
     }
     let checkpoint_hash = hash.sha256(bytes) else {
         return .Err(.Identity)
     }
     defer let checkpoint = fmt.render_owned("{text.hex_encoded(checkpoint_hash.as_slice())}")?
-    defer let data = fmt.render_owned("{text.hex_encoded(dataset.digest.as_slice())}")?
+    defer let data = fmt.render_owned("{text.hex_encoded(digest.as_slice())}")?
     defer let training_data = fmt.render_owned("{text.hex_encoded(info.digest.as_slice())}")?
     let indexed = info.kind == .Indexed
     let backend = backend_name(device)?
     defer let receipt = EvaluationProvenance {
-        schema_version = 5,
+        schema_version = 7,
         application_schema = if indexed {
             application_schema
         } else {
@@ -296,7 +387,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         source_numerics = info.config.numerics.name(),
         source_matrix_arithmetic = info.config.arithmetic.name(),
         vocabulary = config.geometry.vocabulary.name(),
-        validation_percent = config.split,
+        validation_percent = split,
         sampled = samples != 0,
         checkpoint_sha256 = checkpoint.view(),
         training_corpus_sha256 = training_data.view(),
@@ -318,6 +409,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         loss = mean,
         validation = copy(result.spec),
         training_probe = copy(result.training),
+        profile = selection,
     }
     defer let encoded = report_json(receipt)?
     match provenance {

@@ -38,6 +38,7 @@ fn resolve_policy(config: TrainingConfig, request: PolicyRequest, archived: Bool
 @(copyable, derive(Release))
 struct TrainingOverrides {
     vocabulary: Option[DecoderVocabulary],
+    discover_vocabulary: Bool,
     split: Option[UInt64],
     context: Option[UInt64],
     depth: Option[UInt64],
@@ -67,8 +68,15 @@ impl TrainingOverrides {
         } else {
             .None
         }
+        let discover_vocabulary = option_view(values.vocabulary) == .Some("auto")
+        let vocabulary: Option[DecoderVocabulary] = if discover_vocabulary {
+            .None
+        } else {
+            supplied[DecoderVocabulary](values.vocabulary, "--vocabulary")?
+        }
         .Ok(.{
-            vocabulary = supplied[DecoderVocabulary](values.vocabulary, "--vocabulary")?,
+            vocabulary,
+            discover_vocabulary,
             split = supplied[UInt64](values.split, "--split")?,
             context = supplied[UInt64](values.context, "--context")?,
             depth = supplied[UInt64](values.depth, "--depth")?,
@@ -150,6 +158,7 @@ struct TrainingInvocation {
     report_every: UInt64,
     profile_gradients: Bool,
     overrides: TrainingOverrides,
+    vocabulary_file: Option[Str],
     continuation: Continuation,
     resume: Option[Str],
     initialize: Option[Str],
@@ -166,6 +175,10 @@ impl TrainingInvocation {
             return .Err(.InvalidValue("--profile-gradients requires positive steps"))
         }
         let overrides = TrainingOverrides.decode(values)?
+        let vocabulary_file = option_view(values.vocabulary_file)
+        if vocabulary_file.is_some() && values.vocabulary.is_some() {
+            return .Err(.InvalidValue("--vocabulary and --vocabulary-file are mutually exclusive"))
+        }
         let continuation: Continuation = if values.continue_run {
             .Numerical
         } else {
@@ -183,7 +196,7 @@ impl TrainingInvocation {
         if resume.is_none() && continuation == .Numerical {
             return .Err(.InvalidValue("--numerical-continuation requires --resume"))
         }
-        .Ok(.{ corpus, destination, steps, report_every, profile_gradients = values.profile_gradients, overrides, continuation, resume, initialize, export_path })
+        .Ok(.{ corpus, destination, steps, report_every, profile_gradients = values.profile_gradients, overrides, vocabulary_file, continuation, resume, initialize, export_path })
     }
 }
 
@@ -193,9 +206,12 @@ struct EvaluationInvocation {
     span: Option[UInt64],
     samples: UInt64,
     seed: UInt64,
+    split: UInt64,
+    probe: Option[Str],
     training_seed: Option[UInt64],
     profile: Bool,
     profile_windows: UInt64,
+    distributed: Bool,
     provenance: Option[Str],
 }
 
@@ -206,28 +222,31 @@ impl EvaluationInvocation {
         let samples = value_of[UInt64](values.samples.view(), "--samples")?
         let seed = value_of[UInt64](values.seed.view(), "--seed")?
         let probe_seed = supplied[UInt64](values.training_seed, "--training-seed")?
-        let probe = values.probe
+        let probe = option_view(values.probe)
+        let split = supplied[UInt64](values.split, "--split")?.unwrap_or(100)
+        if split == 0 || split > 100 {
+            return .Err(.InvalidValue("--split must be an evaluation percentage from 1 to 100"))
+        }
         let count = supplied[UInt64](values.profile_windows, "--profile-windows")?
         if count.is_some() && !values.profile {
             return .Err(.InvalidValue("--profile-windows requires --profile"))
+        }
+        if values.distributed && !values.profile {
+            return .Err(.InvalidValue("--profile-distributed requires --profile"))
         }
         let profile_windows = count.unwrap_or(1)
         if profile_windows == 0 {
             return .Err(.InvalidValue("--profile-windows must be positive"))
         }
-        EvaluationInvocation.new(corpus, span, samples, seed, probe, probe_seed, values.profile, profile_windows, option_view(values.provenance))
-    }
-
-    fn new(corpus: Str, span: Option[UInt64], samples: UInt64, seed: UInt64, probe: Bool, probe_seed: Option[UInt64], profile: Bool, profile_windows: UInt64, provenance: Option[Str]) -> Result[Self, cli.CliError] where carries(.Ok: corpus, provenance) {
-        if probe_seed.is_some() && !probe {
+        if probe_seed.is_some() && probe.is_none() {
             return .Err(.InvalidValue("--training-seed requires --training-probe"))
         }
-        let training_seed: Option[UInt64] = if probe {
-            .Some(copy(probe_seed).unwrap_or(23))
+        let training_seed: Option[UInt64] = if probe.is_some() {
+            .Some(probe_seed.unwrap_or(23))
         } else {
             .None
         }
-        .Ok(.{ corpus = copy(corpus), span = copy(span), samples, seed, training_seed, profile, profile_windows, provenance = copy(provenance) })
+        .Ok(.{ corpus, span, samples, seed, split, probe, training_seed, profile = values.profile, profile_windows, distributed = values.distributed, provenance = option_view(values.provenance) })
     }
 }
 
