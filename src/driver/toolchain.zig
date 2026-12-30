@@ -688,7 +688,9 @@ pub fn gpuStructuredImage(
 }
 
 /// Shared by inspection and production; never serializes or validates bytes.
-const structured_pipeline = "--pass-pipeline=builtin.module(gpu.module(func.func(lift-cf-to-scf),canonicalize,convert-func-to-spirv,convert-scf-to-spirv,convert-memref-to-spirv,convert-arith-to-spirv,reconcile-unrealized-casts,convert-ub-to-spirv),convert-gpu-to-spirv,spirv.module(spirv-lower-abi-attrs,spirv-update-vce,symbol-dce,snapshot-op-locations{filename=-}),symbol-dce)";
+const structured_passes = "--pass-pipeline=builtin.module(gpu.module(func.func(lift-cf-to-scf),canonicalize,convert-func-to-spirv,convert-scf-to-spirv,convert-memref-to-spirv,convert-arith-to-spirv,reconcile-unrealized-casts,convert-ub-to-spirv),convert-gpu-to-spirv,spirv.module(spirv-lower-abi-attrs,spirv-update-vce,symbol-dce";
+const structured_pipeline = structured_passes ++ ",snapshot-op-locations{filename=-}),symbol-dce)";
+const batched_pipeline = structured_passes ++ "),symbol-dce)";
 
 pub fn lowerStructuredGpuSource(gpa: std.mem.Allocator, io: std.Io, source_path: []const u8, checked_path: []const u8) !?Failure {
     switch (try captureTool(gpa, io, .mlir_opt, &.{ Tool.mlir_opt.command(), "--no-implicit-module", source_path, structured_pipeline, "-o", "/dev/null" })) {
@@ -708,6 +710,7 @@ pub const GpuProfile = struct {
 };
 
 const profile_separator = "\n// -----\n";
+const module_marker = "LINEA-MLIR-PROFILE";
 const binary_marker = "LINEA-SPIRV-PROFILE";
 
 /// Each input remains a separate MLIR module. Run each tool once for the
@@ -758,6 +761,25 @@ fn nextGpuImage(remaining: *[]const u8) ![]const u8 {
     return bytes;
 }
 
+// The ordinary mlir-opt output honors --output-split-marker. Snapshot
+// passes write to stdout independently of that stream. Unwrap the one
+// enclosing builtin module so mlir-translate receives its SPIR-V operation.
+fn splitGpuModules(lowered: []const u8, modules: [][]const u8) !void {
+    const whitespace = " \t\n\r";
+    var frames = std.mem.splitSequence(u8, lowered, "\n" ++ module_marker ++ "\n");
+    for (modules) |*module| {
+        const frame = std.mem.trim(u8, frames.next() orelse return error.IncompleteGpuProfiles, whitespace);
+        const opening = std.mem.indexOfScalar(u8, frame, '{') orelse return error.IncompleteGpuProfiles;
+        if (!std.mem.eql(u8, std.mem.trim(u8, frame[0..opening], whitespace), "module") or frame[frame.len - 1] != '}')
+            return error.IncompleteGpuProfiles;
+        const body = std.mem.trim(u8, frame[opening + 1 .. frame.len - 1], whitespace);
+        if (!std.mem.startsWith(u8, body, "spirv.module") or std.mem.indexOf(u8, body, module_marker) != null)
+            return error.IncompleteGpuProfiles;
+        module.* = body;
+    }
+    if (frames.next() != null) return error.IncompleteGpuProfiles;
+}
+
 fn gpuProfileBatch(gpa: std.mem.Allocator, io: std.Io, profiles: []const GpuProfile, files: *GpuFiles) !?Failure {
     std.debug.assert(profiles.len > 1);
     var joined: std.ArrayList(u8) = .empty;
@@ -769,27 +791,20 @@ fn gpuProfileBatch(gpa: std.mem.Allocator, io: std.Io, profiles: []const GpuProf
     const original = try ToolInput.init(io, profiles[0].checked, joined.items);
     defer original.deinit(io);
     const lowered = switch (try captureToolInput(gpa, io, .mlir_opt, &.{
-        Tool.mlir_opt.command(), "--no-implicit-module", "--split-input-file", "-", structured_pipeline, "-o", "/dev/null",
+        Tool.mlir_opt.command(), "--no-implicit-module", "--split-input-file", "--output-split-marker=" ++ module_marker, "-", batched_pipeline,
     }, original.file)) {
         .failure => |failure| return failure,
         .output => |text| text,
     };
     defer gpa.free(lowered);
 
-    // The snapshot pass writes each module directly to stdout. Its final
-    // closing brace is followed immediately by the next top-level module.
     joined.clearRetainingCapacity();
-    var start: usize = 0;
     const modules = try gpa.alloc([]const u8, profiles.len);
     defer gpa.free(modules);
-    for (modules, 0..) |*module, index| {
-        const end = if (index + 1 == profiles.len) lowered.len else (std.mem.indexOfPos(u8, lowered, start, "\n}spirv.module ") orelse return error.IncompleteGpuProfiles) + 2;
-        const text = lowered[start..end];
-        if (!std.mem.startsWith(u8, text, "spirv.module ") or !std.mem.endsWith(u8, text, "\n}")) return error.IncompleteGpuProfiles;
-        module.* = text;
+    try splitGpuModules(lowered, modules);
+    for (modules, 0..) |text, index| {
         if (index != 0) try joined.appendSlice(gpa, profile_separator);
         try joined.appendSlice(gpa, text);
-        start = end;
     }
     const input = try ToolInput.init(io, profiles[0].image, joined.items);
     defer input.deinit(io);
@@ -936,6 +951,19 @@ pub fn metalShader(
     return runTool(gpa, io, .metal_shader_converter, &args);
 }
 
+test "GPU profile framing accepts printer whitespace and rejects missing and extra modules" {
+    const first = "module { spirv.module @first {} }";
+    const second = "module\n{\n    spirv.module @second {\n    }\n}";
+    const separator = "\n" ++ module_marker ++ "\n";
+    var modules: [2][]const u8 = undefined;
+    try splitGpuModules(first ++ separator ++ second, &modules);
+    try testing.expectEqualStrings("spirv.module @first {}", modules[0]);
+    try testing.expectEqualStrings("spirv.module @second {\n    }", modules[1]);
+    try testing.expectError(error.IncompleteGpuProfiles, splitGpuModules(first ++ second, &modules));
+    try testing.expectError(error.IncompleteGpuProfiles, splitGpuModules(first ++ separator ++ second ++ separator ++ first, &modules));
+    try testing.expectError(error.IncompleteGpuProfiles, splitGpuModules(first ++ separator ++ "module {", &modules));
+}
+
 test "GPU profile boundaries ignore a marker inside an instruction" {
     const header = "\x03\x02\x23\x07" ++ ("\x00" ** 16);
     const body = "\x07\x00\x07\x00" ++ binary_marker ++ "\n" ++ ("\x00" ** 4);
@@ -1023,7 +1051,10 @@ test "GPU images are serialized and checked against Vulkan" {
             try testing.expectEqualSlices(u8, bytes, actual);
             const actual_checked = try tmp.dir.readFileAlloc(io, "second.mlir", gpa, .unlimited);
             defer gpa.free(actual_checked);
-            try testing.expectEqualSlices(u8, prepared, actual_checked);
+            // The ordinary printer indents the nested operation. Compare
+            // serialized bytes above and check the retained operation here.
+            try testing.expect(std.mem.startsWith(u8, actual_checked, "spirv.module"));
+            try testing.expect(std.mem.indexOf(u8, actual_checked, "@copy_pair") != null);
             try testing.expectEqual(@as(usize, 4), files.paths.items.len);
             const first_image = try tmp.dir.readFileAlloc(io, "kernel.spv", gpa, .unlimited);
             defer gpa.free(first_image);
