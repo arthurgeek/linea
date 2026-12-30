@@ -1,0 +1,300 @@
+import std.num
+import std.collections
+import std.mem
+import std.testing
+
+test "graph preserves identity boundaries censoring and prompt recurrence" {
+    defer var graph = Graph.new()
+    &graph.scan("\n\nA:\n\nB:\n\nA:\n\nA:\nx".as_bytes(), false, "A:").unwrap()
+    &graph.scan("\n\na:\ny".as_bytes(), false, "B:").unwrap()
+    testing.assert_eq(graph.edges.length(), UInt64(3), "A>B B>A A>A only")?
+    testing.assert_eq(graph.returns, UInt64(1), "ABA")?
+    testing.assert_eq(graph.same, UInt64(1), "repeat")?
+    testing.assert_eq(graph.censored, UInt64(2), "one last speech each")?
+    testing.assert_eq(graph.recurrences, UInt64(3), "prompt separate")?
+    testing.assert_eq(graph.names.length(), UInt64(3), "case sensitive")?
+    testing.assert_eq(graph.bytes.length(), UInt64(4), "consecutive names merge")?
+}
+
+test "graph measures unknown edges and training only smoothing" {
+    defer var train = Graph.new()
+    defer var sample = Graph.new()
+    testing.assert_eq(divergence(train, sample), 0.0, "empty")?
+    &train.scan("A:\n\nB:\n".as_bytes(), true, "").unwrap()
+    &sample.scan("A:\n\nB:\n\nC:\n".as_bytes(), true, "").unwrap()
+    let result = association(train, sample)
+    testing.assert_eq(result.known, UInt64(1), "seen")?
+    testing.assert_eq(result.unknown, UInt64(1), "unknown speaker")?
+    testing.assert_eq(result.empirical, 1.0, "likelihood sum")?
+    testing.assert(result.bits > 2.58 && result.bits < 2.59, "add one")?
+    testing.assert_eq(divergence(train, train), 0.0, "same")?
+    defer var other = Graph.new()
+    &other.scan("C:\n".as_bytes(), true, "").unwrap()
+    testing.assert_eq(divergence(train, other), 1.0, "disjoint")?
+    testing.assert_eq(association(train, other).bits, 0.0, "no edges")?
+}
+
+fn frequency(table: Counts, name: Str) -> UInt64 {
+    let value = table.get(name) else {
+        return 0
+    }
+    *value
+}
+
+fn ratio(a: UInt64, b: UInt64) -> Float64 {
+    if b == 0 {
+        0.0
+    } else {
+        Float64(a) / Float64(b)
+    }
+}
+
+fn bits(x: Float64) -> Float64 {
+    x.ln() / Float64(2.0).ln()
+}
+
+// '>' is outside the heading alphabet. Reuse storage between adjacent pairs.
+fn link(inout table: Counts, inout scratch: String, a: Str, b: Str) -> Result[(), mem.Oom] {
+    &scratch.clear()
+    &scratch.append(a)?
+    &scratch.append(">")?
+    &scratch.append(b)?
+    count(&table, scratch.view())
+}
+
+@(linear, derive(Release))
+struct Graph {
+    names: Counts,
+    edges: Counts,
+    outgoing: Counts,
+    prompted: Counts,
+    local: Counts,
+    starts: mem.Vec[UInt64],
+    bytes: mem.Vec[UInt64],
+    words: mem.Vec[UInt64],
+    lines: mem.Vec[UInt64],
+    pairs: UInt64,
+    same: UInt64,
+    triples: UInt64,
+    returns: UInt64,
+    censored: UInt64,
+    prompts: UInt64,
+    recurrences: UInt64,
+    first: UInt64,
+    last: UInt64,
+    returning: UInt64,
+    conditioned: UInt64,
+    size: UInt64,
+}
+
+impl Graph {
+    fn finish(inout self: Self) {
+        &self.bytes.sort()
+        &self.words.sort()
+        &self.lines.sort()
+    }
+
+    fn new() -> Self {
+        .{
+            names = collections.Map.new(),
+            edges = collections.Map.new(),
+            outgoing = collections.Map.new(),
+            prompted = collections.Map.new(),
+            local = collections.Map.new(),
+            starts = mem.Vec.new(),
+            bytes = mem.Vec.new(),
+            words = mem.Vec.new(),
+            lines = mem.Vec.new(),
+            pairs = 0,
+            same = 0,
+            triples = 0,
+            returns = 0,
+            censored = 0,
+            prompts = 0,
+            recurrences = 0,
+            first = 0,
+            last = 0,
+            returning = 0,
+            conditioned = 0,
+            size = 0,
+        }
+    }
+
+    fn speech(inout self: Self, data: mem.Slice[UInt8], inout scratch: mem.Vec[UInt8]) -> Result[(), mem.Oom] {
+        var position = UInt64(0)
+        var words = UInt64(0)
+        var lines = UInt64(0)
+        while next_word(data, &position, &scratch)? {
+            words += 1
+        }
+        for i in UInt64(0)..data.length() {
+            if data[i] == 10 {
+                lines += 1
+            }
+        }
+        if data[data.length() - 1] != 10 {
+            lines += 1
+        }
+        &self.bytes.push(data.length()).settled()?
+        &self.words.push(words).settled()?
+        &self.lines.push(lines).settled()?
+        .Ok(())
+    }
+
+    fn scan(inout self: Self, data: mem.Slice[UInt8], corpus: Bool, prompt: Str) -> Result[(), mem.Oom] {
+        let begin = self.starts.length()
+        self.size += data.length()
+        let conditioned = prompt.ends_with(":") && prompt.length() > 1
+        if conditioned {
+            self.prompts += 1
+        }
+        var last = UInt64.max
+        var start = UInt64(0)
+        defer var key = String.new()
+        defer var scratch: mem.Vec[UInt8] = mem.Vec.new()
+        for at in UInt64(0)..data.length() {
+            if !heading_start(data, at, corpus) {
+                continue
+            }
+            let name = heading(data, at) else {
+                continue
+            }
+            let n = self.starts.length()
+            count(&self.names, name)?
+            if conditioned {
+                let who = prompt.slice(0, prompt.length() - 1).unwrap()
+                if n == begin {
+                    link(&self.prompted, &key, who, name)?
+                    self.conditioned += 1
+                }
+                if who == name {
+                    self.recurrences += 1
+                    if last == UInt64.max {
+                        self.first += at
+                        self.returning += 1
+                    }
+                    last = at
+                }
+            }
+            if n == begin {
+                start = at
+            } else {
+                let prev = heading(data, self.starts[n - 1]).unwrap()
+                count(&self.outgoing, prev)?
+                link(&self.edges, &key, prev, name)?
+                self.pairs += 1
+                if prev == name {
+                    self.same += 1
+                } else {
+                    &self.speech(data.subspan(start, at - start).unwrap(), &scratch)?
+                    start = at
+                }
+                if n - begin >= 2 {
+                    self.triples += 1
+                    if prev != name && heading(data, self.starts[n - 2]).unwrap() == name {
+                        self.returns += 1
+                    }
+                }
+                if corpus {
+                    var i = n
+                    while i > begin && n - i < 4 {
+                        i -= 1
+                        let other = heading(data, self.starts[i]).unwrap()
+                        link(&self.local, &key, other, name)?
+                        link(&self.local, &key, name, other)?
+                    }
+                }
+            }
+            &self.starts.push(at).settled()?
+        }
+        if last != UInt64.max {
+            self.last += last
+        }
+        if self.starts.length() != begin {
+            &self.speech(data.subspan(start, data.length() - start).unwrap(), &scratch)?
+            self.censored += 1
+        }
+        .Ok(())
+    }
+}
+
+fn relative_entropy(a: Graph, b: Graph) -> Float64 {
+    var sum = Float64(0.0)
+    for entry in a.names.entries() {
+        let p = ratio(entry.value, a.starts.length())
+        let q = ratio(frequency(b.names, entry.key.view()), b.starts.length())
+        sum += p * bits(2.0 * p / (p + q))
+    }
+    sum
+}
+
+fn divergence(a: Graph, b: Graph) -> Float64 {
+    if a.starts.length() == 0 || b.starts.length() == 0 {
+        return 0.0
+    }
+    (relative_entropy(a, b) + relative_entropy(b, a)) / 2.0
+}
+
+struct Association {
+    known: UInt64,
+    distinct: UInt64,
+    unknown: UInt64,
+    local: UInt64,
+    prompted: UInt64,
+    empirical: Float64,
+    bits: Float64,
+}
+
+fn association(train: Graph, sample: Graph) -> Association {
+    var result: Association = .{ known = 0, distinct = 0, unknown = 0, local = 0, prompted = 0, empirical = 0.0, bits = 0.0 }
+    for entry in sample.edges.entries() {
+        let pair = entry.key.view()
+        let (a, b) = pair.split_once(">").unwrap()
+        let n = frequency(train.edges, pair)
+        let outgoing = frequency(train.outgoing, a)
+        if n != 0 {
+            result.known += entry.value
+            result.distinct += 1
+        }
+        if frequency(train.local, pair) != 0 {
+            result.local += entry.value
+        }
+        if frequency(train.names, a) == 0 || frequency(train.names, b) == 0 {
+            result.unknown += entry.value
+        }
+        result.empirical += Float64(entry.value) * ratio(n, outgoing)
+        result.bits -= Float64(entry.value) * bits(ratio(n + 1, outgoing + train.names.length() + 1))
+    }
+    for entry in sample.prompted.entries() {
+        if frequency(train.edges, entry.key.view()) != 0 {
+            result.prompted += entry.value
+        }
+    }
+    result
+}
+
+test "graph independent null preserves boundaries and is repeatable" {
+    let data = "A:\n\nB:\n\nA:\n".as_bytes()
+    defer var train = Graph.new()
+    &train.scan(data, true, "").unwrap()
+    defer let a = independent(train, data).unwrap()
+    defer let b = independent(train, data).unwrap()
+    testing.assert_eq(a.pairs, UInt64(2), "size")?
+    testing.assert_eq(a.same, b.same, "seed")?
+    testing.assert_eq(association(train, a).unknown, UInt64(0), "support")?
+}
+
+// Independent draws with replacement from heading occurrences, never types.
+fn independent(train: Graph, data: mem.Slice[UInt8]) -> Result[Graph, mem.Oom] {
+    defer var result = Graph.new()
+    defer var synthetic = String.new()
+    var x = num.XorShift64.new(42).unwrap()
+    let n = train.starts.length()
+    for _ in UInt64(0)..n {
+        let pick = (&x.index(n)).unwrap()
+        &synthetic.append(heading(data, train.starts[pick]).unwrap())?
+        &synthetic.append(":\n\n")?
+    }
+    &result.scan(synthetic.as_bytes(), true, "")?
+    .Ok(result)
+}

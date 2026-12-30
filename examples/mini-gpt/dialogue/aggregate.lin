@@ -1,0 +1,127 @@
+import std.mem
+import std.fmt
+import std.num
+import std.testing
+
+// Resample whole generations with replacement. Each prompt and seed is
+// separately available in the output. These intervals are descriptive for
+// this panel, not an estimate of variability across all Shakespeare prompts.
+fn interval(values: mem.Vec[Float64], inout random: num.XorShift64) -> Result[(Option[Float64], Option[Float64]), mem.Oom] {
+    if values.length() < 2 {
+        return .Ok((.None, .None))
+    }
+    defer var trials: mem.Vec[Float64] = mem.Vec.new()
+    &trials.reserve(1000)?
+    for _ in UInt64(0)..1000 {
+        var sum = Float64(0.0)
+        for _ in UInt64(0)..values.length() {
+            sum += values[(&random.index(values.length())).unwrap()]
+        }
+        &trials.push(sum / Float64(values.length())).unwrap()
+    }
+    &trials.sort_by(Float64.total_less)
+    .Ok((.Some(trials[24]), .Some(trials[974])))
+}
+
+fn group(inout output: String, rows: mem.Slice[ResultRow], label: Str, inout random: num.XorShift64) -> Result[(), mem.Oom] {
+    for i in UInt64(0)..names.length() {
+        var pooled = Control.empty()
+        defer var values: mem.Vec[Float64] = mem.Vec.new()
+        var baselines: [Control; 3] = mem.filled(Control.empty())
+        var paired: [Control; 3] = mem.filled(Control.empty())
+        for sample in copy(rows) {
+            let value = rates(sample.row)[i]
+            &pooled.add(value)
+            if value.total > 0 {
+                &values.push(value.value().unwrap()).settled()?
+            }
+            for k in UInt64(0)..3 {
+                let baseline = copy(sample.baseline[k][i])
+                if baseline.defined > 0 {
+                    baselines[k].sum += baseline.average().unwrap()
+                    baselines[k].defined += 1
+                    baselines[k].numerator += baseline.numerator
+                    baselines[k].denominator += baseline.denominator
+                    if value.total > 0 {
+                        paired[k].sum += value.value().unwrap() - baseline.average().unwrap()
+                        paired[k].defined += 1
+                    }
+                }
+            }
+        }
+        "{label},{names[i]},{rows.length()},{values.length()},{pooled.numerator},{pooled.denominator}".fmt(&output)?
+        field(&output, Fraction { count = pooled.numerator, total = pooled.denominator }.value())?
+        if values.length() == 0 {
+            &output.append(",,,,,,,")?
+        } else {
+            let stats = summary(&values)
+            let (low, high) = interval(values, &random)?
+            ",{stats.mean:.8},{stats.median:.8},{stats.low:.8},{stats.high:.8}".fmt(&output)?
+            field(&output, if values.length() > 1 { .Some(stats.sd) } else { .None })?
+            field(&output, low)?
+            field(&output, high)?
+        }
+        for k in UInt64(0)..3 {
+            field(&output, baselines[k].average())?
+            field(&output, Fraction { count = baselines[k].numerator, total = baselines[k].denominator }.value())?
+            field(&output, paired[k].average())?
+            ",{paired[k].defined}".fmt(&output)?
+        }
+        &output.append("\n")?
+    }
+    .Ok(())
+}
+
+fn grouped(directory: Str, rows: mem.Slice[ResultRow]) -> Result[(), AnalysisError] {
+    var random = num.XorShift64.new(917731).unwrap()
+    for mode in UInt64(0)..4 {
+        defer var output = String.new()
+        &output.append("group,metric,generations,defined,numerator,denominator,micro,macro,median,min,max,sd,bootstrap_low,bootstrap_high,independent_mean,independent_micro,independent_delta,independent_paired,first_order_mean,first_order_micro,first_order_delta,first_order_paired,passage_mean,passage_micro,passage_delta,passage_paired\n")?
+        for i in UInt64(0)..rows.length() {
+            let sample = copy(rows[i])
+            var seen = false
+            for j in UInt64(0)..i {
+                if (mode == 1 && rows[j].prompt == sample.prompt) || (mode == 2 && rows[j].seed == sample.seed) || (mode == 3 && rows[j].origin == sample.origin) {
+                    seen = true
+                }
+            }
+            if seen {
+                continue
+            }
+            defer var selected: mem.Vec[ResultRow] = mem.Vec.new()
+            for other in copy(rows) {
+                if mode == 0 || (mode == 1 && other.prompt == sample.prompt) || (mode == 2 && other.seed == sample.seed) || (mode == 3 && other.origin == sample.origin) {
+                    &selected.push(copy(*other)).settled()?
+                }
+            }
+            if mode == 2 {
+                defer let seed = fmt.render_owned("{sample.seed}")?
+                group(&output, selected.as_slice(), seed.view(), &random)?
+            } else {
+                let label = if mode == 1 { copy(sample.prompt) } else if mode == 3 { play_name(sample.origin) } else { "all" }
+                group(&output, selected.as_slice(), label, &random)?
+            }
+            if mode == 0 {
+                break
+            }
+        }
+        let paths = ["metrics/aggregate.csv", "metrics/per-prompt.csv", "metrics/per-seed.csv", "metrics/per-play.csv"]
+        save(directory, paths[mode], output.view())?
+    }
+    .Ok(())
+}
+
+test "macro and micro disagree when denominators differ and missing stays missing" {
+    var control = Control.empty()
+    &control.add(.{ count = 1, total = 1 })
+    &control.add(.{ count = 0, total = 9 })
+    &control.add(.{ count = 0, total = 0 })
+    testing.assert_eq(control.defined, UInt64(2), "undefined excluded")?
+    testing.assert_eq(control.average().unwrap(), Float64(0.5), "macro")?
+    testing.assert_eq(ratio(control.numerator, control.denominator), Float64(0.1), "micro")?
+    defer var values: mem.Vec[Float64] = mem.Vec.new()
+    &values.push(0.5).unwrap()
+    var rng = num.XorShift64.new(42).unwrap()
+    let (low, high) = interval(values, &rng).unwrap()
+    testing.assert(low.is_none() && high.is_none(), "one generation has no interval")
+}

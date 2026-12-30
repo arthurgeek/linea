@@ -1,0 +1,178 @@
+// Tiny Shakespeare, upstream prefix. Half-open byte ranges verified against
+// the MIT Moby Shakespeare edition. The last play is truncated at the split.
+import std.collections
+import std.mem
+import std.testing
+
+pub let reference_sha256 = "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed"
+pub let training_length = UInt64(1003854)
+let bounds = [UInt64(0), 154470, 317027, 442994, 576460, 710427, 846171, 966133, training_length]
+let plays = ["Coriolanus", "Richard III", "Richard II", "Romeo and Juliet", "Henry VI Part 3", "The Winter's Tale", "Measure for Measure", "The Taming of the Shrew"]
+
+fn play_name(id: UInt64) -> Str where carries() {
+    if id == 0 {
+        return "unresolved"
+    }
+    copy(plays[id - 1])
+}
+
+fn play_bit(id: UInt64) -> UInt64 {
+    if id == 0 {
+        return 0
+    }
+    UInt64(1) << (id - 1)
+}
+
+// Role descriptions and collective voices are evidence of dialogue, but
+// cannot earn strict cast credit even if observed in only one play.
+fn generic(name: Str) -> Bool {
+    if name.starts_with("First ") || name.starts_with("Second ") || name.starts_with("Third ") || name.starts_with("Fourth ") || name.starts_with("Fifth ") || name.starts_with("Sixth ") || name.starts_with("Seventh ") || name.starts_with("Ghost") || name.starts_with("All ") || name.starts_with("Both ") {
+        return true
+    }
+    for role in ["A Patrician", "A Player", "ALL", "ANOTHER", "Abbot", "All", "Apothecary", "Both", "Boy", "Captain", "Children", "Chorus", "Citizen", "Citizens", "Clown", "Father", "GARDENER", "GENTLEMEN", "Gaoler", "Gardener", "Gentleman", "Gentlewoman", "Girl", "Groom", "Herald", "Hostess", "Huntsman", "Justice", "Keeper", "LORDS", "Lady", "Lieutenant", "Lord", "Lord Marshal", "Lord Mayor", "Lords", "Mariner", "Mayor", "Messenger", "Musician", "Nobleman", "Officer", "PAGE", "Page", "Players", "Post", "Priest", "Provost", "Pursuivant", "Roman", "Scrivener", "Senators", "Senators, &C", "Servant", "Shepard", "Shepherd", "Sheriff", "Soldier", "Son", "Time", "Tutor", "Volsce"] {
+        if name == role {
+            return true
+        }
+    }
+    false
+}
+
+fn canonical(name: Str) -> Str where carries(name) {
+    if name == "MARCIUS" {
+        return "CORIOLANUS"
+    }
+    if name == "Nurse" {
+        return "NURSE"
+    }
+    copy(name)
+}
+
+@(copyable, derive(Release))
+struct Cast {
+    mask: UInt64,
+    role: Bool,
+}
+
+impl Cast {
+    fn unique(self: Self) -> UInt64 {
+        if self.role || self.mask == 0 || (self.mask & (self.mask - 1)) != 0 {
+            return 0
+        }
+        for id in UInt64(1)..plays.length() + 1 {
+            if self.mask == play_bit(id) {
+                return id
+            }
+        }
+        0
+    }
+}
+
+@(copyable, derive(Release))
+struct Heading {
+    name: Str,
+    offset: UInt64,
+    cast: Cast,
+}
+
+@derive(Release)
+struct Speaker {
+    name: Str,
+    cast: Cast,
+    count: UInt64,
+    following: mem.Vec[UInt64],
+    starts: mem.Vec[UInt64],
+}
+
+@derive(Release)
+struct Reference {
+    labels: collections.Map[String, UInt64],
+    speakers: mem.Vec[Speaker],
+    sequence: mem.Vec[UInt64],
+    positions: mem.Vec[UInt64],
+    play_ids: mem.Vec[UInt64],
+    graph: Graph,
+    edges: Counts,
+}
+
+impl Reference {
+    fn new() -> Self {
+        .{ labels = collections.Map.new(), speakers = mem.Vec.new(), sequence = mem.Vec.new(), positions = mem.Vec.new(), play_ids = mem.Vec.new(), graph = Graph.new(), edges = collections.Map.new() }
+    }
+
+    fn cast(self: Self, name: Str) -> Cast {
+        let id = self.labels.get(name) else {
+            return .{ mask = 0, role = generic(name) }
+        }
+        copy(self.speakers[*id].cast)
+    }
+
+    fn speaker(inout self: Self, name: Str, play: UInt64) -> Result[UInt64, mem.Oom] where retains(self: name) {
+        let id = self.labels.get(name) else {
+            let index = self.speakers.length()
+            &self.speakers.push(.{ name = copy(name), cast = .{ mask = play_bit(play), role = generic(name) }, count = 0, following = mem.Vec.new(), starts = mem.Vec.new() }).settled()?
+            (&self.labels.insert(name.to_owned()?, index)).settled()?.release()
+            return .Ok(index)
+        }
+        let index = *id
+        self.speakers[index].cast.mask = self.speakers[index].cast.mask | play_bit(play)
+        .Ok(index)
+    }
+
+    // The reference retains only views into the training prefix. One draw
+    // from following is one observed successor, including repeated edges.
+    fn include(inout self: Self, data: mem.Slice[UInt8], play: UInt64, base: UInt64) -> Result[(), mem.Oom] where retains(self: data) {
+        var previous = UInt64.max
+        defer var pair = String.new()
+        for at in UInt64(0)..data.length() {
+            if !heading_start(data, at, true) {
+                continue
+            }
+            let name = heading(data, at) else {
+                continue
+            }
+            let id = &self.speaker(name, play)?
+            self.speakers[id].count += 1
+            &self.speakers[id].starts.push(self.sequence.length()).settled()?
+            &self.sequence.push(id).settled()?
+            &self.positions.push(base + at).settled()?
+            &self.play_ids.push(play).settled()?
+            if previous != UInt64.max {
+                &self.speakers[previous].following.push(id).settled()?
+                link(&self.edges, &pair, self.speakers[previous].name, name)?
+            }
+            previous = id
+        }
+        .Ok(())
+    }
+
+    fn entry(self: Self, index: UInt64) -> Heading where borrows(self) {
+        let speaker = self.speakers.as_slice().get(self.sequence[index]).unwrap()
+        .{ name = copy(speaker.name), offset = self.positions[index], cast = copy(speaker.cast) }
+    }
+
+    fn build(data: mem.Slice[UInt8]) -> Result[Self, mem.Oom] where carries(.Ok: data) {
+        defer var result = Reference.new()
+        for i in UInt64(0)..plays.length() {
+            let start = bounds[i]
+            let slice = data.subspan(start, bounds[i + 1] - start).unwrap()
+            &result.include(slice, i + 1, start)?
+        }
+        // Historical graph metrics deliberately use the uninterrupted prefix.
+        &result.graph.scan(data, true, "")?
+        .Ok(result)
+    }
+}
+
+test "reference separates play boundaries, shared labels and generic roles" {
+    defer var ref = Reference.new()
+    &ref.include("A:\n\nB:\n\nFirst Lord:\n".as_bytes(), 1, 0).unwrap()
+    &ref.include("B:\n\nC:\n".as_bytes(), 2, 20).unwrap()
+    testing.assert_eq(ref.cast("A").unique(), UInt64(1), "single play")?
+    testing.assert_eq(ref.cast("B").mask, UInt64(3), "shared name")?
+    testing.assert_eq(ref.cast("B").unique(), UInt64(0), "ambiguous")?
+    testing.assert_eq(ref.cast("First Lord").unique(), UInt64(0), "role")?
+    testing.assert_eq(ref.speakers[2].following.length(), UInt64(0), "boundary transition")?
+    testing.assert_eq(ref.speakers[1].following.length(), UInt64(2), "repeated source")?
+    testing.assert_eq(canonical("MARCIUS"), "CORIOLANUS", "verified alias")?
+    testing.assert_eq(canonical("Young MARCIUS"), "Young MARCIUS", "unrelated character")
+}

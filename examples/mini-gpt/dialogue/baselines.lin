@@ -1,0 +1,187 @@
+import std.mem
+import std.num
+import std.testing
+
+// A missing denominator remains undefined all the way through aggregation.
+@(copyable, derive(Release))
+struct Fraction {
+    count: UInt64,
+    total: UInt64,
+}
+
+impl Fraction {
+    fn value(self: Self) -> Option[Float64] {
+        if self.total == 0 {
+            return .None
+        }
+        .Some(Float64(self.count) / Float64(self.total))
+    }
+}
+
+let names = ["strict", "inclusive", "effective", "known", "after_eviction", "visible", "repeat", "canonical_repeat", "prompt_repeat", "transition", "conditional", "original_tokens", "original_headings", "drift", "recovery", "coriolanus_destination", "alternative_consistency", "first_seen", "longest_run", "headings", "switches", "first_other", "max_run", "longest_original", "first_drift", "drifts", "recoveries", "settings", "unresolved", "recovery_tokens", "post_eviction_effective"]
+alias Fractions = [Fraction; 31]
+
+fn rates(row: Observation) -> Fractions {
+    let counts = copy(row.cast)
+    let known = counts.inclusive_total()
+    let scene = copy(row.scene)
+    let resolved = if scene.origin == 0 { UInt64(0) } else { UInt64(1) }
+    let drifted = if scene.first_drift == 0 { UInt64(0) } else { UInt64(1) }
+    let returned = if scene.recoveries == 0 { UInt64(0) } else { UInt64(1) }
+    let destination = if scene.destination == 1 { UInt64(1) } else { UInt64(0) }
+    let unresolved = counts.headings - counts.strict_total()
+    [
+        .{ count = counts.compatible, total = counts.strict_total() },
+        .{ count = counts.compatible + counts.ambiguous_match, total = known },
+        .{ count = counts.compatible, total = counts.headings * resolved },
+        .{ count = counts.known, total = counts.headings },
+        .{ count = row.evicted.compatible, total = row.evicted.strict_total() },
+        .{ count = row.visible.compatible, total = row.visible.strict_total() },
+        .{ count = row.raw.same, total = row.raw.pairs },
+        .{ count = row.raw.canonical_same, total = row.raw.pairs },
+        .{ count = row.prompted.same, total = row.prompted.pairs },
+        .{ count = row.known_pairs, total = row.raw.pairs },
+        .{ count = row.known_pairs, total = row.conditioned },
+        .{ count = scene.original_tokens, total = row.tokens * resolved },
+        .{ count = scene.original_headings, total = counts.headings * resolved },
+        .{ count = drifted, total = resolved },
+        .{ count = returned, total = drifted },
+        .{ count = destination, total = drifted },
+        .{ count = scene.alternative_matches, total = scene.alternative },
+        .{ count = row.first_seen, total = row.first_eligible },
+        .{ count = row.longest_run, total = resolved },
+        .{ count = counts.headings, total = 1 },
+        .{ count = row.raw.pairs - row.raw.same, total = 1 },
+        .{ count = scene.first_other, total = if scene.first_other == 0 { UInt64(0) } else { UInt64(1) } },
+        .{ count = row.raw.max_run, total = 1 },
+        .{ count = scene.longest_original, total = resolved },
+        .{ count = scene.first_drift, total = drifted },
+        .{ count = scene.drifts, total = resolved },
+        .{ count = scene.recoveries, total = resolved },
+        .{ count = scene.settings(), total = resolved },
+        .{ count = unresolved, total = counts.headings },
+        .{ count = scene.recovery_tokens, total = scene.recoveries },
+        .{ count = row.evicted.compatible, total = row.evicted.headings * resolved },
+    ]
+}
+
+@(copyable, derive(Release))
+struct Control {
+    numerator: UInt64,
+    denominator: UInt64,
+    defined: UInt64,
+    sum: Float64,
+    squares: Float64,
+}
+
+impl Control {
+    fn empty() -> Self {
+        .{ numerator = 0, denominator = 0, defined = 0, sum = 0.0, squares = 0.0 }
+    }
+
+    fn add(inout self: Self, value: Fraction) {
+        self.numerator += value.count
+        self.denominator += value.total
+        let x = value.value() else {
+            return
+        }
+        self.defined += 1
+        self.sum += x
+        self.squares += x * x
+    }
+
+    fn average(self: Self) -> Option[Float64] {
+        if self.defined == 0 {
+            return .None
+        }
+        .Some(self.sum / Float64(self.defined))
+    }
+}
+
+let control_names = ["independent", "first_order", "matched_passage"]
+alias Controls = [Control; 31]
+
+fn eligible_starts(reference: Reference, prompt: Str, tokens: UInt64) -> Result[mem.Vec[UInt64], mem.Oom] {
+    defer var result: mem.Vec[UInt64] = mem.Vec.new()
+    let id = reference.labels.get(prompt) else {
+        return .Ok(result)
+    }
+    for start in reference.speakers[*id].starts.as_slice() {
+        let first = reference.positions[*start] + prompt.length() + 1
+        let end = bounds[reference.play_ids[*start]]
+        if first <= end && tokens <= end - first {
+            &result.push(*start).settled()?
+        }
+    }
+    .Ok(result)
+}
+
+// Synthetic draws share the generated positions. The conditional control
+// starts at the prompt and uses unsmoothed successors, falling back to an
+// occurrence-weighted draw only when no successor was observed.
+fn simulate(reference: Reference, prompt: Str, original: mem.Slice[Heading], tokens: UInt64, context: UInt64, cuts: [UInt64; 3], threshold: UInt64, kind: UInt64, starts: mem.Slice[UInt64], inout random: num.XorShift64) -> Result[Observation, mem.Oom] {
+    var row = Observation.new(reference.cast(prompt).unique(), threshold, tokens)
+    var previous = ""
+    if kind == 2 {
+        let start = starts[(&random.index(starts.length())).unwrap()]
+        let first = reference.positions[start] + prompt.length() + 1
+        var next = start + 1
+        while next < reference.positions.length() && reference.positions[next] < first + tokens {
+            let item = reference.entry(next)
+            if item.offset + item.name.length() + 1 >= first + tokens {
+                break
+            }
+            let _ = &row.add(reference, prompt, previous, .{ name = copy(item.name), offset = item.offset - first, cast = copy(item.cast) }, context, cuts)?
+            previous = copy(item.name)
+            next += 1
+        }
+    } else {
+        var prior = if reference.labels.get(prompt).is_some() { *reference.labels.get(prompt).unwrap() } else { UInt64.max }
+        for item in copy(original) {
+            let id = if kind == 1 && prior != UInt64.max && reference.speakers[prior].following.length() > 0 {
+                let options = reference.speakers[prior].following.as_slice()
+                options[(&random.index(options.length())).unwrap()]
+            } else {
+                reference.sequence[(&random.index(reference.sequence.length())).unwrap()]
+            }
+            let speaker = reference.speakers.as_slice().get(id).unwrap()
+            let _ = &row.add(reference, prompt, previous, .{ name = copy(speaker.name), offset = item.offset, cast = copy(speaker.cast) }, context, cuts)?
+            previous = copy(speaker.name)
+            prior = id
+        }
+    }
+    &row.finish()
+    .Ok(row)
+}
+
+fn controls(reference: Reference, prompt: Str, original: mem.Slice[Heading], tokens: UInt64, context: UInt64, cuts: [UInt64; 3], threshold: UInt64, trials: UInt64, inout random: num.XorShift64) -> Result[([Controls; 3], UInt64), mem.Oom] {
+    defer let starts = eligible_starts(reference, prompt, tokens)?
+    let empty: Controls = mem.filled(Control.empty())
+    var values: [Controls; 3] = mem.filled(empty)
+    for kind in UInt64(0)..3 {
+        if kind == 2 && starts.length() == 0 {
+            continue
+        }
+        for _ in UInt64(0)..trials {
+            let row = simulate(reference, prompt, original, tokens, context, cuts, threshold, kind, starts.as_slice(), &random)?
+            let measured = rates(row)
+            for i in UInt64(0)..names.length() {
+                &values[kind][i].add(measured[i])
+            }
+        }
+    }
+    .Ok((values, starts.length()))
+}
+
+test "first order honors deterministic successors and zero denominators" {
+    defer var reference = Reference.new()
+    &reference.include("A:\n\nB:\n\nA:\n\nB:\n".as_bytes(), 1, 0).unwrap()
+    defer let sequence = headings("B:\n\nB:\n", reference).unwrap()
+    var random = num.XorShift64.new(42).unwrap()
+    let row = simulate(reference, "A", sequence.as_slice(), 7, 4, [UInt64(4), 8, 12], 2, 1, [UInt64(0)].as_slice(), &random).unwrap()
+    testing.assert_eq(row.raw.same, UInt64(0), "A to B to A")?
+    testing.assert_eq(row.raw.pairs, UInt64(1), "synthetic count")?
+    testing.assert_eq(rates(row)[0].value().unwrap(), Float64(1.0), "same cast")?
+    testing.assert(rates(row)[14].value().is_none(), "no drift means no recovery denominator")?
+    testing.assert(Control.empty().average().is_none(), "undefined mean")
+}

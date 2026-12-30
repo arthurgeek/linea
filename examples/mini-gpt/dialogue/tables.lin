@@ -1,0 +1,293 @@
+import std.fmt
+import std.fs
+import std.mem
+import std.collections
+
+@derive(Display, Release, From[mem.Oom], From[fs.FsFailure], From[fs.PathError])
+pub enum AnalysisError {
+    Allocation(mem.Oom),
+    File(fs.FsFailure),
+    Path(fs.PathError),
+    InvalidManifest,
+    InvalidCorpus,
+    InvalidGeneration,
+    InvalidOptions,
+}
+
+fn line[T: Display](inout output: String, value: T) -> Result[(), mem.Oom] {
+    value.fmt(&output)?
+    &output.append("\n")
+}
+
+fn save(directory: Str, name: Str, contents: Str) -> Result[(), AnalysisError] {
+    defer let path = fmt.render_owned("{directory}/{name}")?
+    fs.save_atomic(fs.Path.from_str(path.view())?, contents.as_bytes(), .CreateNew)?
+    .Ok(())
+}
+
+fn field(inout output: String, value: Option[Float64]) -> Result[(), mem.Oom] {
+    &output.append(",")?
+    if value.is_some() {
+        "{copy(value).unwrap():.8}".fmt(&output)?
+    }
+    .Ok(())
+}
+
+fn position(inout output: String, value: UInt64) -> Result[(), mem.Oom] {
+    &output.append(",")?
+    if value != 0 {
+        "{value}".fmt(&output)?
+    }
+    .Ok(())
+}
+
+fn candidates(inout output: String, mask: UInt64) -> Result[(), mem.Oom] {
+    var first = true
+    for id in UInt64(1)..plays.length() + 1 {
+        if (mask & play_bit(id)) != 0 {
+            if !first {
+                &output.append("|")?
+            }
+            &output.append(play_name(id))?
+            first = false
+        }
+    }
+    .Ok(())
+}
+
+@(copyable, derive(Release))
+struct ResultRow {
+    prompt: Str,
+    seed: UInt64,
+    origin: UInt64,
+    row: Observation,
+    baseline: [Controls; 3],
+    passage_count: UInt64,
+}
+
+@derive(Release)
+struct Tables {
+    generation: String,
+    cast: String,
+    buckets: String,
+    drift: String,
+    destinations: String,
+    repetition: String,
+    speakers: String,
+    transitions: String,
+    quality: String,
+    baselines: String,
+    events: String,
+    training: String,
+    reference: String,
+    report: String,
+    cooccurrence: String,
+}
+
+impl Tables {
+    fn new() -> Result[Self, mem.Oom] {
+        defer var result: Self = .{ generation = String.new(), cast = String.new(), buckets = String.new(), drift = String.new(), destinations = String.new(), repetition = String.new(), speakers = String.new(), transitions = String.new(), quality = String.new(), baselines = String.new(), events = String.new(), training = String.new(), reference = String.new(), report = String.new(), cooccurrence = String.new() }
+        &result.generation.append("prompt,seed,play,tokens,headings,pairs,changes,repeats,prompt_pairs,prompt_changes,prompt_repeats,strict,inclusive,effective,after_eviction,first_drift,censored,recoveries,final_play,first_partner,first_different,first_different_training_count,prompt_candidates\n")?
+        &result.cast.append("prompt,seed,play,headings,known,compatible,incompatible,ambiguous_compatible,ambiguous_incompatible,generic,unknown,malformed,strict_denominator,inclusive_denominator,strict,inclusive,effective,unique_compatible,whole_prompt_until,first_evicted,post_minus_visible,longest_compatible_run\n")?
+        &result.buckets.append("prompt,seed,range,first,last,headings,known,compatible,incompatible,ambiguous_compatible,ambiguous_incompatible,generic,unknown,malformed,strict_denominator,inclusive_denominator,strict,inclusive,effective\n")?
+        &result.drift.append("prompt,seed,threshold,origin,first_incompatible,first_drift,censored_at,drifts,settings,longest_original_tokens,longest_compatible_run,original_tokens,original_headings,original_token_fraction,original_heading_fraction,recoveries,first_recovery,tokens_to_recover,alternative_matches,alternative_eligible,alternative_consistency,final_play,unresolved_fraction\n")?
+        &result.destinations.append("prompt,seed,threshold,origin,destination,confirmed,first\n")?
+        &result.repetition.append("prompt,seed,scope,headings,pairs,changes,repeats,canonical_repeats,rate,canonical_rate,max_run,mean_run,run1,run2,run3,run4,run5plus,headings_per_8192,changes_per_8192,turns,mean_turn,median_turn,p90_turn,p99_turn\n")?
+        &result.speakers.append("scope,prompt,seed,speaker,headings,outgoing,repeats,rate\n")?
+        &result.transitions.append("scope,prompt,seed,from,to,count,training_count,known_source,known_destination,offset,lag\n")?
+        &result.quality.append("prompt,seed")?
+        for metric in metrics {
+            ",{metric}".fmt(&result.quality)?
+        }
+        &result.quality.append("\n")?
+        &result.baselines.append("prompt,seed,control,metric,trials,eligible_starts,defined,numerator,denominator,micro,mean,sd,model,model_minus_mean,model_over_mean\n")?
+        &result.events.append("prompt,seed,threshold,token_position,byte_offset,speaker,canonical_speaker,candidate_plays,classification,previous_setting,current_setting,event,visible_prompt_tokens\n")?
+        .Ok(result)
+    }
+
+    fn save_all(self: Self, directory: Str) -> Result[(), AnalysisError] {
+        save(directory, "metrics/per-generation.csv", self.generation.view())?
+        save(directory, "metrics/play-consistency.csv", self.cast.view())?
+        save(directory, "metrics/context-buckets.csv", self.buckets.view())?
+        save(directory, "metrics/scene-drift.csv", self.drift.view())?
+        save(directory, "metrics/drift-destinations.csv", self.destinations.view())?
+        save(directory, "metrics/speaker-repetition.csv", self.repetition.view())?
+        save(directory, "metrics/per-speaker.csv", self.speakers.view())?
+        save(directory, "metrics/speaker-transitions.csv", self.transitions.view())?
+        save(directory, "metrics/generation-quality.csv", self.quality.view())?
+        save(directory, "metrics/baselines.csv", self.baselines.view())?
+        save(directory, "corpus-reference.json", self.reference.view())?
+        save(directory, "metrics/co-occurrence.csv", self.cooccurrence.view())?
+        save(directory, "metrics/training-repeats.csv", self.training.view())?
+        save(directory, "events/trace.csv", self.events.view())?
+        save(directory, "report.md", self.report.view())
+    }
+}
+
+fn cast_fields(inout output: String, value: CastCounts, origin: UInt64) -> Result[(), mem.Oom] {
+    let strict = value.strict_total()
+    let inclusive = value.inclusive_total()
+    ",{value.headings},{value.known},{value.compatible},{value.incompatible},{value.ambiguous_match},{value.ambiguous_other},{value.generic_roles},{value.unknown},{value.malformed},{strict},{inclusive}".fmt(&output)?
+    field(&output, Fraction { count = value.compatible, total = strict }.value())?
+    field(&output, Fraction { count = value.compatible + value.ambiguous_match, total = inclusive }.value())?
+    field(&output, Fraction { count = value.compatible, total = if origin == 0 { UInt64(0) } else { value.headings } }.value())
+}
+
+fn write_cast(inout tables: Tables, result: ResultRow, sequence: mem.Slice[Heading], context: UInt64, cuts: [UInt64; 3]) -> Result[(), mem.Oom] {
+    let row = copy(result.row)
+    let prompt = copy(result.prompt)
+    let seed = result.seed
+    let play = play_name(result.origin)
+    defer var distinct: Counts = collections.Map.new()
+    for item in copy(sequence) {
+        if result.origin != 0 && item.cast.unique() == result.origin {
+            count(&distinct, canonical(item.name))?
+        }
+    }
+    "{prompt},{seed},{play}".fmt(&tables.cast)?
+    cast_fields(&tables.cast, row.cast, result.origin)?
+    let full = if prompt.length() + 1 > context { UInt64(0) } else { context - prompt.length() }
+    ",{distinct.length()},{full},{context + 1}".fmt(&tables.cast)?
+    let measured = rates(row)
+    field(&tables.cast, difference(measured[4].value(), measured[5].value()))?
+    line(&tables.cast, ",{row.longest_run}")?
+    let intervals = [UInt64(0), cuts[0], cuts[1], cuts[2], row.tokens]
+    for i in UInt64(0)..4 {
+        let first = intervals[i] + 1
+        if first > row.tokens {
+            continue
+        }
+        let last = if intervals[i + 1] > row.tokens { row.tokens } else { intervals[i + 1] }
+        "{prompt},{seed},bucket{i},{first},{last}".fmt(&tables.buckets)?
+        cast_fields(&tables.buckets, row.buckets[i], result.origin)?
+        &tables.buckets.append("\n")?
+    }
+    "{prompt},{seed},visible,1,{context}".fmt(&tables.buckets)?
+    cast_fields(&tables.buckets, row.visible, result.origin)?
+    &tables.buckets.append("\n")?
+    "{prompt},{seed},evicted,{context + 1},{row.tokens}".fmt(&tables.buckets)?
+    cast_fields(&tables.buckets, row.evicted, result.origin)?
+    &tables.buckets.append("\n")?
+    .Ok(())
+}
+
+fn difference(a: Option[Float64], b: Option[Float64]) -> Option[Float64] {
+    if a.is_none() || b.is_none() {
+        return .None
+    }
+    .Some(copy(a).unwrap() - copy(b).unwrap())
+}
+
+fn quotient(a: Option[Float64], b: Option[Float64]) -> Option[Float64] {
+    if a.is_none() || b.is_none() || copy(b).unwrap() == 0.0 {
+        return .None
+    }
+    .Some(copy(a).unwrap() / copy(b).unwrap())
+}
+
+fn write_scene(inout tables: Tables, result: ResultRow, sequence: mem.Slice[Heading], context: UInt64, threshold: UInt64) -> Result[(), mem.Oom] {
+    let prompt = copy(result.prompt)
+    let seed = result.seed
+    let original = play_name(result.origin)
+    var scene = Scene.new(result.origin, threshold)
+    var counts = CastCounts.empty()
+    for item in copy(sequence) {
+        let prior = play_name(scene.current)
+        let class = &counts.observe(*item, result.origin)
+        let event = &scene.observe(*item)
+        let now = play_name(scene.current)
+        let canonical = canonical(item.name)
+        let remaining = if item.offset < context { context - item.offset } else { UInt64(0) }
+        let visible = if remaining > prompt.length() + 1 { prompt.length() + 1 } else { remaining }
+        "{prompt},{seed},{threshold},{item.offset + 1},{item.offset},\"{item.name}\",\"{canonical}\",".fmt(&tables.events)?
+        candidates(&tables.events, item.cast.mask)?
+        line(&tables.events, ",{class},{prior},{now},{event},{visible}")?
+    }
+    &scene.advance(result.row.tokens)
+    let final_play = play_name(scene.current)
+    "{prompt},{seed},{threshold},{original}".fmt(&tables.drift)?
+    position(&tables.drift, scene.first_other)?
+    position(&tables.drift, scene.first_drift)?
+    position(&tables.drift, if scene.first_drift == 0 && result.origin != 0 { result.row.tokens } else { UInt64(0) })?
+    ",{scene.drifts},{scene.settings()},{scene.longest_original},{result.row.longest_run},{scene.original_tokens},{scene.original_headings}".fmt(&tables.drift)?
+    let resolved = if result.origin == 0 { UInt64(0) } else { UInt64(1) }
+    field(&tables.drift, Fraction { count = scene.original_tokens, total = result.row.tokens * resolved }.value())?
+    field(&tables.drift, Fraction { count = scene.original_headings, total = counts.headings * resolved }.value())?
+    ",{scene.recoveries}".fmt(&tables.drift)?
+    position(&tables.drift, scene.first_recovery)?
+    position(&tables.drift, scene.recovery_tokens)?
+    ",{scene.alternative_matches},{scene.alternative}".fmt(&tables.drift)?
+    field(&tables.drift, Fraction { count = scene.alternative_matches, total = scene.alternative }.value())?
+    ",{final_play}".fmt(&tables.drift)?
+    field(&tables.drift, Fraction { count = counts.headings - counts.strict_total(), total = counts.headings }.value())?
+    &tables.drift.append("\n")?
+    for id in UInt64(1)..plays.length() + 1 {
+        let destination = play_name(id)
+        let first = if scene.destination == id { UInt64(1) } else { UInt64(0) }
+        line(&tables.destinations, "{prompt},{seed},{threshold},{original},{destination},{scene.destinations[id - 1]},{first}")?
+    }
+    .Ok(())
+}
+
+fn write_baselines(inout output: String, result: ResultRow, trials: UInt64) -> Result[(), mem.Oom] {
+    let actual = rates(result.row)
+    for k in UInt64(0)..3 {
+        let name = control_names[k]
+        for i in UInt64(0)..names.length() {
+            let value = copy(result.baseline[k][i])
+            let mean = value.average()
+            let observed = actual[i].value()
+            let repetitions = if k == 2 && result.passage_count == 0 { UInt64(0) } else { trials }
+            "{result.prompt},{result.seed},{name},{names[i]},{repetitions},{result.passage_count},{value.defined},{value.numerator},{value.denominator}".fmt(&output)?
+            field(&output, Fraction { count = value.numerator, total = value.denominator }.value())?
+            field(&output, mean)?
+            if value.defined > 1 {
+                let variance = (value.squares - value.sum * mean.unwrap()) / Float64(value.defined - 1)
+                field(&output, .Some(if variance > 0.0 { variance.sqrt() } else { Float64(0.0) }))?
+            } else {
+                field(&output, .None)?
+            }
+            field(&output, observed)?
+            field(&output, difference(observed, value.average()))?
+            field(&output, quotient(observed, value.average()))?
+            &output.append("\n")?
+        }
+    }
+    .Ok(())
+}
+
+fn write_repetition(inout output: String, prompt: Str, seed: UInt64, scope: Str, stats: Repetition, count: UInt64, tokens: UInt64, lengths: mem.Vec[UInt64]) -> Result[(), mem.Oom] {
+    let runs = copy(stats.runs)
+    let turns = runs[0] + runs[1] + runs[2] + runs[3] + runs[4]
+    let changes = stats.pairs - stats.same
+    "{prompt},{seed},{scope},{count},{stats.pairs},{changes},{stats.same},{stats.canonical_same}".fmt(&output)?
+    field(&output, Fraction { count = stats.same, total = stats.pairs }.value())?
+    field(&output, Fraction { count = stats.canonical_same, total = stats.pairs }.value())?
+    ",{stats.max_run}".fmt(&output)?
+    field(&output, Fraction { count = stats.same + turns, total = turns }.value())?
+    ",{runs[0]},{runs[1]},{runs[2]},{runs[3]},{runs[4]}".fmt(&output)?
+    field(&output, Fraction { count = count * 8192, total = tokens }.value())?
+    field(&output, Fraction { count = changes * 8192, total = tokens }.value())?
+    ",{lengths.length()}".fmt(&output)?
+    let values = length_stats(lengths)
+    for i in [UInt64(0), 1, 2, 4] {
+        field(&output, if lengths.length() == 0 { .None } else { .Some(values[i]) })?
+    }
+    &output.append("\n")
+}
+
+fn quality(inout output: String, reference: Reference, prompt: Str, seed: UInt64, data: mem.Slice[UInt8], vocabulary: Counts, held: Counts, longest: UInt64) -> Result[(), mem.Oom] {
+    defer var graph = Graph.new()
+    &graph.scan(data, false, prompt)?
+    &graph.finish()
+    defer var sample = new_samples()?
+    include_record(&sample, data, false)?
+    var row = measures(reference.graph, graph)
+    append_quality(&row, sample, vocabulary, held, longest)
+    "{prompt},{seed}".fmt(&output)?
+    for i in UInt64(0)..metrics.length() {
+        let missing = (i == 10 && graph.pairs == 0) || (i == 12 && graph.edges.length() == 0) || (i == 13 && graph.pairs == association(reference.graph, graph).unknown) || (i == 15 && graph.pairs == 0) || (i == 17 && graph.triples == 0) || (i >= 19 && i <= 21 && graph.pairs == 0) || (i >= 24 && i <= 25 && graph.size == 0) || (i >= 31 && i <= 32 && graph.returning == 0) || (i == 33 && graph.starts.length() == 0) || (i >= 35 && i <= 52 && graph.bytes.length() == 0) || (i >= 66 && i <= 68 && row[54] == 0.0) || (i == 69 && graph.prompts == 0)
+        field(&output, if missing { .None } else { .Some(row[i]) })?
+    }
+    &output.append("\n")
+}

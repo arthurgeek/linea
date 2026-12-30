@@ -1,0 +1,254 @@
+import std.mem
+import std.fmt
+import std.collections
+
+fn speaker_rows(inout output: String, scope: Str, prompt: Str, seed: UInt64, frequencies: Counts, outgoing: Counts, same: Counts) -> Result[(), mem.Oom] {
+    for entry in frequencies.entries() {
+        let name = entry.key.view()
+        let total = frequency(outgoing, name)
+        let repeated = frequency(same, name)
+        "{scope},{prompt},{seed},\"{name}\",{entry.value},{total},{repeated}".fmt(&output)?
+        field(&output, Fraction { count = repeated, total }.value())?
+        &output.append("\n")?
+    }
+    .Ok(())
+}
+
+fn training_stats(inout tables: Tables, reference: Reference, training: Str) -> Result[(), mem.Oom] {
+    defer var frequencies: Counts = collections.Map.new()
+    defer var outgoing: Counts = collections.Map.new()
+    defer var same: Counts = collections.Map.new()
+    defer var lengths: mem.Vec[UInt64] = mem.Vec.new()
+    defer var repeat = String.new()
+    &repeat.append("play,previous_offset,current_offset,speaker,previous_speech_bytes,current_speech_bytes\n")?
+    var all = Repetition.empty()
+    var spoken = Repetition.empty()
+    var spoken_count = UInt64(0)
+    var previous = ""
+    var prior_spoken = ""
+    var begin = UInt64(0)
+    var previous_size = UInt64(0)
+    var empty = UInt64(0)
+    for id in UInt64(1)..plays.length() + 1 {
+        var by_play = Repetition.empty()
+        defer var turns: mem.Vec[UInt64] = mem.Vec.new()
+        let play = play_name(id)
+        let start = begin
+        while begin < reference.sequence.length() && reference.play_ids[begin] == id {
+            let current = reference.entry(begin)
+            let offset = current.offset
+            let name = copy(current.name)
+            let end = if begin + 1 < reference.sequence.length() && reference.play_ids[begin + 1] == id { reference.positions[begin + 1] } else { bounds[id] }
+            let size = end - offset
+            let after = offset + name.length() + 2
+            let speech = training.slice(after, end).unwrap()
+            let spoken_bytes = speech.length()
+            var blank = true
+            for byte in speech.as_bytes() {
+                if *byte != 10 && *byte != 32 && *byte != 13 && *byte != 9 {
+                    blank = false
+                    break
+                }
+            }
+            if blank {
+                empty += 1
+                &spoken.end_run()
+                prior_spoken = ""
+            } else {
+                &spoken.include(prior_spoken, name)
+                prior_spoken = copy(name)
+                spoken_count += 1
+            }
+            &by_play.include(previous, name)
+            &all.include(previous, name)
+            count(&frequencies, name)?
+            if previous.length() != 0 {
+                count(&outgoing, previous)?
+                if name == previous {
+                    count(&same, name)?
+                    line(&repeat, "{play},{reference.positions[begin - 1]},{offset},\"{name}\",{previous_size},{spoken_bytes}")?
+                }
+            }
+            if name != previous {
+                &turns.push(size).settled()?
+            } else {
+                let last = turns.length() - 1
+                turns[last] += size
+            }
+            previous_size = spoken_bytes
+            previous = name
+            begin += 1
+        }
+        &by_play.end_run()
+        &all.end_run()
+        &spoken.end_run()
+        previous = ""
+        prior_spoken = ""
+        &turns.sort()
+        &lengths.append_slice(turns.as_slice())?
+        write_repetition(&tables.repetition, play, 0, "training_play", by_play, begin - start, bounds[id] - bounds[id - 1], turns)?
+    }
+    &lengths.sort()
+    write_repetition(&tables.repetition, "all", 0, "training", all, reference.sequence.length(), training.length(), lengths)?
+    defer let no_lengths: mem.Vec[UInt64] = mem.Vec.new()
+    write_repetition(&tables.repetition, "all", 0, "training_spoken_only", spoken, spoken_count, training.length(), no_lengths)?
+    speaker_rows(&tables.speakers, "training", "all", 0, frequencies, outgoing, same)?
+    &tables.training.append(repeat.view())?
+    &tables.reference.append("\u{7b}\"schema\":1,\"corpus_sha256\":\"")?
+    &tables.reference.append(reference_sha256)?
+    &tables.reference.append("\",\"split\":\"upstream\",\"training_bytes\":")?
+    "{training.length()}".fmt(&tables.reference)?
+    &tables.reference.append(",\"headings\":")?
+    "{reference.sequence.length()}".fmt(&tables.reference)?
+    &tables.reference.append(",\"unique_labels\":")?
+    "{reference.speakers.length()}".fmt(&tables.reference)?
+    &tables.reference.append(",\"empty_headings\":")?
+    "{empty}".fmt(&tables.reference)?
+    &tables.reference.append(",\"pairs\":")?
+    "{all.pairs}".fmt(&tables.reference)?
+    &tables.reference.append(",\"repeats\":")?
+    "{all.same}".fmt(&tables.reference)?
+    &tables.reference.append(",\"historical_pairs\":")?
+    "{reference.graph.pairs}".fmt(&tables.reference)?
+    &tables.reference.append(",\"historical_repeats\":")?
+    "{reference.graph.same}".fmt(&tables.reference)?
+    &tables.reference.append(",\"plays\":[")?
+    for i in UInt64(0)..plays.length() {
+        if i > 0 {
+            &tables.reference.append(",")?
+        }
+        &tables.reference.append("\u{7b}\"name\":\"")?
+        &tables.reference.append(plays[i])?
+        &tables.reference.append("\",\"start\":")?
+        "{bounds[i]}".fmt(&tables.reference)?
+        &tables.reference.append(",\"end\":")?
+        "{bounds[i + 1]}".fmt(&tables.reference)?
+        &tables.reference.append("}")?
+    }
+    &tables.reference.append("],\"cast\":[")?
+    for i in UInt64(0)..reference.speakers.length() {
+        let speaker = reference.speakers.as_slice().get(i).unwrap()
+        if i != 0 {
+            &tables.reference.append(",")?
+        }
+        &tables.reference.append("\u{7b}\"label\":\"")?
+        &tables.reference.append(speaker.name)?
+        &tables.reference.append("\",\"canonical\":\"")?
+        &tables.reference.append(canonical(speaker.name))?
+        &tables.reference.append("\",\"play_set\":\"")?
+        candidates(&tables.reference, speaker.cast.mask)?
+        &tables.reference.append("\",\"generic\":")?
+        if speaker.cast.role {
+            &tables.reference.append("true")?
+        } else {
+            &tables.reference.append("false")?
+        }
+        &tables.reference.append(",\"frequency\":")?
+        "{speaker.count}".fmt(&tables.reference)?
+        &tables.reference.append("}")?
+        defer var edges: Counts = collections.Map.new()
+        for next in speaker.following.as_slice() {
+            count(&edges, reference.speakers[*next].name)?
+        }
+        for edge in edges.entries() {
+            line(&tables.transitions, "training,all,0,\"{speaker.name}\",\"{edge.key.view()}\",{edge.value},{edge.value},1,1,,")?
+        }
+    }
+    &tables.reference.append("]}\n")?
+    &tables.cooccurrence.append("speaker,other,count,max_gap_headings\n")?
+    defer var local: Counts = collections.Map.new()
+    defer var key = String.new()
+    for i in UInt64(0)..reference.sequence.length() {
+        let name = copy(reference.entry(i).name)
+        var j = i
+        while j > 0 && i - j < 3 && reference.play_ids[j - 1] == reference.play_ids[i] {
+            j -= 1
+            let prior = copy(reference.entry(j).name)
+            link(&local, &key, prior, name)?
+            link(&local, &key, name, prior)?
+        }
+    }
+    for pair in local.entries() {
+        let (first, second) = pair.key.view().split_once(">").unwrap()
+        line(&tables.cooccurrence, "\"{first}\",\"{second}\",{pair.value},3")?
+    }
+    .Ok(())
+}
+
+fn generated_dialogue(inout tables: Tables, reference: Reference, result: ResultRow, sequence: mem.Slice[Heading]) -> Result[(), mem.Oom] {
+    let prompt = copy(result.prompt)
+    let seed = result.seed
+    let row = copy(result.row)
+    let play = play_name(result.origin)
+    let measured = rates(row)
+    let final_play = play_name(row.scene.current)
+    let repeats = copy(row.raw)
+    let prompted = copy(row.prompted)
+    let scene = copy(row.scene)
+    let changes = repeats.pairs - repeats.same
+    let prompted_changes = prompted.pairs - prompted.same
+    "{prompt},{seed},{play},{row.tokens},{row.cast.headings},{repeats.pairs},{changes},{repeats.same},{prompted.pairs},{prompted_changes},{prompted.same}".fmt(&tables.generation)?
+    for i in UInt64(0)..3 {
+        field(&tables.generation, measured[i].value())?
+    }
+    field(&tables.generation, measured[4].value())?
+    position(&tables.generation, scene.first_drift)?
+    let censored = if result.origin == 0 { "unknown" } else if scene.first_drift == 0 { "yes" } else { "no" }
+    ",{censored},{scene.recoveries},{final_play}".fmt(&tables.generation)?
+    defer var labels: Counts = collections.Map.new()
+    defer var outgoing: Counts = collections.Map.new()
+    defer var same: Counts = collections.Map.new()
+    defer var lengths: mem.Vec[UInt64] = mem.Vec.new()
+    var previous = ""
+    var prior_offset = UInt64(0)
+    var partner = ""
+    var different = ""
+    var different_seen = UInt64(0)
+    for i in UInt64(0)..sequence.length() {
+        let item = copy(sequence[i])
+        let name = copy(item.name)
+        if i == 0 {
+            partner = copy(name)
+        }
+        if name.length() != 0 {
+            count(&labels, name)?
+            let end = if i + 1 < sequence.length() { sequence[i + 1].offset } else { row.tokens }
+            if name != previous {
+                &lengths.push(end - item.offset).settled()?
+            } else {
+                let last = lengths.length() - 1
+                lengths[last] += end - item.offset
+            }
+        }
+        let first = if i == 0 { copy(prompt) } else { copy(sequence[i - 1].name) }
+        if first.length() != 0 && name.length() != 0 {
+            defer let key = fmt.render_owned("{first}>{name}")?
+            let occurrences = frequency(reference.edges, key.view())
+            let scope = if i == 0 { "prompt" } else { "generated" }
+            let a = if reference.labels.get(first).is_some() { UInt64(1) } else { UInt64(0) }
+            let b = if item.cast.mask != 0 { UInt64(1) } else { UInt64(0) }
+            let lag = if i == 0 { item.offset + prompt.length() + 1 } else { item.offset - prior_offset }
+            line(&tables.transitions, "{scope},{prompt},{seed},\"{first}\",\"{name}\",1,{occurrences},{a},{b},{item.offset},{lag}")?
+            if i != 0 {
+                count(&outgoing, first)?
+                if name == first {
+                    count(&same, first)?
+                }
+            }
+        }
+        if name.length() != 0 && name != prompt && different.length() == 0 {
+            different = copy(name)
+            defer let key = fmt.render_owned("{prompt}>{name}")?
+            different_seen = frequency(reference.edges, key.view())
+        }
+        previous = name
+        prior_offset = item.offset
+    }
+    ",\"{partner}\",\"{different}\",{different_seen},".fmt(&tables.generation)?
+    candidates(&tables.generation, reference.cast(prompt).mask)?
+    &tables.generation.append("\n")?
+    &lengths.sort()
+    speaker_rows(&tables.speakers, "generated", prompt, seed, labels, outgoing, same)?
+    write_repetition(&tables.repetition, prompt, seed, "generated", repeats, row.cast.headings - row.cast.malformed, row.tokens, lengths)?
+    write_repetition(&tables.repetition, prompt, seed, "prompt_inclusive", prompted, row.cast.headings - row.cast.malformed + 1, row.tokens, lengths)
+}

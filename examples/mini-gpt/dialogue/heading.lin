@@ -1,0 +1,30 @@
+import std.mem
+
+pub fn letter(b: UInt8) -> Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn heading(data: mem.Slice[UInt8], at: UInt64) -> Option[Str] where carries(.Some: data) {
+    if at >= data.length() {
+        return .None
+    }
+    if !letter(data[at]) {
+        return .None
+    }
+    var end = at + 1
+    while end + 1 < data.length() && end - at <= 40 {
+        let b = data[end]
+        if b == 58 && data[end + 1] == 10 {
+            return .Some(Str.from_bytes(data.subspan(at, end - at).unwrap()).unwrap())
+        }
+        if !letter(b) && b != 32 && b != 46 && b != 39 && b != 44 && b != 38 && b != 45 {
+            break
+        }
+        end += 1
+    }
+    .None
+}
+
+pub fn heading_start(data: mem.Slice[UInt8], at: UInt64, corpus: Bool) -> Bool {
+    (at == 0 && corpus) || (at >= 2 && data[at - 2] == 10 && data[at - 1] == 10)
+}

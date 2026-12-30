@@ -1,0 +1,227 @@
+import std.mem
+import std.fmt
+import std.testing
+
+// Preserve the historical blank-paragraph rule for ordinary LF samples.
+// Tolerate CRLF, leading whitespace and adjacent heading-only lines here.
+// A malformed heading is a barrier, never a synthetic speaker.
+fn headings(data: Str, reference: Reference) -> Result[mem.Vec[Heading], mem.Oom] where carries(.Ok: data) {
+    defer var result: mem.Vec[Heading] = mem.Vec.new()
+    var offset = UInt64(0)
+    var eligible = true
+    var adjacent = false
+    while offset < data.length() {
+        let end = data.find("\n", start: offset).unwrap_or(data.length())
+        var start = offset
+        var last = end
+        while start < last && (data.byte(start).unwrap() == 32 || data.byte(start).unwrap() == 9) {
+            start += 1
+        }
+        while last > start && (data.byte(last - 1).unwrap() == 32 || data.byte(last - 1).unwrap() == 9 || data.byte(last - 1).unwrap() == 13) {
+            last -= 1
+        }
+        let candidate = (eligible || adjacent) && last > start && data.byte(last - 1).unwrap() == 58
+        let paragraph = eligible
+        eligible = last == start
+        adjacent = false
+        if candidate {
+            let name = data.slice(start, last - 1).unwrap()
+            var valid = end < data.length() && name.length() > 0 && name.length() <= 40 && letter(name.byte(0).unwrap())
+            for j in UInt64(0)..name.length() {
+                let b = name.byte(j).unwrap()
+                if !letter(b) && b != 32 && b != 46 && b != 39 && b != 44 && b != 38 && b != 45 {
+                    valid = false
+                }
+            }
+            // A verse line ending in a colon can immediately follow a
+            // heading. Only accept adjacent names with positive evidence.
+            let cast = reference.cast(name)
+            if valid && (paragraph || cast.mask != 0 || name.find(" ").is_none()) {
+                adjacent = true
+                &result.push(.{ name, offset = start, cast }).settled()?
+            } else if paragraph {
+                &result.push(.{ name = "", offset = start, cast = .{ mask = 0, role = false } }).settled()?
+            }
+        }
+        offset = end + 1
+    }
+    .Ok(result)
+}
+
+@(copyable, derive(Release))
+struct Repetition {
+    pairs: UInt64,
+    same: UInt64,
+    canonical_same: UInt64,
+    max_run: UInt64,
+    runs: [UInt64; 5],
+    length: UInt64,
+}
+
+impl Repetition {
+    fn empty() -> Self {
+        .{ pairs = 0, same = 0, canonical_same = 0, max_run = 0, runs = mem.filled(0), length = 0 }
+    }
+
+    fn end_run(inout self: Self) {
+        if self.length == 0 {
+            return
+        }
+        let id = if self.length >= 5 { UInt64(4) } else { self.length - 1 }
+        self.runs[id] += 1
+        if self.length > self.max_run {
+            self.max_run = self.length
+        }
+        self.length = 0
+    }
+
+    fn include(inout self: Self, previous: Str, next: Str) {
+        if previous.length() > 0 && next.length() > 0 {
+            self.pairs += 1
+            if canonical(previous) == canonical(next) {
+                self.canonical_same += 1
+            }
+            if previous == next {
+                self.same += 1
+                self.length += 1
+                return
+            }
+        }
+        &self.end_run()
+        if next.length() > 0 {
+            self.length = 1
+        }
+    }
+}
+
+@(copyable, derive(Release))
+struct Observation {
+    cast: CastCounts,
+    buckets: [CastCounts; 4],
+    visible: CastCounts,
+    evicted: CastCounts,
+    raw: Repetition,
+    prompted: Repetition,
+    scene: Scene,
+    first_seen: UInt64,
+    first_eligible: UInt64,
+    longest_run: UInt64,
+    current_run: UInt64,
+    known_pairs: UInt64,
+    conditioned: UInt64,
+    first_switch: UInt64,
+    tokens: UInt64,
+}
+
+impl Observation {
+    fn new(origin: UInt64, threshold: UInt64, tokens: UInt64) -> Self {
+        .{ cast = CastCounts.empty(), buckets = mem.filled(CastCounts.empty()), visible = CastCounts.empty(), evicted = CastCounts.empty(), raw = Repetition.empty(), prompted = Repetition.empty(), scene = Scene.new(origin, threshold), first_seen = 0, first_eligible = 0, longest_run = 0, current_run = 0, known_pairs = 0, conditioned = 0, first_switch = 0, tokens }
+    }
+
+    fn add(inout self: Self, reference: Reference, prompt: Str, previous: Str, item: Heading, context: UInt64, cuts: [UInt64; 3]) -> Result[Str, mem.Oom] where carries() {
+        let class = &self.cast.observe(item, self.scene.origin)
+        let slot = bucket(item.offset + 1, cuts)
+        let _ = &self.buckets[slot].observe(item, self.scene.origin)
+        if item.offset < context {
+            let _ = &self.visible.observe(item, self.scene.origin)
+        } else {
+            let _ = &self.evicted.observe(item, self.scene.origin)
+        }
+        if class == "compatible" {
+            self.current_run += 1
+            if self.current_run > self.longest_run {
+                self.longest_run = self.current_run
+            }
+        } else {
+            self.current_run = 0
+        }
+        &self.raw.include(previous, item.name)
+        let first = self.cast.headings == 1
+        let prior = if first { copy(prompt) } else { copy(previous) }
+        if first {
+            &self.prompted.include("", prompt)
+        }
+        &self.prompted.include(prior, item.name)
+        if prior.length() != 0 && item.name.length() != 0 {
+            let known = reference.labels.get(prior).is_some() && item.cast.mask != 0
+            if known {
+                if !first {
+                    self.conditioned += 1
+                }
+                defer let key = fmt.render_owned("{prior}>{item.name}")?
+                let seen = reference.edges.get(key.view()).is_some()
+                if !first && seen {
+                    self.known_pairs += 1
+                }
+                if first && seen {
+                    self.first_seen = 1
+                }
+            }
+            if first {
+                self.first_eligible = 1
+            }
+            if self.first_switch == 0 && item.name != prompt {
+                self.first_switch = item.offset + 1
+            }
+        }
+        .Ok(&self.scene.observe(item))
+    }
+
+    fn finish(inout self: Self) {
+        &self.raw.end_run()
+        &self.prompted.end_run()
+        &self.scene.advance(self.tokens)
+    }
+}
+
+fn observe(reference: Reference, prompt: Str, sequence: mem.Slice[Heading], tokens: UInt64, context: UInt64, cuts: [UInt64; 3], threshold: UInt64) -> Result[Observation, mem.Oom] {
+    var result = Observation.new(reference.cast(prompt).unique(), threshold, tokens)
+    var previous = ""
+    for item in copy(sequence) {
+        let _ = &result.add(reference, prompt, previous, *item, context, cuts)?
+        previous = copy(item.name)
+    }
+    &result.finish()
+    .Ok(result)
+}
+
+test "heading parsing preserves offsets and breaks malformed pairs" {
+    defer var reference = Reference.new()
+    &reference.include("A:\n\nB:\n".as_bytes(), 1, 0).unwrap()
+    let data = "A:\r\n  A:  \r\n\r\nX2:\n\nA:\n\nB:"
+    defer let sequence = headings(data, reference).unwrap()
+    let result = observe(reference, "A", sequence.as_slice(), data.length(), 6, [UInt64(4), 8, 12], 2).unwrap()
+    testing.assert_eq(result.cast.headings, UInt64(5), "heading candidates")?
+    testing.assert_eq(result.cast.malformed, UInt64(2), "invalid and truncated")?
+    testing.assert_eq(result.raw.pairs, UInt64(1), "no bridging")?
+    testing.assert_eq(result.prompted.pairs, UInt64(2), "prompt edge")?
+    testing.assert_eq(result.raw.max_run, UInt64(2), "adjacent identical")?
+    testing.assert_eq(result.visible.headings, UInt64(1), "prompt still in context")?
+    testing.assert_eq(result.evicted.headings, UInt64(4), "prompt evicted")?
+    testing.assert_eq(sequence[1].offset, UInt64(6), "leading whitespace")?
+    defer let empty = headings("", reference).unwrap()
+    let absent = observe(reference, "A", empty.as_slice(), 0, 6, [UInt64(4), 8, 12], 2).unwrap()
+    testing.assert_eq(absent.raw.pairs, UInt64(0), "no headings")?
+    testing.assert_eq(absent.scene.first_drift, UInt64(0), "no drift")
+}
+
+test "repetition retains aliases and unknown labels" {
+    var r = Repetition.empty()
+    &r.include("", "MARCIUS")
+    &r.include("MARCIUS", "CORIOLANUS")
+    &r.include("CORIOLANUS", "X")
+    &r.include("X", "CORIOLANUS")
+    &r.end_run()
+    testing.assert_eq(r.pairs, UInt64(3), "unknown retained")?
+    testing.assert_eq(r.same, UInt64(0), "raw")?
+    testing.assert_eq(r.canonical_same, UInt64(1), "canonical")?
+    testing.assert_eq(r.runs[0], UInt64(4), "four singleton runs")
+}
+
+test "a following verse colon is not a heading and shared newlines remain visible" {
+    defer var reference = Reference.new()
+    &reference.include("AUFIDIUS:\n\nAll:\n".as_bytes(), 1, 0).unwrap()
+    defer let found = headings("\n\nAUFIDIUS:\nMethinks he had been budged to see the provost way:\n\nAUFIDIUS:\n\nAll:\n", reference).unwrap()
+    testing.assert_eq(found.length(), UInt64(3), "adjacent speech and verse")?
+    testing.assert_eq(found[2].name, "All", "shared newline")
+}
