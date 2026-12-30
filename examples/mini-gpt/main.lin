@@ -29,6 +29,7 @@ enum AppError {
     Output(io.IoError),
     Configuration,
     Identity,
+    OverlappingTrainingProbe,
     UnsupportedSchema(String),
     RawOutput,
 }
@@ -148,6 +149,21 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     var config = overrides.resolve(base, request, archived: resume.is_some()) else |error| {
         return .Ok(.Usage(error))
     }
+    let completed = match read source_model {
+        Some(info) => if resume.is_some() {
+            info.source_updates
+        } else {
+            UInt64(0)
+        },
+        None => UInt64(0),
+    }
+    if steps > UInt64.max - completed || completed + steps > UInt64.max / config.batch.effective() {
+        return .Err(.Configuration)
+    }
+    events.check_outputs(completed, steps, export_file)?
+    if initialize.is_some() && base.geometry != config.geometry {
+        return .Ok(.Usage(.InvalidValue("initial weights must match the requested architecture")))
+    }
     defer let data = fs.read_file(fs.Path.from_str(corpus)?, max_bytes: corpus_limit).settled()?
     if overrides.discover_vocabulary {
         let count = training_boundary(data.length(), config.split).unwrap()
@@ -169,7 +185,7 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     if !config.geometry.checkpoint_fits() {
         return .Ok(.Usage(.InvalidValue("model and optimizer exceed the supported checkpoint size or header limits")))
     }
-    if initialize.is_some() && base.geometry != config.geometry {
+    if initialize.is_some() && base.geometry.vocabulary != config.geometry.vocabulary {
         return .Ok(.Usage(.InvalidValue("initial weights must match the requested architecture")))
     }
     defer let dataset = Dataset.new(data.as_slice(), config.geometry.vocabulary, config.geometry.context, split: config.split)?
@@ -229,6 +245,7 @@ struct EvaluationProvenance {
     source_matrix_arithmetic: Str,
     vocabulary: Str,
     validation_percent: UInt64,
+    training_relationship: Str,
     sampled: Bool,
     checkpoint_sha256: Str,
     training_corpus_sha256: Str,
@@ -270,7 +287,7 @@ fn backend_name(device: Option[gpu.Device]) -> Result[Str, AppError] {
 
 // Evaluation encodes only the requested region. The full source digest
 // and the selected token identity are recorded separately.
-fn load_evaluation(path: Str, vocabulary: DecoderVocabulary, split: UInt64) -> Result[(mem.Vec[UInt32, mem.SystemAllocator], [UInt8; 32]), AppError] {
+fn load_evaluation(path: Str, vocabulary: DecoderVocabulary, split: UInt64) -> Result[(mem.Vec[UInt32, mem.SystemAllocator], [UInt8; 32], UInt64), AppError] {
     defer let bytes = fs.read_file(fs.Path.from_str(path)?, max_bytes: corpus_limit).settled()?
     let digest = hash.sha256(bytes.as_slice()) else {
         return .Err(.Identity)
@@ -281,7 +298,7 @@ fn load_evaluation(path: Str, vocabulary: DecoderVocabulary, split: UInt64) -> R
         training_boundary(bytes.length(), split).unwrap()
     }
     let selected = bytes.as_slice().subspan(start, bytes.length() - start).unwrap()
-    .Ok((vocabulary.encode_tokens(selected)?, digest))
+    .Ok((vocabulary.encode_tokens(selected)?, digest, start))
 }
 
 fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, bytes: mem.Slice[UInt8]) -> Result[UInt8, AppError] {
@@ -291,8 +308,18 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     if context == 0 || context > config.geometry.context {
         return .Err(.Configuration)
     }
-    let (tokens, digest) = load_evaluation(corpus, config.geometry.vocabulary, split)?
+    let (tokens, digest, start) = load_evaluation(corpus, config.geometry.vocabulary, split)?
     defer let validation = tokens
+    let relationship = if digest != info.digest {
+        "different_source_unverified"
+    } else if start < training_boundary(start + validation.length(), config.split).unwrap() {
+        "same_source_overlap"
+    } else {
+        "same_source_disjoint"
+    }
+    if probe.is_some() && relationship == "same_source_overlap" {
+        return .Err(.OverlappingTrainingProbe)
+    }
     defer let windows = nn.EvaluationWindows.new(validation.as_slice(), context, samples: samples, seed: seed)?
     defer let training: Option[Dataset] = match probe {
         Some(path) => {
@@ -387,7 +414,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     let indexed = info.kind == .Indexed
     let backend = backend_name(device)?
     defer let receipt = EvaluationProvenance {
-        schema_version = 8,
+        schema_version = 9,
         application_schema = if indexed {
             application_schema
         } else {
@@ -408,6 +435,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         source_matrix_arithmetic = info.config.arithmetic.name(),
         vocabulary = config.geometry.vocabulary.name(),
         validation_percent = split,
+        training_relationship = relationship,
         sampled = samples != 0,
         checkpoint_sha256 = checkpoint.view(),
         training_corpus_sha256 = training_data.view(),

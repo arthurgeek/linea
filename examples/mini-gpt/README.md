@@ -73,6 +73,13 @@ Evaluation scores the entire supplied file by default. Use `--split 10` to
 score only the last 10% of its bytes, rounded down. For a training probe,
 supply the original corpus with `--training-probe training.txt`. Its digest
 must match the checkpoint. The probe uses the archived training prefix.
+For the same corpus, choose a suffix that starts at or after the archived
+training boundary. For a 90/10 training split, use `--split 10` or a
+smaller held-out percentage. An overlapping probe is rejected before
+scoring. Evaluation without a probe can still score the entire corpus.
+The provenance field `training_relationship` records whether regions of
+the same source overlap. A different digest cannot establish independence
+because the two files may share material.
 Exact resume needs the original text to reproduce sampling. To start
 training on a different corpus with existing weights, use `--init-from`.
 
@@ -166,8 +173,9 @@ these events. On a GPU each observed update downloads weights and moments.
 Use `--export` to write model weights and `--init-from` to start a fresh
 optimizer and sampling stream from a checkpoint or a weights file. The weights metadata uses
 `linea-causal-decoder-weights-4`. Training checks that the complete optimizer
-checkpoint fits the archive limit and that both output paths are distinct and
-available. Atomic publication still requires new files. A checkpoint remains
+checkpoint fits the archive limit and that the final, periodic, best and
+export destinations scheduled for this segment are distinct and available.
+Resume uses the archived update count. Atomic publication still requires new files. A checkpoint remains
 available if its subsequent weights export fails.
 
 

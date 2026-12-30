@@ -23,6 +23,30 @@ and generation. The corpus is long enough for both regions at context 4.
   $ ./demo train corpus resumed --device cpu --steps 1 --resume first > resumed.log
   $ grep '^saved ' resumed.log
   saved 2 updates to resumed
+  $ ./demo train corpus clash --device cpu --steps 1 --resume first --checkpoint-every 2 --export ./clash.step2.safetensors > refusal 2>&1
+  [1]
+  $ test ! -e clash
+  $ test ! -e clash.step2.safetensors
+  $ ./demo train corpus clash --device cpu --steps 1 --resume first --evaluate-every 2 --keep-best --export clash.best.safetensors > refusal 2>&1
+  [1]
+  $ test ! -e clash
+  $ test ! -e clash.best.safetensors
+  $ ./demo train corpus clash --device cpu --steps 1 --resume first --export ./clash > refusal 2>&1
+  [1]
+  $ test ! -e clash
+  $ printf sentinel > clash.step3.safetensors
+  $ ./demo train corpus clash --device cpu --steps 2 --resume first --checkpoint-every 1 > refusal 2>&1
+  [1]
+  $ test ! -e clash
+  $ test ! -e clash.step2.safetensors
+  $ grep -c '^sentinel$' clash.step3.safetensors
+  1
+  $ printf sentinel > clash.best.safetensors
+  $ ./demo train corpus clash --device cpu --steps 1 --resume first --evaluate-every 2 --keep-best > refusal 2>&1
+  [1]
+  $ test ! -e clash
+  $ grep -c '^sentinel$' clash.best.safetensors
+  1
   $ ./demo train corpus direct --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --checkpoint-every 1 --evaluate-every 1 --keep-best > direct.log
   $ cmp direct resumed
   $ cmp direct.step1.safetensors first
@@ -57,6 +81,16 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   1
   $ grep -c 'gap_bits_per_token' eval.json
   1
+  $ grep -c '"training_relationship":"same_source_disjoint"' eval.json
+  1
+  $ ./demo evaluate resumed corpus --device cpu --training-probe corpus --provenance overlap.json > refusal 2>&1
+  [1]
+  $ test ! -e overlap.json
+  $ ./demo evaluate resumed corpus --device cpu --split 20 --training-probe corpus > refusal 2>&1
+  [1]
+  $ ./demo evaluate resumed corpus --device cpu --provenance overlap.json > overlap.log
+  $ grep -c '"training_relationship":"same_source_overlap"' overlap.json
+  1
   $ grep -c '"profile":{"population":"all_queries","attention_population":"all_queries","distributed":false,"windows":\[{"index":0,"start":0,"first_scored_query":0}\]}' eval.json
   1
   $ ./demo evaluate resumed corpus --device cpu --profile --profile-distributed --provenance distributed.json > distributed.log
@@ -75,6 +109,8 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ grep -c '^validation targets 9 ' comparison.log
   1
   $ grep -c '^training targets ' comparison.log
+  1
+  $ grep -c '"training_relationship":"different_source_unverified"' comparison.log
   1
   $ ./demo evaluate resumed other --device cpu --training-probe other > refusal 2>&1
   [1]

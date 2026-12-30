@@ -170,6 +170,42 @@ struct TrainingEvents {
     identity: Str,
 }
 
+impl TrainingEvents {
+    fn periodic_name(self: Self, update: UInt64) -> Result[String, mem.Oom] {
+        fmt.render_owned("{self.destination}.step{update}.safetensors")
+    }
+
+    fn best_name(self: Self) -> Result[String, mem.Oom] {
+        fmt.render_owned("{self.destination}.best.safetensors")
+    }
+
+    // Enumerate only boundaries in the requested segment. Subtraction
+    // bounds each addition, including the last update at UInt64.max.
+    fn check_outputs(self: Self, completed: UInt64, updates: UInt64, export_file: Option[fs.Path]) -> Result[(), AppError] {
+        if updates > UInt64.max - completed {
+            return .Err(.Configuration)
+        }
+        if self.keep_best && self.evaluate_every != 0 && updates >= self.evaluate_every - completed % self.evaluate_every {
+            defer let name = self.best_name()?
+            fs.check_new_files(fs.Path.from_str(name.view())?, second: export_file)?
+        }
+        let interval = self.checkpoint_every
+        if interval != 0 {
+            var remaining = updates
+            var update = completed
+            var advance = interval - completed % interval
+            while advance <= remaining {
+                update += advance
+                remaining -= advance
+                defer let name = self.periodic_name(update)?
+                fs.check_new_files(fs.Path.from_str(name.view())?, second: export_file)?
+                advance = interval
+            }
+        }
+        .Ok(())
+    }
+}
+
 fn save_update(trainer: nn.SupervisedTrainer, config: TrainingConfig, digest: [UInt8; 32], cursor: nn.WindowSampler, update: UInt64, path: fs.Path, identity: Str, policy: fs.WritePolicy) -> Result[(), TrainError] {
     defer let state = config.state(cursor, update)
     trainer.save_indexed_checkpoint(path, config.contract(digest, identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock), policy: policy)?
@@ -238,7 +274,7 @@ impl DecoderSession {
                 let metrics = evaluate_decoder(config, *snapshot.parameters(), definition, regions, selection, device)?
                 io.println("update {update} validation loss {metrics.loss:.6}")?
                 if schedule.keep_best && (best.is_none() || metrics.loss < copy(best).unwrap()) {
-                    defer let path = fmt.render_owned("{schedule.destination}.best.safetensors")?
+                    defer let path = schedule.best_name()?
                     let policy: fs.WritePolicy = if best.is_none() {
                         .CreateNew
                     } else {
@@ -249,7 +285,7 @@ impl DecoderSession {
                 }
             }
             if checkpoint {
-                defer let path = fmt.render_owned("{schedule.destination}.step{update}.safetensors")?
+                defer let path = schedule.periodic_name(update)?
                 save_update(*snapshot, config, digest, proposed, update, fs.Path.from_str(path.view())?, schedule.identity, .CreateNew)?
             }
         }
