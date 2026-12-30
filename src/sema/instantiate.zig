@@ -9957,13 +9957,22 @@ const RequestValues = struct {
         }
     };
     const Node = struct { ty: TypeId, fact: RepresentationFacts.FactId, topology: TopologyId = .none };
+    const SeedId = enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const SeedRow = struct { seed: Seed, next: SeedId = .none };
     const Topology = struct {
         ancestry: ProjectionAncestry.Root = .empty,
         first_child: ChildId = .none,
         first_incident: EdgeId = .none,
         last_incident: EdgeId = .none,
         incident_count: u32 = 0,
-        seeds: std.ArrayList(Seed) = .empty,
+        first_seed: SeedId = .none,
+        last_seed: SeedId = .none,
     };
     const Edge = struct { source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, backward_demand: bool, body: InstanceId = .none, filter: enum { all, type_arguments, creator_result } = .all };
     const Projection = struct { value: ValueId, key: Key };
@@ -9978,6 +9987,9 @@ const RequestValues = struct {
     by_fact: std.AutoHashMapUnmanaged(RepresentationFacts.FactId, ValueId) = .empty,
     nodes: std.MultiArrayList(Node) = .empty,
     topologies: std.MultiArrayList(Topology) = .empty,
+    // Most projected values have one seed. A single indexed store avoids a
+    // separately allocated, over-reserved list for each of those values.
+    seeds: std.ArrayList(SeedRow) = .empty,
     // Append-only entries give each edge its incident-list index and store
     // the deduplication key in the same dense allocation.
     edges: std.AutoArrayHashMapUnmanaged(Edge, EdgeLinks) = .empty,
@@ -9992,7 +10004,7 @@ const RequestValues = struct {
 
     fn deinit(self: *RequestValues, gpa: std.mem.Allocator) void {
         if (self.ancestry) |*ancestry| ancestry.deinit();
-        for (self.topologies.items(.seeds)) |*seeds| seeds.deinit(gpa);
+        self.seeds.deinit(gpa);
         self.by_fact.deinit(gpa);
         self.topologies.deinit(gpa);
         self.nodes.deinit(gpa);
@@ -10016,13 +10028,29 @@ const RequestValues = struct {
     fn childMapMut(self: *RequestValues, _: std.mem.Allocator, value: ValueId) !MutableChildMap {
         return .{ .values = self, .value = value };
     }
-    fn seedRows(self: *const RequestValues, value: ValueId) []const Seed {
+    fn firstSeed(self: *const RequestValues, value: ValueId) SeedId {
         const id = self.nodes.items(.topology)[value.index()];
-        return if (id == .none) &.{} else self.topologies.items(.seeds)[id.index()].items;
+        return if (id == .none) .none else self.topologies.items(.first_seed)[id.index()];
     }
-    fn seedRowsMut(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId) !*std.ArrayList(Seed) {
+    fn appendSeed(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId, supplied: Seed) !bool {
+        var cursor = self.firstSeed(value);
+        while (cursor != .none) {
+            const row = self.seeds.items[cursor.index()];
+            if (std.meta.eql(row.seed, supplied)) return false;
+            cursor = row.next;
+        }
         const id = try self.ensureTopology(gpa, value);
-        return &self.topologies.items(.seeds)[id.index()];
+        const next: SeedId = @enumFromInt(std.math.cast(u32, self.seeds.items.len) orelse return error.OutOfMemory);
+        if (next == .none) return error.OutOfMemory;
+        try self.seeds.append(gpa, .{ .seed = supplied });
+        const previous = self.topologies.items(.last_seed)[id.index()];
+        if (previous == .none) {
+            self.topologies.items(.first_seed)[id.index()] = next;
+        } else {
+            self.seeds.items[previous.index()].next = next;
+        }
+        self.topologies.items(.last_seed)[id.index()] = next;
+        return true;
     }
     fn incidentHead(self: *const RequestValues, value: ValueId) EdgeId {
         const id = self.nodes.items(.topology)[value.index()];
@@ -10164,8 +10192,7 @@ const RequestValues = struct {
         if (pattern == .ordinary) return;
         const supplied: Seed = .{ .pattern = pattern, .context = context, .kind = kind };
         try flow.views.seed(flow.gpa, self.rootFact(value), supplied);
-        for (self.seedRows(value)) |known| if (std.meta.eql(known, supplied)) return;
-        try (try self.seedRowsMut(flow.gpa, value)).append(flow.gpa, supplied);
+        if (!try self.appendSeed(flow.gpa, value, supplied)) return;
         const patterns = &flow.type_uses.patterns;
         const index = @intFromEnum(pattern) - 1;
         switch (patterns.nodes.items(.kind)[index]) {
@@ -10233,9 +10260,15 @@ const RequestValues = struct {
     }
 
     fn seedChild(self: *RequestValues, flow: *RequestFlow, value: ValueId, child: ValueId, key: Key) !void {
-        const count = self.seedRows(value).len;
-        for (0..count) |ordinal| {
-            const supplied = self.seedRows(value)[ordinal];
+        // Recursive seeding may grow the store or append to this value.
+        // Follow only the original run and never retain an element pointer.
+        var cursor = self.firstSeed(value);
+        if (cursor == .none) return;
+        const last = self.topologies.items(.last_seed)[self.nodes.items(.topology)[value.index()].index()];
+        while (cursor != .none) {
+            const row = self.seeds.items[cursor.index()];
+            cursor = if (cursor == last) .none else row.next;
+            const supplied = row.seed;
             if (flow.outsideRequestSources(supplied.context)) continue;
             const pattern = try childPattern(flow, self.typeOf(value), supplied, key) orelse continue;
             try self.seedAt(flow, child, pattern, supplied.context, supplied.kind);
