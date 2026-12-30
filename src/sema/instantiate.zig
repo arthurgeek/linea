@@ -9955,20 +9955,6 @@ const RequestValues = struct {
             return .{ .entries = self.iterator() };
         }
     };
-    const MutableChildMap = struct {
-        values: *RequestValues,
-        value: ValueId,
-        fn put(self: @This(), gpa: std.mem.Allocator, key: Key, child: ValueId) !void {
-            const topology = try self.values.ensureTopology(gpa, self.value);
-            const entry = try self.values.projection_progress.getOrPut(gpa, .{ .value = self.value, .key = key });
-            if (entry.found_existing) {
-                std.debug.assert(entry.value_ptr.child == child);
-                return;
-            }
-            entry.value_ptr.* = .{ .child = child, .next_child = self.values.topologies.items(.first_child)[topology.index()] };
-            self.values.topologies.items(.first_child)[topology.index()] = @enumFromInt(entry.index);
-        }
-    };
     const EdgeId = enum(u32) {
         none = std.math.maxInt(u32),
         _,
@@ -10062,8 +10048,21 @@ const RequestValues = struct {
     fn childMap(self: *const RequestValues, value: ValueId) ChildMap {
         return .{ .values = self, .value = value };
     }
-    fn childMapMut(self: *RequestValues, _: std.mem.Allocator, value: ValueId) !MutableChildMap {
-        return .{ .values = self, .value = value };
+    fn linkChild(self: *RequestValues, gpa: std.mem.Allocator, id: ChildId, child: ValueId) !void {
+        const parent = self.projection_progress.keys()[id.index()].value;
+        const topology = try self.ensureTopology(gpa, parent);
+        const first = &self.topologies.items(.first_child)[topology.index()];
+        self.projection_progress.values()[id.index()] = .{ .child = child, .next_child = first.* };
+        first.* = id;
+    }
+    fn putChild(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId, key: Key, child: ValueId) !void {
+        const entry = try self.projection_progress.getOrPut(gpa, .{ .value = value, .key = key });
+        if (entry.found_existing) {
+            std.debug.assert(entry.value_ptr.child == child);
+            return;
+        }
+        errdefer _ = self.projection_progress.pop();
+        try self.linkChild(gpa, @enumFromInt(entry.index), child);
     }
     fn firstSeed(self: *const RequestValues, value: ValueId) SeedId {
         const id = self.nodes.items(.topology)[value.index()];
@@ -10359,7 +10358,16 @@ const RequestValues = struct {
     }
 
     fn project(self: *RequestValues, flow: *RequestFlow, value: ValueId, key: Key) !ValueId {
-        if (self.childMap(value).get(key)) |known| return known;
+        // Reserve the row once. Constructing its value only appends facts,
+        // values and ancestry. Publish the child before seeding can project
+        // other rows and invalidate the map's pointers.
+        const entry = try self.projection_progress.getOrPut(flow.gpa, .{ .value = value, .key = key });
+        if (entry.found_existing) return entry.value_ptr.child;
+        const id: ChildId = @enumFromInt(entry.index);
+        var linked = false;
+        errdefer if (!linked) {
+            _ = self.projection_progress.pop();
+        };
         const parent_type = ordinaryType(flow, self.typeOf(value));
         if (key == .creator_result and flow.out.pool.get(parent_type) == .closure)
             try flow.out.pool.prepareClosureBodySignature(parent_type);
@@ -10385,8 +10393,8 @@ const RequestValues = struct {
             try self.setAncestry(flow.gpa, made, try ancestry.extend(root, state, made));
             break :regular made;
         };
-        try (try self.childMapMut(flow.gpa, value)).put(flow.gpa, key, child);
-        const id: ChildId = @enumFromInt(self.projection_progress.getIndex(.{ .value = value, .key = key }).?);
+        try self.linkChild(flow.gpa, id, child);
+        linked = true;
         try self.seedChild(flow, id);
         // Associated selection can intern substituted types while seeding.
         // Keep the TypeId and reacquire the immutable pool view afterwards.
@@ -10581,9 +10589,9 @@ fn componentWalkAllocationFailure(gpa: std.mem.Allocator) !void {
     var values: RequestValues = .{};
     defer values.deinit(testing.allocator);
     for (0..3) |ordinal| try values.nodes.append(testing.allocator, .{ .ty = .unit, .fact = @enumFromInt(@as(u32, @intCast(ordinal))) });
-    try (try values.childMapMut(testing.allocator, @enumFromInt(0))).put(testing.allocator, .{ .field = @enumFromInt(0) }, @enumFromInt(1));
-    try (try values.childMapMut(testing.allocator, @enumFromInt(1))).put(testing.allocator, .{ .field = @enumFromInt(1) }, @enumFromInt(2));
-    try (try values.childMapMut(testing.allocator, @enumFromInt(2))).put(testing.allocator, .{ .field = @enumFromInt(2) }, @enumFromInt(0));
+    try values.putChild(testing.allocator, @enumFromInt(0), .{ .field = @enumFromInt(0) }, @enumFromInt(1));
+    try values.putChild(testing.allocator, @enumFromInt(1), .{ .field = @enumFromInt(1) }, @enumFromInt(2));
+    try values.putChild(testing.allocator, @enumFromInt(2), .{ .field = @enumFromInt(2) }, @enumFromInt(0));
     var walk = try RequestValues.Walk.init(gpa, &values, @enumFromInt(0));
     defer walk.deinit();
     var count: usize = 0;
@@ -13467,9 +13475,9 @@ test "simd component walking indexes deep active paths and preserves sibling ali
     defer values.deinit(gpa);
     const depth = 256;
     for (0..depth + 1) |ordinal| try values.nodes.append(gpa, .{ .ty = .unit, .fact = @enumFromInt(@as(u32, @intCast(ordinal))) });
-    for (0..depth) |ordinal| try (try values.childMapMut(gpa, @enumFromInt(ordinal))).put(gpa, .{ .field = @enumFromInt(@as(u32, @intCast(ordinal))) }, @enumFromInt(@as(u32, @intCast(ordinal + 1))));
+    for (0..depth) |ordinal| try values.putChild(gpa, @enumFromInt(ordinal), .{ .field = @enumFromInt(@as(u32, @intCast(ordinal))) }, @enumFromInt(@as(u32, @intCast(ordinal + 1))));
     // A regular recursive backreference must stop at the active path only.
-    try (try values.childMapMut(gpa, @enumFromInt(depth))).put(gpa, .{ .field = @enumFromInt(9999) }, @enumFromInt(0));
+    try values.putChild(gpa, @enumFromInt(depth), .{ .field = @enumFromInt(9999) }, @enumFromInt(0));
     var walk = try RequestValues.Walk.init(gpa, &values, @enumFromInt(0));
     defer walk.deinit();
     var seen: usize = 0;
@@ -13488,8 +13496,8 @@ test "simd component walking indexes deep active paths and preserves sibling ali
     try values.nodes.append(gpa, .{ .ty = .unit, .fact = @enumFromInt(0) });
     const shared_leaf: RequestValueId = @enumFromInt(values.nodes.len);
     try values.nodes.append(gpa, .{ .ty = .unit, .fact = @enumFromInt(0) });
-    try (try values.childMapMut(gpa, shared_root)).put(gpa, .{ .field = @enumFromInt(1) }, shared_leaf);
-    try (try values.childMapMut(gpa, shared_root)).put(gpa, .{ .field = @enumFromInt(2) }, shared_leaf);
+    try values.putChild(gpa, shared_root, .{ .field = @enumFromInt(1) }, shared_leaf);
+    try values.putChild(gpa, shared_root, .{ .field = @enumFromInt(2) }, shared_leaf);
     var siblings = try RequestValues.Walk.init(gpa, &values, shared_root);
     defer siblings.deinit();
     seen = 0;
