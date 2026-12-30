@@ -722,7 +722,9 @@ fn host_gelu_values(input: @simd mem.Slice[Float32], inout output: @simd mem.Vie
         panic("internal invariant broken: GELU input and output have different lengths")
     }
     for index in UInt64(0)..input.length() {
-        output[index] = gelu(input[index])
+        let value = input[index]
+        let amount = host_gelu_tail_magnitude(value)
+        output[index] = gelu_finish(value, gaussian_tail_factor(amount), gelu_exponential(amount), derivative: false)
     }
 }
 
@@ -747,8 +749,23 @@ fn host_gelu(input: HostMatrix, workers: task.Policy) -> Result[HostMatrix, Grad
     cpu_matrix_from_vec(values, input.dimensions()).map_err(gradient_error)
 }
 
-// Scan an enabled prefix once, skipping the mask in the remaining passes.
-// The maximum and compensated sum still follow the scalar line order.
+fn host_softmax_weights(values: @simd mem.Slice[Float32], maximum: Float32, inout output: @simd mem.View[Float32]) {
+    if values.length() != output.length() {
+        panic("internal invariant broken: softmax views have different lengths")
+    }
+    for i in UInt64(0)..output.length() {
+        output[i] = (values[i] - maximum).exp()
+    }
+}
+
+fn host_softmax_divide(inout output: @simd mem.View[Float32], total: Float32) {
+    for i in UInt64(0)..output.length() {
+        output[i] = output[i] / total
+    }
+}
+
+// Only the active prefix has independent exponential and division lanes.
+// Keep mask validation, maximum selection and compensation ordered.
 fn host_softmax_prefix(values: mem.Slice[Float32], excluded: mem.Slice[Float32], inout output: mem.View[Float32]) {
     let width = values.length()
     var count = UInt64(0)
@@ -766,8 +783,28 @@ fn host_softmax_prefix(values: mem.Slice[Float32], excluded: mem.Slice[Float32],
     if count == 0 {
         return
     }
-    let active = AxisScanPlan { count, axis_width = count, axis_stride = 1 }
-    normalize_cpu_axis(active, false, [values] |i: UInt64| values[i], |_i: UInt64| false, &output)
+    var maximum = values[0]
+    for i in UInt64(1)..count {
+        if values[i].is_nan() || maximum < values[i] {
+            maximum = values[i]
+        }
+    }
+    let active = values.subspan(0, count).unwrap()
+    var weights = inout [active, maximum] |inout part: mem.View[Float32]| {
+        host_softmax_weights(active, maximum, &part)
+    }
+    &output.with_span(0, count, &weights)
+    var total = Float32(0.0)
+    var correction = Float32(0.0)
+    for i in UInt64(0)..count {
+        let (next, lost) = compensated_add(total, correction, output[i], add_gradient[Float32], subtract_gradient[Float32])
+        total = next
+        correction = lost
+    }
+    var normalize = inout [total] |inout part: mem.View[Float32]| {
+        host_softmax_divide(&part, total)
+    }
+    &output.with_span(0, count, &normalize)
 }
 
 fn normalize_host_axis(line: AxisScanPlan, source: mem.Slice[Float32], mask: Option[mem.Slice[Float32]], start: UInt64, inout output: mem.View[Float32], prefix: Bool) {
