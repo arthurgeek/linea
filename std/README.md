@@ -1122,6 +1122,13 @@ before replacing the current weights and optimizer with fresh moments.
 A failed weight import leaves both unchanged; full checkpoint restoration
 retains the saved optimizer and clock. Training segments reuse their resident execution plan and CPU workspaces through the
 existing supervised trainer. A separate fit constructs a new segment.
+`fit_batches_recoverable(&sample, updates: n)` returns the trainer and an
+optional sampling error. A failed sample ends the segment at its last
+completed update, including its optimizer moments and clock. A failure on
+the first sample returns the original trainer. Preparation, execution and
+publication errors use the outer `TrainingError` result. The callback index
+starts at zero for each segment. Callers that maintain an external sampling
+cursor should commit its advance only after filling a complete batch.
 `with_training(inputs, labels, inout body)` exposes a scoped
 `ModuleTrainingSession`: call `&training.step()` for the bound batch or
 `&training.step_batch(inputs, labels)` to refresh features and labels.

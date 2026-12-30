@@ -484,6 +484,40 @@ impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, 
 }
 
 impl[M: Module] ModuleTrainer[M] {
+    /// Train one prepared segment. If sampling fails, return the trainer at
+    /// the last completed update together with the input error. Preparation,
+    /// execution and publication failures still end the segment.
+    pub fn fit_batches_recoverable[let rows: UInt64, let columns: UInt64, E: Owned + Release, B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[(Self, Option[E]), TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
+        if updates == 0 {
+            return .Ok((self, .None))
+        }
+        var inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
+        var labels: [UInt32; rows] = mem.filled(0)
+        match &sample(0, &inputs, &labels) {
+            Err(error) => return .Ok((self, .Some(error))),
+            Ok(_) => (),
+        }
+        let result = self.with_training(
+            inputs,
+            labels,
+            inout [inout sample, updates] |inout session| -> Result[Option[E], FixedStepError] {
+                let _ = &session.step()?
+                for index in UInt64(1)..updates {
+                    match &sample(index, &session.inputs, &session.labels) {
+                        Err(error) => return .Ok(.Some(error)),
+                        Ok(_) => (),
+                    }
+                    let _ = &session.step_impl(changed: true)?
+                }
+                .Ok(.None)
+            },
+        )
+        match result {
+            Ok(outcome) => .Ok(outcome),
+            Err(Training(error)) => .Err(error),
+        }
+    }
+
     /// Drive repeated supervised steps in one identity scope. The callback
     /// cannot return plan-borrowed values; the updated model and optimizer are
     /// published only when the scoped plan finishes successfully.
@@ -594,6 +628,45 @@ test "scoped changing GPU batches agree exactly with direct supervised fit" {
         Err(Device(Unavailable)) => .Err(testing.skip("GPU device unavailable")),
         Err(_) => testing.assert(false, "scoped GPU execution refused"),
     }
+}
+
+test "recoverable supervised sampling preserves the last completed update" {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    let model = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer).unwrap()
+    var sample = inout [] |index: UInt64, inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), UInt64] {
+        if index == 0 {
+            inputs = [[Float32(-1.0)], [1.0]]
+            labels = [UInt32(0), 1]
+        } else if index == 1 {
+            inputs = [[Float32(-2.0)], [2.0]]
+            labels = [UInt32(1), 0]
+        } else {
+            inputs = [[Float32(0.0)], [0.0]]
+            return .Err(index)
+        }
+        .Ok(())
+    }
+    let (trained, failure) = model.fit_batches_recoverable(&sample, updates: 5).unwrap()
+    defer let recovered = trained
+    testing.assert_eq(failure.unwrap(), UInt64(2), "sampler failure index")?
+    let (network, session, device) = recovered.into_parts()
+    network.release()
+    device.release()
+    let (parameters, state) = session.into_parts()
+    defer let actual = parameters
+    defer let actual_state = state
+    let (expected, expected_state) = scoped_changing_fixture(.Cpu, scoped: true).unwrap()
+    defer let reference = expected
+    defer let reference_state = expected_state
+    for slot in UInt64(0)..reference.length() {
+        let want = borrow reference_state.states()[slot]
+        let got = borrow actual_state.states()[slot]
+        testing.assert_eq(got.steps(), UInt64(2), "published update count")?
+        testing.assert_eq(actual.values(slot).unwrap(), reference.values(slot).unwrap(), "published weights")?
+        testing.assert_eq(got.first_moment(), want.first_moment(), "published first moment")?
+        testing.assert_eq(got.second_moment(), want.second_moment(), "published second moment")?
+    }
+    .Ok(())
 }
 
 fn accumulated_indexed_fixture(device: Option[gpu.Device], physical: UInt64, depth: UInt64, refuse: Bool = false, starting: UInt64 = 0, dropout: Bool = false) -> Result[IndexedFit, TrainingError] {
