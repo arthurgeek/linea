@@ -41,7 +41,7 @@ impl DecoderSession {
     // The proposed RNG lives inside this owned segment. Nothing is returned
     // on refusal and no durable cursor is overwritten. A progress callback
     // only observes completed updates; it may refuse the entire segment.
-    fn train[P: inout fn(update: UInt64, loss: Float32, multiplier: Float64) -> Result[(), TrainError]](sink self: Self, dataset: Dataset, updates: UInt64, device: Option[gpu.Device], inout progress: P) -> Result[Self, TrainError] {
+    fn train[P: inout fn(update: UInt64, loss: Float32, multiplier: Float64) -> Result[(), TrainError]](sink self: Self, dataset: Dataset, updates: UInt64, device: Option[gpu.Device], inout progress: P, inout profile: nn.GradientProfile) -> Result[Self, TrainError] {
         let DecoderSession { config, digest, layers, trainer, cursor, lineage, completed } = self
         defer let definition = layers
         defer let session = trainer
@@ -60,13 +60,14 @@ impl DecoderSession {
         var report = inout [inout progress, completed] |offset: UInt64, loss: Float32, multiplier: Float64| -> Result[(), TrainError] {
             &progress(completed + offset + 1, loss, multiplier)
         }
-        let trained = session.fit_decoder_batch(
+        let trained = session.fit_decoder_observed(
             definition,
             batch: config.batch,
             dropout: rule,
             seed: config.dropout_seed,
             sample: &sample,
             progress: &report,
+            observer: &profile,
             updates: updates,
             device: device,
             numerics: config.numerics,
@@ -197,8 +198,9 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
         }
         .Ok(())
     }
-    defer let direct = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 2, cpu_device, &progress).unwrap()
-    defer let first = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 1, device, &progress).unwrap()
+    defer var profile = nn.GradientProfile.new(0).unwrap()
+    defer let direct = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 2, cpu_device, &progress, &profile).unwrap()
+    defer let first = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 1, device, &progress, &profile).unwrap()
     let identity = if exact {
         "fixture-cpu"
     } else {
@@ -234,7 +236,7 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     defer let resumed = resume_decoder(config, dataset, archive, identity, .Exact).unwrap()
     testing.assert_eq(resumed.completed, UInt64(1), "restored clock")?
     testing.assert_eq(resumed.cursor.state_word(), first.cursor.state_word(), "restored sampler")?
-    defer let continued = resumed.train(dataset, 1, device, &progress).unwrap()
+    defer let continued = resumed.train(dataset, 1, device, &progress, &profile).unwrap()
     testing.assert_eq(continued.completed, UInt64(2), "two effective updates")?
     testing.assert_eq(continued.cursor.state_word(), direct.cursor.state_word(), "physical batches changed sampler")?
     testing.assert_eq(continued.cursor.draws(), direct.cursor.draws(), "resume lost rejected draws")?

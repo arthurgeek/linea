@@ -1918,6 +1918,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.evaluation windows reject invalid geometry and keep sampled starts
   ok    nn.exact GELU differentiates biased negative input and zero
   ok    nn.four sixteen-channel heads retain separate causal probabilities and gradients
+  ok    nn.gradient profile distinguishes incomplete intervals and actual clipping
   ok    nn.gradient workspace reuses adjoints across resets and rejects invalid results
   ok    nn.graph numerics record inherited operations and independent overrides
   ok    nn.graph planning preserves explicit and default matrix arithmetic
@@ -2937,4 +2938,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2714 passed, 0 failed
+  non-GPU: 2715 passed, 0 failed

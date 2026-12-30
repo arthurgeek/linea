@@ -171,6 +171,17 @@ impl SupervisedTrainer {
         S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
         O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
     ](sink self: Self, decoder: CausalDecoder, batch: BatchGeometry, dropout: tensor.Dropout, seed: UInt64, inout sample: S, inout progress: O, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[Self, E] {
+        var observer = IgnoreTrainingPhases {}
+        self.fit_decoder_observed(decoder, batch, dropout, seed, &sample, &progress, &observer, updates, device, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)
+    }
+
+    /// Supply a phase observer and optionally collect pre-clip gradient norms.
+    pub fn fit_decoder_observed[
+        E: Owned + Release + From[TrainingError],
+        S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
+        O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
+        T: TrainingObserver,
+    ](sink self: Self, decoder: CausalDecoder, batch: BatchGeometry, dropout: tensor.Dropout, seed: UInt64, inout sample: S, inout progress: O, inout observer: T, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[Self, E] {
         defer let session = self
         let physical = batch.physical()
         let effective = batch.effective()
@@ -194,7 +205,7 @@ impl SupervisedTrainer {
             }
             held.loss(&graph, bindings, ids, targets, physical, keys)
         }
-        let fitted = session.fit_indexed_accumulated(
+        let fitted = session.fit_indexed_observed(
             index_count: rows,
             label_count: rows,
             samples: physical,
@@ -202,6 +213,7 @@ impl SupervisedTrainer {
             sample: &sample,
             forward: &forward,
             progress: &progress,
+            observer: &observer,
             updates: updates,
             device: device,
             numerics: numerics,
@@ -222,6 +234,17 @@ impl SupervisedTrainer {
         F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64, microbatch: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: graph),
         O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
     ](sink self: Self, index_count: UInt64, label_count: UInt64, samples: UInt64, microbatches: UInt64, inout sample: S, inout forward: F, inout progress: O, updates: UInt64, device: Option[gpu.Device], export_moments: Bool = true, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[IndexedFit, E] {
+        var observer = IgnoreTrainingPhases {}
+        self.fit_indexed_observed(index_count, label_count, samples, microbatches, &sample, &forward, &progress, &observer, updates, device, export_moments: export_moments, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)
+    }
+
+    fn fit_indexed_observed[
+        E: Owned + Release + From[TrainingError],
+        S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
+        F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64, microbatch: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: graph),
+        O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
+        T: TrainingObserver,
+    ](sink self: Self, index_count: UInt64, label_count: UInt64, samples: UInt64, microbatches: UInt64, inout sample: S, inout forward: F, inout progress: O, inout observer: T, updates: UInt64, device: Option[gpu.Device], export_moments: Bool = true, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[IndexedFit, E] {
         let SupervisedTrainer { model, optimizer } = self
         defer var parameters = model
         defer var states = optimizer
@@ -240,7 +263,6 @@ impl SupervisedTrainer {
             let session = SupervisedTrainer { model = parameters, optimizer = states }
             var scope = TrainingScope.new()
             defer var prepared = session.prepare_indexed_accumulated(&scope, device, index_count, label_count, samples, microbatches, &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth).map_err(|sink error| E.from(error))?
-            var observer = IgnoreTrainingPhases {}
             for offset in UInt64(0)..updates {
                 let value = &prepared.step_accumulated(&sample, &observer)?
                 &progress(offset, value, prepared.clip_multiplier())?

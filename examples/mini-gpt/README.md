@@ -134,6 +134,14 @@ available if its subsequent weights export fails.
 
 
 Both formats encode the architecture and batch geometry in the same types.
+For a diagnostic training segment, add `--profile-gradients` to report
+the minimum, nearest-rank p50, p90, p99 and maximum global L2 norm of the
+averaged gradient before clipping. The summary counts published updates
+with an applied multiplier below one, including a zero count when clipping
+is disabled. On resume the interval covers only the newly requested steps.
+Profiling reserves one Float64 per update and adds device reductions and
+scalar readbacks on GPU. Use it separately from `--measure-from`.
+
 With `--report-every 0 --measure-from N`, the application prints a
 version-2 `timing` receipt after the measured interval. It includes the
 absolute update range, targets, elapsed nanoseconds, execution and numerical

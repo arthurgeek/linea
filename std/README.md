@@ -1325,6 +1325,12 @@ target-weighted loss into reusable host accumulation storage.
 then publishes the complete update atomically and returns the mean loss.
 The lower-level `step` accepts externally accumulated gradients.
 Both trainers accept a static `TrainingObserver` for phase measurements.
+The optional gradient observation runs once per published update. Pass an
+`nn.GradientProfile.new(updates)` observer to `fit_decoder_observed` to
+collect the global norm before clipping and count multipliers below one.
+`summary()` returns nearest-rank percentiles for a complete interval only.
+Use a zero-length profile to disable measurement. Device profiling adds
+reductions and scalar readbacks. Ordinary phase observers opt out by default.
 An unsuccessful candidate publication leaves model weights, moments and
 optimizer clocks unchanged. A failed trainer cannot be reused.
 

@@ -43,6 +43,13 @@ pub enum GradientClipping {
 }
 
 impl GradientClipping {
+    fn enabled(self: Self) -> Bool {
+        match copy(self) {
+            Disabled => false,
+            GlobalNorm(_) => true,
+        }
+    }
+
     fn valid(self: Self) -> Bool {
         match copy(self) {
             Disabled => true,
@@ -51,7 +58,29 @@ impl GradientClipping {
     }
 }
 
-pub trait TrainingObserver {
+pub trait GradientObservation {
+    /// Opt in to observing the norm of the averaged, unclipped gradient.
+    /// On a resident device this requires additional reductions and readback.
+    fn wants_gradient_norm(self: Self) -> Bool
+
+    /// Called once per successfully published update, after all checks pass.
+    fn gradient_norm(inout self: Self, norm: Float64, multiplier: Float64)
+}
+
+default impl[T] GradientObservation for T {
+    fn wants_gradient_norm(self: Self) -> Bool {
+        let _ = borrow self
+        false
+    }
+
+    fn gradient_norm(inout self: Self, norm: Float64, multiplier: Float64) {
+        let _ = borrow self
+        let _ = norm
+        let _ = multiplier
+    }
+}
+
+pub trait TrainingObserver: GradientObservation {
     fn observe(inout self: Self, phase: TrainingPhase)
 }
 
@@ -210,10 +239,12 @@ impl Trainer {
             &gradients.push(&updated.pop().unwrap()).unwrap()
         }
         &observer.observe(.Average)
-        let disabled = match copy(self.clip) {
-            Disabled => true,
-            _ => false,
+        let measured_norm: Option[Float64] = if observer.wants_gradient_norm() {
+            .Some(gpu.wait_gradient_norm(gradients.as_slice())?.value())
+        } else {
+            .None
         }
+        let disabled = !self.clip.enabled()
         defer let factor: gpu.PendingGradientClip[mem.GpuBuffer] = match copy(self.clip) {
             GlobalNorm(limit) => gpu.queue_gradient_clip(gradients.as_slice(), limit)?,
             Disabled => gpu.PendingGradientClip.identity(),
@@ -275,6 +306,10 @@ impl Trainer {
         mem.replace(&self.updates, updated).release()
         self.clip_multiplier = multiplier
         self.failed = false
+        match measured_norm {
+            Some(norm) => &observer.gradient_norm(norm, multiplier),
+            None => (),
+        }
         .Ok(loss)
     }
 
@@ -576,15 +611,16 @@ impl[A: Allocator] CpuTrainer[A] {
             &self.means.push((&sums.pop()).unwrap().mean()).unwrap()
         }
         &observer.observe(.Average)
+        let measure = observer.wants_gradient_norm()
+        var norm = tensor.GradientNorm.new()
+        if measure || self.clip.enabled() {
+            for i in UInt64(0)..count {
+                &norm.include(self.means[count - 1 - i].values())?
+            }
+        }
         let clip: Option[tensor.GradientClip] = match copy(self.clip) {
             Disabled => .None,
-            GlobalNorm(limit) => {
-                var norm = tensor.GradientNorm.new()
-                for i in UInt64(0)..count {
-                    &norm.include(self.means[count - 1 - i].values())?
-                }
-                .Some(norm.clip(limit)?)
-            },
+            GlobalNorm(limit) => .Some(norm.clip(limit)?),
         }
         &observer.observe(.Clip)
         for i in UInt64(0)..count {
@@ -607,6 +643,9 @@ impl[A: Allocator] CpuTrainer[A] {
         &observer.observe(.Optimize)
         self.clip_multiplier = match clip { Some(factor) => factor.multiplier(), None => 1.0 }
         self.failed = false
+        if measure {
+            &observer.gradient_norm(norm.value(), self.clip_multiplier)
+        }
         .Ok(())
     }
 }
@@ -664,8 +703,11 @@ test "CPU trainer applies one global clipping norm to independent parameters" {
         &sums.push(tensor.GradientBatch.start(gradient, 1).unwrap()).unwrap()
     }
     defer var trainer = CpuTrainer.new(.Sequential, .GlobalNorm(1.0)).unwrap()
-    var observer = IgnoreTrainingPhases {}
+    defer var observer = GradientProfile.new(1).unwrap()
     &trainer.step(&weights, &states, &sums, &observer).unwrap()
+    let measured = (&observer.summary()).unwrap()
+    testing.assert_eq(measured.p50, Float64(5.0), "norm measured after clipping")?
+    testing.assert_eq(measured.clipped, UInt64(1), "clipped update not counted")?
     testing.assert((trainer.clip_multiplier() - 0.2).abs() <= 1e-8, "global clip multiplier")?
     testing.assert((weights[0][0] - 0.9625).abs() <= 0.000001, "first globally clipped update")?
     testing.assert((weights[1][0] - 0.95555556).abs() <= 0.000001, "second globally clipped update")?
@@ -710,8 +752,9 @@ test "CPU trainer refuses first middle and last optimizer failure before group p
             defer var sums: mem.Vec[tensor.GradientBatch[2]] = mem.Vec.new()
             cpu_publication_fixture(.Some(failing), &weights, &states, &sums)
             defer var trainer = CpuTrainer.new(workers, .GlobalNorm(1.0)).unwrap()
-            var observer = IgnoreTrainingPhases {}
+            defer var observer = GradientProfile.new(1).unwrap()
             testing.assert((&trainer.step(&weights, &states, &sums, &observer)).is_err(), "overflowing clock accepted")?
+            testing.assert((&observer.summary()).is_none(), "failed update reported a norm")?
             testing.assert(cpu_publication_unchanged(weights, states, .Some(failing)), "partially published group")?
         }
     }
@@ -768,7 +811,7 @@ test "resident trainer reports target-weighted unequal microbatch losses" {
     let gradient_capacity = trainer.gradients.spare_capacity()
     let update_capacity = trainer.updates.spare_capacity()
     testing.assert(gradient_capacity >= 1 && update_capacity >= 1, "update collections were not preallocated")?
-    var observer = IgnoreTrainingPhases {}
+    defer var observer = GradientProfile.new(2).unwrap()
     var previous = Float32(1.0)
     for _ in UInt64(0)..2 {
         &trainer.losses.append(gpu.ready(first).unwrap()).unwrap()
@@ -785,7 +828,9 @@ test "resident trainer reports target-weighted unequal microbatch losses" {
         testing.assert(values[0] < previous, "weighted update was not published")?
         previous = values[0]
     }
-    .Ok(())
+    let measured = (&observer.summary()).unwrap()
+    testing.assert_eq(measured.p50, Float64(1.5), "resident pre-clip gradient")?
+    testing.assert_eq(measured.clipped, UInt64(2), "resident clipping count")
 }
 
 test "CPU trainer disabled clipping preserves the unscaled update" {
@@ -794,8 +839,11 @@ test "CPU trainer disabled clipping preserves the unscaled update" {
     defer var sums: mem.Vec[tensor.GradientBatch[2]] = mem.Vec.new()
     cpu_publication_fixture(.None, &weights, &states, &sums)
     defer var trainer = CpuTrainer.new(.Sequential, .Disabled).unwrap()
-    var observer = IgnoreTrainingPhases {}
+    defer var observer = GradientProfile.new(1).unwrap()
     (&trainer.step(&weights, &states, &sums, &observer)).unwrap()
+    let measured = (&observer.summary()).unwrap()
+    testing.assert_eq(measured.p50, Float64(3.0).sqrt(), "unclipped global norm")?
+    testing.assert_eq(measured.clipped, UInt64(0), "disabled clipping counted")?
     for i in UInt64(0)..3 {
         testing.assert((weights[i][0] - 0.95).abs() <= 0.000001, "disabled clipping changed the update")?
         testing.assert_eq(states[i].first_moment()[0], Float32(1.0), "unscaled first moment")?

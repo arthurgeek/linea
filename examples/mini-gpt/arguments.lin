@@ -75,6 +75,9 @@ struct TrainArguments {
     /// time completed updates after this many warmup updates; requires --report-every 0
     @cli.option("--measure-from")
     measure_from: Option[String],
+    /// summarize pre-clip norms and clipping frequency; incompatible with --measure-from
+    @cli.option("--profile-gradients")
+    profile_gradients: Bool,
     /// dropout probability
     @cli.option("--dropout")
     dropout: Option[String],

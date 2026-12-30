@@ -43,6 +43,19 @@ fn derived_generation(values: DecoderArguments) -> borrow GenerationArguments wh
     }
 }
 
+test "gradient profiling is opt-in and excludes timed intervals" {
+    let plain = ["train", "corpus", "model"]
+    defer let ordinary = parse_cli_test(plain.as_slice())
+    testing.assert(!TrainingInvocation.decode(*derived_train(ordinary)).unwrap().profile_gradients, "profiling enabled by default")?
+    let requested = ["train", "corpus", "model", "--profile-gradients"]
+    defer let matches = parse_cli_test(requested.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(matches)).unwrap().profile_gradients, "profile request ignored")?
+    let timed = ["train", "corpus", "model", "--profile-gradients", "--report-every", "0", "--measure-from", "1"]
+    defer let conflict = parse_cli_test(timed.as_slice())
+    let result = TrainingInvocation.decode(*derived_train(conflict))
+    testing.assert(match result { Err(InvalidValue(text)) => text == "--profile-gradients requires positive steps without --measure-from", _ => false }, "timed profile accepted")
+}
+
 test "canonical CLI resolves independent archived numerical overrides" {
     let config = fresh_config()
     let strict = PolicyRequest { device = .Cpu, numerics = .Some(.Strict), matrix = .None }

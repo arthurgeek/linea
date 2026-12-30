@@ -1,0 +1,99 @@
+import std.mem
+import std.testing
+
+/// Nearest-rank percentiles of pre-clip global norms over published updates.
+@(copyable, derive(Release))
+pub struct GradientSummary {
+    updates: UInt64,
+    clipped: UInt64,
+    minimum: Float64,
+    p50: Float64,
+    p90: Float64,
+    p99: Float64,
+    maximum: Float64,
+}
+
+/// Reserve one scalar per update up front. A zero limit disables profiling.
+/// A short or overrun interval has no summary.
+@(opaque, derive(Release))
+struct GradientProfile {
+    expected: UInt64,
+    norms: mem.Vec[Float64, mem.SystemAllocator],
+    clipped: UInt64,
+    overrun: Bool,
+}
+
+impl GradientProfile {
+    pub fn new(updates: UInt64) -> Result[Self, mem.Oom] {
+        defer var norms: mem.Vec[Float64] = mem.Vec.new()
+        &norms.reserve(updates)?
+        .Ok(.{ expected = updates, norms, clipped = 0, overrun = false })
+    }
+
+    pub fn summary(inout self: Self) -> Option[GradientSummary] {
+        let count = self.norms.length()
+        if count == 0 || count != self.expected || self.overrun {
+            return .None
+        }
+        &self.norms.sort_by(Float64.total_less)
+        .Some(.{
+            updates = count,
+            clipped = self.clipped,
+            minimum = self.norms[0],
+            p50 = self.norms[count - count / 2 - 1],
+            p90 = self.norms[count - count / 10 - 1],
+            p99 = self.norms[count - count / 100 - 1],
+            maximum = self.norms[count - 1],
+        })
+    }
+}
+
+impl TrainingObserver for GradientProfile {
+    fn observe(inout self: Self, phase: TrainingPhase) {
+        let _ = borrow self
+        let _ = phase
+    }
+}
+
+impl GradientObservation for GradientProfile {
+    fn wants_gradient_norm(self: Self) -> Bool {
+        self.expected != 0
+    }
+
+    fn gradient_norm(inout self: Self, norm: Float64, multiplier: Float64) {
+        if self.norms.length() == self.expected {
+            self.overrun = true
+            return
+        }
+        &self.norms.push(norm).unwrap()
+        if multiplier < 1.0 {
+            self.clipped += 1
+        }
+    }
+}
+
+test "gradient profile distinguishes incomplete intervals and actual clipping" {
+    defer var disabled = GradientProfile.new(0).unwrap()
+    testing.assert(!disabled.wants_gradient_norm() && (&disabled.summary()).is_none(), "disabled profile")?
+    defer var profile = GradientProfile.new(100).unwrap()
+    for index in UInt64(0)..100 {
+        testing.assert((&profile.summary()).is_none(), "partial interval")?
+        &profile.gradient_norm(
+            Float64(100 - index),
+            if index < 15 {
+                Float64(0.5)
+            } else {
+                1.0
+            },
+        )
+    }
+    let result = (&profile.summary()).unwrap()
+    testing.assert_eq(result.clipped, UInt64(15), "clipped updates")?
+    testing.assert_eq(result.minimum, Float64(1.0), "minimum")?
+    testing.assert_eq(result.p50, Float64(50.0), "median")?
+    testing.assert_eq(result.p90, Float64(90.0), "p90")?
+    testing.assert_eq(result.p99, Float64(99.0), "p99")?
+    testing.assert_eq(result.maximum, Float64(100.0), "maximum")?
+    &profile.gradient_norm(1.0, 1.0)
+    testing.assert((&profile.summary()).is_none(), "overrun accepted")
+}

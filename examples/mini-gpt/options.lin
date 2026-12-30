@@ -146,6 +146,7 @@ struct TrainingInvocation {
     steps: UInt64,
     report_every: UInt64,
     measure_from: Option[UInt64],
+    profile_gradients: Bool,
     overrides: TrainingOverrides,
     continuation: Continuation,
     resume: Option[Str],
@@ -160,6 +161,9 @@ impl TrainingInvocation {
         let steps = value_of[UInt64](values.steps.view(), "--steps")?
         let report_every = value_of[UInt64](values.report.view(), "--report-every")?
         let measure_from = supplied[UInt64](values.measure_from, "--measure-from")?
+        if values.profile_gradients && (measure_from.is_some() || steps == 0) {
+            return .Err(.InvalidValue("--profile-gradients requires positive steps without --measure-from"))
+        }
         match read measure_from {
             Some(warmup) => if warmup == 0 || warmup >= steps || report_every != 0 {
                 return .Err(.InvalidValue("--measure-from requires at least one warmup and one measured update, with --report-every 0"))
@@ -184,7 +188,7 @@ impl TrainingInvocation {
         if resume.is_none() && continuation == .Numerical {
             return .Err(.InvalidValue("--numerical-continuation requires --resume"))
         }
-        .Ok(.{ corpus, destination, steps, report_every, measure_from, overrides, continuation, resume, initialize, export_path })
+        .Ok(.{ corpus, destination, steps, report_every, measure_from, profile_gradients = values.profile_gradients, overrides, continuation, resume, initialize, export_path })
     }
 }
 
