@@ -34,3 +34,20 @@ Skipped capabilities are counted separately, retain their reason and settle norm
           a trap test returned a skip
   
   1 passed, 3 failed, 1 skipped
+  $ root="$LINEA_ROOT/tests/cmd/fixtures/test_skips"
+  $ linea test "$root" --filter 'capability' --shard 1/3 --deny-skips > part
+  [1]
+  $ grep -c '^SKIP  capability skips$' part
+  1
+  $ grep -c '^0 passed, 0 failed, 1 skipped$' part
+  1
+  $ linea test "$root" --filter 'capability' --shard 2/3 --deny-skips > empty
+  $ grep -c '^no tests found in ' empty
+  1
+  $ linea test "$root" --filter 'available passes' --shard 1/3 --deny-skips > pass
+  $ grep -c '^1 passed, 0 failed$' pass
+  1
+  $ for part in 1 2 3; do linea test "$root" --shard "$part/3" >> shards || :; done
+  $ grep -E '^(ok|FAIL|SKIP) ' out > full.names
+  $ grep -E '^(ok|FAIL|SKIP) ' shards > shard.names
+  $ cmp full.names shard.names
