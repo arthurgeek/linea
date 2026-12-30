@@ -9900,12 +9900,6 @@ const RequestValues = struct {
                 return .{ .key_ptr = &self.values.projection_progress.keys()[index].key, .value_ptr = &self.values.projection_progress.values()[index].child };
             }
         };
-        const KeyIterator = struct {
-            entries: Iterator,
-            fn next(self: *@This()) ?*const Key {
-                return if (self.entries.next()) |entry| entry.key_ptr else null;
-            }
-        };
         const ValueIterator = struct {
             entries: Iterator,
             fn next(self: *@This()) ?*const ValueId {
@@ -9919,9 +9913,6 @@ const RequestValues = struct {
         fn iterator(self: @This()) Iterator {
             const topology = self.values.nodes.items(.topology)[self.value.index()];
             return .{ .values = self.values, .next_child = if (topology == .none) .none else self.values.topologies.items(.first_child)[topology.index()] };
-        }
-        fn keyIterator(self: @This()) KeyIterator {
-            return .{ .entries = self.iterator() };
         }
         fn valueIterator(self: @This()) ValueIterator {
             return .{ .entries = self.iterator() };
@@ -9993,7 +9984,9 @@ const RequestValues = struct {
     // Append-only entries give each edge its incident-list index and store
     // the deduplication key in the same dense allocation.
     edges: std.AutoArrayHashMapUnmanaged(Edge, EdgeLinks) = .empty,
-    pending: std.ArrayList(Projection) = .empty,
+    // Projection rows are append-only. A queued child ID survives table
+    // growth and avoids hashing the same projection again during replay.
+    pending: std.ArrayList(ChildId) = .empty,
     cursor: usize = 0,
     ancestry: ?ProjectionAncestry = null,
     shape_work: if (@import("builtin").is_test) struct {
@@ -10255,8 +10248,7 @@ const RequestValues = struct {
                 }
             },
         }
-        var children = self.childMap(value).keyIterator();
-        while (children.next()) |key| try self.schedule(flow, .{ .value = value, .key = key.* });
+        try self.scheduleChildren(flow, value);
     }
 
     fn seedChild(self: *RequestValues, flow: *RequestFlow, value: ValueId, child: ValueId, key: Key) !void {
@@ -10351,7 +10343,8 @@ const RequestValues = struct {
         const after_seed = flow.out.pool.view();
         if (componentReceivesRootRequest(&after_seed, key, child_type))
             try flow.graph().connect(self.rootFact(value), self.rootFact(child));
-        try self.schedule(flow, .{ .value = value, .key = key });
+        const index = self.projection_progress.getIndex(.{ .value = value, .key = key }).?;
+        try self.schedule(flow, @enumFromInt(index));
         return child;
     }
 
@@ -10457,35 +10450,42 @@ const RequestValues = struct {
         try self.appendIncident(flow.gpa, source, index);
         try self.appendIncident(flow.gpa, destination, index);
         if (edge.modes) try flow.graph().connect(self.rootFact(source), self.rootFact(destination));
-        var from = self.childMap(source).keyIterator();
-        while (from.next()) |key| try self.schedule(flow, .{ .value = source, .key = key.* });
-        var to = self.childMap(destination).keyIterator();
-        while (to.next()) |key| try self.schedule(flow, .{ .value = destination, .key = key.* });
+        try self.scheduleChildren(flow, source);
+        try self.scheduleChildren(flow, destination);
     }
 
-    fn schedule(self: *RequestValues, flow: *RequestFlow, projection: Projection) !void {
-        const progress = self.projection_progress.getPtr(projection).?;
+    fn scheduleChildren(self: *RequestValues, flow: *RequestFlow, value: ValueId) !void {
+        var id = self.childMap(value).iterator().next_child;
+        while (id != .none) {
+            try self.schedule(flow, id);
+            id = self.projection_progress.values()[id.index()].next_child;
+        }
+    }
+
+    fn schedule(self: *RequestValues, flow: *RequestFlow, id: ChildId) !void {
+        const progress = &self.projection_progress.values()[id.index()];
         if (progress.queued) return;
-        try self.pending.append(flow.gpa, projection);
+        try self.pending.append(flow.gpa, id);
         if (@import("builtin").is_test) self.shape_work.projection_events += 1;
         progress.queued = true;
     }
 
     fn drain(self: *RequestValues, flow: *RequestFlow) !void {
         while (self.cursor < self.pending.items.len) {
-            const projection = self.pending.items[self.cursor];
+            const row = self.pending.items[self.cursor].index();
             self.cursor += 1;
-            self.projection_progress.getPtr(projection).?.queued = false;
-            const child = self.childMap(projection.value).get(projection.key).?;
+            const projection = self.projection_progress.keys()[row];
+            self.projection_progress.values()[row].queued = false;
+            const child = self.projection_progress.values()[row].child;
             try self.seedChild(flow, projection.value, child, projection.key);
             const tail = self.incidentTail(projection.value);
             if (@import("builtin").is_test) self.shape_work.max_degree = @max(self.shape_work.max_degree, self.incidentCount(projection.value));
-            const previous = self.projection_progress.get(projection).?.last_edge;
+            const previous = self.projection_progress.values()[row].last_edge;
             var incident = if (previous == .none) self.incidentHead(projection.value) else self.nextIncident(previous, projection.value);
             // Reserve the captured prefix before projection can append more
             // endpoints. Those additions queue another turn; never follow a
             // changed tail through a reallocatable record pointer.
-            self.projection_progress.getPtr(projection).?.last_edge = tail;
+            self.projection_progress.values()[row].last_edge = tail;
             while (incident != .none) {
                 const index = incident;
                 incident = if (index == tail) .none else self.nextIncident(index, projection.value);
@@ -10520,7 +10520,7 @@ const RequestValues = struct {
             // entry is paid for by an entry removed in the same compaction.
             const remaining = self.pending.items[self.cursor..];
             if (self.cursor >= remaining.len) {
-                std.mem.copyForwards(Projection, self.pending.items[0..remaining.len], remaining);
+                std.mem.copyForwards(ChildId, self.pending.items[0..remaining.len], remaining);
                 self.pending.shrinkRetainingCapacity(remaining.len);
                 self.cursor = 0;
             }
