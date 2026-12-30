@@ -818,7 +818,7 @@ const ArtifactPreparation = union(enum) { stop: u8, ready: NativeAction };
 /// retain only native inputs. A stop status is rendered/reported before the
 /// source arena ends; a ready action runs host tools after that endpoint.
 fn prepareArtifact(
-    gpa: std.mem.Allocator,
+    backing: std.mem.Allocator,
     durable: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
@@ -826,6 +826,13 @@ fn prepareArtifact(
     req: BuildRequest,
     execution: NativeAction.Execution,
 ) !ArtifactPreparation {
+    // Native inputs are copied into durable storage below. Keep image and
+    // path allocations separate from the retained source arena. Verification,
+    // SIMD planning and emission each release their own working sets before
+    // the next stage starts, even for a large library test dispatcher.
+    var scratch = std.heap.ArenaAllocator.init(backing);
+    defer scratch.deinit();
+    const gpa = scratch.allocator();
     const runtime: ?[]const u8 = switch (req.artifact) {
         .executable => try toolchain.findRuntime(gpa, io, environ, req.storage) orelse {
             try err.print("error: cannot find {s} beside the compiler\n", .{
@@ -882,7 +889,8 @@ fn prepareArtifact(
         // A module the backend refuses leaves an empty file rather than half a
         // program: it wrote nothing, and what it wrote nothing about is in the
         // sink for the renderer at the end of the run.
-        if (try emitMlir(gpa, io, environ, if (callable_proof) &hashed.writer else writer, req.mir, req.table, req.sink, .{
+        if (try emitMlir(backing, io, environ, if (callable_proof) &hashed.writer else writer, req.mir, req.table, req.sink, .{
+            .map_allocator = req.sink.arena,
             .gpu_images = gpu_images,
             .sanitize = mlir_backend.Sanitizer.named(sanitize),
             .migratable_task_entries = req.artifact == .executable,
@@ -1556,7 +1564,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                                 std.Io.Dir.cwd().deleteFile(io, target) catch {};
                                 test_mid.remove(io);
                             };
-                            const prepared = try prepareArtifact(gpa, durable, io, process.minimal.environ, stderr_w, .{
+                            const prepared = try prepareArtifact(process.gpa, durable, io, process.minimal.environ, stderr_w, .{
                                 .mir = &lowered,
                                 .table = &table,
                                 .sink = &sink,
@@ -1634,7 +1642,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                                 return exit_io;
                             } else |_| {}
 
-                            const prepared = try prepareArtifact(gpa, durable, io, process.minimal.environ, stderr_w, .{
+                            const prepared = try prepareArtifact(process.gpa, durable, io, process.minimal.environ, stderr_w, .{
                                 .mir = &lowered,
                                 .table = &table,
                                 .sink = &sink,

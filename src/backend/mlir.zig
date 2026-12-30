@@ -256,7 +256,8 @@ pub fn emit(
             }
         }
     }
-    for (file_order.items) |file| _ = try table.buildMap(gpa, file);
+    const map_allocator = options.map_allocator orelse gpa;
+    for (file_order.items) |file| _ = try table.buildMap(map_allocator, file);
     const emission_sources: EmissionSources = .{ .table = table, .symbols = file_symbols };
     var reference_arena = std.heap.ArenaAllocator.init(gpa);
     defer reference_arena.deinit();
@@ -272,7 +273,7 @@ pub fn emit(
         for (module.functions, 0..) |*f, i| {
             const id = FunctionId.at(@intCast(i));
             if (!options.definitions.?[i] or module.isExternal(id)) continue;
-            try emitFunction(gpa, &selected_bodies.writer, module, f, try table.buildMap(gpa, f.file), table.get(f.file).path, id, file_symbols[f.file.index()].?, selected_options, link_symbols, &emission_sources);
+            try emitFunction(gpa, &selected_bodies.writer, module, f, table.mapOf(f.file), table.get(f.file).path, id, file_symbols[f.file.index()].?, selected_options, link_symbols, &emission_sources);
         }
         for (entries) |one| {
             if (!r.keepsEntry(one, options.definitions.?)) continue;
@@ -490,7 +491,7 @@ pub fn emit(
                     continue;
                 }
             }
-            try emitFunction(gpa, w, module, f, try table.buildMap(gpa, f.file), table.get(f.file).path, id, file_symbols[f.file.index()].?, options, link_symbols, &emission_sources);
+            try emitFunction(gpa, w, module, f, table.mapOf(f.file), table.get(f.file).path, id, file_symbols[f.file.index()].?, options, link_symbols, &emission_sources);
         }
     }
 
@@ -548,6 +549,8 @@ pub const Sanitizer = enum {
 pub const ProfileOptions = struct { path: []const u8, gpu: bool, include_calls: []const []const u8 = &.{} };
 
 pub const Options = struct {
+    /// Source maps belong to the file table, which can outlive emission.
+    map_allocator: ?std.mem.Allocator = null,
     /// Independently admitted source regions with target-selected shapes.
     vector_regions: []const @import("lane_region_vector.zig").Selection = &.{},
     /// Owned by this emission call, indexed once by source function and entry.
