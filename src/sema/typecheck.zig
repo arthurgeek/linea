@@ -39610,6 +39610,40 @@ const Checker = struct {
         };
         const Term = struct { vertex: u32, outer: Outer, offset: Weight = 0 };
         const TermKey = struct { vertex: u32, outer: Outer };
+        // A leaf or a chain of unary constructors usually contributes one
+        // vertex. Keep that term inline, spilling only for distinct keys.
+        // A wide signature still takes one hash lookup per contribution.
+        const Terms = struct {
+            first: ?Term = null,
+            rest: std.AutoHashMapUnmanaged(TermKey, Weight) = .empty,
+
+            fn add(self: *Terms, gpa: std.mem.Allocator, term: Term) !void {
+                if (self.first) |*first| {
+                    if (first.vertex == term.vertex and std.meta.eql(first.outer, term.outer)) {
+                        first.offset = @max(first.offset, term.offset);
+                        return;
+                    }
+                } else {
+                    self.first = term;
+                    return;
+                }
+                const entry = try self.rest.getOrPut(gpa, .{ .vertex = term.vertex, .outer = term.outer });
+                entry.value_ptr.* = if (entry.found_existing) @max(entry.value_ptr.*, term.offset) else term.offset;
+            }
+
+            fn collect(self: *const Terms, gpa: std.mem.Allocator) ![]Term {
+                const count = self.rest.count() + @as(usize, @intFromBool(self.first != null));
+                const answer = try gpa.alloc(Term, count);
+                var at: usize = 0;
+                if (self.first) |first| {
+                    answer[at] = first;
+                    at += 1;
+                }
+                var entries = self.rest.iterator();
+                while (entries.next()) |entry| : (at += 1) answer[at] = .{ .vertex = entry.key_ptr.vertex, .outer = entry.key_ptr.outer, .offset = entry.value_ptr.* };
+                return answer;
+            }
+        };
         // Each vertex beyond the three sources owns one immutable row.
         // A slot snapshot only copies its chain head, even when a recursive
         // call adds alternatives during the scan or grows the row store.
@@ -40056,24 +40090,20 @@ const Checker = struct {
             fn height(self: *Scan, ty: TypeId, substitute: bool) std.mem.Allocator.Error![]const Term {
                 const key: Key = .{ .ty = ty, .substitute = substitute };
                 if (self.heights.get(key)) |answer| return answer;
-                var terms: std.AutoHashMapUnmanaged(TermKey, Weight) = .empty;
-                defer terms.deinit(self.checker.scratch);
+                var terms: Terms = .{};
+                defer terms.rest.deinit(self.checker.scratch);
                 try self.measure(key, &terms);
-                const answer = try self.checker.scratch.alloc(Term, terms.count());
+                const answer = try terms.collect(self.checker.scratch);
                 errdefer self.checker.scratch.free(answer);
-                var entries = terms.iterator();
-                var at: usize = 0;
-                while (entries.next()) |entry| : (at += 1) answer[at] = .{ .vertex = entry.key_ptr.vertex, .outer = entry.key_ptr.outer, .offset = entry.value_ptr.* };
                 try self.heights.put(self.checker.scratch, key, answer);
                 return answer;
             }
 
-            fn contribute(self: *Scan, terms: *std.AutoHashMapUnmanaged(TermKey, Weight), vertex: u32, outer: Outer, offset: Weight) !void {
-                const entry = try terms.getOrPut(self.checker.scratch, .{ .vertex = vertex, .outer = outer });
-                entry.value_ptr.* = if (entry.found_existing) @max(entry.value_ptr.*, offset) else offset;
+            fn contribute(self: *Scan, terms: *Terms, vertex: u32, outer: Outer, offset: Weight) !void {
+                try terms.add(self.checker.scratch, .{ .vertex = vertex, .outer = outer, .offset = offset });
             }
 
-            fn childHeight(self: *Scan, terms: *std.AutoHashMapUnmanaged(TermKey, Weight), ty: TypeId, substitute: bool, outer: Outer) std.mem.Allocator.Error!void {
+            fn childHeight(self: *Scan, terms: *Terms, ty: TypeId, substitute: bool, outer: Outer) std.mem.Allocator.Error!void {
                 for (try self.height(ty, substitute)) |term| try self.contribute(terms, term.vertex, outer, std.math.add(Weight, term.offset, 1) catch return error.OutOfMemory);
             }
 
@@ -40082,16 +40112,16 @@ const Checker = struct {
             /// wherever they are, by an amount nothing in the projection
             /// shows. It is measured one `projection_rise` above each of them,
             /// with an unknown outer constructor.
-            fn projectionHeight(self: *Scan, terms: *std.AutoHashMapUnmanaged(TermKey, Weight), standin: types_mod.Standin, substitute: bool) std.mem.Allocator.Error!void {
+            fn projectionHeight(self: *Scan, terms: *Terms, standin: types_mod.Standin, substitute: bool) std.mem.Allocator.Error!void {
                 try self.risenHeight(terms, standin.held, substitute);
                 for (self.checker.builder.standinArgsOf(standin)) |argument| try self.risenHeight(terms, argument, substitute);
             }
 
-            fn risenHeight(self: *Scan, terms: *std.AutoHashMapUnmanaged(TermKey, Weight), ty: TypeId, substitute: bool) std.mem.Allocator.Error!void {
+            fn risenHeight(self: *Scan, terms: *Terms, ty: TypeId, substitute: bool) std.mem.Allocator.Error!void {
                 for (try self.height(ty, substitute)) |term| try self.contribute(terms, term.vertex, .unknown, std.math.add(Weight, term.offset, projection_rise) catch return error.OutOfMemory);
             }
 
-            fn measure(self: *Scan, key: Key, terms: *std.AutoHashMapUnmanaged(TermKey, Weight)) std.mem.Allocator.Error!void {
+            fn measure(self: *Scan, key: Key, terms: *Terms) std.mem.Allocator.Error!void {
                 const pool = &self.checker.builder;
                 if (key.ty == .poison) return self.contribute(terms, unbounded_source, .unknown, 0);
                 if (pool.standinOf(key.ty)) |standin| return self.projectionHeight(terms, standin, key.substitute);
@@ -46589,6 +46619,25 @@ test "rejected calls are not normalised" {
     const normal = calls.callOf(&typing, accepted).?;
     const signature = typing.get(normal.signature).callable;
     try testing.expectEqual(types_mod.CallableDefault{ .value = .{ .integer = 1 } }, typing.callableParams(signature)[0].default);
+}
+
+test "conservative recurrence terms retain the largest offset for each vertex and head" {
+    const Reachability = Checker.Reachability;
+    const gpa = testing.allocator;
+    var terms: Reachability.Terms = .{};
+    defer terms.rest.deinit(gpa);
+    try terms.add(gpa, .{ .vertex = 1, .outer = .unknown, .offset = 3 });
+    try terms.add(gpa, .{ .vertex = 1, .outer = .unknown, .offset = 2 });
+    try testing.expectEqual(@as(usize, 0), terms.rest.capacity());
+    try terms.add(gpa, .{ .vertex = 1, .outer = .closure, .offset = 4 });
+    try terms.add(gpa, .{ .vertex = 1, .outer = .closure, .offset = 7 });
+    try terms.add(gpa, .{ .vertex = 2, .outer = .unknown, .offset = 5 });
+    const result = try terms.collect(gpa);
+    defer gpa.free(result);
+    try testing.expectEqual(@as(usize, 3), result.len);
+    try testing.expectEqual(@as(Reachability.Weight, 3), result[0].offset);
+    try testing.expectEqual(@as(Reachability.Weight, 7), terms.rest.get(.{ .vertex = 1, .outer = .closure }).?);
+    try testing.expectEqual(@as(Reachability.Weight, 5), terms.rest.get(.{ .vertex = 2, .outer = .unknown }).?);
 }
 
 test "conservative recurrence graph retains unknown and default suppliers" {
