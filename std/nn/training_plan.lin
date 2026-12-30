@@ -351,9 +351,14 @@ impl ResidentTrainingPlan {
             return .Err(.InvalidState)
         }
         defer let weights = self.stage_weights(model)?
+        self.snapshot_moments(model, &optimizer, completed)?
+        mem.replace(&model.weights, weights).release()
+        .Ok(())
+    }
+
+    fn snapshot_moments(self: Self, model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64) -> Result[(), TrainingError] {
         self.trainer.snapshot_model(model, &optimizer, completed)?
         optimizer.supervised_samples = self.supervised_samples
-        mem.replace(&model.weights, weights).release()
         .Ok(())
     }
 

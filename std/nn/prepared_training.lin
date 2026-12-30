@@ -29,13 +29,17 @@ struct PreparedTraining {
     device: Option[borrow gpu.Device],
     completed: UInt64,
     multiplier: Float64,
+    // Only a successful synchronization advances these clocks. A step
+    // invalidates both by advancing completed, even for a partial batch.
+    weights_at: Option[UInt64],
+    moments_at: Option[UInt64],
 }
 
 impl PreparedTraining {
     // An error consumes and settles the plan, preventing publication of any
     // state from a partial update. A successful step restores the plan.
     fn finish(sink self: Self, export_moments: Bool = true) -> Result[IndexedFit, TrainingError] {
-        let PreparedTraining { session, backend, device, completed, multiplier: _ } = self
+        let PreparedTraining { session, backend, device, completed, multiplier: _, weights_at, moments_at } = self
         let SupervisedTrainer { model, optimizer } = session
         defer var parameters = model
         defer var states = optimizer
@@ -45,10 +49,12 @@ impl PreparedTraining {
         match active {
             Cpu(plan) => plan.release(),
             Resident(plan) => {
-                if export_moments {
-                    plan.download(&parameters, &states, completed)?
-                } else {
-                    plan.download_weights(&parameters)?
+                defer let current = plan
+                if weights_at != .Some(completed) {
+                    current.snapshot_parameters(&parameters)?
+                }
+                if export_moments && moments_at != .Some(completed) {
+                    current.snapshot_moments(parameters, &states, completed)?
                 }
             },
         }
@@ -262,7 +268,7 @@ impl SupervisedTrainer {
                 (selected, indices, labels, .None)
             },
         }
-        .Ok(.{ training = .{ session = .{ model = parameters, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0 }, indices = host_indices, labels = host_labels, index_count, label_count, batch, first = previous })
+        .Ok(.{ training = .{ session = .{ model = parameters, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0, weights_at = .None, moments_at = .None }, indices = host_indices, labels = host_labels, index_count, label_count, batch, first = previous })
     }
 }
 
@@ -354,7 +360,12 @@ impl IndexedTrainingSession {
     pub fn snapshot_parameters(inout self: Self) -> Result[borrow Parameters, TrainingError] where borrows(.Ok: self) {
         match read self.training.backend {
             Some(Cpu(_)) => (),
-            Some(Resident(plan)) => plan.snapshot_parameters(&self.training.session.model)?,
+            Some(Resident(plan)) => {
+                if self.training.weights_at != .Some(self.training.completed) {
+                    plan.snapshot_parameters(&self.training.session.model)?
+                    self.training.weights_at = .Some(self.training.completed)
+                }
+            },
             None => return .Err(.InvalidState),
         }
         .Ok(borrow self.training.session.model)
@@ -366,7 +377,17 @@ impl IndexedTrainingSession {
     pub fn snapshot(inout self: Self) -> Result[borrow SupervisedTrainer, TrainingError] where borrows(.Ok: self) {
         match read self.training.backend {
             Some(Cpu(_)) => (),
-            Some(Resident(plan)) => plan.snapshot(&self.training.session.model, &self.training.session.optimizer, self.training.completed)?,
+            Some(Resident(plan)) => {
+                if self.training.moments_at != .Some(self.training.completed) {
+                    if self.training.weights_at == .Some(self.training.completed) {
+                        plan.snapshot_moments(self.training.session.model, &self.training.session.optimizer, self.training.completed)?
+                    } else {
+                        plan.snapshot(&self.training.session.model, &self.training.session.optimizer, self.training.completed)?
+                    }
+                    self.training.weights_at = .Some(self.training.completed)
+                    self.training.moments_at = .Some(self.training.completed)
+                }
+            },
             None => return .Err(.InvalidState),
         }
         .Ok(borrow self.training.session)
@@ -445,7 +466,7 @@ impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, 
                 (selected, feature, .None)
             },
         }
-        .Ok(.{ training = .{ session = .{ model = registry, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0 }, model = borrow model, inputs = copy(inputs), labels = copy(labels), feature_slot = slot })
+        .Ok(.{ training = .{ session = .{ model = registry, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0, weights_at = .None, moments_at = .None }, model = borrow model, inputs = copy(inputs), labels = copy(labels), feature_slot = slot })
     }
 
     /// Complete one update on the bound batch; no device reupload is needed.
@@ -785,12 +806,18 @@ fn accumulated_indexed_fixture(device: Option[gpu.Device], physical: UInt64, dep
         }
         if inspect {
             let weights = (&prepared.snapshot_parameters())?.values(0).unwrap()[0]
+            if device.is_some() && (prepared.training.weights_at != .Some(starting + index + 1) || prepared.training.moments_at == .Some(starting + index + 1)) {
+                return .Err(.InvalidState)
+            }
             let snapshot = &prepared.snapshot()?
             if snapshot.parameters().values(0).unwrap()[0] != weights {
                 return .Err(.InvalidState)
             }
             let state = borrow snapshot.optimizer_state().states()[0]
             if state.steps() != starting + index + 1 {
+                return .Err(.InvalidState)
+            }
+            if device.is_some() && prepared.training.moments_at != .Some(starting + index + 1) {
                 return .Err(.InvalidState)
             }
             if index == 0 && !dropout && (state.first_moment()[0] == 0.0 || state.second_moment()[0] <= 0.0 || snapshot.parameters().values(0).unwrap()[0] == Float32(0.1)) {
