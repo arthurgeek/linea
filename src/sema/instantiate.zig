@@ -606,12 +606,12 @@ fn closureKey(pool: *const Typing.Builder, closure: types_mod.ClosureType) Insta
 const ClosedClosureArguments = struct {
     const Argument = struct { parameter: RepresentationFacts.TypeParameterKey, ty: TypeId };
 
-    fn hasSelf(pool: *const Typing, closure: types_mod.ClosureType) bool {
+    fn hasSelf(pool: anytype, closure: types_mod.ClosureType) bool {
         const descriptor = pool.closureOf(closure.closure);
         return closure.self_ty != .poison and descriptor.parameters.owner != .none;
     }
 
-    fn scopeCount(pool: *const Typing, closure: types_mod.ClosureType) usize {
+    fn scopeCount(pool: anytype, closure: types_mod.ClosureType) usize {
         return @as(usize, closure.arg_count) + @intFromBool(hasSelf(pool, closure)) + closure.impl_arg_count;
     }
 
@@ -619,7 +619,7 @@ const ClosedClosureArguments = struct {
         return 2 * scopeCount(pool, closure);
     }
 
-    fn at(pool: *const Typing, closure: types_mod.ClosureType, ordinal: usize) ?Argument {
+    fn at(pool: anytype, closure: types_mod.ClosureType, ordinal: usize) ?Argument {
         const width = scopeCount(pool, closure);
         if (ordinal >= 2 * width) return null;
         var answer = scopeAt(pool, closure, ordinal % width) orelse return null;
@@ -627,7 +627,7 @@ const ClosedClosureArguments = struct {
         return answer;
     }
 
-    fn scopeAt(pool: *const Typing, closure: types_mod.ClosureType, ordinal: usize) ?Argument {
+    fn scopeAt(pool: anytype, closure: types_mod.ClosureType, ordinal: usize) ?Argument {
         const descriptor = pool.closureOf(closure.closure);
         if (ordinal < closure.arg_count) return .{ .parameter = .{ .owner = descriptor.enclosing, .ordinal = @intCast(ordinal) }, .ty = pool.closureArgs(closure)[ordinal] };
         var offset = ordinal - closure.arg_count;
@@ -660,8 +660,9 @@ const ClosedClosureArguments = struct {
     }
 };
 
-fn requestTypeArgument(pool: *const Typing, ty: TypeId, ordinal: u32) ?TypeId {
-    if (pool.get(ty) == .closure) return if (ClosedClosureArguments.at(pool, pool.get(ty).closure, ordinal)) |argument| argument.ty else null;
+fn requestTypeArgument(pool: anytype, ty: TypeId, ordinal: u32) ?TypeId {
+    const descriptor = pool.get(ty);
+    if (descriptor == .closure) return if (ClosedClosureArguments.at(pool, descriptor.closure, ordinal)) |argument| argument.ty else null;
     const instance = pool.instanceOf(ty) orelse return null;
     const arguments = pool.argsOf(instance);
     return if (ordinal < arguments.len) arguments[ordinal] else null;
@@ -5711,7 +5712,7 @@ fn requestCreatorResult(pool: anytype, parent: TypeId) ?TypeId {
     };
 }
 
-fn componentReceivesRootRequest(typing: *const Typing, step: ComponentProjection, child: TypeId) bool {
+fn componentReceivesRootRequest(typing: anytype, step: ComponentProjection, child: TypeId) bool {
     return step == .element and carriesArray(typing, child);
 }
 
@@ -10147,13 +10148,16 @@ const RequestValues = struct {
 
     fn ordinaryType(flow: *RequestFlow, ty: TypeId) TypeId {
         var current = ty;
-        while (flow.out.pool.get(current) == .borrow) current = flow.out.pool.get(current).borrow.referent;
-        return current;
+        while (true) switch (flow.out.pool.get(current)) {
+            .borrow => |borrow| current = borrow.referent,
+            else => return current,
+        };
     }
 
     fn elementType(flow: *RequestFlow, ty: TypeId) ?TypeId {
+        const descriptor = flow.out.pool.get(ty);
+        if (descriptor == .array) return descriptor.array.element;
         const view = flow.out.pool.view();
-        if (view.get(ty) == .array) return view.get(ty).array.element;
         if (view.ownedParts(ty).stored) |stored| return stored;
         return checkedViewElement(flow, ty);
     }
@@ -10168,8 +10172,7 @@ const RequestValues = struct {
     }
 
     fn add(self: *RequestValues, flow: *RequestFlow, ty: TypeId, request: bool) !ValueId {
-        const view = flow.out.pool.view();
-        return self.attach(flow, try flow.graph().add(request and carriesArray(&view, ty)), ty);
+        return self.attach(flow, try flow.graph().add(request and carriesArray(flow.out.pool, ty)), ty);
     }
 
     fn attach(self: *RequestValues, flow: *RequestFlow, fact_id: RepresentationFacts.FactId, ty: TypeId) !ValueId {
@@ -10340,13 +10343,13 @@ const RequestValues = struct {
         const parent_type = ordinaryType(flow, self.typeOf(value));
         if (key == .creator_result and flow.out.pool.get(parent_type) == .closure)
             try flow.out.pool.prepareClosureBodySignature(parent_type);
-        const view = flow.out.pool.view();
+        const pool = flow.out.pool;
         const child_type = switch (key) {
-            .field => |ordinal| view.fieldType(parent_type, ordinal.index()),
-            .creator_result => requestCreatorResult(&view, parent_type) orelse @panic("compiler defect: creator input has no canonical callable signature"),
+            .field => |ordinal| pool.readFieldType(parent_type, ordinal.index()),
+            .creator_result => requestCreatorResult(pool, parent_type) orelse @panic("compiler defect: creator input has no canonical callable signature"),
             .element => elementType(flow, parent_type) orelse @panic("compiler defect: element projection has no checked element"),
-            .type_argument => |ordinal| requestTypeArgument(&view, parent_type, ordinal) orelse @panic("compiler defect: missing canonical request type argument"),
-            .payload => |part| view.variantFieldType(parent_type, @intFromEnum(part.variant), part.index),
+            .type_argument => |ordinal| requestTypeArgument(pool, parent_type, ordinal) orelse @panic("compiler defect: missing canonical request type argument"),
+            .payload => |part| pool.readVariantFieldType(parent_type, @intFromEnum(part.variant), part.index),
         };
         // Primitive leaves have no legal descendants. Retain their distinct
         // typed value/fact identity without allocating unused ancestry/topology.
@@ -10365,10 +10368,9 @@ const RequestValues = struct {
         try self.linkChild(flow.gpa, id, child);
         linked = true;
         try self.seedChild(flow, id);
-        // Associated selection can intern substituted types while seeding.
-        // Keep the TypeId and reacquire the immutable pool view afterwards.
-        const after_seed = flow.out.pool.view();
-        if (componentReceivesRootRequest(&after_seed, key, child_type))
+        // Seeding may intern more types. Query the builder by ID after it
+        // returns, without holding a snapshot of its backing arrays.
+        if (componentReceivesRootRequest(pool, key, child_type))
             try flow.graph().connect(self.rootFact(value), self.rootFact(child));
         try self.schedule(flow, id);
         return child;
@@ -10461,9 +10463,11 @@ const RequestValues = struct {
     fn linkEdge(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, filter: @FieldType(Edge, "filter"), backward_demand: bool) !void {
         if (source == destination) return;
         // Never compare or coerce record representations structurally.
-        if (ordinaryType(flow, self.typeOf(source)) != ordinaryType(flow, self.typeOf(destination))) return;
-        const callable = flow.out.pool.get(ordinaryType(flow, self.typeOf(source))) == .callable;
-        switch (flow.out.pool.get(ordinaryType(flow, self.typeOf(source)))) {
+        const ty = ordinaryType(flow, self.typeOf(source));
+        if (ty != ordinaryType(flow, self.typeOf(destination))) return;
+        const descriptor = flow.out.pool.get(ty);
+        const callable = descriptor == .callable;
+        switch (descriptor) {
             .array, .struct_, .closure, .enum_, .callable => {},
             else => return,
         }

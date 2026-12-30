@@ -9429,8 +9429,12 @@ pub const Typing = struct {
 
     /// Stops a read of a part the pool has not written.
     fn readsParts(self: *const Typing, t: TypeId) void {
+        checkParts(self, t);
+    }
+
+    fn checkParts(pool: anytype, t: TypeId) void {
         if (!std.debug.runtime_safety) return;
-        const instance = lookupInstance(self.instance_of, self.instances, t) orelse return;
+        const instance = pool.instanceOf(t) orelse return;
         if (instance.parts == .unwritten)
             @panic("compiler defect: a part of an instantiation was read before it was written");
     }
@@ -10299,10 +10303,14 @@ pub const Typing = struct {
     }
 
     pub fn variantFieldType(self: *const Typing, t: TypeId, i: u32, f: u32) TypeId {
-        self.readsParts(t);
-        const e = self.get(t).enum_;
-        const first_field = self.variants.items(.first_field)[e.first_variant + i];
-        return self.fields.items(.ty)[first_field + f];
+        return variantPart(self, t, i, f);
+    }
+
+    fn variantPart(pool: anytype, t: TypeId, i: u32, f: u32) TypeId {
+        checkParts(pool, t);
+        const e = pool.get(t).enum_;
+        const first_field = pool.variants.items(.first_field)[e.first_variant + i];
+        return pool.fields.items(.ty)[first_field + f];
     }
 
     /// Where one of a variant's values begins: past the tag, then placed like
@@ -10650,9 +10658,19 @@ pub const Typing = struct {
     }
 
     pub fn fieldStorage(self: *const Typing, t: TypeId, i: u32) StorageType {
-        if (self.get(t) == .closure) return self.fieldStorage(self.get(t).closure.environment, i);
-        self.readsParts(t);
-        return self.arrangement().fieldStorage(self.get(t).struct_.first_field + i);
+        return self.arrangement().fieldStorage(fieldSlot(self, t, i));
+    }
+
+    fn fieldSlot(pool: anytype, t: TypeId, i: u32) u32 {
+        var owner = t;
+        while (true) switch (pool.get(owner)) {
+            .closure => |closure| owner = closure.environment,
+            .struct_ => |record| {
+                checkParts(pool, owner);
+                return record.first_field + i;
+            },
+            else => unreachable,
+        };
     }
 
     /// Resolves a normalized field-name ID through the same field lookup as
@@ -13606,7 +13624,12 @@ pub const Typing = struct {
 
         pub noinline fn variantFieldType(self: *Builder, t: TypeId, i: u32, f: u32) std.mem.Allocator.Error!TypeId {
             try self.ensureFilled(t);
-            return self.view().variantFieldType(t, i, f);
+            return self.readVariantFieldType(t, i, f);
+        }
+
+        /// Read an already written part without materializing a full typing.
+        pub fn readVariantFieldType(self: *const Builder, t: TypeId, i: u32, f: u32) TypeId {
+            return Typing.variantPart(self, t, i, f);
         }
 
         pub fn setVariantFieldType(self: *Builder, t: TypeId, i: u32, f: u32, ty: TypeId) !void {
@@ -13742,7 +13765,12 @@ pub const Typing = struct {
         /// had them written.
         pub fn fieldType(self: *Builder, t: TypeId, i: u32) std.mem.Allocator.Error!TypeId {
             try self.ensureFilled(t);
-            return self.view().fieldType(t, i);
+            return self.readFieldType(t, i);
+        }
+
+        /// Read an already written field, including closure environments.
+        pub fn readFieldType(self: *const Builder, t: TypeId, i: u32) TypeId {
+            return self.fields.items(.ty)[Typing.fieldSlot(self, t, i)];
         }
 
         /// Breaks an edge, which is what a reported cycle needs: every later
