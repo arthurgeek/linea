@@ -170,6 +170,27 @@ test "canonical CLI resolves evaluation and generation requests" {
     testing.assert(request.buffered, "buffered generation was ignored")
 }
 
+test "dialogue analysis uses the saved checkpoint context and validates cutoffs" {
+    let words = ["analyze", "model", "corpus", "--manifest", "manifest.json", "--output", "results", "--drift-threshold", "3", "--buckets", "32,64,128", "--trials", "20"]
+    defer let parsed = parse_cli_test(words.as_slice())
+    let args = match read parsed.command {
+        Some(Analyze(value)) => borrow value,
+        _ => panic("expected analysis command"),
+    }
+    let settings = analysis_settings(*args, 256).unwrap()
+    testing.assert_eq(settings.context, UInt64(256), "context from the archive")?
+    testing.assert_eq(settings.threshold, UInt64(3), "threshold")?
+    testing.assert_eq(settings.cuts, [UInt64(32), 64, 128], "bucket order")?
+    testing.assert_eq(settings.trials, UInt64(20), "trial count")?
+    let invalid = ["analyze", "model", "corpus", "--manifest", "manifest.json", "--output", "results", "--buckets", "32,32,128"]
+    defer let bad = parse_cli_test(invalid.as_slice())
+    let options = match read bad.command {
+        Some(Analyze(value)) => borrow value,
+        _ => panic("expected analysis command"),
+    }
+    testing.assert(analysis_settings(*options, 256).is_err(), "duplicate cutoff")
+}
+
 test "streaming generation reports a failed output descriptor" {
     defer var receiver = TokenOutput { vocabulary = .Bytes, output = io.descriptor(-1), failure = .None }
     testing.assert(!&receiver.accept(195), "accepted a token on a closed descriptor")?

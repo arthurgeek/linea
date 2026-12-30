@@ -21,6 +21,10 @@ to select a different device. An explicit device request requires that
 backend. Fresh training uses Accelerated numerics and matrix products.
 For an ordered reference, select `--numerics strict --matrix-arithmetic strict`.
 
+Use `analyze` to evaluate saved Tiny Shakespeare continuations without
+running inference. The [dialogue guide](dialogue/README.md) explains the
+corpus reference, manifest, speaker and scene measures, controls and traces.
+
 Generation writes each sampled token to stdout as soon as it is ready.
 The prompt is excluded. Character mode emits one character per token;
 byte mode preserves the original bytes, including split UTF-8 sequences.

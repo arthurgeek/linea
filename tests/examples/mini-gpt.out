@@ -7,6 +7,7 @@ commands:
   evaluate <checkpoint> <corpus>    Evaluate an archive against its corpus.
   generate <checkpoint> <prompt>    Generate a continuation from a checkpoint.
   describe <checkpoint>             Inspect archived architecture and execution identity.
+  analyze <checkpoint> <corpus>     Analyze saved dialogue without generating or updating a model.
   help                              display this help message
 
 options:

@@ -13,6 +13,7 @@ import std.safetensors
 import std.tensor
 import std.text
 import decoder_archive
+import dialogue
 
 use decoder_archive.ArchiveKind
 use decoder_archive.Dataset
@@ -41,8 +42,9 @@ use decoder_archive.parameter_names
 use decoder_archive.shakespeare_alphabet
 use decoder_archive.weights_schema
 
-@derive(Display, Release, From[TrainError], From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[safetensors.ArchiveError], From[fs.ReadFileReason], From[fs.FsFailure], From[fs.PathError], From[gpu.GpuError], From[nn.ExecutionIdentityError], From[mem.Oom], From[io.IoError])
+@derive(Display, Release, From[TrainError], From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[safetensors.ArchiveError], From[fs.ReadFileReason], From[fs.FsFailure], From[fs.PathError], From[gpu.GpuError], From[nn.ExecutionIdentityError], From[mem.Oom], From[io.IoError], From[dialogue.AnalysisError])
 enum AppError {
+    Analysis(dialogue.AnalysisError),
     Train(TrainError),
     Dataset(DatasetError),
     Training(nn.TrainingError),
@@ -523,6 +525,7 @@ fn main() -> Result[UInt8, AppError] {
         return .Ok(schema.report(args, error))
     }
     match read *selected {
+        Analyze(values) => .Ok(report_command(schema, args, analyze_command(values)?)),
         Train(values) => {
             let invocation = TrainingInvocation.decode(values) else |error| {
                 return .Ok(schema.report(args, error))
