@@ -260,8 +260,9 @@ void test_metal_native_object_drop(struct linea_metal_device *device, void *valu
     unlock_state();
     free(object);
 }
-void *test_metal_pipeline_new(struct linea_metal_device *device, const char *source, uint64_t bytes, const char *entry) {
+void *test_metal_pipeline_new(struct linea_metal_device *device, const char *source, uint64_t bytes, const char *entry, int *failure) {
     REQUIRE(device == (void *)&metal_fixture_device && source && bytes && entry);
+    *failure = state.native_pipeline_failure == 2 ? -EIO : -ENODEV;
     if (state.native_pipeline_failure || (state.native_guarded_pipeline_failure && bytes >= 7 && !memcmp(source, "guarded", 7)) ||
             (state.native_compensated_pipeline_failure && (!strcmp(entry, "linea_compensated_sum") || !strcmp(entry, "linea_ordered_sum")))) return NULL;
     return native_object_new(0);
@@ -1575,7 +1576,7 @@ static void native_matrix_retirement(void) {
         };
         if (scenario == mps_aligned32 || scenario == mps_small_output)
             REQUIRE(linea_gpu_matrix_padding((unsigned long)left, (uintptr_t)&kernel, 1, rows, inner, columns) == 0);
-        if (scenario == pipeline_refusal) state.native_pipeline_failure = 1;
+        if (scenario == pipeline_refusal) state.native_pipeline_failure = 2;
         if (scenario == prepare_refusal) state.metal_prepare_failure = 1;
         if (scenario == accelerated_refusal) state.native_batch_failure = 1;
         if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure) state.native_buffer_failure = 1;
@@ -1590,6 +1591,7 @@ static void native_matrix_retirement(void) {
             scenario == accelerated_refusal || scenario == auto_prepare_refusal ||
             scenario == indirect_allocation_failure || scenario == auto_allocation_failure || state.matrix_alloc_failure) {
             REQUIRE(job < 0 && !state.metal_committed);
+            if (scenario == pipeline_refusal) REQUIRE(job == -EIO);
             if (scenario == mps_plan_refusal) REQUIRE(job == -ENODEV);
             if (scenario == mps_refusal || scenario == accelerated_refusal || scenario == auto_prepare_refusal) REQUIRE(job == -EIO);
             if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure || state.matrix_alloc_failure) REQUIRE(job == -ENOMEM);

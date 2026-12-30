@@ -2794,8 +2794,13 @@ static VkResult make_pipeline(struct gpu_device *d, const void *image, unsigned 
     p->image_bytes = image_bytes;
     memcpy(p->image, image, image_bytes);
     if (d->native_metal) {
-        p->native_pipeline = linea_metal_pipeline_new(d->metal, image, image_bytes, entry);
-        if (!p->native_pipeline) { pipeline_release(d, p); return VK_ERROR_FEATURE_NOT_PRESENT; }
+        int failure;
+        p->native_pipeline = linea_metal_pipeline_new(d->metal, image, image_bytes, entry, &failure);
+        if (!p->native_pipeline) {
+            pipeline_release(d, p);
+            if (failure == -ENODEV) return VK_ERROR_FEATURE_NOT_PRESENT;
+            return failure == -ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_INITIALIZATION_FAILED;
+        }
         *out = p;
         return VK_SUCCESS;
     }
@@ -3347,6 +3352,7 @@ static int metal_matrix_available(struct gpu_device *d) {
         if (d->metal_mps && !linea_metal_enable_mps(d->metal)) {
             linea_metal_close(d->metal);
             d->metal = NULL;
+            failure = -ENODEV;
         }
         if (d->metal && d->profile_enabled) {
             char metal_name[256];

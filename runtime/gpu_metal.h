@@ -37,7 +37,7 @@ int linea_metal_buffer_read(struct linea_metal_device *device, void *buffer,
  * allocation failure. Only an unavailable capability permits another plan. */
 void *linea_metal_matrix_pipeline(struct linea_metal_device *device, int *failure);
 void *linea_metal_pipeline_new(struct linea_metal_device *device, const char *source,
-    uint64_t source_bytes, const char *entry);
+    uint64_t source_bytes, const char *entry, int *failure);
 struct linea_metal_binding {
     void *buffer;
     uint64_t offset, bytes;

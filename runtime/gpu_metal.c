@@ -259,7 +259,8 @@ static int metal_pipeline_compatible(struct metal_api *a, metal_object pipeline,
 }
 
 void *linea_metal_pipeline_new(struct linea_metal_device *d, const char *source,
-        uint64_t source_bytes, const char *entry) {
+        uint64_t source_bytes, const char *entry, int *failure) {
+    *failure = -EINVAL;
     if (!d || !d->native_device || !source || !source_bytes || source_bytes > SIZE_MAX ||
             !entry || !*entry) return NULL;
     struct metal_api *a = &d->api;
@@ -275,9 +276,11 @@ void *linea_metal_pipeline_new(struct linea_metal_device *d, const char *source,
     metal_object function = library && name ? a->object_arg(library, a->selector("newFunctionWithName:"), name) : NULL;
     metal_object pipeline = function ? a->pipeline(d->native_device,
         a->selector("newComputePipelineStateWithFunction:error:"), function, NULL) : NULL;
+    *failure = !text || !name || !options ? -ENOMEM : -EIO;
     if (pipeline && !metal_pipeline_compatible(a, pipeline, entry)) {
         metal_release(d, pipeline);
         pipeline = NULL;
+        *failure = -ENODEV;
     }
     metal_release(d, function);
     metal_release(d, library);
@@ -306,12 +309,13 @@ void *linea_metal_matrix_pipeline(struct linea_metal_device *d, int *failure) {
         memcpy(source + at, linea_metal_matrix_source[i], length);
         at += length;
     }
-    metal_object pipeline = linea_metal_pipeline_new(d, source, size, "linea_matrix_product");
+    metal_object pipeline = linea_metal_pipeline_new(d, source, size, "linea_matrix_product", failure);
     free(source);
     if (pipeline &&
             (a->number(pipeline, a->selector("threadExecutionWidth")) != 32 ||
              a->number(pipeline, a->selector("maxTotalThreadsPerThreadgroup")) < 128)) {
         linea_metal_native_object_drop(d, pipeline);
+        *failure = -ENODEV;
         return NULL;
     }
     d->pipeline = pipeline;
@@ -628,7 +632,8 @@ int linea_metal_guarded_float32_supported(struct linea_metal_device *d) {
         {0x7fc00000, 8}, {0x7fc00000, 8}, {0x7f800000, 1},
     };
     uint32_t observed[sizeof expected / sizeof *expected][2] = {{0}};
-    void *pipeline = linea_metal_pipeline_new(d, source, sizeof source - 1, "linea_float32_mode");
+    int failure;
+    void *pipeline = linea_metal_pipeline_new(d, source, sizeof source - 1, "linea_float32_mode", &failure);
     void *left = linea_metal_buffer_new(d, sizeof input);
     void *right = linea_metal_buffer_new(d, sizeof observed);
     struct linea_metal_command *command = NULL;
@@ -804,7 +809,8 @@ int linea_metal_buffer_read(struct linea_metal_device *device, void *buffer, uin
     (void)device; (void)buffer; (void)offset; (void)data; (void)bytes; return 0;
 }
 void *linea_metal_matrix_pipeline(struct linea_metal_device *device, int *failure) { (void)device; *failure = -ENODEV; return NULL; }
-void *linea_metal_pipeline_new(struct linea_metal_device *device, const char *source, uint64_t source_bytes, const char *entry) {
+void *linea_metal_pipeline_new(struct linea_metal_device *device, const char *source, uint64_t source_bytes, const char *entry, int *failure) {
+    *failure = -ENODEV;
     (void)device; (void)source; (void)source_bytes; (void)entry; return NULL;
 }
 int linea_metal_enable_mps(struct linea_metal_device *device) { (void)device; return 0; }

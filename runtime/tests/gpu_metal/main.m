@@ -53,12 +53,13 @@ static int native_queue_fixture(void) {
     void *a = linea_metal_buffer_new(device, bytes);
     void *b = linea_metal_buffer_new(device, bytes);
     void *c = linea_metal_buffer_new(device, bytes);
-    void *pipeline = linea_metal_pipeline_new(device, source, sizeof(source) - 1, "add_words");
+    int failure;
+    void *pipeline = linea_metal_pipeline_new(device, source, sizeof(source) - 1, "add_words", &failure);
     struct linea_metal_command *first = NULL, *second = NULL, *rejected = NULL;
     int ok = 0;
     if (!a || !b || !c || !pipeline) goto done;
     void *oversized = linea_metal_buffer_new(device, UINT64_MAX);
-    void *missing = linea_metal_pipeline_new(device, source, sizeof(source) - 1, "missing_entry");
+    void *missing = linea_metal_pipeline_new(device, source, sizeof(source) - 1, "missing_entry", &failure);
     if (oversized || missing) {
         linea_metal_native_object_drop(device, oversized);
         linea_metal_native_object_drop(device, missing);
