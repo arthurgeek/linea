@@ -5914,14 +5914,20 @@ const RequestSummaries = struct {
     }
 
     fn outputs(self: *RequestSummaries, target: *Call, source: FactId, destination: FactId) !void {
+        const values = &self.flow.values;
+        const a = values.by_fact.get(source) orelse return;
+        const b = values.by_fact.get(destination) orelse return;
+        // Most direct results have no demanded projections. Publish their
+        // only edge without allocating a worklist and a cycle table.
+        if (values.childMap(b).iterator().next_child == .none) {
+            try target.outputs.append(self.gpa, .{ .source = source, .destination = destination });
+            return;
+        }
         const ValuePair = struct { source: RequestValues.ValueId, destination: RequestValues.ValueId };
         var pending: std.ArrayList(ValuePair) = .empty;
         defer pending.deinit(self.gpa);
         var seen: std.AutoHashMapUnmanaged(ValuePair, void) = .empty;
         defer seen.deinit(self.gpa);
-        const values = &self.flow.values;
-        const a = values.by_fact.get(source) orelse return;
-        const b = values.by_fact.get(destination) orelse return;
         try pending.append(self.gpa, .{ .source = a, .destination = b });
         var cursor: usize = 0;
         while (cursor < pending.items.len) : (cursor += 1) {
