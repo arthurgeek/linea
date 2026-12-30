@@ -205,7 +205,7 @@ The Nix development shell supplies Zig 0.16.0, MLIR, and a C toolchain:
 
 ```sh
 nix develop
-zig build
+linea-update
 
 linea init hello
 linea run hello
@@ -214,6 +214,16 @@ linea test hello
 linea test examples/numerical_gpu.lin
 linea bench examples/benchmark_suite
 ```
+
+The shell puts the checkout's release compiler in `zig-out/release/bin` first
+on `PATH`. Run `nix develop -c linea-update` from the checkout to refresh it
+after changing the compiler, runtime or bundled standard library. Zig reuses
+unchanged build steps. Editing a Linea application only requires rebuilding
+that application. Shell startup never triggers a compiler build.
+
+Plain `zig build` writes the Debug compiler to `zig-out/bin/linea`. Use that
+path explicitly when debugging the compiler. For the CPU-only toolchain,
+`nix develop .#cpu -c linea-update` installs to `zig-out/release-cpu/bin`.
 
 ## Inspect generated code
 

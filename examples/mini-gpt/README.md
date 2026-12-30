@@ -14,15 +14,14 @@ A byte found only in validation is rejected. Use `--vocabulary-file alphabet.bin
 for a binary list of distinct bytes, including zero. Both forms require at
 least two symbols.
 
-From the checkout containing this example, enter `nix develop` and build
-the compiler and bundled standard library together. Use the checkout's
-executable explicitly when another Linea build is on your shell's path.
+From the checkout containing this example, enter `nix develop` and run
+`linea-update` to build the release compiler and bundled standard library.
 Build MiniGPT once and reuse the executable. Each `linea run` compiles the
 program before passing it arguments, including `--help`.
 
 ```fish
-zig build -Drelease
-./zig-out/bin/linea build -O3 examples/mini-gpt -o mini-gpt
+linea-update
+linea build -O3 examples/mini-gpt -o mini-gpt
 ./mini-gpt --help
 ./mini-gpt train corpus.txt step100.safetensors --device cpu --steps 100
 ./mini-gpt evaluate step100.safetensors corpus.txt --device cpu --split 10 --training-probe corpus.txt --provenance eval.json
