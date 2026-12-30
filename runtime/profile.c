@@ -120,7 +120,7 @@ unsigned long profile_clock(void) {
  * cannot redirect publication or strand a staging file. */
 static int profile_parent(const char *path, char **name) {
     if (!path || !*path) return -1;
-    const char *separator = strrchr(path, '/');
+    const char *separator = (strrchr)(path, '/');
     const char *leaf = separator ? separator + 1 : path;
     if (!*leaf) return -1;
     char *directory = separator ? strndup(path, (size_t)(leaf - path)) : strdup(".");
