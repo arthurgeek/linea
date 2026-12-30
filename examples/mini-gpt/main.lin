@@ -650,7 +650,7 @@ fn main() -> Result[UInt8, AppError] {
     defer let parsed = schema.parse_process(args) else |status| {
         return .Ok(status)
     }
-    let selected = match read parsed.command {
+    let selected = match read parsed.actions.command {
         Some(command) => borrow command,
         None => {
             defer let usage = schema.usage() else |error| {

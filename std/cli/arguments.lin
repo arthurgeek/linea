@@ -1261,7 +1261,7 @@ template impl Arguments where reflect.target: struct {
                     group: "commands",
                     nested: "flattened CLI schema declares more than one subcommand group",
                 )
-                register_inline_command[component.Type](&command, first: count == 0)?
+                register_inline_command[component.Type](&command)?
             } else if component.has_default || component.optional || component.has_annotation(option) || component.has_annotation(positional) || component.has_annotation(about) || component.has_annotation(choice) {
                 component.require(
                     !component.has_annotation(option) || !component.has_annotation(positional),
@@ -2469,10 +2469,10 @@ impl[E: Commands + Release, I: CommandInfo] InlineCommand for OptionalSubcommand
     }
 }
 
-pub fn register_inline_command[F: InlineCommand](inout command: ArgumentCommand, first: Bool = true) -> Result[(), CliError] where carries() {
+pub fn register_inline_command[F: InlineCommand](inout command: ArgumentCommand) -> Result[(), CliError] where carries() {
     F.register_inline(&command)?
     command.scoped_commands = true
-    command.priority_commands = first
+    command.priority_commands = true
     .Ok(())
 }
 

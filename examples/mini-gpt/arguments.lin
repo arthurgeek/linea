@@ -201,11 +201,18 @@ enum DecoderCommands {
     Describe(DescriptionArguments),
 }
 
+// A flattened command group follows the global settings in decoding order.
+@derive(Release, cli.Arguments)
+struct DecoderActions {
+    @cli.subcommand
+    command: Option[DecoderCommands],
+}
+
 @derive(Release, cli.Arguments)
 @cli.command(name: "mini-gpt", about: "Train, evaluate and generate with one configurable causal decoder.")
 struct DecoderArguments {
     @cli.flatten
     globals: GlobalArguments,
-    @cli.subcommand
-    command: Option[DecoderCommands],
+    @cli.flatten
+    actions: DecoderActions,
 }

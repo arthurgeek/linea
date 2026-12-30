@@ -23,21 +23,21 @@ fn parse_cli_test(words: mem.Slice[Str]) -> DecoderArguments {
 }
 
 fn derived_train(values: DecoderArguments) -> borrow TrainArguments where borrows(values) {
-    match read values.command {
+    match read values.actions.command {
         Some(Train(args)) => borrow args,
         _ => panic("expected train command"),
     }
 }
 
 fn derived_evaluation(values: DecoderArguments) -> borrow EvaluationArguments where borrows(values) {
-    match read values.command {
+    match read values.actions.command {
         Some(Evaluate(args)) => borrow args,
         _ => panic("expected evaluate command"),
     }
 }
 
 fn derived_generation(values: DecoderArguments) -> borrow GenerationArguments where borrows(values) {
-    match read values.command {
+    match read values.actions.command {
         Some(Generate(args)) => borrow args,
         _ => panic("expected generate command"),
     }

@@ -4230,11 +4230,10 @@ impl[A: Allocator] Command[A] {
         }
     }
 
-    // Every typed ancestor slot must have a proven decoder. A record with
-    // globals first validates those before decoding its child. Only a
-    // child-first record defers ancestor checks.
+    // The generated recipe must settle the selected child before any other
+    // ancestor field. Every typed ancestor slot must have a proven decoder.
     fn can_defer_child(self: Self) -> Bool {
-        self.scoped_commands && self.can_defer_values()
+        self.scoped_commands && self.priority_commands && self.can_defer_values()
     }
 
     // A command reached through a flattened record constructs that child
