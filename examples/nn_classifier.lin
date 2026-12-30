@@ -10,14 +10,15 @@ import std.text
 
 use nn.ModuleSpec
 
-@derive(Display, Release, From[tensor.OptimizerError], From[nn.TrainingError], From[io.IoError])
+@derive(Display, Release)
 enum ClassifierError {
-    Optimizer(tensor.OptimizerError),
-    Training(nn.TrainingError),
-    Output(io.IoError),
+    Optimizer(@from tensor.OptimizerError),
+    Training(@from nn.TrainingError),
+    Output(@from io.IoError),
     Incorrect,
 }
 
+@(copyable, derive(Release))
 type Bit = UInt8 where it in 0..=1
 
 impl text.Parse for Bit {
@@ -55,56 +56,65 @@ fn classifier(device: gpu.DeviceRequest) -> Result[nn.ModuleTrainer[XorSpec.Buil
     .Ok(nn.train_model(model, optimizer, device: device, workers: .Sequential)?)
 }
 
+@derive(Release, cli.Arguments)
+@cli.command(name: "nn_classifier", about: "Train a neural network to learn XOR.")
+struct Options {
+    /// Train on the CPU (default)
+    @cli.option("--cpu")
+    cpu: Bool,
+    /// Train on the GPU
+    @cli.option("--gpu")
+    gpu: Bool,
+    /// Select cpu, gpu, metal, vulkan or auto
+    @cli.option("--device")
+    device: Option[String],
+    /// Number of training updates
+    @cli.option("--steps", short: "-n", min: 1)
+    steps: UInt64 = 150,
+    /// First binary input (0 or 1)
+    @cli.positional("A")
+    a: Option[Bit],
+    /// Second binary input (0 or 1)
+    @cli.positional("B")
+    b: Option[Bit],
+}
+
 fn main() -> Result[UInt8, ClassifierError] {
-    defer var command = cli.Command.new("nn_classifier", "Train a neural network to learn XOR.")
-    &command.flag("cpu", "--cpu", "Train on the CPU (default)")
-    &command.flag("gpu", "--gpu", "Train on the GPU")
-    &command.option("device", "--device", "Select cpu, gpu, metal, vulkan or auto")
-    &command.option("steps", "--steps", "Number of training updates", default: .Some("150"), short: .Some("-n"))
-    &command.positional("A", "First binary input (0 or 1)", required: false)
-    &command.positional("B", "Second binary input (0 or 1)", required: false)
+    defer let command = cli.argument_schema[Options]() else |error| {
+        io.eprintln("error: {error}")
+        return .Ok(1)
+    }
     let args = env.args()
-    defer let matches = command.parse_args(args) else |error| {
-        return .Ok(command.report(args, error))
+    defer let options = command.parse_process(args) else |status| {
+        return .Ok(status)
     }
-    if matches.is_help() {
-        return .Ok(command.print_help(borrow matches))
+    if options.cpu && options.gpu {
+        return .Ok(command.report(args, .InvalidValue("Select either --cpu or --gpu.")))
     }
-    let use_gpu = matches.flag("gpu")
-    if use_gpu && matches.flag("cpu") {
-        return .Ok(command.usage_error(args, "Select either --cpu or --gpu."))
+    if options.device.is_some() && (options.gpu || options.cpu) {
+        return .Ok(command.report(args, .InvalidValue("--device conflicts with --cpu and --gpu.")))
     }
-    if matches.is_supplied("device") && (use_gpu || matches.flag("cpu")) {
-        return .Ok(command.usage_error(args, "--device conflicts with --cpu and --gpu."))
-    }
-    let requested = matches.get_optional[gpu.DeviceRequest]("device") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    let steps = matches.get[UInt64]("steps") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    if steps == 0 {
-        return .Ok(command.usage_error(args, "--steps must be positive."))
-    }
-    let a = matches.get_optional_positional[Bit]("A") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    let b = matches.get_optional_positional[Bit]("B") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    let selected: Option[(Bit, Bit)] = match (a, b) {
+    let selected: Option[(Bit, Bit)] = match (copy(options.a), copy(options.b)) {
         (Some(left), Some(right)) => .Some((left, right)),
         (None, None) => .None,
-        _ => return .Ok(command.usage_error(args, "Supply either zero or two binary inputs.")),
+        _ => return .Ok(command.report(args, .InvalidValue("Supply either zero or two binary inputs."))),
     }
-    let request = if use_gpu {
-        gpu.DeviceRequest.Gpu
-    } else {
-        requested.unwrap_or(.Cpu)
+    let request = match read options.device {
+        Some(value) => {
+            let selected_device = value.view().parse[gpu.DeviceRequest]() else |_| {
+                return .Ok(command.report(args, .InvalidOptionValue("--device", value.view())))
+            }
+            selected_device
+        },
+        None => if options.gpu {
+            gpu.DeviceRequest.Gpu
+        } else {
+            gpu.DeviceRequest.Cpu
+        },
     }
     defer let session = classifier(request)?
     let initial = session.evaluate(examples(), classes, ties: .Last)?
-    defer let model = session.fit(examples(), classes, updates: steps)?
+    defer let model = session.fit(examples(), classes, updates: options.steps)?
     let trained = model.evaluate(examples(), classes, ties: .Last)?
     io.println("Training loss: {initial.loss:.4} -> {trained.loss:.4}")?
     io.println("A B | Expected Predicted | Class scores (0, 1)")?
