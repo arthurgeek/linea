@@ -231,7 +231,7 @@ jobs:
       - name: The library's own tests pass
         if: ${{ github.event_name == 'push' }}
         run: |
-          nix develop --command sh -ec 'for part in 1 2 3 4; do zig build run -- test std --shard "$part/4"; done'
+          nix develop --command bash -ec 'for part in {1..16}; do echo "Library shard $part/16"; zig build run -- test std --shard "$part/16"; done'
 
       # The examples', for the same reason and against the same hole: the suite
       # runs one of these as a case and compares its transcript, so a run that
@@ -472,7 +472,7 @@ jobs:
     runs-on: ubuntu-24.04
     # On PR #264 the ReleaseSafe unit tests and guide took 58 minutes
     # before the library tests began. A cold build also needs time for
-    # the Debug compiler and the full standard library test executable.
+    # the compiler and the standard library test executables.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
@@ -549,7 +549,9 @@ jobs:
       # its own behalf.
       - name: The library's own tests pass
         run: |
-          nix develop --command sh -ec 'for part in 1 2 3 4; do zig build run -- test std --shard "$part/4"; done'
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nix develop --command bash -ec 'for part in {1..16}; do echo "Library shard $part/16"; zig build run --release=safe -- test std --shard "$part/16"; done'
 
       - name: Keep the newest checked libraries
         if: ${{ !cancelled() && steps.outcomes_restore.outcome == 'success' && steps.outcomes_restore.outputs.cache-hit != 'true' }}
