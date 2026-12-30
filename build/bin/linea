@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+# The release bin directory precedes this fallback on PATH. A shell that
+# cached this path before linea-update can still use the freshly built tool.
+if [ -n "${LINEA_RELEASE_PREFIX:-}" ] && [ -x "$LINEA_RELEASE_PREFIX/bin/linea" ]; then
+    exec "$LINEA_RELEASE_PREFIX/bin/linea" "$@"
+fi
+echo "linea: no release compiler for this checkout. Run linea-update in this development shell." >&2
+exit 127

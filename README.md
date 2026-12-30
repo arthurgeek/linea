@@ -220,6 +220,9 @@ on `PATH`. Run `nix develop -c linea-update` from the checkout to refresh it
 after changing the compiler, runtime or bundled standard library. Zig reuses
 unchanged build steps. Editing a Linea application only requires rebuilding
 that application. Shell startup never triggers a compiler build.
+If this checkout has no release compiler, `linea` tells you to run
+`linea-update` and exits. This also applies to noninteractive commands
+with another installation later on `PATH`.
 
 Plain `zig build` writes the Debug compiler to `zig-out/bin/linea`. Use that
 path explicitly when debugging the compiler. For the CPU-only toolchain,

@@ -6,6 +6,15 @@ if [[ ${LINEA_DEV_GPU-} != false || ${LINEA_RELEASE_PREFIX-} != "$PWD/zig-out/re
   echo 'CPU shell lost the common checkout PATH setup' >&2
   exit 1
 fi
+if [[ -x "$LINEA_RELEASE_PREFIX/bin/linea" ]]; then
+  expected="$LINEA_RELEASE_PREFIX/bin/linea"
+else
+  expected="$PWD/build/bin/linea"
+fi
+if [[ $(command -v linea) != "$expected" ]]; then
+  echo 'CPU shell selected a compiler from outside this checkout' >&2
+  exit 1
+fi
 if test "${1-}" = --check-shell; then
   echo 'CPU shell retains common checkout setup'
   exit 0
