@@ -1116,7 +1116,9 @@ and class count are inferred from its inputs and the module's output shape.
 For a fixed batch of continuous targets, use
 `trainer.fit_regression(inputs, targets, updates: n)`. Targets have the same
 row count as the inputs and the module's output width. The loss is the mean
-of squared residuals across all rows and output columns. For a custom loss,
+of squared residuals across all rows and output columns. Use
+`first.combine(last)` on two regression reports to weight each by its
+scalar target count and calculate RMSE from the combined MSE. For a custom loss,
 `trainer.fit_objective(inputs, targets, &loss, updates: n)` records the
 callback once with the graph, prediction and target. Return a scalar graph
 value, for example by reducing the elementwise loss with `&graph.mean(values)`.
