@@ -10123,6 +10123,7 @@ const RequestValues = struct {
     fn appendIncident(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId, edge: EdgeId) !void {
         const id = try self.ensureTopology(gpa, value);
         const previous = self.topologies.items(.last_incident)[id.index()];
+        std.debug.assert(previous == .none or previous.index() < edge.index());
         if (previous == .none) {
             self.topologies.items(.first_incident)[id.index()] = edge;
         } else {
@@ -10374,12 +10375,17 @@ const RequestValues = struct {
     }
 
     fn project(self: *RequestValues, flow: *RequestFlow, value: ValueId, key: Key) !ValueId {
+        const id = try self.projectRow(flow, value, key);
+        return self.projection_progress.values()[id.index()].child;
+    }
+
+    fn projectRow(self: *RequestValues, flow: *RequestFlow, value: ValueId, key: Key) !ChildId {
         // Reserve the row once. Constructing its value only appends facts,
         // values and ancestry. Publish the child before seeding can project
         // other rows and invalidate the map's pointers.
         const entry = try self.projection_progress.getOrPut(flow.gpa, .{ .value = value, .key = key });
-        if (entry.found_existing) return entry.value_ptr.child;
         const id: ChildId = @enumFromInt(entry.index);
+        if (entry.found_existing) return id;
         var linked = false;
         errdefer if (!linked) {
             _ = self.projection_progress.pop();
@@ -10417,7 +10423,7 @@ const RequestValues = struct {
         if (componentReceivesRootRequest(pool, key, child_type))
             try flow.graph().connect(self.rootFact(value), self.rootFact(child));
         try self.schedule(flow, id);
-        return child;
+        return id;
     }
 
     /// Only written formal nominal argument positions constrain lexical
@@ -10576,17 +10582,23 @@ const RequestValues = struct {
                     .creator_result => if (projection.key != .creator_result) continue,
                 }
                 const backward = edge.backward_demand and projection.key != .type_argument and projection.key != .creator_result;
-                if (edge.source == projection.value) {
-                    if (backward) continue;
-                    const other = try self.project(flow, edge.destination, projection.key);
-                    try self.link(flow, child, other, edge.projected_modes);
+                const forward = edge.source == projection.value;
+                if (forward and backward) continue;
+                const peer = if (forward) edge.destination else edge.source;
+                const peer_id = try self.projectRow(flow, peer, projection.key);
+                const other = self.projection_progress.values()[peer_id.index()];
+                // Each endpoint's incident list is in edge insertion order.
+                // The first endpoint to visit this edge creates the same
+                // directed child link either way. Both endpoints still advance
+                // their cursors, but only the first needs to probe the edge map.
+                // A call with backward demand only propagates from its target.
+                if (!backward and other.last_edge != .none and other.last_edge.index() >= index.index()) continue;
+                if (forward) {
+                    try self.link(flow, child, other.child, edge.projected_modes);
+                } else if (backward) {
+                    try self.linkCall(flow, other.child, child);
                 } else {
-                    const other = try self.project(flow, edge.source, projection.key);
-                    if (backward) {
-                        try self.linkCall(flow, other, child);
-                    } else {
-                        try self.link(flow, other, child, edge.projected_modes);
-                    }
+                    try self.link(flow, other.child, child, edge.projected_modes);
                 }
             }
 
