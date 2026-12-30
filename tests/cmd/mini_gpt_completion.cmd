@@ -50,11 +50,16 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   1
   $ grep -c 'gap_bits_per_token' eval.json
   1
-  $ grep -c '"profile":{"population":"all_queries","distributed":false,"windows":\[{"index":0,"start":0,"first_scored_query":0}\]}' eval.json
+  $ grep -c '"profile":{"population":"all_queries","attention_population":"all_queries","distributed":false,"windows":\[{"index":0,"start":0,"first_scored_query":0}\]}' eval.json
   1
   $ ./demo evaluate resumed corpus --device cpu --profile --profile-distributed --provenance distributed.json > distributed.log
-  $ grep -c '"profile":{"population":"all_queries","distributed":true,"windows":\[{"index":[1-9]' distributed.json
+  $ grep -c '"profile":{"population":"all_queries","attention_population":"all_queries","distributed":true,"windows":\[{"index":[1-9]' distributed.json
   1
+  $ ./demo evaluate resumed corpus --device cpu --split 10 --profile --profile-distributed --profile-scored-attention --provenance scored.json > scored.log
+  $ grep -c '"attention_population":"scored_queries"' scored.json
+  1
+  $ ./demo evaluate resumed corpus --device cpu --profile-scored-attention > refusal 2>&1
+  [64]
   $ printf 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' > other
   $ ./demo evaluate resumed other --device cpu --provenance other.json > other.log
   $ grep -c '^validation targets 103 ' other.log

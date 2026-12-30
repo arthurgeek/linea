@@ -125,6 +125,9 @@ struct EvaluationArguments {
     /// select one central window from each equal-sized group of validation windows
     @cli.option("--profile-distributed")
     distributed: Bool,
+    /// exclude repeated validation prefixes from attention statistics
+    @cli.option("--profile-scored-attention")
+    scored_attention: Bool,
     /// percentage of the supplied corpus to score from the end (default 100)
     @cli.option("--split")
     split: Option[String],

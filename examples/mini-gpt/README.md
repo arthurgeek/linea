@@ -97,8 +97,12 @@ consecutive groups of the selected windows. The first groups receive any
 remainder. For sampled evaluation this uses the seeded draw order.
 The evaluation receipt records the window indices, starting offsets,
 first scored queries and the profiled query population.
-The profile includes all queries in those windows, including repeated
-prefixes. It reports per-layer activation and branch statistics and
+By default the profile includes all queries in those windows, including
+repeated prefixes. Use `--profile-scored-attention` with `--profile` to
+restrict attention statistics to scored queries. Each query still sees
+its full available history. The receipt records the attention population
+separately. Residual and activation statistics use all queries.
+The profile reports per-layer activation and branch statistics and
 nearest-rank p50, p90 and p99 of the variance across features in each
 residual row. Each head reports mean peak probability, mean distance in
 tokens, entropy divided by the log of the visible key count, and the

@@ -1425,7 +1425,12 @@ element count and zero count after activation. Profiling selects
 intermediates of the original packed forward computation. The plan retains
 the selected outputs. The host staging buffer holds one layer at a time,
 including the attention probabilities for `profile_details`. Use bounded
-batches when observing deep or wide models.
+batches when observing deep or wide models. To compare attention over
+specific positions, pass one half-open `AttentionQueryRange` per window
+to `profile_details` through `attention_queries`. Each range selects
+queries while retaining their original positions and available keys.
+Omit the option to observe every query. Residual and activation statistics
+always cover every row.
 
 `nn.FeedForward[width, expanded]` stores the two affine projections using
 output-major weights. Resident feed-forward uses the same logical layout

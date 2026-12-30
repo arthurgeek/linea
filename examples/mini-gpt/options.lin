@@ -212,6 +212,7 @@ struct EvaluationInvocation {
     profile: Bool,
     profile_windows: UInt64,
     distributed: Bool,
+    scored_attention: Bool,
     provenance: Option[Str],
 }
 
@@ -234,6 +235,9 @@ impl EvaluationInvocation {
         if values.distributed && !values.profile {
             return .Err(.InvalidValue("--profile-distributed requires --profile"))
         }
+        if values.scored_attention && !values.profile {
+            return .Err(.InvalidValue("--profile-scored-attention requires --profile"))
+        }
         let profile_windows = count.unwrap_or(1)
         if profile_windows == 0 {
             return .Err(.InvalidValue("--profile-windows must be positive"))
@@ -246,7 +250,7 @@ impl EvaluationInvocation {
         } else {
             .None
         }
-        .Ok(.{ corpus, span, samples, seed, split, probe, training_seed, profile = values.profile, profile_windows, distributed = values.distributed, provenance = option_view(values.provenance) })
+        .Ok(.{ corpus, span, samples, seed, split, probe, training_seed, profile = values.profile, profile_windows, distributed = values.distributed, scored_attention = values.scored_attention, provenance = option_view(values.provenance) })
     }
 }
 

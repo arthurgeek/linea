@@ -200,6 +200,7 @@ struct ProfileWindow {
 @derive(json.Encode, Release)
 struct ProfileSelection {
     population: Str,
+    attention_population: Str,
     distributed: Bool,
     windows: mem.Vec[ProfileWindow, mem.SystemAllocator],
 }
@@ -282,7 +283,7 @@ fn load_evaluation(path: Str, vocabulary: DecoderVocabulary, split: UInt64) -> R
 }
 
 fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, bytes: mem.Slice[UInt8]) -> Result[UInt8, AppError] {
-    let { corpus, span, samples, seed, split, probe, training_seed, profile, profile_windows, distributed, provenance } = invocation
+    let { corpus, span, samples, seed, split, probe, training_seed, profile, profile_windows, distributed, scored_attention, provenance } = invocation
     let config = resolve_policy(info.config, request, archived: true)
     let context = span.unwrap_or(config.geometry.context)
     if context == 0 || context > config.geometry.context {
@@ -317,6 +318,10 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     defer let selection: Option[ProfileSelection] = if profile {
         defer var chosen: mem.Vec[ProfileWindow] = mem.Vec.new()
         &chosen.reserve(profile_windows)?
+        defer var queries: mem.Vec[nn.AttentionQueryRange] = mem.Vec.new()
+        if scored_attention {
+            &queries.reserve(profile_windows)?
+        }
         defer var ids: mem.Vec[UInt32] = mem.Vec.new()
         &ids.reserve(profile_windows * windows.span())?
         for position in UInt64(0)..profile_windows {
@@ -327,10 +332,23 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
             }
             let (start, first_scored_query) = windows.at(index).unwrap()
             &chosen.push(.{ index, start, first_scored_query }).settled()?
+            if scored_attention {
+                &queries.push(.{ first = first_scored_query, end = windows.span() }).settled()?
+            }
             &ids.append_slice(validation.as_slice().subspan(start, windows.span()).unwrap())?
         }
         let first = copy(chosen[0])
-        defer let profiles = model.layers.profile_details(model.parameters, ids.as_slice(), profile_windows, windows.span(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
+        let attention_queries = if scored_attention {
+            Option.Some(queries.as_slice())
+        } else {
+            .None
+        }
+        let attention_population = if scored_attention {
+            "scored_queries"
+        } else {
+            "all_queries"
+        }
+        defer let profiles = model.layers.profile_details(model.parameters, ids.as_slice(), profile_windows, windows.span(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, attention_queries: attention_queries)?
         io.println("profile validation start {first.start} context {windows.span()} first scored query {first.first_scored_query} windows {profile_windows}")?
         for layer in UInt64(0)..profiles.length() {
             let detail = profiles.as_slice().get(layer).unwrap()
@@ -354,7 +372,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
                 }
             }
         }
-        .Some(.{ population = "all_queries", distributed, windows = chosen })
+        .Some(.{ population = "all_queries", attention_population, distributed, windows = chosen })
     } else {
         .None
     }
@@ -367,7 +385,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     let indexed = info.kind == .Indexed
     let backend = backend_name(device)?
     defer let receipt = EvaluationProvenance {
-        schema_version = 7,
+        schema_version = 8,
         application_schema = if indexed {
             application_schema
         } else {
