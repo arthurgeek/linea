@@ -96,8 +96,10 @@ pub fn prepare(
         gpa.free(sources);
     }
 
-    return prepareSources(gpa, io, module, prefix, keep, retain_failure, native_metal, sources, @min(4, std.Thread.getCpuCount() catch 1));
+    return prepareSources(gpa, io, module, prefix, keep, retain_failure, native_metal, sources, @min(max_workers, std.Thread.getCpuCount() catch 1));
 }
+
+const max_workers = 8;
 
 fn prepareSources(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, prefix: []const u8, keep: bool, retain_failure: bool, native_metal: bool, sources: []const backend.Source, width: usize) !Result {
     var root_count: usize = 0;
@@ -121,10 +123,12 @@ fn prepareSources(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module,
     // Profiles for one image share state and output paths. Only independent
     // images can run in parallel. Keep the working set bounded and publish
     // the resulting images and diagnostics in the original source order.
-    std.debug.assert(width > 0 and width <= 4);
+    std.debug.assert(width > 0 and width <= max_workers);
     var start: usize = 0;
     while (start < sources.len) {
-        var batch: [4]ImageJob = undefined;
+        // A large translated kernel must not hold up the next short one.
+        // Limit speculative work and private arenas to four jobs per worker.
+        var batch: [4 * max_workers]ImageJob = undefined;
         var count: usize = 0;
         var group: std.Io.Group = .init;
         defer {
@@ -134,20 +138,19 @@ fn prepareSources(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module,
                 job.arena.deinit();
             }
         }
-        while (count < width and start < sources.len) : (count += 1) {
+        while (count < 4 * width and start < sources.len) : (count += 1) {
             const first = start;
             std.debug.assert(sources[first].profile == .software);
             start += 1;
             while (start < sources.len and sources[start].profile != .software) start += 1;
             const job = &batch[count];
             job.* = .{ .sources = sources[first..start] };
-            if (width == 1 or (count == 0 and start == sources.len)) {
-                job.run(io, module, prefix, native_metal);
-            } else {
-                group.concurrent(io, ImageJob.run, .{ job, io, module, prefix, native_metal }) catch
-                    job.run(io, module, prefix, native_metal);
-            }
         }
+        var queue: ImageQueue = .{ .jobs = batch[0..count] };
+        for (1..@min(width, count)) |_| {
+            group.concurrent(io, ImageQueue.run, .{ &queue, io, module, prefix, native_metal }) catch break;
+        }
+        queue.run(io, module, prefix, native_metal);
         try group.await(io);
         for (batch[0..count]) |*job| {
             // Transfer ownership of the recorded paths before any fallible
@@ -167,6 +170,21 @@ fn prepareSources(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module,
     succeeded = true;
     return .{ .images = .{ .images = images, .files = if (keep) files else .{} } };
 }
+
+const ImageQueue = struct {
+    jobs: []ImageJob,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *ImageQueue, io: std.Io, module: *const mir.Module, prefix: []const u8, native_metal: bool) void {
+        while (true) {
+            const index = self.next.fetchAdd(1, .monotonic);
+            if (index >= self.jobs.len) return;
+            const job = &self.jobs[index];
+            job.run(io, module, prefix, native_metal);
+            if ((job.result catch return) != null) return;
+        }
+    }
+};
 
 const ImageJob = struct {
     sources: []const backend.Source,
@@ -414,7 +432,7 @@ test "driver GPU parallel preparation preserves source order and cleans failed b
     };
     var serial = (try prepareSources(gpa, io, &module, prefix, false, false, false, &sources, 1)).images;
     defer serial.deinit(gpa);
-    var parallel = (try prepareSources(gpa, io, &module, prefix, true, false, false, &sources, 3)).images;
+    var parallel = (try prepareSources(gpa, io, &module, prefix, true, false, false, &sources, 2)).images;
     defer parallel.deinit(gpa);
     try t.expectEqual(sources.len, parallel.images.len);
     for (sources, serial.images, parallel.images) |source, original, image| {
@@ -423,7 +441,7 @@ test "driver GPU parallel preparation preserves source order and cleans failed b
     }
     removeRecordedInputs(io, parallel.files.paths.items);
     sources[1].mlir = "invalid";
-    const failure = (try prepareSources(gpa, io, &module, prefix, false, false, false, &sources, 3)).failure;
+    const failure = (try prepareSources(gpa, io, &module, prefix, false, false, false, &sources, 2)).failure;
     defer gpa.free(failure.output);
     for (parallel.files.paths.items) |path| try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
 }
