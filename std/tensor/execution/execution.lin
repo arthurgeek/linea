@@ -9,7 +9,7 @@ import std.testing
 
 pub alias DeviceRequest = gpu.DeviceRequest
 
-@derive(Display, Release, From[tensor.CpuError], From[gpu.GpuError], From[mem.Oom], From[tensor.GradientError])
+@derive(Display, Release, From[mem.Oom], From[tensor.GradientError])
 pub enum ExecutionError {
     Cpu(tensor.CpuError),
     Gpu(gpu.GpuError),
@@ -17,6 +17,24 @@ pub enum ExecutionError {
     Gradient(tensor.GradientError),
     Shape,
     DeviceMismatch,
+}
+
+impl From[tensor.CpuError] for ExecutionError {
+    fn from(sink source: tensor.CpuError) -> Self {
+        match source {
+            Shape => .Shape,
+            Allocation(reason) => .Cpu(.Allocation(reason)),
+        }
+    }
+}
+
+impl From[gpu.GpuError] for ExecutionError {
+    fn from(sink source: gpu.GpuError) -> Self {
+        if source == .Shape {
+            return .Shape
+        }
+        .Gpu(source)
+    }
 }
 
 @(opaque, derive(Release))
@@ -284,6 +302,10 @@ fn verify_plan(context: Context) -> Result[(), testing.Failure] {
     testing.assert_eq(integers.as_slice(), [Float32(10.0).to_bits()].as_slice(), "typed output")?
     defer let left = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
     defer let right = context.input([Float32(3.0), 4.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let invalid_reduction = left.mean_keep_dims([UInt64(0), 0])
+    testing.assert(match read invalid_reduction { Err(Shape) => true, _ => false }, "reduction axes error")?
+    defer let invalid_permutation = left.permute_axes([UInt64(0), 0])
+    testing.assert(match read invalid_permutation { Err(Shape) => true, _ => false }, "permutation error")?
     defer let wrong_shape = left.add(right)
     testing.assert(match read wrong_shape { Err(Shape) => true, _ => false }, "addition shape error")?
     defer let product = context.matmul(left, right).unwrap()
@@ -296,7 +318,7 @@ fn verify_plan(context: Context) -> Result[(), testing.Failure] {
     defer let observed = centered.snapshot().unwrap()
     testing.assert_eq(observed.as_slice(), [Float32(-1.0), 0.0, 1.0, -3.0, 0.0, 3.0].as_slice(), "broadcast subtracts row means")?
     defer let invalid_axis = rows.mean_keep_dims([UInt64(2)])
-    testing.assert(invalid_axis.is_err(), "out-of-range axis admitted")?
+    testing.assert(match read invalid_axis { Err(Shape) => true, _ => false }, "out-of-range axis error")?
     defer let columns = context.input([Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(3)]).unwrap()
     defer let shifted: Array[Float32, 2] = rows.zip_broadcast(columns, subtract).unwrap()
     defer let shifted_values = shifted.snapshot().unwrap()
@@ -314,12 +336,12 @@ fn verify_plan(context: Context) -> Result[(), testing.Failure] {
     defer let probabilities = normalized.snapshot().unwrap()
     testing.assert_eq(probabilities.as_slice(), [Float32(0.5), 0.5, 0.5, 0.5].as_slice(), "nontrailing axis softmax")?
     defer let invalid_softmax = equal_columns.softmax(axis: 2)
-    testing.assert(invalid_softmax.is_err(), "invalid softmax axis admitted")?
+    testing.assert(match read invalid_softmax { Err(Shape) => true, _ => false }, "invalid softmax axis error")?
     defer let empty_normalized = empty_rows.softmax(axis: 1).unwrap()
     testing.assert_eq(empty_normalized.dimensions(), [UInt64(2), 0], "empty softmax retains shape")?
     defer let wrong_width = context.input([Float32(0.0), 1.0].as_slice(), [UInt64(2)]).unwrap()
     defer let invalid_shape: Result[Array[Float32, 2], ExecutionError] = rows.zip_broadcast(wrong_width, subtract)
-    testing.assert(invalid_shape.is_err(), "incompatible broadcast admitted")
+    testing.assert(match read invalid_shape { Err(Shape) => true, _ => false }, "incompatible broadcast error")
 }
 
 test "ordinary execution context reuses CPU pointwise functions and typed values" {

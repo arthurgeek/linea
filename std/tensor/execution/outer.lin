@@ -109,7 +109,7 @@ impl Context {
     /// instance and successful rebind. The frame keeps the cache borrowed.
     pub fn prepare_outer_tiles[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, let tile: UInt64](self: Self, inout cache: OuterCache[L, R, tile]) -> Result[OuterFrame[L, R, tile], ExecutionError] where borrows(.Ok: cache) {
         let width = copy(cache.width) else {
-            return .Err(.Cpu(.Shape))
+            return .Err(.Shape)
         }
         match read self.device {
             None => .Ok(.Host(cache.columns.as_slice(), width, cache.rows.as_slice())),
@@ -171,7 +171,7 @@ impl[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuAri
 
     pub fn map_into_observed[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, K: tensor.OuterMapKernel[L, R, T], O: OuterComputeObserver](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], kernel: K, inout observer: O, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
         if tensor.element_count(self.dimensions()) != .Some(destination.length()) || policy.worker_limit() == 0 {
-            return .Err(.Cpu(.Shape))
+            return .Err(.Shape)
         }
         match read self {
             Host(columns, width, rows) => {
@@ -196,7 +196,7 @@ impl[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuAri
 
     pub fn map_simd_into_observed[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, K: tensor.OuterMapKernel[L, R, T], O: OuterComputeObserver](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], kernel: K, inout observer: O, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
         if tensor.element_count(self.dimensions()) != .Some(destination.length()) || policy.worker_limit() == 0 {
-            return .Err(.Cpu(.Shape))
+            return .Err(.Shape)
         }
         match read self {
             Host(columns, width, rows) => {
@@ -222,7 +222,7 @@ impl[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuAri
     pub fn constant_into_observed[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, C: OuterConstant[T], O: OuterComputeObserver](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], constant: C, inout observer: O, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
         let _ = borrow constant
         if tensor.element_count(self.dimensions()) != .Some(destination.length()) || policy.worker_limit() == 0 {
-            return .Err(.Cpu(.Shape))
+            return .Err(.Shape)
         }
         match read self {
             Host(_, width, rows) => {
@@ -322,7 +322,7 @@ fn verify_outer_context(context: Context) -> Result[(), testing.Failure] {
         defer let prepared = context.prepare_outer_tiles(&cache).unwrap()
         defer var wrong = mem.Vec.filled(5, UInt32(99)).unwrap()
         testing.assert(match prepared.map_into_observed(&wrong, TestOuter {}, &observer) {
-            Err(Cpu(Shape)) => true,
+            Err(Shape) => true,
             _ => false,
         }, "wrong destination shape refused in either domain")?
         testing.assert_eq(wrong.as_slice(), [UInt32(99), 99, 99, 99, 99].as_slice(), "refused destination unchanged")?
@@ -341,7 +341,7 @@ fn verify_outer_context(context: Context) -> Result[(), testing.Failure] {
     }
     var fail = inout [] |inout _x: mem.Vec[[Float32; 2]], inout y: mem.Vec[Float32]| -> Result[(), ExecutionError] {
         y[0] = 99.0
-        .Err(.Cpu(.Shape))
+        .Err(.Shape)
     }
     testing.assert((&cache.rebind(3, &fail)).is_err(), "failed rebind was accepted")?
     let invalid = context.prepare_outer_tiles(&cache)
@@ -351,7 +351,7 @@ fn verify_outer_context(context: Context) -> Result[(), testing.Failure] {
                 frame.release()
                 false
             },
-            Err(Cpu(Shape)) => true,
+            Err(Shape) => true,
             Err(_) => false,
         },
         "partially rebound cache remained usable",

@@ -242,7 +242,7 @@ test "fixed and runtime-row matrices retain checked shapes on CPU" {
     let no_weights: [[Float32; 2]; 0] = []
     defer let weights = context.matrix(no_weights).unwrap()
     defer let overflow = huge.matmul(weights, on: context)
-    testing.assert(match read overflow { Err(Cpu(Shape)) => true, _ => false }, "overflowing output geometry admitted")
+    testing.assert(match read overflow { Err(Shape) => true, _ => false }, "overflowing output geometry admitted")
 }
 
 test "fixed and runtime-row matrices retain checked shapes on GPU" {
