@@ -178,7 +178,7 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
     const sanitize = try workflowJob(workflow, "sanitize");
-    try testing.expectEqualStrings("timeout-minutes: ${{ matrix.part == 'transcripts' && 120 || 75 }}", try onlyLineWith(sanitize, "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: ${{ matrix.part == 'transcripts' && 300 || 75 }}", try onlyLineWith(sanitize, "timeout-minutes:"));
     try testing.expect(std.mem.indexOf(u8, sanitize, "run: .github/scripts/resource-log.sh start") != null);
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
@@ -276,7 +276,7 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         \\        run: |
         \\          .github/scripts/resource-log.sh follow & follower=$!
         \\          trap 'kill "$follower" 2>/dev/null || true' EXIT
-        \\          nix develop --command bash -ec 'for part in {1..16}; do echo "Library shard $part/16"; zig build run --release=safe -- test std --shard "$part/16"; done'
+        \\          nix develop --command bash -ec 'for part in {1..48}; do echo "Library shard $part/48"; zig build run --release=safe -- test std --shard "$part/48"; done'
     , try stepText(unit, "The library's own tests pass"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, "zig build example-tests "));
     try testing.expectEqualStrings(
@@ -284,7 +284,7 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         \\        run: nix develop --command zig build example-tests -Dwalkers=${{ github.event_name == 'push' && 1 || 2 }}
     , try stepText(check, "The examples' own tests pass"));
     try expectPrunesCheckedLibraries(unit);
-    try testing.expectEqualStrings("timeout-minutes: 120", try onlyLineWith(unit, "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: 240", try onlyLineWith(unit, "timeout-minutes:"));
 }
 
 test "CI runs the optimised corpus and the soundness property in lanes every pull request requires" {
@@ -300,7 +300,7 @@ test "CI runs the optimised corpus and the soundness property in lanes every pul
         \\          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
     , try stepText(try workflowJob(workflow, "optimised-corpus"), "Conformance suite, optimised"));
     try expectPrunesCheckedLibraries(try workflowJob(workflow, "optimised-corpus"));
-    try testing.expectEqualStrings("timeout-minutes: 180", try onlyLineWith(try workflowJob(workflow, "optimised-corpus"), "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: 300", try onlyLineWith(try workflowJob(workflow, "optimised-corpus"), "timeout-minutes:"));
     try testing.expectEqualStrings(
         \\      - name: Soundness matrix and generated storage programs
         \\        run: |

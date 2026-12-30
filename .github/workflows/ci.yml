@@ -231,7 +231,7 @@ jobs:
       - name: The library's own tests pass
         if: ${{ github.event_name == 'push' }}
         run: |
-          nix develop --command bash -ec 'for part in {1..16}; do echo "Library shard $part/16"; zig build run -- test std --shard "$part/16"; done'
+          nix develop --command bash -ec 'for part in {1..48}; do echo "Library shard $part/48"; zig build run -- test std --shard "$part/48"; done'
 
       # The examples', for the same reason and against the same hole: the suite
       # runs one of these as a case and compares its transcript, so a run that
@@ -314,9 +314,10 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sanitize == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # The address-sanitized transcript job reached 75 minutes while still
-    # compiling serially after the examples. Preserve its single walker.
-    timeout-minutes: ${{ matrix.part == 'transcripts' && 120 || 75 }}
+    # A 16-way library partition reached 13.9 GB in the third shard.
+    # Smaller compilation roots reduce peak memory at the cost of extra
+    # sequential builds. Keep ordinary case and runtime jobs independently bounded.
+    timeout-minutes: ${{ matrix.part == 'transcripts' && 300 || 75 }}
     strategy:
       fail-fast: false
       matrix:
@@ -473,7 +474,7 @@ jobs:
     # On PR #264 the ReleaseSafe unit tests and guide took 58 minutes
     # before the library tests began. A cold build also needs time for
     # the compiler and the standard library test executables.
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
 
@@ -551,7 +552,7 @@ jobs:
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nix develop --command bash -ec 'for part in {1..16}; do echo "Library shard $part/16"; zig build run --release=safe -- test std --shard "$part/16"; done'
+          nix develop --command bash -ec 'for part in {1..48}; do echo "Library shard $part/48"; zig build run --release=safe -- test std --shard "$part/48"; done'
 
       - name: Keep the newest checked libraries
         if: ${{ !cancelled() && steps.outcomes_restore.outcome == 'success' && steps.outcomes_restore.outputs.cache-hit != 'true' }}
@@ -583,10 +584,9 @@ jobs:
     if: ${{ needs.changes.outputs.optimised-corpus == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     # Without a matching outcome cache, the corpus builds and runs every case.
-    # Cold four-vCPU runs have reached the two-hour limit while still running
-    # transcripts. Allow another hour for those runs while retaining a bound
-    # on stalled jobs.
-    timeout-minutes: 180
+    # Cold four-vCPU runs reached two hours before the smaller library
+    # partitions. Allow for the additional compiler invocations.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v7
 

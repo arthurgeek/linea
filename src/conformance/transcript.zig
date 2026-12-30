@@ -369,13 +369,15 @@ pub fn exclusive(text: []const u8) bool {
 }
 
 pub fn deadlineSeconds(text: []const u8) u32 {
-    return if (exclusive(text)) 3600 else default_timeout_seconds;
+    // The library transcript compiles 48 disjoint sets of roots serially.
+    // Its budget is independent of the ten-minute ordinary command limit.
+    return if (exclusive(text)) 10800 else default_timeout_seconds;
 }
 
 test "exclusive transcripts reserve a separate phase and a bounded deadline" {
     const testing = std.testing;
     try testing.expect(exclusive("Exclusive transcript.\n  $ echo yes\n"));
-    try testing.expectEqual(@as(u32, 3600), deadlineSeconds("Exclusive transcript.\n"));
+    try testing.expectEqual(@as(u32, 10800), deadlineSeconds("Exclusive transcript.\n"));
     try testing.expectEqual(default_timeout_seconds, deadlineSeconds("A note.\nExclusive transcript.\n"));
 }
 
