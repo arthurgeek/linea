@@ -1,6 +1,7 @@
 #include "gpu_metal.h"
 
 #include <stddef.h>
+#include <errno.h>
 #include <stdlib.h>
 
 #if defined(__APPLE__)
@@ -132,7 +133,8 @@ struct linea_metal_device *linea_metal_open(void *device, void *event) {
     struct metal_api *a = &d->api;
     void *pool = a->pool_push();
     d->native_device = a->object(device, a->selector("retain"));
-    if (linea_metal_matrix_pipeline(d)) {
+    int failure;
+    if (linea_metal_matrix_pipeline(d, &failure)) {
         d->queue = a->object(device, a->selector("newCommandQueue"));
         if (d->queue) d->event = a->object(event, a->selector("retain"));
     }
@@ -285,7 +287,8 @@ void *linea_metal_pipeline_new(struct linea_metal_device *d, const char *source,
     return pipeline;
 }
 
-void *linea_metal_matrix_pipeline(struct linea_metal_device *d) {
+void *linea_metal_matrix_pipeline(struct linea_metal_device *d, int *failure) {
+    *failure = -ENODEV;
     if (!d || !d->native_device) return NULL;
     if (d->pipeline) return d->pipeline;
     struct metal_api *a = &d->api;
@@ -295,7 +298,7 @@ void *linea_metal_matrix_pipeline(struct linea_metal_device *d) {
     size_t size = 0;
     for (size_t i = 0; i < line_count; ++i) size += strlen(linea_metal_matrix_source[i]);
     char *source = malloc(size);
-    if (!source) return NULL;
+    if (!source) { *failure = -ENOMEM; return NULL; }
     size_t at = 0;
     for (size_t i = 0; i < line_count; ++i) {
         const size_t length = strlen(linea_metal_matrix_source[i]);
@@ -338,13 +341,14 @@ void linea_metal_mps_plan_drop(struct linea_metal_mps_plan *plan) {
 
 struct linea_metal_mps_plan *linea_metal_mps_plan_new(struct linea_metal_device *d,
         uint32_t batches, uint32_t rows, uint32_t inner, uint32_t columns,
-        uint32_t transpose_left, uint32_t transpose_right) {
+        uint32_t transpose_left, uint32_t transpose_right, int *failure) {
+    *failure = -ENODEV;
     if (!d || !d->native_device || !d->mps || !batches || !rows || !inner || !columns ||
             inner > (1u << 20) || transpose_left > 1 || transpose_right > 1) return NULL;
     const uint32_t physical_rows[] = {transpose_left ? inner : rows, transpose_right ? columns : inner, rows};
     const uint32_t physical_columns[] = {transpose_left ? rows : inner, transpose_right ? inner : columns, columns};
     struct linea_metal_mps_plan *plan = calloc(1, sizeof(*plan));
-    if (!plan) return NULL;
+    if (!plan) { *failure = -ENOMEM; return NULL; }
     plan->device = d;
     struct metal_api *a = &d->api;
     void *pool = a->pool_push();
@@ -796,14 +800,15 @@ int linea_metal_buffer_write(struct linea_metal_device *device, void *buffer, ui
 int linea_metal_buffer_read(struct linea_metal_device *device, void *buffer, uint64_t offset, void *data, uint64_t bytes) {
     (void)device; (void)buffer; (void)offset; (void)data; (void)bytes; return 0;
 }
-void *linea_metal_matrix_pipeline(struct linea_metal_device *device) { (void)device; return NULL; }
+void *linea_metal_matrix_pipeline(struct linea_metal_device *device, int *failure) { (void)device; *failure = -ENODEV; return NULL; }
 void *linea_metal_pipeline_new(struct linea_metal_device *device, const char *source, uint64_t source_bytes, const char *entry) {
     (void)device; (void)source; (void)source_bytes; (void)entry; return NULL;
 }
 int linea_metal_enable_mps(struct linea_metal_device *device) { (void)device; return 0; }
 struct linea_metal_mps_plan *linea_metal_mps_plan_new(struct linea_metal_device *device,
         uint32_t batches, uint32_t rows, uint32_t inner, uint32_t columns,
-        uint32_t transpose_left, uint32_t transpose_right) {
+        uint32_t transpose_left, uint32_t transpose_right, int *failure) {
+    *failure = -ENODEV;
     (void)device; (void)batches; (void)rows; (void)inner; (void)columns;
     (void)transpose_left; (void)transpose_right; return NULL;
 }

@@ -33,7 +33,9 @@ int linea_metal_buffer_read(struct linea_metal_device *device, void *buffer,
     uint64_t offset, void *data, uint64_t bytes);
 /* Borrow the qualified SIMD-group product pipeline; the device owns it.
  * The caller serializes the first request. */
-void *linea_metal_matrix_pipeline(struct linea_metal_device *device);
+/* On refusal, failure distinguishes unavailable capability from a host
+ * allocation failure. Only an unavailable capability permits another plan. */
+void *linea_metal_matrix_pipeline(struct linea_metal_device *device, int *failure);
 void *linea_metal_pipeline_new(struct linea_metal_device *device, const char *source,
     uint64_t source_bytes, const char *entry);
 struct linea_metal_binding {
@@ -72,7 +74,7 @@ struct linea_metal_mps_plan;
 int linea_metal_enable_mps(struct linea_metal_device *device);
 struct linea_metal_mps_plan *linea_metal_mps_plan_new(struct linea_metal_device *device,
     uint32_t batches, uint32_t rows, uint32_t inner, uint32_t columns,
-    uint32_t transpose_left, uint32_t transpose_right);
+    uint32_t transpose_left, uint32_t transpose_right, int *failure);
 void linea_metal_mps_plan_drop(struct linea_metal_mps_plan *plan);
 struct linea_metal_command *linea_metal_mps_prepare(struct linea_metal_mps_plan *plan,
     void *left, uint64_t left_offset, void *right, uint64_t right_offset,

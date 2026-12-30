@@ -3379,7 +3379,8 @@ static int metal_matrix_buffers(struct gpu_submission *s) {
  * Plans are bounded by device cache lifetime;
  * the encoded MPS command retains its own product and matrix views across
  * eviction. The generated indirect command remains the safe alternative. */
-static struct gpu_mps_cached_plan *mps_cached_plan(struct gpu_submission *s, const uint32_t dimensions[5]) {
+static struct gpu_mps_cached_plan *mps_cached_plan(struct gpu_submission *s, const uint32_t dimensions[5], int *failure) {
+    *failure = -ENODEV;
     struct gpu_device *d = s->device;
     struct gpu_mps_cached_plan *cached = NULL;
     for (unsigned i = 0; i < matrix_plan_slots; ++i) {
@@ -3393,7 +3394,7 @@ static struct gpu_mps_cached_plan *mps_cached_plan(struct gpu_submission *s, con
         const uint64_t plane = (uint64_t)dimensions[1] * dimensions[3];
         if (!plane || dimensions[0] % plane) return NULL;
         struct linea_metal_mps_plan *plan = linea_metal_mps_plan_new(d->metal,
-            (uint32_t)(dimensions[0] / plane), dimensions[1], dimensions[2], dimensions[3], !!(dimensions[4] & 2), dimensions[4] & 1);
+            (uint32_t)(dimensions[0] / plane), dimensions[1], dimensions[2], dimensions[3], !!(dimensions[4] & 2), dimensions[4] & 1, failure);
         if (!plan) return NULL;
         cached = &d->mps_plans[d->next_mps_plan];
         d->next_mps_plan = (d->next_mps_plan + 1) % matrix_plan_slots;
@@ -3405,8 +3406,9 @@ static struct gpu_mps_cached_plan *mps_cached_plan(struct gpu_submission *s, con
 }
 
 static VkResult prepare_mps_candidate(struct gpu_submission *s, uint64_t wait_value, uint64_t signal_value, const char *label) {
-    struct gpu_mps_cached_plan *cached = mps_cached_plan(s, s->metal_dimensions);
-    if (!cached) return VK_ERROR_FEATURE_NOT_PRESENT;
+    int failure;
+    struct gpu_mps_cached_plan *cached = mps_cached_plan(s, s->metal_dimensions, &failure);
+    if (!cached) return failure == -ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_FEATURE_NOT_PRESENT;
     s->metal_mps_command = linea_metal_mps_prepare_timeline(cached->plan,
         s->metal_buffers[0], s->input->offset, s->metal_buffers[1], s->right->offset,
         s->metal_buffers[2], s->output->offset, wait_value, signal_value, label, &s->metal_mps_named);
@@ -3620,12 +3622,13 @@ static uint32_t native_bindings(struct gpu_device *d, const struct gpu_native_en
  * the conditional SIMD product and the conditional strict fallback in
  * ordered encoders of one command buffer. No host decision splits the
  * dependency chain. */
-static void *native_matrix_pipeline(struct gpu_device *d) {
+static void *native_matrix_pipeline(struct gpu_device *d, int *failure) {
+    *failure = -ENODEV;
     if (d->metal_disabled) return NULL;
     if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
     if (!d->metal_attempted) {
-        d->metal_attempted = 1;
-        d->native_matrix_pipeline = linea_metal_matrix_pipeline(d->metal);
+        d->native_matrix_pipeline = linea_metal_matrix_pipeline(d->metal, failure);
+        d->metal_attempted = d->native_matrix_pipeline != NULL || *failure == -ENODEV;
         if (d->native_matrix_pipeline && d->profile_enabled) {
             d->metal_pipeline_identity = profile_identity();
             d->metal_shader_hash = (unsigned long)linea_metal_shader_hash();
@@ -3662,8 +3665,9 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
     struct gpu_classified_grid grid;
     if (!matrix_classified_grid(d, push, 1, &grid)) return 0;
     const unsigned long classifier_started = s->profile ? profile_clock() : 0;
-    void *pipeline = d->metal_mps ? NULL : native_matrix_pipeline(d);
-    if (!d->metal_mps && !pipeline) return 0;
+    int failure;
+    void *pipeline = d->metal_mps ? NULL : native_matrix_pipeline(d, &failure);
+    if (!d->metal_mps && !pipeline) return failure == -ENODEV ? 0 : failure;
     VkResult acquired = VK_ERROR_FEATURE_NOT_PRESENT;
     uint32_t classifier_elements_per_thread = 1;
     struct gpu_native_entry packed;
@@ -3686,7 +3690,7 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
         acquired = acquire_pipeline(d, classifier.source, classifier.bytes, "linea_matmul_classify_accelerated", &s->classifier);
     if (acquired != VK_SUCCESS)
         return acquired == VK_ERROR_FEATURE_NOT_PRESENT && d->requested_matrix_provider != 1 ? 0 : (int)gpu_error(acquired);
-    int failure = -ENOMEM;
+    failure = -ENOMEM;
     if (s->profile) s->profile->metal.classifier_resources_ns = profile_clock() - classifier_started;
     const unsigned long alloc_started = s->profile ? profile_clock() : 0;
     long arguments = buffer_new_with_usage((uintptr_t)d, matrix_indirect_words * sizeof(uint32_t),
@@ -3735,9 +3739,9 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
     if (d->metal_mps) {
         if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
         const unsigned long started = s->profile ? profile_clock() : 0;
-        struct gpu_mps_cached_plan *cached = mps_cached_plan(s, dimensions);
-        failure = cached ? -EIO : -ENODEV;
+        struct gpu_mps_cached_plan *cached = mps_cached_plan(s, dimensions, &failure);
         if (cached) {
+            failure = -EIO;
             s->metal_command = linea_metal_mps_classified_prepare(cached->plan,
                 s->input->native_buffer, s->input->offset, s->right->native_buffer, s->right->offset,
                 s->output->native_buffer, s->output->offset, &commands[0], &commands[2], label);
@@ -4052,13 +4056,15 @@ enqueue_worker:;
     if (ordinary) pipeline_release(d, ordinary);
     return submission_enqueue(s, worker, follows_pending, groups != 0);
 fail:
-    /* No command was submitted on this path. The ordinary plan can still
-     * use the existing input and output reservation if optional setup failed. */
-    if ((classified || ordinary || native) && !atomic_load(&d->terminal)) {
+    /* Back off the failed optional plan even when the caller must observe
+     * the error. A matrix provider can retry only on a capability refusal.
+     * Workgroup tuning has its own ordinary pipeline already prepared. */
+    execution_finish_preparation(s, 0);
+    if ((classified || ordinary || native) && !atomic_load(&d->terminal) &&
+            (error == -ENODEV || (ordinary && !classified && !native))) {
         native = 0;
         discard_metal_recording(s);
         classified = 0;
-        execution_finish_preparation(s, 0);
         recording_destroy(d, &s->recording);
         s->recording = (struct gpu_recording){0};
         discard_classified_resources(s);
@@ -4803,10 +4809,11 @@ unsigned long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kerne
     struct gpu_kernel_selection image;
     struct gpu_native_entry classifier;
     struct gpu_classified_grid grid;
+    int failure;
     if (kernel_image(d, kernel, 1u << 2, &image) < 0 || image.input_bytes != 4 ||
         image.right_bytes != 4 || image.output_bytes != 4 ||
         !native_entry(image.native_entries, "linea_matmul_classify_accelerated", &classifier) ||
-        !matrix_classified_grid(d, push, 1, &grid) || (!d->metal_mps && !native_matrix_pipeline(d))) return 0;
+        !matrix_classified_grid(d, push, 1, &grid) || (!d->metal_mps && !native_matrix_pipeline(d, &failure))) return 0;
     return ((m - rows) << 16) | ((k - inner) << 8) | (n - columns);
 }
 

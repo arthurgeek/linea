@@ -159,7 +159,7 @@ struct fake_state {
     int mps_enable_failure, mps_plan_failure, mps_prepare_failure;
     unsigned metal_classifier, metal_final;
     int metal_prepare_failure, metal_completion_failure;
-    int native_batch_failure, native_pipeline_failure, native_buffer_failure;
+    int native_batch_failure, native_pipeline_failure, native_buffer_failure, matrix_alloc_failure;
     int native_float32_capability, native_guarded_pipeline_failure, native_compensated_pipeline_failure;
     unsigned native_float32_probes;
     unsigned native_live, native_batch_prepared, native_batch_commands;
@@ -266,8 +266,9 @@ void *test_metal_pipeline_new(struct linea_metal_device *device, const char *sou
             (state.native_compensated_pipeline_failure && (!strcmp(entry, "linea_compensated_sum") || !strcmp(entry, "linea_ordered_sum")))) return NULL;
     return native_object_new(0);
 }
-void *test_metal_matrix_pipeline(struct linea_metal_device *device) {
+void *test_metal_matrix_pipeline(struct linea_metal_device *device, int *failure) {
     REQUIRE(device == (void *)&metal_fixture_device);
+    if (state.matrix_alloc_failure) { *failure = -ENOMEM; return NULL; }
     if (!state.native_matrix) state.native_matrix = native_object_new(0);
     return state.native_matrix;
 }
@@ -389,8 +390,10 @@ void test_metal_command_drop(struct linea_metal_command *command) {
 int test_metal_enable_mps(struct linea_metal_device *device) { return device == (void *)&metal_fixture_device && !state.mps_enable_failure; }
 struct linea_metal_mps_plan *test_metal_mps_plan_new(struct linea_metal_device *device,
         uint32_t batches, uint32_t rows, uint32_t inner, uint32_t columns,
-        uint32_t transpose_left, uint32_t transpose_right) {
+        uint32_t transpose_left, uint32_t transpose_right, int *failure) {
     REQUIRE(device == (void *)&metal_fixture_device && batches && rows && inner && columns && transpose_left <= 1 && transpose_right <= 1);
+    if (state.matrix_alloc_failure) { *failure = -ENOMEM; return NULL; }
+    *failure = -ENODEV;
     if (state.mps_plan_failure) return NULL;
     struct linea_metal_mps_plan *plan = calloc(1, sizeof(*plan));
     REQUIRE(plan); plan->valid = 1;
@@ -1536,9 +1539,9 @@ static void explicit_backend_selection(void) {
 }
 
 static void native_matrix_retirement(void) {
-    enum { pipeline_refusal, prepare_refusal, accelerated_refusal, indirect_allocation_failure, terminal_failure, success, chain,
+    enum { pipeline_refusal, prepare_refusal, accelerated_refusal, indirect_allocation_failure, shader_allocation_failure, terminal_failure, success, chain,
            mps_plan_refusal, mps_refusal, mps_success, mps_chain, mps_terminal, mps_aligned32, mps_small_output,
-           mps_unaligned, mps_left, mps_both, auto_plan_refusal, auto_prepare_refusal, auto_allocation_failure, auto_success };
+           mps_unaligned, mps_left, mps_both, auto_plan_refusal, auto_prepare_refusal, auto_allocation_failure, auto_plan_allocation_failure, auto_success };
     for (unsigned scenario = pipeline_refusal; scenario <= auto_success; ++scenario) {
         reset();
         REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
@@ -1573,6 +1576,7 @@ static void native_matrix_retirement(void) {
         if (scenario == prepare_refusal) state.metal_prepare_failure = 1;
         if (scenario == accelerated_refusal) state.native_batch_failure = 1;
         if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure) state.native_buffer_failure = 1;
+        if (scenario == shader_allocation_failure || scenario == auto_plan_allocation_failure) state.matrix_alloc_failure = 1;
         if (scenario == terminal_failure || scenario == mps_terminal) state.metal_completion_failure = 1;
         if (scenario == mps_plan_refusal || scenario == auto_plan_refusal) state.mps_plan_failure = 1;
         if (scenario == mps_refusal || scenario == auto_prepare_refusal) state.mps_prepare_failure = 1;
@@ -1581,11 +1585,11 @@ static void native_matrix_retirement(void) {
             NULL, NULL, 0, layout, 1, 0);
         if (scenario == pipeline_refusal || scenario == prepare_refusal || scenario == mps_plan_refusal || scenario == mps_refusal ||
             scenario == accelerated_refusal || scenario == auto_prepare_refusal ||
-            scenario == indirect_allocation_failure || scenario == auto_allocation_failure) {
+            scenario == indirect_allocation_failure || scenario == auto_allocation_failure || state.matrix_alloc_failure) {
             REQUIRE(job < 0 && !state.metal_committed);
             if (scenario == mps_plan_refusal) REQUIRE(job == -ENODEV);
             if (scenario == mps_refusal || scenario == accelerated_refusal || scenario == auto_prepare_refusal) REQUIRE(job == -EIO);
-            if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure) REQUIRE(job == -ENOMEM);
+            if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure || state.matrix_alloc_failure) REQUIRE(job == -ENOMEM);
             REQUIRE(!state.native_batch_commands);
             REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->in_flight == 0);
         } else {
@@ -2512,8 +2516,19 @@ static void matrix_backs_off_failed_preparation(void) {
     for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
         measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
     inject("AllocateMemory", 0);
-    for (unsigned i = 0; i < 64; ++i)
-        measured_matrix(input, input, output, 16, 16, 16, 0);
+    state.dispatched_x = 4;
+    for (unsigned i = 0; i < 64; ++i) {
+        const unsigned submits = state.queue_submits;
+        long job = linea_gpu_matmul((unsigned long)input, (unsigned long)input, (unsigned long)output,
+            (uintptr_t)&matrix_images, 16, 16, 16);
+        if (job == -ENOMEM) {
+            REQUIRE(state.queue_submits == submits);
+            continue;
+        }
+        REQUIRE(job > 0 && state.queue_submits == submits + 1);
+        REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+    }
     REQUIRE(state.named_calls > 1 && state.named_calls <= 8);
     state.fail_name = NULL;
     unsigned tiled = 0;
@@ -2554,6 +2569,10 @@ static void matrix_overlapping_preparation_recovers(void) {
         const unsigned indirect = state.indirect_calls;
         long job = linea_gpu_matmul((unsigned long)input, (unsigned long)input, (unsigned long)output,
             (uintptr_t)&matrix_images, 16, 16, 16);
+        if (job == -ENOMEM) {
+            REQUIRE(i < 64 && state.indirect_calls == indirect);
+            continue;
+        }
         REQUIRE(job > 0);
         struct gpu_submission *submission = (struct gpu_submission *)(uintptr_t)job;
         REQUIRE(!submission->timing.started);
@@ -2944,20 +2963,16 @@ static void classified_matrix(void) {
         unsigned cpu = state.cpu_live, handles = state.live;
         if (failures[i].fail) inject(failures[i].fail, failures[i].nth);
         long job = linea_gpu_matmul((unsigned long)a, (unsigned long)a, (unsigned long)c, (uintptr_t)&matrix_images, 512, 512, 512);
-        if (failures[i].fail && !strcmp(failures[i].fail, "QueueSubmit")) {
+        if (failures[i].fail) {
             REQUIRE(job == -ENOMEM && state.queue_submits == 0);
-            dispatch_clean(cpu + 3, handles + 9);
+            const unsigned cached = i == 2 ? 1 : (i == 3 ? 2 : 3);
+            dispatch_clean(cpu + cached, handles + 3 * cached);
             accessible(a); accessible(c);
         } else {
             REQUIRE(job > 0 && state.queue_submits == 1 && state.shader_bound == 4);
             REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
             linea_gpu_submission_drop((unsigned long)job);
-            if (!failures[i].fail) REQUIRE(state.indirect_calls == 2);
-            else {
-                unsigned cached = i == 2 ? 1 : (i == 3 ? 2 : 3);
-                dispatch_clean(cpu + cached + 1, handles + 3 * cached + 5);
-                REQUIRE(device_state->matrix_plans[0].policy.winner);
-            }
+            REQUIRE(state.indirect_calls == 2);
         }
         owners(d, a, c, 0); clean();
     }

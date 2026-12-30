@@ -125,11 +125,12 @@ static int native_mps_fixture(void) {
     void *left = linea_metal_buffer_new(device, sizeof(a) + 16);
     void *right = linea_metal_buffer_new(device, sizeof(b));
     void *output = linea_metal_buffer_new(device, sizeof(c) + 16);
-    struct linea_metal_mps_plan *plan = linea_metal_mps_plan_new(device, planes, m, k, n, 0, 1);
+    int failure;
+    struct linea_metal_mps_plan *plan = linea_metal_mps_plan_new(device, planes, m, k, n, 0, 1, &failure);
     struct linea_metal_command *first = NULL, *second = NULL, *rejected = NULL;
     int ok = 0;
     if (!left || !right || !output || !plan) goto done;
-    struct linea_metal_mps_plan *bad = linea_metal_mps_plan_new(device, 0, m, k, n, 0, 1);
+    struct linea_metal_mps_plan *bad = linea_metal_mps_plan_new(device, 0, m, k, n, 0, 1, &failure);
     if (bad) { linea_metal_mps_plan_drop(bad); goto done; }
     if (!linea_metal_buffer_write(device, left, 16, a, sizeof(a)) ||
         !linea_metal_buffer_write(device, right, 0, b, sizeof(b))) goto done;
@@ -156,7 +157,7 @@ static int native_mps_fixture(void) {
     linea_metal_command_drop(second); second = NULL;
     // A single term isolates operand precision from contraction association.
     // Normal minimum and maximum admitted operands produce normal results.
-    plan = linea_metal_mps_plan_new(device, 1, 1, 1, 4, 0, 0);
+    plan = linea_metal_mps_plan_new(device, 1, 1, 1, 4, 0, 0, &failure);
     if (!plan) goto done;
     const uint32_t left_bits[] = {0x3f800001u, 0x00800000u, 0x53800000u};
     const float right_values[] = {1.0f, -1.0f, 0x1p40f, -0x1p39f};
