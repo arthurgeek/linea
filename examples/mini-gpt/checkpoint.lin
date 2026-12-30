@@ -1,0 +1,312 @@
+// Model metadata and checkpoint verification shared by training and inference.
+import std.fs
+import std.hash
+import std.json
+import std.mem
+import std.nn
+import std.safetensors
+import std.task
+import std.tensor
+import std.testing
+
+let application_schema = "linea-causal-decoder-6"
+
+// Keep typed application-specific state and explicit schema, including all
+// geometry that affects data, sampling and dropout. The generic archive
+// separately checks optimizer groups, exact schedule and numerical policy.
+@(copyable, derive(Release, Equatable, json.Encode, json.Decode[mem.SystemAllocator]))
+struct DecoderTrainingState {
+    architecture: DecoderGeometry,
+    batch: nn.BatchGeometry,
+    split: UInt64,
+    initialization_seed: UInt64,
+    initial_weights: Option[DigestWords],
+    sampling_seed: UInt64,
+    dropout_seed: UInt64,
+    dropout_bits: UInt32,
+    replay_depth: UInt64,
+    worker_mode: UInt64,
+    worker_count: UInt64,
+    cursor: UInt64,
+    draws: UInt64,
+    accepted: UInt64,
+    sampler_integrity: DigestWords,
+    completed: UInt64,
+}
+
+impl DecoderTrainingState {
+    fn config(self: Self, numerics: nn.Numerics, arithmetic: tensor.MatrixArithmetic, clipping: nn.GradientClipping) -> Result[TrainingConfig, nn.CheckpointError] {
+        let workers = match self.worker_mode {
+            0 => task.Policy.Automatic,
+            1 => .Sequential,
+            2 => .Threads(self.worker_count),
+            _ => return .Err(.Contract),
+        }
+        .Ok(
+            .{
+                geometry = copy(self.architecture),
+                split = self.split,
+                batch = copy(self.batch),
+                initialization_seed = self.initialization_seed,
+                initial_weights = copy(self.initial_weights),
+                sampling_seed = self.sampling_seed,
+                dropout_seed = self.dropout_seed,
+                dropout = Float32.from_bits(self.dropout_bits),
+                numerics,
+                arithmetic,
+                clipping = copy(clipping),
+                workers,
+                replay_depth = self.replay_depth,
+            },
+        )
+    }
+
+    fn valid(self: Self, config: TrainingConfig, clock: UInt64) -> Bool {
+        if self.completed != clock || config.batch.effective() == 0 || clock > UInt64.max / config.batch.effective() || self.accepted != clock * config.batch.effective() {
+            return false
+        }
+        let cursor = nn.WindowSampler.restore(config.sampling_seed, self.draws, self.accepted) else {
+            return false
+        }
+        self == config.state(cursor, clock)
+    }
+}
+
+fn archived_config(header: nn.IndexedCheckpointHeader[DecoderTrainingState]) -> Result[TrainingConfig, nn.CheckpointError] {
+    let config = header.state.config(header.numerics, header.matrix_arithmetic, header.clipping)?
+    if header.batch != config.batch || !header.state.valid(config, header.updates) || !config.valid() || header.index_count != config.rows() || header.label_count != config.rows() {
+        return .Err(.Contract)
+    }
+    .Ok(config)
+}
+
+let weights_schema = "linea-causal-decoder-weights-4"
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+struct DecoderWeightsState {
+    architecture: DecoderGeometry,
+    batch: nn.BatchGeometry,
+    split: UInt64,
+    strict_numerics: Bool,
+    strict_matrix: Bool,
+    source_updates: UInt64,
+    initial_weights: Option[DigestWords],
+    source_digest: DigestWords,
+    source_identity: String[mem.SystemAllocator],
+}
+
+impl DecoderWeightsState {
+    fn new(config: TrainingConfig, digest: [UInt8; 32], identity: Str, updates: UInt64) -> Result[Self, mem.Oom] {
+        let source_identity = identity.to_owned()?
+        .Ok(.{
+            architecture = copy(config.geometry),
+            batch = copy(config.batch),
+            split = config.split,
+            strict_numerics = config.numerics == .Strict,
+            strict_matrix = config.arithmetic == .Strict,
+            source_updates = updates,
+            initial_weights = copy(config.initial_weights),
+            source_digest = DigestWords.from_digest(digest),
+            source_identity,
+        })
+    }
+
+    fn numerics(self: Self) -> nn.Numerics {
+        if self.strict_numerics {
+            .Strict
+        } else {
+            .Accelerated
+        }
+    }
+
+    fn arithmetic(self: Self) -> tensor.MatrixArithmetic {
+        if self.strict_matrix {
+            .Strict
+        } else {
+            .Accelerated
+        }
+    }
+
+    fn valid(self: Self) -> Bool {
+        self.split > 0 && self.split < 100 && self.source_identity.view().length() > 0 && self.architecture.permits(self.batch)
+    }
+
+    fn matches_geometry(self: Self, geometry: DecoderGeometry) -> Bool {
+        self.valid() && self.architecture == geometry
+    }
+}
+
+alias ArchiveKind = nn.DecoderArchive
+
+/// Results of archive admission, independent of device availability,
+/// dataset identity and the caller's authority to publish a new file.
+@copyable
+struct ArchiveAdmission {
+    readable: Bool,
+    model_restoration: Bool,
+    training_continuation: Bool,
+    checkpoint_output: Bool,
+}
+
+@derive(Release)
+struct ModelInfo {
+    kind: ArchiveKind,
+    serialized_bytes: UInt64,
+    values_verified: Bool,
+    config: TrainingConfig,
+    digest: [UInt8; 32],
+    identity: String[mem.SystemAllocator],
+    source_updates: UInt64,
+    slots: UInt64,
+    aliases: UInt64,
+}
+
+impl ModelInfo {
+    /// An existing artifact has an exact extent. Planning a new indexed
+    /// checkpoint reserves the largest admissible header instead.
+    fn admission(self: Self, limit: UInt64 = archive_limit) -> ArchiveAdmission {
+        let readable = self.serialized_bytes <= limit
+        let restore = readable && self.values_verified
+        .{
+            readable,
+            model_restoration = restore,
+            training_continuation = restore && self.kind == .Indexed,
+            checkpoint_output = self.config.geometry.checkpoint_fits(limit),
+        }
+    }
+}
+
+fn admit(archive: safetensors.Archive, geometry: DecoderGeometry, kind: ArchiveKind, verify_values: Bool) -> Result[(), nn.CheckpointError] {
+    let layout = architecture(geometry)
+    if verify_values {
+        let groups = DecoderGroups.adamw()
+        return layout.validate_payload(archive, parameter_names, kind, archive_limit, groups.matrix, groups.gain)
+    }
+    layout.check_archive(archive, parameter_names, kind, archive_limit)
+}
+
+/// Decode the same metadata for inspection and restoration.
+fn inspect_model(archive: safetensors.Archive, verify_values: Bool = false) -> Result[ModelInfo, nn.CheckpointError] {
+    if archive.metadata("nn.state_dict.application_schema") == .Some(weights_schema) {
+        defer let state = nn.inspect_state_dict_metadata[DecoderWeightsState](archive, weights_schema)?
+        if !state.valid() {
+            return .Err(.Contract)
+        }
+        var config = fresh_config()
+        config.geometry = copy(state.architecture)
+        config.split = state.split
+        config.batch = copy(state.batch)
+        config.initial_weights = copy(state.initial_weights)
+        config.numerics = state.numerics()
+        config.arithmetic = state.arithmetic()
+        let count = archive.metadata("nn.state_dict.alias_count") else {
+            return .Err(.Contract)
+        }
+        let aliases = count.parse[UInt64]() else |_| {
+            return .Err(.Contract)
+        }
+        admit(archive, config.geometry, .Weights, verify_values)?
+        let identity = state.source_identity.view().to_owned()?
+        .Ok(.{ kind = .Weights, serialized_bytes = archive.length(), values_verified = verify_values, config, digest = state.source_digest.digest(), identity, source_updates = state.source_updates, slots = archive.tensor_count(), aliases })
+    } else {
+        defer let header = nn.inspect_indexed_checkpoint[DecoderTrainingState](archive, application_schema)?
+        let config = archived_config(header)?
+        admit(archive, config.geometry, .Indexed, verify_values)?
+        let identity = header.execution_identity.view().to_owned()?
+        .Ok(.{ kind = .Indexed, serialized_bytes = archive.length(), values_verified = verify_values, config, digest = copy(header.data_identity), identity, source_updates = header.updates, slots = header.parameter_count, aliases = header.alias_count })
+    }
+}
+
+fn export_model(session: DecoderSession, path: fs.Path, identity: Str) -> Result[(), AppError] {
+    defer let metadata = DecoderWeightsState.new(session.config, session.digest, identity, session.completed)?
+    session.trainer.parameters().save_file_with_metadata(path, weights_schema, metadata, |value: DecoderWeightsState| value.valid(), policy: .CreateNew)?
+    .Ok(())
+}
+
+// Import parameters from either archive kind, starting a new optimizer and sampler.
+fn initialize_from_weights(config: TrainingConfig, dataset: Dataset, archive: safetensors.Archive, info: ModelInfo) -> Result[DecoderSession, AppError] {
+    if !config.accepts(dataset) || config.initial_weights.is_none() || config.geometry != info.config.geometry {
+        return .Err(.Configuration)
+    }
+    let DecoderModel { parameters, layers } = restore_model(info.config, archive, info.kind)?
+    defer let definition = layers
+    let trainer = nn.SupervisedTrainer.new(parameters)?
+    .Ok(.{ config = copy(config), digest = copy(dataset.digest), layers = definition, trainer, cursor = nn.WindowSampler.new(config.sampling_seed).unwrap(), completed = 0 })
+}
+
+test "weights export metadata restores identical parameters with a fresh clock" {
+    var config = fresh_config()
+    config.geometry = .{ vocabulary = byte_vocabulary, context = 2, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
+    config.batch = nn.BatchGeometry.new(1, 1).unwrap()
+    config.dropout = 0.0
+    let bytes: [UInt8; 40] = mem.filled(65)
+    defer let dataset = Dataset.new(bytes.as_slice(), config.geometry.vocabulary, config.geometry.context, split: config.split).unwrap()
+    defer let source = DecoderSession.fresh(config, dataset).unwrap()
+    defer let metadata = DecoderWeightsState.new(config, dataset.digest, "fixture/source", 7).unwrap()
+    let encoded = source.trainer.parameters().state_dict_with_metadata(weights_schema, metadata, |state: DecoderWeightsState| state.valid()).unwrap()
+    defer let payload = encoded.into_bytes().unwrap()
+    defer let archive = safetensors.Archive.open(payload.as_slice()).unwrap()
+    defer let info = inspect_model(archive, verify_values: true).unwrap()
+    let weights = info.admission(archive.length())
+    testing.assert(weights.readable && weights.model_restoration && !weights.training_continuation && !weights.checkpoint_output, "weights admission confused the existing archive with a future checkpoint")?
+    testing.assert(!info.admission(archive.length() - 1).readable, "one-byte short weights limit admitted")?
+    testing.assert(info.kind == .Weights && info.source_updates == 7 && info.digest == dataset.digest && info.identity.view() == "fixture/source", "weights metadata lost source provenance")?
+    let digest = hash.sha256(payload.as_slice()).unwrap()
+    config.initial_weights = .Some(DigestWords.from_digest(digest))
+    testing.assert_eq(copy(config.initial_weights).unwrap().digest(), digest, "import fingerprint was not preserved")?
+    defer let initialized = initialize_from_weights(config, dataset, archive, info).unwrap()
+    testing.assert_eq(initialized.completed, UInt64(0), "weights import resumed source updates")?
+    testing.assert_eq(initialized.cursor.state_word(), config.sampling_seed, "weights import resumed the old sampler")?
+    let left = source.trainer.parameters()
+    let right = initialized.trainer.parameters()
+    testing.assert_eq(left.length(), right.length(), "weights import changed registry cardinality")?
+    testing.assert_eq(archive.tensor_count(), left.length(), "weights export wrote optimizer tensors")?
+    let layout = architecture(config.geometry)
+    testing.assert_eq(archive.length(), payload.length(), "weights extent omitted header")?
+    layout.check_archive(archive, parameter_names, .Weights, archive.length()).unwrap()
+    testing.assert(layout.check_archive(archive, parameter_names, .Weights, archive.length() - 1).is_err(), "weights archive exceeded its limit")?
+    testing.assert(layout.check_archive(archive, parameter_names, .Weights, archive.payload_bytes()).is_err(), "weights limit omitted header")?
+    var wrong_names = copy(parameter_names)
+    wrong_names.tokens = "missing.table"
+    testing.assert(layout.check_archive(archive, wrong_names, .Weights, archive_limit).is_err(), "wrong tensor name passed admission")?
+    var wrong_shape = copy(layout)
+    wrong_shape.dimensions.context = 4
+    wrong_shape.feed = 7
+    testing.assert(wrong_shape.dimensions.parameter_counts(wrong_shape.feed, true) == layout.dimensions.parameter_counts(layout.feed, true), "fixture must preserve the payload size")?
+    testing.assert(wrong_shape.check_archive(archive, parameter_names, .Weights, archive_limit).is_err(), "different shapes with equal payload size passed admission")?
+    var oversized = copy(config)
+    oversized.geometry.width = 4096
+    oversized.geometry.feed = 16384
+    oversized.geometry.depth = 2
+    defer let too_large = restore_model(oversized, archive, .Weights)
+    testing.assert(too_large.is_err(), "oversized declaration should fail before model allocation")?
+    for slot in UInt64(0)..left.length() {
+        testing.assert_eq(left.values(slot).unwrap(), right.values(slot).unwrap(), "weights import changed a parameter")?
+    }
+    var incompatible = copy(config)
+    incompatible.geometry.context = config.geometry.context + 1
+    defer let refused = restore_model(incompatible, archive, .Weights)
+    testing.assert(refused.is_err(), "weights import accepted a different architecture")?
+    defer let wrong_resume = resume_decoder(config, dataset, archive, "fixture/source", .Exact)
+    testing.assert(wrong_resume.is_err(), "weights export became a training checkpoint")?
+    defer let state = initialized.checkpoint_state()
+    let checkpoint = initialized.trainer.indexed_checkpoint(config.contract(dataset.digest, "fixture/initialized"), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock)).unwrap()
+    defer let saved_bytes = checkpoint.into_bytes().unwrap()
+    defer let saved_archive = safetensors.Archive.open(saved_bytes.as_slice()).unwrap()
+    testing.assert_eq(saved_archive.length(), saved_bytes.length(), "indexed extent omitted header")?
+    layout.check_archive(saved_archive, parameter_names, .Indexed, saved_archive.length()).unwrap()
+    testing.assert(layout.check_archive(saved_archive, parameter_names, .Indexed, saved_archive.length() - 1).is_err(), "indexed archive exceeded its limit")?
+    defer let indexed_info = inspect_model(saved_archive, verify_values: true).unwrap()
+    let indexed = indexed_info.admission(saved_archive.length())
+    testing.assert(indexed.readable && indexed.model_restoration && indexed.training_continuation && !indexed.checkpoint_output, "an exact existing indexed file must not use the conservative planning bound")?
+    testing.assert(!indexed_info.admission(saved_archive.length() - 1).readable, "one-byte short checkpoint limit admitted")?
+    testing.assert(indexed_info.admission().checkpoint_output, "small model should admit a future checkpoint")?
+    defer let header = nn.inspect_indexed_checkpoint[DecoderTrainingState](saved_archive, application_schema).unwrap()
+    testing.assert(header.state.initial_weights == config.initial_weights, "training checkpoint lost imported weights identity")?
+    defer let resumed = resume_decoder(config, dataset, saved_archive, "fixture/initialized", .Exact).unwrap()
+    testing.assert_eq(resumed.completed, UInt64(0), "restored import advanced the training clock")?
+    defer let imported = initialize_from_weights(config, dataset, saved_archive, indexed_info).unwrap()
+    testing.assert_eq(imported.completed, UInt64(0), "importing a checkpoint must start a new clock")?
+    testing.assert_eq(imported.cursor.draws(), UInt64(0), "importing a checkpoint must start a new sampler")?
+    .Ok(())
+}

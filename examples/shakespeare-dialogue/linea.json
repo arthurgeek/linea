@@ -1,1 +1,0 @@
-{ "dependencies": { "decoder_archive": { "path": "../mini-gpt/archive" }, "dialogue": { "path": "dialogue" } } }

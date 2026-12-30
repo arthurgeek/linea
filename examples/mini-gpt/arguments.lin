@@ -33,10 +33,10 @@ struct TrainArguments {
     /// explicitly allow a changed execution policy on resume
     @cli.option("--numerical-continuation")
     continue_run: Bool,
-    /// characters or bytes
+    /// bytes (default) or a string of distinct allowed bytes
     @cli.option("--vocabulary")
     vocabulary: Option[String],
-    /// matched or upstream
+    /// percentage of the corpus reserved for validation (1–99, default 10)
     @cli.option("--split")
     split: Option[String],
     /// maximum sequence length
@@ -72,10 +72,7 @@ struct TrainArguments {
     /// progress interval, zero disables progress
     @cli.option("--report-every")
     report: String = "250",
-    /// time completed updates after this many warmup updates; requires --report-every 0
-    @cli.option("--measure-from")
-    measure_from: Option[String],
-    /// summarize pre-clip norms and clipping frequency; incompatible with --measure-from
+    /// summarize pre-clip norms and clipping frequency
     @cli.option("--profile-gradients")
     profile_gradients: Bool,
     /// dropout probability
@@ -131,9 +128,6 @@ struct EvaluationArguments {
     /// write a new JSON evaluation receipt
     @cli.option("--provenance")
     provenance: Option[String],
-    /// measure validation and write a JSON receipt to stderr for this protocol SHA-256
-    @cli.option("--timings")
-    timings: Option[String],
 }
 
 @derive(Release, cli.Arguments)
@@ -163,9 +157,6 @@ struct GenerationArguments {
     /// write the resolved generation identity and sampling settings to stderr
     @cli.option("--execution-receipt")
     execution_receipt: Bool,
-    /// measure cached or sustained rolling generation for this protocol SHA-256
-    @cli.option("--timings")
-    timings: Option[String],
 }
 
 @derive(Release, cli.Arguments)

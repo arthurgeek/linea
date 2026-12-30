@@ -1,18 +1,113 @@
-// One configurable causal decoder for character or byte vocabulary. No
+// One configurable causal decoder for custom or full byte vocabulary. No
 // backend operations belong here; training and cached inference record it.
-import decoder_archive
+import std.json
 import std.gpu
 import std.mem
 import std.nn
 import std.tensor
 import std.testing
 
-fn initialize_decoder(geometry: DecoderGeometry, groups: DecoderGroups, seed: UInt64 = 1337) -> Result[DecoderModel, nn.TrainingError] {
-    build_decoder(geometry, groups, nn.SeededParameterSource.new(seed, first_stream: decoder_archive.initialization_stream))
+let archive_limit = UInt64(4294967296)
+
+@(copyable, derive(Release, Equatable, json.Encode, json.Decode[mem.SystemAllocator]))
+struct DecoderGeometry {
+    vocabulary: DecoderVocabulary,
+    context: UInt64,
+    depth: UInt64,
+    width: UInt64,
+    heads: UInt64,
+    feed: UInt64,
+    tied: Bool,
 }
 
-test "scheduled AdamW preserves the original V9 parameter groups" {
-    let groups = DecoderGroups.v9()
+impl DecoderGeometry {
+    fn standard(vocabulary: DecoderVocabulary = byte_vocabulary, tied: Bool = true) -> Self {
+        .{ vocabulary = copy(vocabulary), context = 256, depth = 6, width = 384, heads = 6, feed = 1536, tied }
+    }
+
+    fn dimensions(self: Self) -> nn.DecoderDimensions {
+        .{ layers = self.depth, width = self.width, heads = self.heads, vocabulary = self.vocabulary.size(), context = self.context }
+    }
+
+    fn valid(self: Self) -> Bool {
+        // The application's Philox sites occupy the first 1024 streams.
+        self.vocabulary.size() >= 2 && self.depth <= 341 && self.physical_window_limit() > 0
+    }
+
+    fn permits(self: Self, batch: nn.BatchGeometry) -> Bool {
+        self.valid() && batch.physical() <= self.physical_window_limit() && tensor.element_count([batch.effective(), self.context]).is_some()
+    }
+
+    fn checkpoint_fits(self: Self, limit: UInt64 = archive_limit) -> Bool {
+        let (slots, elements) = self.dimensions().parameter_counts(self.feed, self.tied) else {
+            return false
+        }
+        nn.indexed_checkpoint_fits(slots, elements, limit)
+    }
+
+    fn physical_window_limit(self: Self) -> UInt64 {
+        self.dimensions().physical_window_limit(self.feed)
+    }
+}
+
+@(copyable, derive(Release))
+struct DecoderGroups {
+    matrix: tensor.ParameterGroup,
+    gain: tensor.ParameterGroup,
+}
+
+impl DecoderGroups {
+    fn adamw() -> Self {
+        let schedule = tensor.LearningRate.cosine(0.001, 0.0001, 4900, warmup: 101).unwrap()
+        .{
+            matrix = nn.scheduled_adamw(schedule, beta2: 0.99, weight_decay: 0.1).unwrap(),
+            gain = nn.scheduled_adamw(schedule, beta2: 0.99, weight_decay: 0.0).unwrap(),
+        }
+    }
+}
+
+alias DecoderModel = nn.DecoderModel
+
+// The model defines the external archive names once. The library registers
+// the leaves, allocates the blocks and binds the tied table in that order.
+let parameter_names = nn.DecoderNames {
+    tokens = "transformer.wte.weight",
+    positions = "transformer.wpe.weight",
+    blocks = "transformer.h",
+    attention_norm = "ln_1.weight",
+    qkv = "attn.c_attn.weight",
+    projection = "attn.c_proj.weight",
+    feed_norm = "ln_2.weight",
+    expansion = "mlp.c_fc.weight",
+    contraction = "mlp.c_proj.weight",
+    final_norm = "transformer.ln_f.weight",
+    output = "lm_head.weight",
+}
+
+fn architecture(geometry: DecoderGeometry) -> nn.DecoderArchitecture {
+    .{
+        dimensions = geometry.dimensions(),
+        feed = geometry.feed,
+        tied = geometry.tied,
+        activation = .Gelu,
+        epsilon = 1e-5,
+    }
+}
+
+let initialization_deviation: Float64 = 0.02
+
+let initialization_stream: UInt64 = 2048
+
+fn build_decoder[S: nn.ParameterSource](geometry: DecoderGeometry, groups: DecoderGroups, sink source: S) -> Result[DecoderModel, nn.TrainingError] {
+    architecture(geometry).build(source, groups.matrix, groups.gain, names: parameter_names, deviation: initialization_deviation)
+}
+
+fn initialize_decoder(geometry: DecoderGeometry, groups: DecoderGroups, seed: UInt64 = 1337) -> Result[DecoderModel, nn.TrainingError] {
+    build_decoder(geometry, groups, nn.SeededParameterSource.new(seed, first_stream: initialization_stream))
+}
+
+test "scheduled AdamW preserves the matrix and gain parameter groups" {
+    let groups = DecoderGroups.adamw()
     let schedule = tensor.LearningRate.cosine(0.001, 0.0001, 4900, warmup: 101).unwrap()
     let matrix = tensor.ParameterGroup.scheduled_adamw(schedule, beta1: 0.9, beta2: 0.99, epsilon: 1e-8, weight_decay: 0.1).unwrap()
     let gain = tensor.ParameterGroup.scheduled_adamw(schedule, beta1: 0.9, beta2: 0.99, epsilon: 1e-8, weight_decay: 0.0).unwrap()
@@ -22,11 +117,11 @@ test "scheduled AdamW preserves the original V9 parameter groups" {
 
 // Canonical parameter evidence is derived from the actual registry rather
 // than a duplicated model formula. Small geometry tests exercise both modes.
-test "canonical decoder character and byte models share the parameter path and tying" {
-    for vocabulary in [DecoderVocabulary.Characters, .Bytes] {
+test "canonical decoder custom and full byte alphabets share the parameter path and tying" {
+    for vocabulary in [test_vocabulary(), byte_vocabulary] {
         for tied in [true, false] {
-            let geometry = DecoderGeometry { vocabulary, context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied }
-            defer let model = initialize_decoder(geometry, DecoderGroups.v9()).unwrap()
+            let geometry = DecoderGeometry { vocabulary = copy(vocabulary), context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied }
+            defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
             let expected = if tied {
                 UInt64(15)
             } else {
@@ -78,7 +173,7 @@ test "canonical decoder character and byte models share the parameter path and t
 }
 
 test "canonical decoder retains the reference dropout window and site addresses" {
-    let geometry = DecoderGeometry.v9()
+    let geometry = DecoderGeometry.standard()
     let rule = tensor.Dropout.new(0.2).unwrap()
     let keys = nn.DecoderDropout.new(geometry.dimensions(), rule, 1337, 64, 2, 3, 1).unwrap()
     let expected = tensor.RandomKey.from_seed(1337)
@@ -91,8 +186,8 @@ test "canonical decoder retains the reference dropout window and site addresses"
 }
 
 test "canonical decoder records training and cached append using the same layers" {
-    let geometry = DecoderGeometry { vocabulary = .Characters, context = 4, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
-    defer let model = initialize_decoder(geometry, DecoderGroups.v9()).unwrap()
+    let geometry = DecoderGeometry { vocabulary = test_vocabulary(), context = 4, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
+    defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
     let input = [UInt32(1), 2, 3, 4]
     let labels = [UInt32(2), 3, 4, 5]
     {
@@ -137,22 +232,22 @@ impl nn.ParameterSource for NonfiniteSource {
 }
 
 test "canonical decoder refuses impossible geometry and nonfinite supplied weights" {
-    let geometry = DecoderGeometry { vocabulary = .Bytes, context = 4, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
+    let geometry = DecoderGeometry { vocabulary = byte_vocabulary, context = 4, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
     var invalid = copy(geometry)
     invalid.depth = 0
-    defer let no_depth = initialize_decoder(invalid, DecoderGroups.v9())
+    defer let no_depth = initialize_decoder(invalid, DecoderGroups.adamw())
     testing.assert(no_depth.is_err(), "zero depth accepted")?
     invalid = copy(geometry)
     invalid.width = UInt64.max - 1
-    defer let oversized = initialize_decoder(invalid, DecoderGroups.v9())
+    defer let oversized = initialize_decoder(invalid, DecoderGroups.adamw())
     testing.assert(oversized.is_err(), "overflowing packed width accepted")?
-    defer let nonfinite = build_decoder(geometry, DecoderGroups.v9(), NonfiniteSource {})
+    defer let nonfinite = build_decoder(geometry, DecoderGroups.adamw(), NonfiniteSource {})
     testing.assert(nonfinite.is_err(), "nonfinite source accepted")
 }
 
 fn check_profile(device: Option[gpu.Device]) -> Result[(), testing.Failure] {
-    let geometry = DecoderGeometry { vocabulary = .Characters, context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied = true }
-    defer let model = initialize_decoder(geometry, DecoderGroups.v9()).unwrap()
+    let geometry = DecoderGeometry { vocabulary = test_vocabulary(), context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied = true }
+    defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
     let ids = [UInt32(1), 2, 3, 4, 5, 6]
     defer let cpu: Option[gpu.Device] = .None
     defer let expected = model.layers.profile(model.parameters, ids.as_slice(), 2, 3, cpu, numerics: .Strict).unwrap()
@@ -194,8 +289,8 @@ test "canonical resident decoder tape matches every CPU adjoint across dropout r
         Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
         Err(_) => return testing.assert(false, "GPU device opening failed"),
     }
-    let geometry = DecoderGeometry { vocabulary = .Characters, context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied = true }
-    defer let model = initialize_decoder(geometry, DecoderGroups.v9()).unwrap()
+    let geometry = DecoderGeometry { vocabulary = test_vocabulary(), context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied = true }
+    defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
     let ids = [UInt32(1), 2, 1, 4]
     let labels = [UInt32(2), 1, 4, 5]
     let rule = tensor.Dropout.new(0.2).unwrap()
@@ -232,10 +327,10 @@ test "canonical resident decoder tape matches every CPU adjoint across dropout r
 }
 
 test "decoder rejects checkpoints beyond archive and header limits before allocation" {
-    let oversized = DecoderGeometry { vocabulary = .Characters, context = 256, depth = 2, width = 4096, heads = 16, feed = 16384, tied = true }
+    let oversized = DecoderGeometry { vocabulary = test_vocabulary(), context = 256, depth = 2, width = 4096, heads = 16, feed = 16384, tied = true }
     testing.assert(oversized.valid(), "expected portable geometry")?
     testing.assert(!oversized.checkpoint_fits(), "oversized optimizer state admitted")?
-    let excessive = DecoderGeometry { vocabulary = .Bytes, context = 8, depth = 171, width = 4, heads = 2, feed = 8, tied = true }
+    let excessive = DecoderGeometry { vocabulary = byte_vocabulary, context = 8, depth = 171, width = 4, heads = 2, feed = 8, tied = true }
     testing.assert(!excessive.checkpoint_fits(), "excessive header member count admitted")?
-    testing.assert(DecoderGeometry.v9().checkpoint_fits(), "reference checkpoint refused")
+    testing.assert(DecoderGeometry.standard().checkpoint_fits(), "reference checkpoint refused")
 }

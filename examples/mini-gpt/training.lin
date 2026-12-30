@@ -5,8 +5,161 @@ import std.mem
 import std.nn
 import std.safetensors
 import std.tensor
-import std.time
 import std.testing
+import std.io
+import std.task
+
+@derive(Display, Debug, Release, From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[mem.Oom], From[io.IoError])
+enum TrainError {
+    Dataset(DatasetError),
+    Training(nn.TrainingError),
+    Checkpoint(nn.CheckpointError),
+    Allocation(mem.Oom),
+    Output(io.IoError),
+    Configuration,
+    Continuation,
+}
+
+alias DigestWords = hash.DigestWords
+
+@derive(Release)
+enum TrainingConfigIssue {
+    Geometry,
+    ReplayDepth,
+    Workers,
+    SamplingSeed,
+    Dropout,
+    Clipping,
+}
+
+// One architecture, independently chosen physical and effective batches;
+// no distinction between CPU and resident application training.
+@(copyable, derive(Release))
+struct TrainingConfig {
+    geometry: DecoderGeometry,
+    split: UInt64,
+    batch: nn.BatchGeometry,
+    initialization_seed: UInt64,
+    initial_weights: Option[DigestWords],
+    sampling_seed: UInt64,
+    dropout_seed: UInt64,
+    dropout: Float32,
+    numerics: nn.Numerics,
+    arithmetic: tensor.MatrixArithmetic,
+    clipping: nn.GradientClipping,
+    workers: task.Policy,
+    replay_depth: UInt64,
+}
+
+impl TrainingConfig {
+    fn validation_issue(self: Self) -> Option[TrainingConfigIssue] {
+        if self.split == 0 || self.split >= 100 || !self.geometry.permits(self.batch) {
+            return .Some(.Geometry)
+        }
+        if self.replay_depth == 0 || self.replay_depth > 2 {
+            return .Some(.ReplayDepth)
+        }
+        if self.workers.worker_limit() == 0 {
+            return .Some(.Workers)
+        }
+        if self.sampling_seed == 0 {
+            return .Some(.SamplingSeed)
+        }
+        if tensor.Dropout.new(self.dropout).is_none() {
+            return .Some(.Dropout)
+        }
+        match copy(self.clipping) {
+            Disabled => .None,
+            GlobalNorm(limit) => if limit > 0.0 && limit.is_finite() {
+                .None
+            } else {
+                .Some(.Clipping)
+            },
+        }
+    }
+
+    fn valid(self: Self) -> Bool {
+        self.validation_issue().is_none()
+    }
+
+    fn rows(self: Self) -> UInt64 {
+        self.batch.physical() * self.geometry.context
+    }
+
+    fn accepts(self: Self, dataset: Dataset) -> Bool {
+        self.valid() && self.geometry.vocabulary == dataset.vocabulary && self.split == dataset.split && dataset.training().length() > self.geometry.context && dataset.validation().length() > self.geometry.context
+    }
+
+    fn evaluation_regions(self: Self, dataset: Dataset, include_training: Bool) -> Result[nn.EvaluationRegions, TrainError] where borrows(dataset), carries(.Ok: dataset) {
+        if !self.accepts(dataset) {
+            return .Err(.Configuration)
+        }
+        let training = if include_training {
+            Option.Some(dataset.training())
+        } else {
+            .None
+        }
+        .Ok(nn.EvaluationRegions.new(dataset.validation(), training: training)?)
+    }
+
+    fn contract(self: Self, digest: [UInt8; 32], identity: Str) -> nn.IndexedCheckpointContract where carries(identity) {
+        .{
+            application_schema = application_schema,
+            execution_identity = copy(identity),
+            data_identity = copy(digest),
+            index_count = self.rows(),
+            label_count = self.rows(),
+            batch = copy(self.batch),
+            numerics = self.numerics,
+            matrix_arithmetic = self.arithmetic,
+            clipping = copy(self.clipping),
+        }
+    }
+
+    fn state(self: Self, cursor: nn.WindowSampler, completed: UInt64) -> DecoderTrainingState {
+        let (worker_mode, worker_count) = match copy(self.workers) {
+            Automatic => (UInt64(0), UInt64(0)),
+            Sequential => (UInt64(1), UInt64(1)),
+            Threads(count) => (UInt64(2), count),
+        }
+        .{
+            architecture = copy(self.geometry),
+            batch = copy(self.batch),
+            split = self.split,
+            initialization_seed = self.initialization_seed,
+            initial_weights = copy(self.initial_weights),
+            sampling_seed = self.sampling_seed,
+            dropout_seed = self.dropout_seed,
+            dropout_bits = self.dropout.to_bits(),
+            replay_depth = self.replay_depth,
+            worker_mode,
+            worker_count,
+            cursor = cursor.state_word(),
+            draws = cursor.draws(),
+            accepted = cursor.accepted(),
+            sampler_integrity = cursor.integrity(self.sampling_seed, self.batch.effective(), completed),
+            completed,
+        }
+    }
+}
+
+fn fresh_config() -> TrainingConfig {
+    .{
+        geometry = DecoderGeometry.standard(),
+        split = 10,
+        batch = nn.BatchGeometry.new(8, 64).unwrap(),
+        initialization_seed = 1337,
+        initial_weights = .None,
+        sampling_seed = 1337,
+        dropout_seed = 1337,
+        dropout = 0.2,
+        numerics = .Accelerated,
+        arithmetic = .Accelerated,
+        clipping = .GlobalNorm(1.0),
+        workers = .Automatic,
+        replay_depth = 2,
+    }
+}
 
 @derive(Release)
 struct DecoderSession {
@@ -15,7 +168,6 @@ struct DecoderSession {
     layers: nn.CausalDecoder,
     trainer: nn.SupervisedTrainer,
     cursor: nn.WindowSampler,
-    lineage: Option[Transition],
     completed: UInt64,
 }
 
@@ -24,7 +176,7 @@ impl DecoderSession {
         if !config.accepts(dataset) || config.initial_weights.is_some() {
             return .Err(.Configuration)
         }
-        let DecoderModel { parameters, layers } = initialize_decoder(config.geometry, DecoderGroups.v9(), seed: config.initialization_seed)?
+        let DecoderModel { parameters, layers } = initialize_decoder(config.geometry, DecoderGroups.adamw(), seed: config.initialization_seed)?
         defer let definition = layers
         let trainer = nn.SupervisedTrainer.new(parameters)?
         .Ok(.{
@@ -33,7 +185,6 @@ impl DecoderSession {
             layers = definition,
             trainer,
             cursor = nn.WindowSampler.new(config.sampling_seed).unwrap(),
-            lineage = .None,
             completed = 0,
         })
     }
@@ -42,10 +193,9 @@ impl DecoderSession {
     // on refusal and no durable cursor is overwritten. A progress callback
     // only observes completed updates; it may refuse the entire segment.
     fn train[P: inout fn(update: UInt64, loss: Float32, multiplier: Float64) -> Result[(), TrainError]](sink self: Self, dataset: Dataset, updates: UInt64, device: Option[gpu.Device], inout progress: P, inout profile: nn.GradientProfile) -> Result[Self, TrainError] {
-        let DecoderSession { config, digest, layers, trainer, cursor, lineage, completed } = self
+        let DecoderSession { config, digest, layers, trainer, cursor, completed } = self
         defer let definition = layers
         defer let session = trainer
-        defer let history = lineage
         if !config.accepts(dataset) || digest != dataset.digest || updates > UInt64.max - completed || completed + updates > UInt64.max / config.batch.effective() {
             return .Err(.Configuration)
         }
@@ -76,42 +226,28 @@ impl DecoderSession {
             clipping: config.clipping,
             replay_depth: config.replay_depth,
         )?
-        .Ok(.{ config, digest, layers = definition, trainer = trained, cursor = proposed, lineage = history, completed = completed + updates })
+        .Ok(.{ config, digest, layers = definition, trainer = trained, cursor = proposed, completed = completed + updates })
     }
 
     fn evaluate(self: Self, regions: nn.EvaluationRegions, selection: nn.EvaluationWindows, device: Option[gpu.Device], training_seed: Option[UInt64] = .None) -> Result[nn.Evaluation, TrainError] {
-        let (result, _elapsed) = evaluate_decoder(self.config, *self.trainer.parameters(), self.layers, regions, selection, device, training_seed: training_seed)?
-        .Ok(result)
+        evaluate_decoder(self.config, *self.trainer.parameters(), self.layers, regions, selection, device, training_seed: training_seed)
     }
 
-    fn checkpoint_state(self: Self) -> Result[DecoderTrainingState, TrainError] {
-        .Ok(.{ trajectory = self.config.state(self.cursor, self.completed), lineage = nn.copy_lineage(self.lineage)? })
+    fn checkpoint_state(self: Self) -> DecoderTrainingState {
+        self.config.state(self.cursor, self.completed)
     }
 
     fn save(self: Self, path: fs.Path, identity: Str, policy: fs.WritePolicy = .Replace) -> Result[(), TrainError] {
         let config = copy(self.config)
-        defer let state = self.checkpoint_state()?
-        if !state.matches_execution(identity, config.numerics, config.arithmetic) {
-            return .Err(.Continuation)
-        }
+        defer let state = self.checkpoint_state()
         self.trainer.save_indexed_checkpoint(path, config.contract(self.digest, identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock), policy: policy)?
         .Ok(())
     }
 }
 
-fn evaluate_decoder(config: TrainingConfig, model: nn.Parameters, layers: nn.CausalDecoder, regions: nn.EvaluationRegions, selection: nn.EvaluationWindows, device: Option[gpu.Device], training_seed: Option[UInt64] = .None, timed: Bool = false) -> Result[(nn.Evaluation, UInt64), TrainError] {
+fn evaluate_decoder(config: TrainingConfig, model: nn.Parameters, layers: nn.CausalDecoder, regions: nn.EvaluationRegions, selection: nn.EvaluationWindows, device: Option[gpu.Device], training_seed: Option[UInt64] = .None) -> Result[nn.Evaluation, TrainError] {
     defer var scorer = layers.scorer(model, selection.span(), config.batch.physical(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
-    let start: Option[time.Instant] = if timed {
-        .Some(time.Instant.now())
-    } else {
-        .None
-    }
-    let result = &scorer.evaluate_regions(selection, regions, device, training_seed: training_seed)?
-    let elapsed = match read start {
-        Some(origin) => origin.elapsed().nanoseconds(),
-        None => UInt64(0),
-    }
-    .Ok((result, elapsed))
+    .Ok((&scorer.evaluate_regions(selection, regions, device, training_seed: training_seed))?)
 }
 
 @(copyable, derive(Release, Equatable))
@@ -125,18 +261,18 @@ enum Continuation {
 // continuation must be selected deliberately; the archived numerical policy
 // is used to validate the source state, and the requested policy applies to
 // resumed execution. Geometry, groups and data digest remain exact.
-fn resume_decoder(config: TrainingConfig, dataset: Dataset, archive: safetensors.Archive, identity: Str, continuation: Continuation, parent: Option[DigestWords] = .None) -> Result[DecoderSession, TrainError] {
+fn resume_decoder(config: TrainingConfig, dataset: Dataset, archive: safetensors.Archive, identity: Str, continuation: Continuation) -> Result[DecoderSession, TrainError] {
     if identity.length() == 0 || !config.accepts(dataset) {
         return .Err(.Configuration)
     }
     defer let header = nn.inspect_indexed_checkpoint[DecoderTrainingState](archive, application_schema)?
-    if !header.state.matches_execution(header.execution_identity.view(), header.numerics, header.matrix_arithmetic) || (continuation == .Exact && header.execution_identity.view() != identity) || !header.state.valid(config, header.updates) {
+    if (continuation == .Exact && header.execution_identity.view() != identity) || !header.state.valid(config, header.updates) {
         return .Err(.Continuation)
     }
     architecture(config.geometry).check_archive(archive, parameter_names, .Indexed, archive_limit)?
     // Construct exact canonical names, shapes, groups and aliases. The
     // archive restore stages the complete new weights and moments.
-    let DecoderModel { parameters, layers } = build_decoder(config.geometry, DecoderGroups.v9(), nn.ZeroParameterSource {})?
+    let DecoderModel { parameters, layers } = build_decoder(config.geometry, DecoderGroups.adamw(), nn.ZeroParameterSource {})?
     defer let definition = layers
     var source_contract = config.contract(dataset.digest, header.execution_identity.view())
     if continuation == .Numerical {
@@ -144,24 +280,14 @@ fn resume_decoder(config: TrainingConfig, dataset: Dataset, archive: safetensors
         source_contract.matrix_arithmetic = header.matrix_arithmetic
     }
     let (trainer, saved) = nn.SupervisedTrainer.restore_indexed_checkpoint(parameters, archive, source_contract, [config] |state: DecoderTrainingState, clock: UInt64| state.valid(config, clock))?
-    defer let restored = trainer
     defer let state = saved
-    let history = if continuation == .Numerical {
-        let parent_sha256 = copy(parent) else {
-            return .Err(.Continuation)
-        }
-        .Some(nn.numerical_transition(header, state.lineage, parent_sha256, identity, config.numerics, config.arithmetic)?)
-    } else {
-        nn.copy_lineage(state.lineage)?
-    }
     .Ok(.{
         config = copy(config),
         digest = copy(dataset.digest),
         layers = definition,
-        trainer = restored,
-        cursor = nn.WindowSampler.restore(config.sampling_seed, state.trajectory.draws, state.trajectory.accepted).unwrap(),
-        lineage = history,
-        completed = state.trajectory.completed,
+        trainer,
+        cursor = nn.WindowSampler.restore(config.sampling_seed, state.draws, state.accepted).unwrap(),
+        completed = state.completed,
     })
 }
 
@@ -176,8 +302,8 @@ fn decoder_test_close(actual: Float32, expected: Float32, exact: Bool) -> Bool {
 // Two effective updates with an exact checkpoint handoff after the first.
 fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Device], exact: Bool) -> Result[(), testing.Failure] {
     let config = TrainingConfig {
-        geometry = .{ vocabulary, context = 3, depth = 1, width = 4, heads = 2, feed = 8, tied = true },
-        split = .Upstream,
+        geometry = .{ vocabulary = copy(vocabulary), context = 3, depth = 1, width = 4, heads = 2, feed = 8, tied = true },
+        split = 10,
         batch = nn.BatchGeometry.new(1, 2).unwrap(),
         initialization_seed = 1337,
         initial_weights = .None,
@@ -206,30 +332,20 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     } else {
         "fixture-gpu"
     }
-    defer let state = first.checkpoint_state().unwrap()
+    defer let state = first.checkpoint_state()
     let contract = config.contract(dataset.digest, identity)
     defer let bytes = first.trainer.indexed_checkpoint(contract, state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock)).unwrap().into_bytes().unwrap()
     defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
     if exact {
-        let parent = DigestWords.from_digest(hash.sha256(bytes.as_slice()).unwrap())
         var alternative = copy(config)
         alternative.numerics = .Strict
         alternative.arithmetic = .Strict
-        defer let migrated = resume_decoder(alternative, dataset, archive, "fixture-alternative", .Numerical, parent: .Some(copy(parent))).unwrap()
-        defer let record = migrated.checkpoint_state().unwrap()
-        defer let transition = match read record.lineage { Some(value) => value.duplicate().unwrap(), None => panic("missing continuation") }
-        testing.assert(transition.parent_sha256 == parent && transition.source_identity.view() == identity && transition.target_identity.view() == "fixture-alternative", "lost continuation parent or execution identities")?
-        testing.assert(transition.update == first.completed && !transition.source_strict && transition.target_strict && !transition.source_strict_matrix && transition.target_strict_matrix, "lost continuation policy")?
-        defer let moved = migrated.trainer.indexed_checkpoint(alternative.contract(dataset.digest, "fixture-alternative"), record, [alternative] |saved: DecoderTrainingState, clock: UInt64| saved.valid(alternative, clock)).unwrap().into_bytes().unwrap()
-        defer let moved_archive = safetensors.Archive.open(moved.as_slice()).unwrap()
-        defer let exact_again = resume_decoder(alternative, dataset, moved_archive, "fixture-alternative", .Exact).unwrap()
-        defer let restored = exact_again.checkpoint_state().unwrap()
-        defer let old = match read restored.lineage { Some(value) => value.duplicate().unwrap(), None => panic("missing continuation") }
-        testing.assert(old.parent_sha256 == parent && old.source_identity.view() == identity && old.sequence == 1, "exact handoff erased the transition")?
-        let second_parent = DigestWords.from_digest(hash.sha256(moved.as_slice()).unwrap())
-        defer let back = resume_decoder(config, dataset, moved_archive, identity, .Numerical, parent: .Some(copy(second_parent))).unwrap()
-        defer let second = match read back.lineage { Some(value) => value.duplicate().unwrap(), None => panic("missing continuation") }
-        testing.assert(second.sequence == 2 && second.parent_sha256 == second_parent && second.source_identity.view() == "fixture-alternative", "chained handoff lost parent checkpoint")?
+        defer let refused = resume_decoder(alternative, dataset, archive, "fixture-alternative", .Exact)
+        testing.assert(refused.is_err(), "exact resume accepted a changed numerical policy")?
+        defer let migrated = resume_decoder(alternative, dataset, archive, "fixture-alternative", .Numerical).unwrap()
+        testing.assert(migrated.config.numerics == .Strict && migrated.config.arithmetic == .Strict, "explicit continuation lost policy")?
+        testing.assert_eq(migrated.completed, first.completed, "continuation clock")?
+        testing.assert_eq(migrated.cursor.state_word(), first.cursor.state_word(), "continuation sampler")?
     }
     defer let wrong_identity = resume_decoder(config, dataset, archive, "fixture-other", .Exact)
     testing.assert(wrong_identity.is_err(), "exact resume accepted a different execution identity")?
@@ -270,10 +386,8 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     testing.assert_eq(unprobed.loss, actual_score.loss, "training probe changed validation")?
     let invalid = continued.evaluate(regions, windows, device, training_seed: .Some(0))
     testing.assert(invalid.is_err(), "zero probe seed accepted")?
-    let DecoderSession { config: _, digest: _, layers: expected_layers, trainer: expected_trainer, cursor: _, lineage: expected_lineage, completed: _ } = direct
-    let DecoderSession { config: _, digest: _, layers: actual_layers, trainer: actual_trainer, cursor: _, lineage: actual_lineage, completed: _ } = continued
-    expected_lineage.release()
-    actual_lineage.release()
+    let DecoderSession { config: _, digest: _, layers: expected_layers, trainer: expected_trainer, cursor: _, completed: _ } = direct
+    let DecoderSession { config: _, digest: _, layers: actual_layers, trainer: actual_trainer, cursor: _, completed: _ } = continued
     expected_layers.release()
     actual_layers.release()
     let (expected_model, expected_optimizer) = expected_trainer.into_parts()
@@ -302,8 +416,8 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
 
 test "canonical decoder resumes two effective CPU updates" {
     defer let cpu: Option[gpu.Device] = .None
-    check_decoder_training(.Characters, cpu, exact: true)?
-    check_decoder_training(.Bytes, cpu, exact: true)
+    check_decoder_training(test_vocabulary(), cpu, exact: true)?
+    check_decoder_training(byte_vocabulary, cpu, exact: true)
 }
 
 test "canonical decoder shares effective updates on CPU and GPU" {
@@ -312,8 +426,8 @@ test "canonical decoder shares effective updates on CPU and GPU" {
         Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
         Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
     }
-    check_decoder_training(.Characters, device, exact: false)?
-    check_decoder_training(.Bytes, device, exact: false)
+    check_decoder_training(test_vocabulary(), device, exact: false)?
+    check_decoder_training(byte_vocabulary, device, exact: false)
 }
 
 test "decoder sampler validates zero and trained cursor trajectories" {
@@ -349,8 +463,8 @@ test "decoder sampler validates zero and trained cursor trajectories" {
 }
 
 fn batch_entry_fixture(use_counts: Bool, physical: UInt64, effective: UInt64, explicit: Bool) -> Result[nn.SupervisedTrainer, TrainError] {
-    let geometry = DecoderGeometry { vocabulary = .Characters, context = 3, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
-    let DecoderModel { parameters, layers } = initialize_decoder(geometry, DecoderGroups.v9())?
+    let geometry = DecoderGeometry { vocabulary = test_vocabulary(), context = 3, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
+    let DecoderModel { parameters, layers } = initialize_decoder(geometry, DecoderGroups.adamw())?
     defer let decoder = layers
     defer let trainer = nn.SupervisedTrainer.new(parameters)?
     let dropout = tensor.Dropout.new(0.2).unwrap()

@@ -12,34 +12,6 @@ import std.nn
 import std.safetensors
 import std.tensor
 import std.text
-import decoder_archive
-
-use decoder_archive.ArchiveKind
-use decoder_archive.Dataset
-use decoder_archive.DatasetError
-use decoder_archive.DatasetSplit
-use decoder_archive.DecoderGeometry
-use decoder_archive.DecoderGroups
-use decoder_archive.DecoderModel
-use decoder_archive.DecoderTrainingState
-use decoder_archive.DecoderVocabulary
-use decoder_archive.DecoderWeightsState
-use decoder_archive.DigestWords
-use decoder_archive.ModelInfo
-use decoder_archive.TrainError
-use decoder_archive.TrainingConfig
-use decoder_archive.Transition
-use decoder_archive.application_schema
-use decoder_archive.architecture
-use decoder_archive.archive_limit
-use decoder_archive.archived_config
-use decoder_archive.build_decoder
-use decoder_archive.corpus_limit
-use decoder_archive.fresh_config
-use decoder_archive.inspect_model
-use decoder_archive.parameter_names
-use decoder_archive.shakespeare_alphabet
-use decoder_archive.weights_schema
 
 @derive(Display, Release, From[TrainError], From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[safetensors.ArchiveError], From[fs.ReadFileReason], From[fs.FsFailure], From[fs.PathError], From[gpu.GpuError], From[nn.ExecutionIdentityError], From[mem.Oom], From[io.IoError])
 enum AppError {
@@ -82,30 +54,15 @@ fn report_json[T: json.Encode](report: T) -> Result[String, AppError] {
     .Ok(encoded)
 }
 
-fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, report_every: UInt64, destination: Str, export_path: Option[Str], device: Option[gpu.Device], identity: Str, measure_from: Option[UInt64] = .None, starting_archive: Option[DigestWords] = .None, profile_gradients: Bool = false) -> Result[UInt8, AppError] {
+fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, report_every: UInt64, destination: Str, export_path: Option[Str], device: Option[gpu.Device], identity: Str, profile_gradients: Bool = false) -> Result[UInt8, AppError] {
     defer let initial = session
     if steps > UInt64.max - initial.completed {
         return .Err(.Configuration)
     }
-    var interval: Option[nn.TrainingInterval] = match read measure_from {
-        Some(warmup) => {
-            if report_every != 0 {
-                return .Err(.Configuration)
-            }
-            let measurement = nn.TrainingInterval.new(initial.completed, steps, warmup, initial.config.batch, initial.config.geometry.context) else {
-                return .Err(.Configuration)
-            }
-            .Some(measurement)
-        },
-        None => .None,
-    }
     io.println("execution {identity} numerics {initial.config.numerics.name()} matrix {initial.config.arithmetic.name()}")?
-    var progress = inout [report_every, inout interval] |update: UInt64, loss: Float32, multiplier: Float64| -> Result[(), TrainError] {
+    var progress = inout [report_every] |update: UInt64, loss: Float32, multiplier: Float64| -> Result[(), TrainError] {
         if report_every > 0 && (update == 1 || update % report_every == 0) {
             io.println("update {update} loss {loss:.6} gradient multiplier {multiplier:.6}")?
-        }
-        if !nn.TrainingInterval.record(&interval, update) {
-            return .Err(.Configuration)
         }
         .Ok(())
     }
@@ -126,14 +83,6 @@ fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, 
         io.println("clipped {summary.clipped} of {summary.updates} updates ({percent:.2}%)")?
     }
     trained.save(fs.Path.from_str(destination)?, identity, policy: .CreateNew)?
-    match read interval {
-        Some(measurement) => {
-            defer let timing = decoder_archive.training_receipt(trained.config, trained.digest, identity, trained.cursor, trained.completed, measurement, starting_archive)?
-            defer let encoded = report_json(timing)?
-            io.println("timing {encoded.view()}")?
-        },
-        None => (),
-    }
     io.println("saved {trained.completed} updates to {destination}")?
     match read export_path {
         Some(path) => {
@@ -146,7 +95,7 @@ fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, 
 }
 
 fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) -> Result[CommandOutcome, AppError] where carries() {
-    let { corpus, destination, steps, report_every, measure_from, profile_gradients, overrides, continuation, resume, initialize, export_path } = invocation
+    let { corpus, destination, steps, report_every, profile_gradients, overrides, continuation, resume, initialize, export_path } = invocation
     let checkpoint = fs.Path.from_str(destination)?
     let export_file: Option[fs.Path] = match read export_path {
         Some(path) => .Some(fs.Path.from_str(path)?),
@@ -166,7 +115,7 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
         Some(data) => .Some(safetensors.Archive.open(data.as_slice())?),
         None => .None,
     }
-    let source_digest: Option[DigestWords] = if initialize.is_some() || continuation == .Numerical || (resume.is_some() && measure_from.is_some()) {
+    let source_digest: Option[DigestWords] = if initialize.is_some() {
         let digest = match read bytes {
             Some(data) => hash.sha256(data.as_slice()),
             None => .None,
@@ -178,23 +127,22 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     } else {
         .None
     }
-    let base = match read archive {
-        Some(saved) => {
-            if resume.is_some() {
-                defer let header = nn.inspect_indexed_checkpoint[DecoderTrainingState](saved, application_schema)?
-                archived_config(header)?
-            } else {
-                defer let metadata = nn.inspect_state_dict_metadata[DecoderWeightsState](saved, weights_schema)?
-                if !metadata.valid() {
-                    return .Err(.Configuration)
-                }
-                var fresh = fresh_config()
-                fresh.geometry = copy(metadata.architecture)
-                fresh.initial_weights = copy(source_digest)
-                fresh
+    defer let source_model: Option[ModelInfo] = match read archive {
+        Some(saved) => .Some(inspect_model(saved)?),
+        None => .None,
+    }
+    var base = fresh_config()
+    match read source_model {
+        Some(info) => if resume.is_some() {
+            if info.kind != .Indexed {
+                return .Err(.Configuration)
             }
+            base = copy(info.config)
+        } else {
+            base.geometry = copy(info.config.geometry)
+            base.initial_weights = source_digest
         },
-        None => fresh_config(),
+        None => (),
     }
     let config = overrides.resolve(base, request, archived: resume.is_some()) else |error| {
         return .Ok(.Usage(error))
@@ -210,13 +158,16 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
     let session = match read archive {
         Some(saved) => if resume.is_some() {
-            resume_decoder(config, dataset, saved, identity.view(), continuation, parent: source_digest)?
+            resume_decoder(config, dataset, saved, identity.view(), continuation)?
         } else {
-            initialize_from_weights(config, dataset, saved)?
+            match read source_model {
+                Some(info) => initialize_from_weights(config, dataset, saved, info)?,
+                None => return .Err(.Configuration),
+            }
         },
         None => DecoderSession.fresh(config, dataset)?,
     }
-    let status = train_session(session, dataset, steps, report_every, destination, export_path, device, identity.view(), measure_from: measure_from, starting_archive: source_digest, profile_gradients: profile_gradients)?
+    let status = train_session(session, dataset, steps, report_every, destination, export_path, device, identity.view(), profile_gradients: profile_gradients)?
     .Ok(.Exit(status))
 }
 
@@ -229,9 +180,8 @@ struct EvaluationProvenance {
     source_execution_identity: Str,
     source_numerics: Str,
     source_matrix_arithmetic: Str,
-    lineage: Option[Transition],
     vocabulary: Str,
-    split: Str,
+    validation_percent: UInt64,
     sampled: Bool,
     checkpoint_sha256: Str,
     training_corpus_sha256: Str,
@@ -270,7 +220,7 @@ fn backend_name(device: Option[gpu.Device]) -> Result[Str, AppError] {
     }
 }
 
-fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, bytes: mem.Slice[UInt8], protocol: Option[Str]) -> Result[UInt8, AppError] {
+fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, bytes: mem.Slice[UInt8]) -> Result[UInt8, AppError] {
     let { corpus, span, samples, seed, training_seed, profile, profile_windows, provenance } = invocation
     let config = resolve_policy(info.config, request, archived: true)
     defer let dataset = load_dataset(corpus, config)?
@@ -282,7 +232,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         return .Err(.Configuration)
     }
     let regions = config.evaluation_regions(dataset, include_training: training_seed.is_some())?
-    let (result, elapsed) = evaluate_decoder(config, model.parameters, model.layers, regions, windows, device, training_seed: training_seed, timed: protocol.is_some())?
+    let result = evaluate_decoder(config, model.parameters, model.layers, regions, windows, device, training_seed: training_seed)?
     let mean = result.loss
     if profile {
         let (start, skip) = windows.at(0).unwrap()
@@ -345,9 +295,8 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         source_execution_identity = info.identity.view(),
         source_numerics = info.config.numerics.name(),
         source_matrix_arithmetic = info.config.arithmetic.name(),
-        lineage = nn.copy_lineage(info.lineage)?,
         vocabulary = config.geometry.vocabulary.name(),
-        split = config.split.name(),
+        validation_percent = config.split,
         sampled = samples != 0,
         checkpoint_sha256 = checkpoint.view(),
         training_corpus_sha256 = training_data.view(),
@@ -376,24 +325,13 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         None => (),
     }
     io.println("provenance {encoded.view()}")?
-    // Both supported vocabularies map each accepted input byte to one token.
+    // Every accepted input byte maps to one token.
     match read result.training {
         Some(probe) => io.println("training targets {probe.targets} loss {probe.loss:.6} gap in bits per byte {result.gap_bits_per_byte(windows.targets(), probe.targets).unwrap():.6}")?,
         None => (),
     }
     io.println("validation targets {windows.targets()} loss {mean:.6} perplexity {result.perplexity():.6} bits per byte {result.bits_per_byte(windows.targets()).unwrap():.6}")?
     io.println("execution {identity.view()} numerics {config.numerics.name()} matrix {config.arithmetic.name()}")?
-    match read protocol {
-        Some(plan) => {
-            let workload = if samples == 0 {
-                "evaluation_full"
-            } else {
-                "evaluation_sampled"
-            }
-            report_inference(plan, workload, config, device, identity.view(), dataset.digest, checkpoint_hash, result.spec, windows.targets(), elapsed)?
-        },
-        None => (),
-    }
     .Ok(0)
 }
 
@@ -401,7 +339,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
 // loading only model weights. The optimizer tensors are not decoded or restored.
 fn restore_model(config: TrainingConfig, archive: safetensors.Archive, kind: ArchiveKind) -> Result[DecoderModel, AppError] {
     architecture(config.geometry).check_archive(archive, parameter_names, kind, archive_limit)?
-    let DecoderModel { parameters, layers } = build_decoder(config.geometry, DecoderGroups.v9(), nn.ZeroParameterSource {})?
+    let DecoderModel { parameters, layers } = build_decoder(config.geometry, DecoderGroups.adamw(), nn.ZeroParameterSource {})?
     defer let definition = layers
     defer var model = parameters
     match kind {
@@ -441,12 +379,17 @@ struct GenerationReceipt {
     numerics: Str,
     matrix_arithmetic: Str,
     context: UInt64,
-    inputs: GenerationInputs,
+    prompt: Str,
+    count: UInt64,
+    seed: UInt64,
+    top_k: UInt64,
+    top_p: Float64,
+    temperature: Float64,
 }
 
-fn generate_command(sink invocation: GenerationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, archive_bytes: mem.Slice[UInt8], protocol: Option[Str], execution_receipt: Bool) -> Result[CommandOutcome, AppError] where carries() {
+fn generate_command(sink invocation: GenerationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, execution_receipt: Bool) -> Result[CommandOutcome, AppError] where carries() {
     let config = copy(info.config)
-    let vocabulary = config.geometry.vocabulary
+    let vocabulary = copy(config.geometry.vocabulary)
     let { prompt, count, seed, sampling, buffered } = invocation
     let selected = resolve_policy(config, request, archived: true)
     defer let tokens = vocabulary.encode_tokens(prompt.as_bytes())?
@@ -464,12 +407,17 @@ fn generate_command(sink invocation: GenerationInvocation, request: PolicyReques
             numerics = selected.numerics.name(),
             matrix_arithmetic = selected.arithmetic.name(),
             context = config.geometry.context,
-            inputs = .{ prompt = copy(prompt), count, seed, top_k = sampling.top_k, top_p = Float64(sampling.top_p), temperature = Float64(sampling.temperature) },
+            prompt,
+            count,
+            seed,
+            top_k = sampling.top_k,
+            top_p = Float64(sampling.top_p),
+            temperature = Float64(sampling.temperature),
         })?
         var diagnostics = io.stderr()
         io.line(encoded.view(), &diagnostics)?
     }
-    if !buffered && protocol.is_none() {
+    if !buffered {
         defer var receiver = TokenOutput { vocabulary, output = io.stdout(), failure = .None }
         let accepted = nn.generate_tokens_into(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, &receiver, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
         if accepted != count {
@@ -480,15 +428,7 @@ fn generate_command(sink invocation: GenerationInvocation, request: PolicyReques
         }
         return .Ok(.Exit(0))
     }
-    let (generated, timing) = if protocol.is_some() {
-        let (measured, clock) = nn.generate_tokens_timed(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
-        (measured, Option.Some(clock))
-    } else {
-        let generated = nn.generate_tokens(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
-        let no_timing: Option[nn.GenerationTiming] = .None
-        (generated, no_timing)
-    }
-    defer generated.release()
+    defer let generated = nn.generate_tokens(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
     defer var bytes = mem.Vec.filled(generated.length(), UInt8(0))?
     for index in UInt64(0)..generated.length() {
         bytes[index] = vocabulary.token_byte(generated[index]).unwrap()
@@ -499,23 +439,6 @@ fn generate_command(sink invocation: GenerationInvocation, request: PolicyReques
             return .Err(.RawOutput)
         }
         return .Err(.Output(reason))
-    }
-    match read timing {
-        Some(clock) => {
-            let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
-            defer identity.release()
-            let digest = hash.sha256(archive_bytes) else {
-                return .Err(.Identity)
-            }
-            let inputs: GenerationInputs = .{ prompt, count, seed, top_k = sampling.top_k, top_p = Float64(sampling.top_p), temperature = Float64(sampling.temperature) }
-            let workload = if clock.rolling {
-                "generation_rolling"
-            } else {
-                "generation_cached"
-            }
-            report_inference(copy(protocol).unwrap(), workload, selected, device, identity.view(), info.digest, digest, inputs, clock.tokens, clock.elapsed_ns)?
-        },
-        None => (),
     }
     .Ok(.Exit(0))
 }
@@ -533,16 +456,8 @@ fn describe_checkpoint(info: ModelInfo) -> Result[UInt8, AppError] {
     io.println("{kind}, source updates {info.source_updates}, parameter slots {info.slots}, aliases {info.aliases}, source batch {config.batch.physical()}/{config.batch.effective()}")?
     let admission = info.admission()
     io.println("archive readable {admission.readable} model restoration {admission.model_restoration} training continuation {admission.training_continuation} checkpoint output {admission.checkpoint_output}")?
-    io.println("source corpus sha256 {text.hex_encoded(info.digest.as_slice())} split {config.split.name()}")?
+    io.println("source corpus sha256 {text.hex_encoded(info.digest.as_slice())} validation {config.split}%")?
     io.println("source execution {info.identity.view()} numerics {config.numerics.name()} matrix {config.arithmetic.name()}")?
-    match read info.lineage {
-        Some(history) => {
-            let parent = history.parent_sha256.digest()
-            io.println("numerical continuation {history.sequence} at update {history.update} from checkpoint sha256 {text.hex_encoded(parent.as_slice())}")?
-            io.println("previous execution {history.source_identity.view()} strict numerics {history.source_strict} strict matrix {history.source_strict_matrix}")?
-        },
-        None => (),
-    }
     match read config.initial_weights {
         Some(origin) => {
             let digest = origin.digest()
@@ -597,13 +512,7 @@ fn main() -> Result[UInt8, AppError] {
             let invocation = EvaluationInvocation.decode(values) else |error| {
                 return .Ok(schema.report(args, error))
             }
-            let protocol = timing_protocol(option_view(values.timings)) else |error| {
-                return .Ok(schema.report(args, error))
-            }
-            if protocol.is_some() && invocation.training_seed.is_some() {
-                return .Ok(schema.report(args, .InvalidValue("--timings cannot be combined with --training-probe")))
-            }
-            evaluate_command(invocation, policy, archive, info, bytes.as_slice(), protocol)
+            evaluate_command(invocation, policy, archive, info, bytes.as_slice())
         },
         Generate(values) => {
             defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?
@@ -612,10 +521,7 @@ fn main() -> Result[UInt8, AppError] {
             let invocation = GenerationInvocation.decode(values, info.config.geometry.vocabulary) else |error| {
                 return .Ok(schema.report(args, error))
             }
-            let protocol = timing_protocol(option_view(values.timings)) else |error| {
-                return .Ok(schema.report(args, error))
-            }
-            .Ok(report_command(schema, args, generate_command(invocation, policy, archive, info, bytes.as_slice(), protocol, values.execution_receipt)?))
+            .Ok(report_command(schema, args, generate_command(invocation, policy, archive, info, values.execution_receipt)?))
         },
         Describe(values) => {
             defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?

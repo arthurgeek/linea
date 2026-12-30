@@ -38,7 +38,7 @@ fn resolve_policy(config: TrainingConfig, request: PolicyRequest, archived: Bool
 @(copyable, derive(Release))
 struct TrainingOverrides {
     vocabulary: Option[DecoderVocabulary],
-    split: Option[DatasetSplit],
+    split: Option[UInt64],
     context: Option[UInt64],
     depth: Option[UInt64],
     width: Option[UInt64],
@@ -69,7 +69,7 @@ impl TrainingOverrides {
         }
         .Ok(.{
             vocabulary = supplied[DecoderVocabulary](values.vocabulary, "--vocabulary")?,
-            split = supplied[DatasetSplit](values.split, "--split")?,
+            split = supplied[UInt64](values.split, "--split")?,
             context = supplied[UInt64](values.context, "--context")?,
             depth = supplied[UInt64](values.depth, "--depth")?,
             width = supplied[UInt64](values.width, "--width")?,
@@ -90,8 +90,11 @@ impl TrainingOverrides {
 
     fn resolve(self: Self, base: TrainingConfig, request: PolicyRequest, archived: Bool) -> Result[TrainingConfig, cli.CliError] {
         var config = resolve_policy(base, request, archived)
-        config.geometry.vocabulary = copy(self.vocabulary).unwrap_or(config.geometry.vocabulary)
+        config.geometry.vocabulary = copy(self.vocabulary).unwrap_or(copy(config.geometry.vocabulary))
         config.split = copy(self.split).unwrap_or(config.split)
+        if config.split == 0 || config.split >= 100 {
+            return .Err(.InvalidValue("--split must be a validation percentage from 1 to 99"))
+        }
         config.geometry.context = copy(self.context).unwrap_or(config.geometry.context)
         config.geometry.depth = copy(self.depth).unwrap_or(config.geometry.depth)
         config.geometry.width = copy(self.width).unwrap_or(config.geometry.width)
@@ -145,7 +148,6 @@ struct TrainingInvocation {
     destination: Str,
     steps: UInt64,
     report_every: UInt64,
-    measure_from: Option[UInt64],
     profile_gradients: Bool,
     overrides: TrainingOverrides,
     continuation: Continuation,
@@ -160,15 +162,8 @@ impl TrainingInvocation {
         let destination = values.checkpoint.view()
         let steps = value_of[UInt64](values.steps.view(), "--steps")?
         let report_every = value_of[UInt64](values.report.view(), "--report-every")?
-        let measure_from = supplied[UInt64](values.measure_from, "--measure-from")?
-        if values.profile_gradients && (measure_from.is_some() || steps == 0) {
-            return .Err(.InvalidValue("--profile-gradients requires positive steps without --measure-from"))
-        }
-        match read measure_from {
-            Some(warmup) => if warmup == 0 || warmup >= steps || report_every != 0 {
-                return .Err(.InvalidValue("--measure-from requires at least one warmup and one measured update, with --report-every 0"))
-            },
-            None => (),
+        if values.profile_gradients && steps == 0 {
+            return .Err(.InvalidValue("--profile-gradients requires positive steps"))
         }
         let overrides = TrainingOverrides.decode(values)?
         let continuation: Continuation = if values.continue_run {
@@ -188,7 +183,7 @@ impl TrainingInvocation {
         if resume.is_none() && continuation == .Numerical {
             return .Err(.InvalidValue("--numerical-continuation requires --resume"))
         }
-        .Ok(.{ corpus, destination, steps, report_every, measure_from, profile_gradients = values.profile_gradients, overrides, continuation, resume, initialize, export_path })
+        .Ok(.{ corpus, destination, steps, report_every, profile_gradients = values.profile_gradients, overrides, continuation, resume, initialize, export_path })
     }
 }
 

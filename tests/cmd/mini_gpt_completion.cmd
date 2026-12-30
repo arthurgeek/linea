@@ -12,7 +12,7 @@ and generation. The corpus is long enough for both regions at context 4.
   $ grep '^exported ' first.log
   exported model weights to weights
   $ ./demo describe first | sed -n '1,2p'
-  vocabulary characters (65 symbols)
+  vocabulary bytes (256 symbols)
   context 4 layers 2 width 4 heads 2 feed 8 tied true
   $ ./demo train corpus resumed --device cpu --steps 1 --resume first > resumed.log
   $ grep '^saved ' resumed.log
@@ -21,29 +21,11 @@ and generation. The corpus is long enough for both regions at context 4.
   $ cmp direct resumed
 
 
-Timing must leave the checkpoint unchanged. Both intervals cover two
-updates of two windows with four targets each, using absolute clocks.
-
-  $ ./demo train corpus timed --device cpu --steps 3 --measure-from 1 --report-every 0 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 > timed.log
-  $ ./demo train corpus plain --device cpu --steps 3 --report-every 0 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 > plain.log
-  $ cmp timed plain
-  $ ./demo train corpus timed-resume --device cpu --steps 3 --measure-from 1 --report-every 0 --resume first > timed-resume.log
-  $ ./demo train corpus plain-resume --device cpu --steps 3 --report-every 0 --resume first > plain-resume.log
-  $ cmp timed-resume plain-resume
-  $ ./demo train corpus timed-import --device cpu --steps 3 --measure-from 1 --report-every 0 --init-from weights --batch 1 --effective-batch 2 > timed-import.log
-  $ for log in timed.log timed-resume.log timed-import.log; do test "$(grep -c '^timing ' "$log")" = 1 && grep -q '^timing {"schema_version":2,"mode":"training_only"' "$log" && grep -q '"numerics":"accelerated","matrix_arithmetic":"accelerated"' "$log" && grep -q '"targets":16' "$log" && grep -Eq '"elapsed_ns":[1-9][0-9]*}' "$log" || exit 1; done
-  $ grep -q '"from_update":1,"end_update":3' timed.log
-  $ grep -q '"from_update":2,"end_update":4' timed-resume.log
-  $ grep -q '"from_update":1,"end_update":3' timed-import.log
-  $ grep -q '"starting_archive":null' timed.log
-  $ grep -q '"starting_archive":{' timed-resume.log
-  $ grep -q '"starting_archive":{' timed-import.log
-
 Weights alone must reproduce the checkpoint's scores and seeded sample.
 
   $ ./demo evaluate first corpus --device cpu --training-probe > checkpoint.log
   $ ./demo evaluate weights corpus --device cpu --training-probe --provenance weights.json > weights.log
-  $ grep -c '"application_schema":"linea-causal-decoder-weights-3".*"archive_kind":"weights".*"archive_version":"1"' weights.json
+  $ grep -c '"application_schema":"linea-causal-decoder-weights-4".*"archive_kind":"weights".*"archive_version":"1"' weights.json
   1
   $ grep -E '^(validation|training) targets ' checkpoint.log > checkpoint.scores
   $ grep -E '^(validation|training) targets ' weights.log > weights.scores
@@ -56,7 +38,7 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   2
   $ grep -c '^validation targets ' eval.log
   1
-  $ grep -c '"application_schema":"linea-causal-decoder-5".*"archive_kind":"training".*"archive_version":"3-indexed"' eval.json
+  $ grep -c '"application_schema":"linea-causal-decoder-6".*"archive_kind":"training".*"archive_version":"3-indexed"' eval.json
   1
   $ grep -c '"physical_batch":1,"effective_batch":2' eval.json
   1
@@ -79,9 +61,14 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ ./demo train other imported --device cpu --steps 1 --init-from weights --batch 1 --effective-batch 2 > imported.log
   $ grep '^saved ' imported.log
   saved 1 updates to imported
-  $ ./demo train corpus control --device cpu --steps 1 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --vocabulary bytes > control.log
+  $ ./demo train other restarted --device cpu --steps 1 --init-from first --batch 1 --effective-batch 2 > restarted.log
+  $ grep '^saved ' restarted.log
+  saved 1 updates to restarted
+  $ ./demo train corpus control --device cpu --steps 1 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --vocabulary ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz --split 20 > control.log
   $ ./demo describe control | sed -n '1p'
-  vocabulary bytes (256 symbols)
+  vocabulary alphabet (52 symbols)
+  $ ./demo generate control '@' --device cpu --tokens 8 > invalid-token 2>&1
+  [1]
   $ ./demo train corpus wrong --device cpu --steps 1 --resume first --effective-batch 4 > refusal 2>&1
   [1]
   $ test ! -e wrong
@@ -91,10 +78,8 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ ./demo train corpus wrong --device cpu --resume first --init-from weights > refusal 2>&1
   [64]
   $ test ! -e wrong
-  $ ./demo train corpus wrong --device cpu --steps 3 --measure-from 1 > refusal 2>&1
+  $ ./demo train corpus wrong --device cpu --steps 1 --split 100 > refusal 2>&1
   [64]
-  $ grep -c 'requires at least one warmup' refusal
-  1
   $ test ! -e wrong
 
 Check that unusable destinations and unsupported geometry fail before training.
