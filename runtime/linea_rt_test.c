@@ -266,13 +266,18 @@ static void unrepaired_faults_on_many_threads(void) {
 }
 #endif
 
-/* A host handler that leaves the repair to another thread: it yields and
- * returns, and the access faults again until the repair lands. */
+/* Only the faulting thread touches host_faults. The repairer needs a
+ * separate, signal-safe notification to start its delay at the first fault. */
+static int repair_requested;
+typedef char repair_request_is_lock_free[__atomic_always_lock_free(sizeof repair_requested, 0) ? 1 : -1];
+
+/* Leave repair to the other thread. The access faults again until it lands. */
 static void host_on_fault_yielding(int signal, siginfo_t *info, void *context) {
     (void)signal;
     (void)info;
     (void)context;
     host_faults += 1;
+    __atomic_store_n(&repair_requested, 1, __ATOMIC_RELEASE);
     sched_yield();
 }
 
@@ -281,6 +286,7 @@ static long repair_after_ns = 0;
 
 static void *repair_later(void *unused) {
     (void)unused;
+    while (!__atomic_load_n(&repair_requested, __ATOMIC_ACQUIRE)) sched_yield();
     struct timespec pause_for = {repair_after_ns / 1000000000L, repair_after_ns % 1000000000L};
     nanosleep(&pause_for, 0);
     if (mprotect(host_page, host_page_bytes, PROT_READ) != 0) _exit(4);
