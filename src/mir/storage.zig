@@ -1633,16 +1633,15 @@ pub const Phase = struct {
             }
             return;
         }
-        for (0..self.entity_count) |i| {
-            const e: Entity = @intCast(i);
-            var v = self.valuesOf(e);
-            var n = v.deps;
+        // The independent dense check still scans every dependency, but
+        // only the stale column can change. No trail or index is active.
+        for (self.deps, self.stale) |deps, *stale| {
+            var n = deps;
             while (n != empty_set) : (n = self.nodes.items[n].next) {
                 const d = self.nodes.items[n].dep;
                 if (d.root != root or !d.ownerOverlaps(a)) continue;
-                v.stale = try self.markAdd(d, v.stale);
+                stale.* = try self.markAdd(d, stale.*);
             }
-            try self.set(e, v);
         }
     }
 
