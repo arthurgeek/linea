@@ -6,7 +6,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   $ for part in 1 2 3 4; do
   >     linea test "$LINEA_ROOT"/std --shard "$part/4" >> out || exit 1
   > done
-  $ awk -v parts=4 -v expected=2937 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=4 -v expected=2943 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1913,6 +1913,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.construction rolls back nested registrations aliases and streams
   ok    nn.decoder dropout rejects impossible geometry before allocating streams
   ok    nn.decoder layer profile pools centered residuals and counts activation zeros
+  GPU   nn.decoder profile resident activation reductions count signed zeros and reject nonfinite input
   ok    nn.decoder profile separates heads across windows and excludes the first query
   ok    nn.decoder window admission bounds the packed projection independently of activations
   ok    nn.derived nested models preserve explicit hierarchical parameter paths and tied slots
@@ -1923,6 +1924,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.exact GELU differentiates biased negative input and zero
   ok    nn.four sixteen-channel heads retain separate causal probabilities and gradients
   ok    nn.gradient profile distinguishes incomplete intervals and actual clipping
+  ok    nn.gradient profile window stops requesting reductions after the selected updates
   ok    nn.gradient workspace reuses adjoints across resets and rejects invalid results
   ok    nn.graph numerics record inherited operations and independent overrides
   ok    nn.graph planning preserves explicit and default matrix arithmetic
@@ -1943,6 +1945,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.layer normalization composes affine parameters without changing the numerical rule
   ok    nn.linear declaration infers dimensions and rolls back a conflicting bias
   ok    nn.linear records output-major weights and broadcast bias
+  ok    nn.logical module shapes preserve batch size across sequence reduction
+  ok    nn.logical module shapes replay sequence batches through a prepared predictor
   ok    nn.model binding failures leave the previous complete schema unpublished
   ok    nn.model optimizer rejects swapped identities and conflicting groups
   ok    nn.model parameter identity survives recordings and tied weights share one gradient
@@ -1977,6 +1981,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.reference loss finite differences agree with known logit gradients
   ok    nn.regression CPU averages over rows and outputs and rejects nonscalar objectives
   GPU   nn.regression GPU averages over rows and outputs
+  ok    nn.regression training and evaluation reject nonfinite targets consistently
   GPU   nn.resident indexed forward takes two selected outputs and recycles one replay
   GPU   nn.resident indexed later-root refusal preserves the next selected replay
   GPU   nn.resident indexed window scoring excludes nonfinite padding but refuses scored rows
@@ -2395,6 +2400,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.broadcast plan distinguishes the source length from the expanded length
   ok    tensor.broadcast zip expands a vector on the left over matrix rows
   ok    tensor.broadcast zip places an equal-shape result in the left allocator without copies
+  ok    tensor.bulk masked softmax preserves eager bits across packet boundaries and irregular masks
   ok    tensor.categorical sampling bounds a runtime choice before truncating mass
   ok    tensor.categorical sampling ranks ties and renormalizes the nucleus
   ok    tensor.categorical sampling rejects invalid distributions and draws
@@ -2945,4 +2951,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2718 passed, 0 failed
+  non-GPU: 2723 passed, 0 failed
