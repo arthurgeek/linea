@@ -60,7 +60,7 @@ impl[M: Module] ModuleTrainer[M] {
         }
         defer let sample = mem.Vec.filled(count, Float32(0.0))?
         var scope = GraphScope.new()
-        defer var graph = &scope.record(planning: true, numerics: self.numerics, workers: self.workers)
+        defer var graph = &scope.record(planning: true, numerics: self.numerics, workers: self.workers, training: false)
         let parameters = self.session.parameters()
         defer let bindings = parameters.bind(&graph, shapes_only: true)?
         let input = &graph.input(sample.as_slice(), shape)?

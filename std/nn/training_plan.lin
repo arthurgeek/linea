@@ -132,6 +132,12 @@ pub fn execute_recorded(device: gpu.Device, tape: tensor.GradientTape[Float32, 2
     defer var jobs = gpu.queue_indexed_matrix_program(program, inputs, upstream, .Some(labels.as_slice()), indices)?
     defer var results: ResidentWeights = mem.Vec.new()
     &results.reserve(jobs.length())?
+    // The caller indexes results by program slot. Pop slot zero first
+    // without shifting the remaining pending jobs after every wait.
+    let length = jobs.length()
+    for slot in UInt64(0)..length / 2 {
+        &jobs.swap_elements(slot, length - 1 - slot)
+    }
     while jobs.length() > 0 {
         &results.push(&jobs.pop().unwrap().wait()?).unwrap()
     }
@@ -167,13 +173,24 @@ impl ResidentTrainingPlan {
 
     /// Execute the already bound batch once, without a sampling callback.
     pub fn step_fixed(inout self: Self, device: gpu.Device, targets: UInt64) -> Result[Float32, TrainingError] {
+        if targets == 0 || self.failed {
+            return .Err(.InvalidState)
+        }
+        let completed = match read self.trainer.slots[0] {
+            Some(state) => state.steps(),
+            None => return .Err(.InvalidState),
+        }
+        if completed > UInt64.max / targets {
+            return .Err(.InvalidState)
+        }
+        let offset = completed * targets
         var observer = IgnoreTrainingPhases {}
         let result = &self.step_impl(
             device,
+            targets,
             1,
-            1,
-            inout [targets] |_index, inout _indices, inout _labels| -> Result[BatchContribution, FixedStepError] {
-                .Ok(.{ window_offset = 0, targets })
+            inout [targets, offset] |_index, inout _indices, inout _labels| -> Result[BatchContribution, FixedStepError] {
+                .Ok(.{ window_offset = offset, targets })
             },
             &observer,
             fixed: true,

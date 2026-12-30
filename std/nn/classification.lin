@@ -77,7 +77,7 @@ pub fn evaluate_classifier[let rows: UInt64, let columns: UInt64, let classes: U
         return .Err(.InvalidState)
     }
     var scope = GraphScope.new()
-    defer var graph = &scope.record(planning: device.is_some(), workers: workers, numerics: numerics)
+    defer var graph = &scope.record(planning: device.is_some(), workers: workers, numerics: numerics, training: false)
     defer let bindings = model.bind(&graph)?
     let input = &graph.input(inputs.as_slice().flatten(), [rows, columns])?
     let logits = &forward(&graph, bindings, input)?
@@ -216,7 +216,7 @@ impl CpuClassifierEvaluation {
         .Ok((&self.execution.refresh_input(self.feature_slot, inputs))?)
     }
 
-    fn evaluate(inout self: Self, labels: mem.Slice[UInt32], classes: UInt64) -> Result[(UInt64, Float32), TrainingError] {
+    fn evaluate(inout self: Self, labels: mem.Slice[UInt32], classes: UInt64, ties: ClassificationTie) -> Result[(UInt64, Float32), TrainingError] {
         let no_indices: [UInt32; 0] = []
         (&self.execution.run_selected(no_indices.as_slice(), labels))?
         let logits = self.execution.output_at(self.score_slot) else {
@@ -229,7 +229,7 @@ impl CpuClassifierEvaluation {
         if !mean.is_finite() {
             return .Err(.Nonfinite)
         }
-        let correct = host_classification_metrics(logits.values(), labels, classes)?
+        let correct = host_classification_metrics(logits.values(), labels, classes, ties)?
         .Ok((correct, mean))
     }
 }
@@ -244,7 +244,7 @@ enum ClassifierEvaluation {
 // executor owns its checked bindings.
 fn prepare_classifier_evaluation[let rows: UInt64, let columns: UInt64, F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], classes: UInt64, inout forward: F, device: Option[gpu.Device], numerics: Numerics, workers: task.Policy) -> Result[ClassifierEvaluation, TrainingError] {
     var scope = GraphScope.new()
-    defer var graph = &scope.record(planning: true, workers: workers, numerics: numerics)
+    defer var graph = &scope.record(planning: true, workers: workers, numerics: numerics, training: false)
     defer let bindings = model.bind(&graph)?
     let input = &graph.input(inputs.as_slice().flatten(), [rows, columns])?
     let logits = &forward(&graph, bindings, input)?
@@ -270,37 +270,27 @@ impl ClassificationMetrics {
     }
 }
 
-fn count_predictions(predictions: mem.Slice[UInt64], labels: mem.Slice[UInt32]) -> Result[UInt64, TrainingError] {
+fn count_predictions(predictions: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[UInt64, TrainingError] {
     if predictions.length() != labels.length() {
         return .Err(.InvalidState)
     }
     var correct = UInt64(0)
     for row in UInt64(0)..labels.length() {
-        if predictions[row] == UInt64(labels[row]) {
+        if predictions[row] == labels[row] {
             correct += 1
         }
     }
     .Ok(correct)
 }
 
-// Compute first-maximum predictions from CPU plan values without copying
+// Compute predictions from CPU plan values without copying
 // the whole score matrix. All nonfinite scores are refused, including
 // excluded competitors whose cross-entropy loss may otherwise be finite.
-fn host_classification_metrics(scores: mem.Slice[Float32], labels: mem.Slice[UInt32], classes: UInt64) -> Result[UInt64, TrainingError] {
+fn host_classification_metrics(scores: mem.Slice[Float32], labels: mem.Slice[UInt32], classes: UInt64, ties: ClassificationTie) -> Result[UInt64, TrainingError] {
     var correct = UInt64(0)
     for row in UInt64(0)..labels.length() {
-        let start = row * classes
-        var predicted = UInt64(0)
-        for column in UInt64(0)..classes {
-            let score = scores[start + column]
-            if !score.is_finite() {
-                return .Err(.Nonfinite)
-            }
-            if score > scores[start + predicted] {
-                predicted = column
-            }
-        }
-        if predicted == UInt64(labels[row]) {
+        let predicted = classification_argmax(scores.subspan(row * classes, classes).unwrap(), ties)?
+        if predicted == labels[row] {
             correct += 1
         }
     }
@@ -312,8 +302,8 @@ fn host_classification_metrics(scores: mem.Slice[Float32], labels: mem.Slice[UIn
 /// recording per batch so arbitrary stateful callbacks retain their contract.
 /// `prepared: true` records once on CPU as well: choose it for a stable,
 /// replay-compatible forward graph whose callback need only run once.
-/// The first maximal class is selected when scores tie.
-pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, classes: UInt64, batches: UInt64, inout sample: B, inout forward: F, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = false) -> Result[ClassificationMetrics, E] {
+/// Ties select the first maximum by default. Every score must be finite.
+pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, classes: UInt64, batches: UInt64, inout sample: B, inout forward: F, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = false, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] {
     if rows == 0 || columns == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) || batches == 0 || batches > UInt64.max / rows {
         return .Err(E.from(TrainingError.InvalidState))
     }
@@ -324,7 +314,7 @@ pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Own
     &sample(0, &inputs, &labels)?
     if device.is_none() && !prepared {
         var scope = GraphScope.new()
-        defer var graph = &scope.record(workers: workers, numerics: numerics)
+        defer var graph = &scope.record(workers: workers, numerics: numerics, training: false)
         defer var bindings = model.bind(&graph).map_err(|sink error| E.from(TrainingError.Graph(error)))?
         for index in UInt64(0)..batches {
             if index != 0 {
@@ -343,7 +333,7 @@ pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Own
                 return .Err(E.from(TrainingError.Nonfinite))
             }
             let scores = graph.values(logits, [rows, classes]).map_err(|sink error| E.from(TrainingError.Graph(error)))?
-            correct += host_classification_metrics(scores, labels.as_slice(), classes).map_err(|sink error| E.from(error))?
+            correct += host_classification_metrics(scores, labels.as_slice(), classes, ties).map_err(|sink error| E.from(error))?
             total_loss += Float64(mean)
         }
     } else {
@@ -366,8 +356,8 @@ pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Own
                             if !mean.is_finite() {
                                 return .Err(E.from(TrainingError.Nonfinite))
                             }
-                            defer let predictions = logits.argmax[1](1).map_err(|sink error| E.from(TrainingError.Device(error)))?
-                            defer let values = gpu.download(predictions).map_err(|sink error| E.from(TrainingError.Device(error)))?
+                            defer let predictions: ResidentPredictions[rows] = .{ indices = gpu.classify_rows(logits, ties == .Last).map_err(|sink error| E.from(TrainingError.Device(error)))? }
+                            let values = predictions.download_checked().map_err(|sink error| E.from(error))?
                             correct += count_predictions(values.as_slice(), labels.as_slice()).map_err(|sink error| E.from(error))?
                             total_loss += Float64(mean)
                         }
@@ -382,7 +372,7 @@ pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Own
                         &sample(index, &inputs, &labels)?
                         &host.refresh(inputs.as_slice().flatten()).map_err(|sink error| E.from(error))?
                     }
-                    let (matches, mean) = &host.evaluate(labels.as_slice(), classes).map_err(|sink error| E.from(error))?
+                    let (matches, mean) = &host.evaluate(labels.as_slice(), classes, ties).map_err(|sink error| E.from(error))?
                     correct += matches
                     total_loss += Float64(mean)
                 }
@@ -447,7 +437,7 @@ test "classification batch metrics refresh resident features and targets with on
             inputs = [[Float32(1.0), 0.0], [0.0, 1.0]]
             labels = [UInt32(0), 1]
         } else {
-            inputs = [[Float32(0.0), 4.0], [2.0, 0.0]]
+            inputs = [[Float32(0.0), 4.0], [2.0, 2.0]]
             labels = [UInt32(1), 1]
         }
         .Ok(())
@@ -455,6 +445,10 @@ test "classification batch metrics refresh resident features and targets with on
     defer let cpu: Option[gpu.Device] = .None
     let expected = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: cpu).unwrap()
     testing.assert_eq(expected.correct, UInt64(3), "CPU changed samples")?
+    for use_plan in [false, true] {
+        let last = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: cpu, prepared: use_plan, ties: .Last).unwrap()
+        testing.assert_eq(last.correct, UInt64(4), "CPU last maximum")?
+    }
     testing.assert_eq(expected.samples, UInt64(4), "CPU sample count")?
     let prepared = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: cpu, prepared: true).unwrap()
     testing.assert_eq(prepared.correct, expected.correct, "prepared CPU correct count")?
@@ -468,12 +462,17 @@ test "classification batch metrics refresh resident features and targets with on
     defer let execution: Option[gpu.Device] = .Some(device)
     let actual = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: execution).unwrap()
     testing.assert_eq(actual.correct, expected.correct, "resident feature and label refresh")?
+    let last = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: execution, ties: .Last).unwrap()
+    testing.assert_eq(last.correct, UInt64(4), "resident last maximum")?
     testing.assert_eq(actual.samples, expected.samples, "resident sample count")?
     testing.assert((actual.loss - prepared.loss).abs() <= 0.00001, "resident loss of changed batches")?
     defer let empty = Parameters.new()
     var identity = inout [] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
         let _ = borrow bindings
-        graph.value_at(graph.node_id(input)?)
+        if graph.training() {
+            return .Err(.Shape)
+        }
+        &graph.dropout(input, tensor.Dropout.new(0.5).unwrap(), tensor.RandomKey.from_seed(42))
     }
     var bad = inout [] |_index: UInt64, inout inputs: [[Float32; 2]; 1], inout labels: [UInt32; 1]| -> Result[(), FixedStepError] {
         inputs = [[Float32.from_bits(4286578688), 0.0]]

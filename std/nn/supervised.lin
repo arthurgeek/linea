@@ -45,7 +45,7 @@ impl SupervisedTrainer {
     }
 
     /// Train on a fixed, statically shaped supervised batch. The same model
-    /// forward function records the eager and resident graphs. Constants stay
+    /// forward function records once per segment on either device. Constants stay
     /// resident and the complete named state is returned after the segment.
     pub fn fit[let rows: UInt64, let columns: UInt64, F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], inout forward: F, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, TrainingError] {
         var features = copy(inputs)
@@ -77,7 +77,7 @@ impl SupervisedTrainer {
             return .Err(E.from(TrainingError.InvalidState))
         }
         let previous = states.states()[0].steps()
-        if updates > UInt64.max - previous {
+        if updates > UInt64.max - previous || (updates > 0 && previous + updates - 1 > UInt64.max / rows) {
             return .Err(E.from(TrainingError.InvalidState))
         }
         if updates == 0 {
@@ -88,14 +88,14 @@ impl SupervisedTrainer {
         }
         let shape = [rows, columns]
         var observer = IgnoreTrainingPhases {}
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, numerics: numerics)
+        defer let bindings = parameters.bind(&graph).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+        let input = &graph.input(inputs.as_slice().flatten(), shape).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+        let input_node = graph.node_id(input).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+        let loss = classification_loss(&graph, bindings, input, labels.as_slice(), &forward).map_err(|sink error| E.from(TrainingError.Graph(error)))?
         match read device {
             Some(accelerator) => {
-                var scope = GraphScope.new()
-                defer var graph = &scope.record(planning: true, numerics: numerics)
-                defer let bindings = parameters.bind(&graph).map_err(|sink error| E.from(TrainingError.Graph(error)))?
-                let input = &graph.input(inputs.as_slice().flatten(), shape).map_err(|sink error| E.from(TrainingError.Graph(error)))?
-                let input_node = graph.node_id(input).map_err(|sink error| E.from(TrainingError.Graph(error)))?
-                let loss = classification_loss(&graph, bindings, input, labels.as_slice(), &forward).map_err(|sink error| E.from(TrainingError.Graph(error)))?
                 defer var target_values: mem.Vec[UInt32] = mem.Vec.new()
                 &target_values.append_slice(labels.as_slice()).map_err(|sink error| E.from(TrainingError.Allocation(error)))?
                 let indices: mem.Vec[UInt32] = mem.Vec.new()
@@ -113,24 +113,17 @@ impl SupervisedTrainer {
                 resident.download(&parameters, &states, previous + updates).map_err(|sink error| E.from(error))?
             },
             None => {
-                var scope = GraphScope.new()
-                defer var plan = CpuTrainingPlan.new(&scope, workers, numerics.matrix(), clipping, numerics: numerics).map_err(|sink error| E.from(error))?
+                let empty: [UInt32; 0] = []
+                let (prepared, slot) = RecordedCpuTrainingPlan.prepare(parameters, graph, bindings, loss, .Some(input_node), empty.as_slice(), labels.as_slice(), workers, clipping).map_err(|sink error| E.from(error))?
+                defer var cpu = prepared
                 for index in UInt64(0)..updates {
                     if changing && index != 0 {
                         &sample(index, &inputs, &labels)?
+                        &cpu.refresh_features(slot, inputs.as_slice().flatten()).map_err(|sink error| E.from(error))?
                     }
-                    let features = inputs.as_slice().flatten()
-                    let targets = labels.as_slice()
-                    let _ = &plan.step(
-                        &parameters,
-                        &states,
-                        rows,
-                        inout [inout forward, features, targets, shape] |inout graph, bindings| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-                            let input = &graph.input(features, shape)?
-                            classification_loss(&graph, bindings, input, targets, &forward)
-                        },
-                        &observer,
-                    ).map_err(|sink error| E.from(error))?
+                    &cpu.refresh_weights(parameters).map_err(|sink error| E.from(error))?
+                    &cpu.collect_batch(parameters, empty.as_slice(), labels.as_slice(), rows, (previous + index) * rows, rows, &observer).map_err(|sink error| E.from(error))?
+                    let _ = &cpu.publish_batch(&parameters, &states, &observer).map_err(|sink error| E.from(error))?
                 }
             },
         }
@@ -184,8 +177,14 @@ fn fit_two_changing_batches(device: Option[gpu.Device]) -> Result[(Parameters, M
     let _ = &parameters.register("weight", [UInt64(2), 1], group, mem.Vec.filled(2, Float32(0.0))?)?
     defer let layer = Linear.new(parameters.parameter("weight")?)
     let borrowed = borrow layer
-    var forward = inout [borrowed] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-        borrowed.forward(&graph, bindings, input)
+    var recordings = UInt64(0)
+    var forward = inout [borrowed, inout recordings] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        if !graph.training() {
+            return .Err(.Shape)
+        }
+        recordings += 1
+        let features = &graph.dropout(input, tensor.Dropout.new(0.5).unwrap(), tensor.RandomKey.from_seed(42))?
+        borrowed.forward(&graph, bindings, features)
     }
     var sample = inout [] |index: UInt64, inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), FixedStepError] {
         if index == 0 {
@@ -198,7 +197,10 @@ fn fit_two_changing_batches(device: Option[gpu.Device]) -> Result[(Parameters, M
         .Ok(())
     }
     let session = SupervisedTrainer.new(parameters)?
-    let result = session.fit_batches(&sample, &forward, updates: 2, device: device)
+    defer let result = session.fit_batches(&sample, &forward, updates: 2, device: device)
+    if recordings != 1 {
+        return .Err(.InvalidState)
+    }
     match result {
         Ok(trained) => .Ok(trained.into_parts()),
         Err(Training(error)) => .Err(error),

@@ -1,4 +1,7 @@
 import std.fs
+import std.fmt
+import std.hash
+import std.text
 import std.gpu
 import std.mem
 import std.num
@@ -278,6 +281,15 @@ struct ModuleTrainer[M: Module] {
     clipping: GradientClipping,
 }
 
+fn module_identity[M: Module](model: M) -> Result[String, CheckpointError] {
+    var digest = hash.Sha256.new()
+    if !architecture_field(&digest, "nn.module-v1") || !model.write_architecture(&digest) {
+        return .Err(.Contract)
+    }
+    let bytes = digest.finish()
+    .Ok(fmt.render_owned("{text.hex_encoded(bytes.as_slice())}")?)
+}
+
 impl[M: Module] ModuleTrainer[M] {
     fn open(sink parameters: Parameters, sink model: M, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, TrainingError] {
         defer let network = model
@@ -348,12 +360,13 @@ impl[M: Module] ModuleTrainer[M] {
         .Ok(.{ model = network, session = trained, device = execution, numerics, workers, clipping })
     }
 
-    pub fn evaluate_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](self: Self, batches: UInt64, inout sample: B, prepared: Bool = false) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
-        evaluate_module_batches(*self.session.parameters(), self.model, batches, &sample, device: self.device, numerics: self.numerics, workers: self.workers, prepared: prepared)
+    pub fn evaluate_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](self: Self, batches: UInt64, inout sample: B, prepared: Bool = false, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
+        evaluate_module_batches(*self.session.parameters(), self.model, batches, &sample, device: self.device, numerics: self.numerics, workers: self.workers, prepared: prepared, ties: ties)
     }
 
     pub fn checkpoint(self: Self, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64) -> Result[safetensors.Encoded, CheckpointError] {
-        self.session.checkpoint(sampler, data_identity, batch_size, numerics: self.numerics)
+        defer let identity = module_identity(self.model)?
+        self.session.checkpoint(sampler, data_identity, batch_size, numerics: self.numerics, clipping: self.clipping, architecture: identity.view())
     }
 
     /// Atomically save the complete trainer with private file permissions.
@@ -382,25 +395,27 @@ pub fn train_model[S: ModuleSpec](sink specification: S, optimizer: tensor.Param
 /// Restore a complete trainer using the same architectural declaration. The
 /// saved optimizer policy, names, dimensions and arithmetic contract are
 /// validated by the existing supervised checkpoint loader. Supply the same
-/// forward architecture and continuation clipping policy.
-pub fn restore_model[S: ModuleSpec](sink specification: S, optimizer: tensor.ParameterGroup, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[(ModuleTrainer[S.Built], num.EpochSampler), CheckpointError] where carries() {
+/// forward architecture. Clipping defaults to the archived value. A different
+/// explicit clipping policy requires numerical_continuation: true.
+pub fn restore_model[S: ModuleSpec](sink specification: S, optimizer: tensor.ParameterGroup, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: Option[GradientClipping] = .None, numerical_continuation: Bool = false) -> Result[(ModuleTrainer[S.Built], num.EpochSampler), CheckpointError] where carries() {
     defer let architecture = specification
     defer var parameters = Parameters.new()
     var stream = UInt64(0)
     defer let model = build_module(architecture, &parameters, optimizer, tensor.RandomKey.from_seed(0), &stream)?
-    let (restored, saved_sampler) = SupervisedTrainer.restore_checkpoint(parameters, archive, data_identity, sample_count, batch_size, numerics: numerics)?
+    defer let identity = module_identity(model)?
+    let (restored, saved_sampler, policy) = SupervisedTrainer.restore_training_state(parameters, archive, data_identity, sample_count, batch_size, numerics, clipping, numerical_continuation, identity.view())?
     defer let session = restored
     defer let sampler = saved_sampler
     let selected = device.open().map_err(|sink error| CheckpointError.Training(.Device(error)))?
-    .Ok((.{ model, session, device = selected, numerics, workers = copy(workers), clipping = copy(clipping) }, sampler))
+    .Ok((.{ model, session, device = selected, numerics, workers = copy(workers), clipping = policy }, sampler))
 }
 
 /// Read a bounded checkpoint and restore the same declared architecture.
-pub fn restore_model_file[S: ModuleSpec](sink specification: S, optimizer: tensor.ParameterGroup, path: fs.Path, max_bytes: UInt64, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[(ModuleTrainer[S.Built], num.EpochSampler), CheckpointError] where carries() {
+pub fn restore_model_file[S: ModuleSpec](sink specification: S, optimizer: tensor.ParameterGroup, path: fs.Path, max_bytes: UInt64, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: Option[GradientClipping] = .None, numerical_continuation: Bool = false) -> Result[(ModuleTrainer[S.Built], num.EpochSampler), CheckpointError] where carries() {
     defer let architecture = specification
     defer let bytes = fs.read_file(path, max_bytes: max_bytes).settled()?
     defer let archive = safetensors.Archive.open(bytes.as_slice())?
-    restore_model(architecture, optimizer, archive, data_identity, sample_count: sample_count, batch_size: batch_size, device: device, numerics: numerics, workers: workers, clipping: clipping)
+    restore_model(architecture, optimizer, archive, data_identity, sample_count: sample_count, batch_size: batch_size, device: device, numerics: numerics, workers: workers, clipping: clipping, numerical_continuation: numerical_continuation)
 }
 
 test "owned typed module trainer declares layers and retains optimizer clock" {
@@ -485,7 +500,17 @@ test "typed trainer file checkpoint restores moments and sampling after bounded 
     let source = seeded_dense[1, 2]("output")
     let inputs = [[Float32(-1.0)], [1.0]]
     let labels = [UInt32(0), 1]
-    defer let trained = train_model(source, group, workers: .Sequential).unwrap().fit(inputs, labels, updates: 1).unwrap()
+    let initial = train_model(source, group, workers: .Sequential, clipping: .GlobalNorm(0.0001)).unwrap()
+    let (updated, multiplier) = initial.with_training(
+        inputs,
+        labels,
+        inout [] |inout training| -> Result[Float64, FixedStepError] {
+            let _ = &training.step()?
+            .Ok(training.clip_multiplier())
+        },
+    ).unwrap()
+    defer let trained = updated
+    testing.assert(multiplier < 1.0, "fixture did not exercise clipping")?
     defer var sampler = num.EpochSampler.new(5, 42).unwrap()
     let _ = (&sampler.next[2]()).unwrap()
     let digest: [UInt8; 32] = mem.filled(12)
@@ -496,9 +521,18 @@ test "typed trainer file checkpoint restores moments and sampling after bounded 
     let expected = trained.evaluate[2, 1, 2](inputs, labels).unwrap()
     defer let refused = restore_model_file(seeded_dense[1, 2]("output"), group, path, max_bytes: 1, data_identity: digest, sample_count: 5, batch_size: 2)
     testing.assert(refused.is_err(), "bounded read accepted a longer checkpoint")?
+    defer let different = restore_model_file(seeded_dense[1, 2]("output").relu(), group, path, max_bytes: 1 << 20, data_identity: digest, sample_count: 5, batch_size: 2)
+    testing.assert(different.is_err(), "exact resume accepted an extra activation")?
+    defer let mismatch = restore_model_file(seeded_dense[1, 2]("output"), group, path, max_bytes: 1 << 20, data_identity: digest, sample_count: 5, batch_size: 2, clipping: .Some(.Disabled))
+    testing.assert(mismatch.is_err(), "exact resume changed clipping")?
+    let (changed, cursor) = restore_model_file(seeded_dense[1, 2]("output"), group, path, max_bytes: 1 << 20, data_identity: digest, sample_count: 5, batch_size: 2, clipping: .Some(.Disabled), numerical_continuation: true).unwrap()
+    defer let alternative = changed
+    defer let _cursor = cursor
+    testing.assert(!alternative.clipping.enabled(), "explicit numerical continuation ignored clipping")?
     let (loaded, next_sampler) = restore_model_file(seeded_dense[1, 2]("output"), group, path, max_bytes: 1 << 20, data_identity: digest, sample_count: 5, batch_size: 2, workers: .Sequential).unwrap()
     defer let restored = loaded
     defer var next = next_sampler
+    testing.assert_eq(restored.clipping.checkpoint_words(), trained.clipping.checkpoint_words(), "archived clipping")?
     testing.assert_eq((&next.next[2]()).unwrap(), (&sampler.next[2]()).unwrap(), "restored sampling clock")?
     testing.assert_eq(restored.evaluate[2, 1, 2](inputs, labels).unwrap().logits, expected.logits, "restored model logits")?
     defer let actual = restored.fit(inputs, labels, updates: 1).unwrap()

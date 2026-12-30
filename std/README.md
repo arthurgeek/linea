@@ -983,8 +983,13 @@ and a callable which records the loss, then publishes one complete update.
 Construct it from parameters with `new`, or from a compatible saved pair
 with `restore`. Its `fit` takes nested fixed-size input rows and a matching
 array of class labels; dimensions are inferred from those arrays. It records
-one shared forward callable, reuses the appropriate CPU or resident plan
+the forward callable once per nonempty segment, reuses the CPU or resident plan
 across the requested updates, and returns the updated trainer on success.
+Use the sampler for changing data and `CpuTrainingPlan.step` for eager CPU
+recording. `graph.training()` distinguishes training from inference during
+recording. Dropout preserves the input during inference. On each supervised
+update its key advances by the completed optimizer clock times the batch
+width in samples. Use separate stream IDs for independent dropout sites.
 Pass an explicitly borrowed optional GPU device to select resident execution.
 `into_parts` transfers the resulting parameters and complete optimizer state
 for evaluation or checkpointing. A refused training segment settles the
@@ -1142,9 +1147,19 @@ for phase diagnostics. Use `IgnoreTrainingPhases` for ordinary execution. An err
 the prepared segment, preventing reuse or export of a partial update.
 A resident session supports replay depth one or two and lends its plan
 through `resident_plan()` for read-only diagnostics and explicit warmup.
-`checkpoint` inherits the chosen numerical policy; `restore_model` rebuilds
+`checkpoint` stores the numerical and gradient clipping policies. `restore_model` rebuilds
 the architecture, verifies the complete checkpoint contract and restores
 weights, optimizer and sampler before selecting the device.
+Omit `clipping` to resume with the archived policy. An explicit override
+such as `clipping: .Some(.Disabled)` requires `numerical_continuation: true`
+when it changes that policy. Supervised checkpoint version 2 requires the
+clipping record. Version 1 lacks that information.
+The typed trainer checks a versioned architecture digest at restore. It
+covers composition, ordered parameter bindings, bias and activations.
+Custom modules with runtime choices must implement `write_architecture`
+to include their version, constants and stochastic settings. The default
+identifies the concrete module type. Raw callbacks require a caller-owned
+forward contract.
 `save_checkpoint(path, sampler, data_identity, batch_size: ...)` writes the
 multipart encoding atomically without a second payload allocation;
 `restore_model_file` bounds file input and uses the same restore contract.
@@ -1282,7 +1297,7 @@ scores, predictions, correct count and loss. Choose first or last maximum
 on ties; nonfinite scores or loss are refused. `evaluate_classifier_batches`
 accepts changing fixed-geometry samples, compiles one forward plan on GPU,
 refreshes resident features and labels in place, and downloads only losses
-and first-maximum coordinates for aggregate classification metrics.
+and checked class coordinates for aggregate classification metrics.
 CPU evaluation defaults to the original eager callback per batch so
 stateful or dynamically recorded forward functions retain their behavior.
 Choose `prepared: true` on CPU for a stable, replay-compatible graph:
@@ -1291,9 +1306,9 @@ runs once, and the plan reuses its selected score and loss outputs.
 Unsupported forward recording operations and missing feature bindings are
 reported rather than retried with eager execution. This option is also
 available through `evaluate_module_batches` and `ModuleTrainer.evaluate_batches`.
-The CPU path continues to refuse every nonfinite score, including a masked
-competitor with finite loss; the GPU path keeps its existing loss and argmax
-validation.
+Every path rejects nonfinite scores, including a masked competitor with
+finite loss. The default tie policy is `.First`. Pass `ties: .Last` to select
+the last maximum.
 `SupervisedTrainer.checkpoint` saves canonical weights, named optimizer
 moments, exact rule and schedule words, synchronized update clock, shuffled
 permutation and random cursor in one SafeTensors archive. Supply the data

@@ -1,4 +1,5 @@
 import std.fmt
+import std.hash
 import std.mem
 import std.tensor
 import std.testing
@@ -7,6 +8,20 @@ import std.testing
 @(opaque, derive(Release))
 struct ModuleStack[M: Module + Owned] {
     modules: mem.Vec[M],
+}
+
+impl[M: Module + Owned] ModuleArchitecture for ModuleStack[M] where M.Input == M.Output {
+    fn write_architecture(self: Self, inout digest: hash.Sha256) -> Bool {
+        if !architecture_field(&digest, "stack") {
+            return false
+        }
+        for read module in self.modules {
+            if !module.write_architecture(&digest) {
+                return false
+            }
+        }
+        architecture_field(&digest, "end-stack")
+    }
 }
 
 impl[M: Module + Owned] Module for ModuleStack[M] where M.Input == M.Output {

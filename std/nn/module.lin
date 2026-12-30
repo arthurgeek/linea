@@ -1,3 +1,4 @@
+import std.hash
 import std.gpu
 import std.mem
 import std.task
@@ -21,7 +22,29 @@ fn feature_width[T: FeatureShape]() -> UInt64 {
     T.width()
 }
 
-pub trait Module: Release {
+// Hash each field separately so adjacent variable-length names cannot
+// collapse to the same sequence of bytes.
+fn architecture_field(inout digest: hash.Sha256, value: Str) -> Bool {
+    let field = hash.sha256(value.as_bytes()) else {
+        return false
+    }
+    &digest.update(field.as_slice())
+}
+
+/// Custom modules with runtime choices must include their version and
+/// every setting that can change a forward or stochastic operation.
+pub trait ModuleArchitecture {
+    fn write_architecture(self: Self, inout digest: hash.Sha256) -> Bool
+}
+
+default impl[T] ModuleArchitecture for T {
+    fn write_architecture(self: Self, inout digest: hash.Sha256) -> Bool {
+        let _ = borrow self
+        architecture_field(&digest, mem.type_spelling[T]())
+    }
+}
+
+pub trait Module: Release + ModuleArchitecture {
     type Input: FeatureShape
     type Output: FeatureShape
 
@@ -57,6 +80,12 @@ struct Sequential[L: Module, R: Module] {
 impl[L: Module, R: Module] Sequential[L, R] where L.Output == R.Input {
     pub fn new(sink first: L, sink second: R) -> Self where carries(first, second) {
         .{ first, second }
+    }
+}
+
+impl[L: Module, R: Module] ModuleArchitecture for Sequential[L, R] where L.Output == R.Input {
+    fn write_architecture(self: Self, inout digest: hash.Sha256) -> Bool {
+        architecture_field(&digest, "sequential") && self.first.write_architecture(&digest) && self.second.write_architecture(&digest)
     }
 }
 
@@ -122,6 +151,18 @@ impl[let inputs: UInt64, let outputs: UInt64] Dense[inputs, outputs] {
     }
 }
 
+impl[let inputs: UInt64, let outputs: UInt64] ModuleArchitecture for Dense[inputs, outputs] {
+    fn write_architecture(self: Self, inout digest: hash.Sha256) -> Bool {
+        if !architecture_field(&digest, "dense") || !architecture_field(&digest, self.projection.weight().name()) {
+            return false
+        }
+        match self.projection.bias() {
+            Some(bias) => architecture_field(&digest, "bias") && architecture_field(&digest, bias.name()),
+            None => architecture_field(&digest, "no-bias"),
+        }
+    }
+}
+
 impl[let inputs: UInt64, let outputs: UInt64] Module for Dense[inputs, outputs] {
     type Input = Features[inputs]
     type Output = Features[outputs]
@@ -134,6 +175,16 @@ impl[let inputs: UInt64, let outputs: UInt64] Module for Dense[inputs, outputs] 
 @(opaque, derive(Release))
 struct Activation[phantom S: FeatureShape] {
     operation: tensor.GradientActivation,
+}
+
+impl[S: FeatureShape] ModuleArchitecture for Activation[S] {
+    fn write_architecture(self: Self, inout digest: hash.Sha256) -> Bool {
+        architecture_field(&digest, match self.operation {
+            Relu => "relu",
+            Gelu => "gelu",
+            GeluAccelerated => "gelu-accelerated",
+        })
+    }
 }
 
 impl[S: FeatureShape] Module for Activation[S] {
@@ -177,12 +228,12 @@ pub fn evaluate_module[let rows: UInt64, let columns: UInt64, let classes: UInt6
 }
 
 /// Evaluate many batches through the module's inferred class dimension.
-pub fn evaluate_module_batches[let rows: UInt64, let columns: UInt64, M: Module, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](parameters: Parameters, module: M, batches: UInt64, inout sample: B, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = false) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
+pub fn evaluate_module_batches[let rows: UInt64, let columns: UInt64, M: Module, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](parameters: Parameters, module: M, batches: UInt64, inout sample: B, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = false, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
     let held = borrow module
     var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
         held.forward(&graph, bindings, input)
     }
-    evaluate_classifier_batches(parameters, feature_width[M.Output](), batches, &sample, &forward, device: device, numerics: numerics, workers: workers, prepared: prepared)
+    evaluate_classifier_batches(parameters, feature_width[M.Output](), batches, &sample, &forward, device: device, numerics: numerics, workers: workers, prepared: prepared, ties: ties)
 }
 
 test "typed module composition verifies widths and executes a shared dense model" {

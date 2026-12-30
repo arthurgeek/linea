@@ -41,7 +41,7 @@ impl IndexedForwardPlan {
     /// recording order; every subsequent call must provide the same geometry.
     pub fn prepare[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: gpu.Device, model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, shapes_only: Bool = false) -> Result[Self, TrainingError] {
         var scope = GraphScope.new()
-        defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics)
+        defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics, training: false)
         defer let parameters = model.bind(&graph, shapes_only: shapes_only)?
         let output = &forward(&graph, parameters, indices, labels)?
         let root = graph.node_id(output)?
@@ -290,7 +290,7 @@ struct CpuIndexedForwardPlan {
 impl CpuIndexedForwardPlan {
     pub fn prepare[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, shapes_only: Bool = false) -> Result[Self, TrainingError] {
         var scope = GraphScope.new()
-        defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics)
+        defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics, training: false)
         defer let parameters = model.bind(&graph, shapes_only: shapes_only)?
         let output = &forward(&graph, parameters, indices, labels)?
         let root = graph.node_id(output)?

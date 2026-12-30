@@ -430,7 +430,7 @@ impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, 
     }
 
     fn step_impl(inout self: Self, changed: Bool) -> Result[Float32, TrainingError] where retains(self: self) {
-        if self.training.completed == UInt64.max {
+        if self.training.completed == UInt64.max || self.training.completed > UInt64.max / rows {
             return .Err(.InvalidState)
         }
         let active = mem.exchange(&self.training.backend, .None) else {
@@ -445,7 +445,7 @@ impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, 
                     &cpu.refresh_features(self.feature_slot, self.inputs.as_slice().flatten())?
                 }
                 let empty: [UInt32; 0] = []
-                &cpu.collect_batch(self.training.model, empty.as_slice(), self.labels.as_slice(), rows, 0, rows, &observer)?
+                &cpu.collect_batch(self.training.model, empty.as_slice(), self.labels.as_slice(), rows, self.training.completed * rows, rows, &observer)?
                 let value = &cpu.publish_batch(&self.training.model, &self.training.optimizer, &observer)?
                 self.training.multiplier = cpu.clip_multiplier()
                 mem.exchange(&self.training.backend, .Some(.Cpu(cpu))).release()

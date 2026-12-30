@@ -31,6 +31,29 @@ fn numerical_contract(numerics: Numerics) -> Str {
     }
 }
 
+impl GradientClipping {
+    fn checkpoint_words(self: Self) -> (UInt64, UInt64) {
+        match copy(self) {
+            Disabled => (UInt64(0), UInt64(0)),
+            GlobalNorm(value) => (UInt64(1), UInt64(value.to_bits())),
+        }
+    }
+
+    fn from_checkpoint_words(mode: UInt64, limit: UInt64) -> Result[Self, CheckpointError] {
+        if mode == 0 && limit == 0 {
+            return .Ok(.Disabled)
+        }
+        if mode != 1 || limit > UInt64(UInt32.max) {
+            return .Err(.Contract)
+        }
+        let policy = GradientClipping.GlobalNorm(Float32.from_bits(UInt32(limit)))
+        if !policy.valid() {
+            return .Err(.Contract)
+        }
+        .Ok(policy)
+    }
+}
+
 fn optimizer_key(name: Str, field: Str) -> Result[String, mem.Oom] {
     fmt.render_owned("optimizer.{name}.{field}")
 }
@@ -125,10 +148,7 @@ impl IndexedCheckpointContract {
         } else {
             UInt64(1)
         }
-        let (mode, limit) = match copy(self.clipping) {
-            Disabled => (UInt64(0), UInt64(0)),
-            GlobalNorm(value) => (UInt64(1), UInt64(value.to_bits())),
-        }
+        let (mode, limit) = self.clipping.checkpoint_words()
         [updates, self.index_count, self.label_count, self.batch.physical(), matrix, mode, limit, self.batch.effective()]
     }
 }
@@ -243,16 +263,7 @@ pub fn inspect_indexed_progress(archive: safetensors.Archive, legacy_effective: 
         1 => .Accelerated,
         _ => return .Err(.Contract),
     }
-    let clipping: GradientClipping = if words[5] == 0 && words[6] == 0 {
-        .Disabled
-    } else if words[5] == 1 && words[6] <= UInt64(UInt32.max) {
-        .GlobalNorm(Float32.from_bits(UInt32(words[6])))
-    } else {
-        return .Err(.Contract)
-    }
-    if !clipping.valid() {
-        return .Err(.Contract)
-    }
+    let clipping = GradientClipping.from_checkpoint_words(words[5], words[6])?
     .Ok(.{ updates = words[0], index_count = words[1], label_count = words[2], batch, matrix_arithmetic = arithmetic, clipping })
 }
 
@@ -317,22 +328,24 @@ impl SupervisedTrainer {
     /// identity must cover the sample values, labels, order and geometry.
     /// Backend selection is external; a cross-backend resume is a numerical
     /// continuation under the matching arithmetic contract.
-    pub fn checkpoint(self: Self, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64, numerics: Numerics = .Accelerated) -> Result[safetensors.Encoded, CheckpointError] {
+    pub fn checkpoint(self: Self, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64, numerics: Numerics = .Accelerated, clipping: GradientClipping = .Disabled, architecture: Str = "manual-v1") -> Result[safetensors.Encoded, CheckpointError] {
         let count = sampler.permutation().length()
-        if self.model.length() == 0 || !self.optimizer.matches_model(self.model) || batch_size == 0 || batch_size > count {
+        if architecture.length() == 0 || !clipping.valid() || self.model.length() == 0 || !self.optimizer.matches_model(self.model) || batch_size == 0 || batch_size > count {
             return .Err(.Contract)
         }
-        if count > (UInt64.max - 72) / 8 {
+        if count > (UInt64.max - 88) / 8 {
             return .Err(.Contract)
         }
-        let payload = self.checkpoint_payload(count * 8 + 72)?
+        let payload = self.checkpoint_payload(count * 8 + 88)?
         defer var archive = safetensors.Builder.new()
         &archive.reserve_payload(payload)?
-        &archive.set_metadata("nn.training_checkpoint.version", "1")?
+        &archive.set_metadata("nn.training_checkpoint.version", "2")?
+        &archive.set_metadata("nn.training_checkpoint.architecture", architecture)?
         &archive.set_metadata("nn.training_checkpoint.numerics", numerical_contract(numerics))?
         self.write_checkpoint_parameters(&archive)?
-        let state = [count, sampler.position(), sampler.random_state(), self.optimizer.states()[0].steps(), batch_size]
-        &archive.add("sampling.state", [UInt64(5)], state.as_slice())?
+        let (mode, limit) = clipping.checkpoint_words()
+        let state = [count, sampler.position(), sampler.random_state(), self.optimizer.states()[0].steps(), batch_size, mode, limit]
+        &archive.add("sampling.state", [UInt64(7)], state.as_slice())?
         &archive.add("sampling.order", [count], sampler.permutation())?
         &archive.add("sampling.data_sha256", [UInt64(32)], data_identity.as_slice())?
         .Ok(archive.finish_parts()?)
@@ -341,24 +354,37 @@ impl SupervisedTrainer {
     /// Restore against a declared model, expected data digest and geometry.
     /// Every weight, optimizer group and shuffled index must validate before
     /// the owned session is returned. A refused archive settles the model.
-    pub fn restore_checkpoint(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics = .Accelerated) -> Result[(Self, num.EpochSampler), CheckpointError] {
+    pub fn restore_checkpoint(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics = .Accelerated, clipping: GradientClipping = .Disabled) -> Result[(Self, num.EpochSampler), CheckpointError] {
+        let (session, sampler, _) = SupervisedTrainer.restore_training_state(model, archive, data_identity, sample_count, batch_size, numerics, .Some(copy(clipping)), false, "manual-v1")?
+        .Ok((session, sampler))
+    }
+
+    fn restore_training_state(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics, clipping: Option[GradientClipping], numerical_continuation: Bool, architecture: Str) -> Result[(Self, num.EpochSampler, GradientClipping), CheckpointError] {
         defer let parameters = model
         let count = parameters.length()
-        if parameters.constructing || count == 0 || count > (UInt64.max - 3) / 4 || archive.tensor_count() != count * 4 + 3 || archive.metadata("nn.training_checkpoint.version") != .Some("1") || archive.metadata("nn.training_checkpoint.numerics") != .Some(numerical_contract(numerics)) || batch_size == 0 || batch_size > sample_count {
+        if parameters.constructing || count == 0 || count > (UInt64.max - 3) / 4 || archive.tensor_count() != count * 4 + 3 || archive.metadata("nn.training_checkpoint.version") != .Some("2") || archive.metadata("nn.training_checkpoint.numerics") != .Some(numerical_contract(numerics)) || batch_size == 0 || batch_size > sample_count {
+            return .Err(.Contract)
+        }
+        if archive.metadata("nn.training_checkpoint.architecture") != .Some(copy(architecture)) {
             return .Err(.Contract)
         }
         defer let identity = archive.values[UInt8, 1]("sampling.data_sha256", [UInt64(32)])?
         if identity.as_slice() != data_identity.as_slice() {
             return .Err(.Contract)
         }
-        defer let saved = archive.values[UInt64, 1]("sampling.state", [UInt64(5)])?
+        defer let saved = archive.values[UInt64, 1]("sampling.state", [UInt64(7)])?
         if saved[0] != sample_count || saved[4] != batch_size {
+            return .Err(.Contract)
+        }
+        let archived = GradientClipping.from_checkpoint_words(saved[5], saved[6])?
+        let policy = copy(clipping).unwrap_or(copy(archived))
+        if !policy.valid() || (!numerical_continuation && policy.checkpoint_words() != archived.checkpoint_words()) {
             return .Err(.Contract)
         }
         let permutation = archive.values[UInt64, 1]("sampling.order", [sample_count])?
         defer let sampler = num.EpochSampler.restore(permutation, saved[1], saved[2])?
         let session = SupervisedTrainer.restore_checkpoint_parameters(parameters, archive, saved[3])?
-        .Ok((session, sampler))
+        .Ok((session, sampler, policy))
     }
 
     // Calculate the complete weight/moment/group payload before encoding.

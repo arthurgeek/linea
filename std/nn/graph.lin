@@ -18,13 +18,13 @@ impl GraphScope {
     }
 
     /// Create an eager graph, or record only shapes for later resident replay.
-    pub fn record(inout self: Self, planning: Bool = false, workers: task.Policy = .Sequential, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, numerics: Numerics = .Accelerated) -> Graph where borrows(self) {
+    pub fn record(inout self: Self, planning: Bool = false, workers: task.Policy = .Sequential, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, numerics: Numerics = .Accelerated, training: Bool = true) -> Graph where borrows(self) {
         let tape: tensor.GradientTape[Float32, 2] = if planning {
             tensor.GradientTape.plan_only(matrix_arithmetic, numerics: numerics)
         } else {
             tensor.GradientTape.new_with_policy(workers, matrix_arithmetic, numerics: numerics)
         }
-        .{ tape, identity = self.marker.as_slice(), generation = 0 }
+        .{ tape, identity = self.marker.as_slice(), generation = 0, training }
     }
 }
 
@@ -42,9 +42,15 @@ struct Graph {
     tape: tensor.GradientTape[Float32, 2],
     identity: mem.Slice[UInt8],
     generation: UInt64,
+    training: Bool,
 }
 
 impl Graph {
+    /// Training and inference are distinct recordings of the same module.
+    pub fn training(self: Self) -> Bool {
+        self.training
+    }
+
     pub fn numerics(self: Self) -> Numerics {
         self.tape.numerics()
     }
@@ -141,6 +147,9 @@ impl Graph {
 
     pub fn dropout(inout self: Self, input: Value, rule: tensor.Dropout, key: tensor.RandomKey) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
         let source = self.node_id(input)?
+        if !self.training {
+            return .Ok(self.wrap(source))
+        }
         let node = &self.tape.dropout(source, rule, key)?
         .Ok(self.wrap(node))
     }
@@ -173,7 +182,21 @@ impl Graph {
     pub fn causal_attention_dynamic(inout self: Self, joined: Value, scale: Value, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
         let source = self.node_id(joined)?
         let factor = self.node_id(scale)?
-        let node = causal_self_attention_dynamic(&self.tape, source, factor, heads, time, windows, head_width, dropout: dropout, softmax: softmax)?
+        let node = causal_self_attention_dynamic(
+            &self.tape,
+            source,
+            factor,
+            heads,
+            time,
+            windows,
+            head_width,
+            dropout: if self.training {
+                dropout
+            } else {
+                .None
+            },
+            softmax: softmax,
+        )?
         .Ok(self.wrap(node))
     }
 
@@ -186,7 +209,23 @@ impl Graph {
         let k = self.node_id(key)?
         let v = self.node_id(value)?
         let factor = self.node_id(scale)?
-        let node = causal_projected_attention_dynamic(&self.tape, q, k, v, factor, heads, time, windows, head_width, dropout: dropout, softmax: softmax)?
+        let node = causal_projected_attention_dynamic(
+            &self.tape,
+            q,
+            k,
+            v,
+            factor,
+            heads,
+            time,
+            windows,
+            head_width,
+            dropout: if self.training {
+                dropout
+            } else {
+                .None
+            },
+            softmax: softmax,
+        )?
         .Ok(self.wrap(node))
     }
 
@@ -493,16 +532,43 @@ impl[let heads: UInt64] CausalSelfAttention[heads] {
             heads
         }
         let factor = graph.node_id(scale)?
+        let active_dropout = if graph.training() {
+            copy(dropout)
+        } else {
+            .None
+        }
         match read projected {
             Packed(joined) => {
                 let source = graph.node_id(joined)?
-                packed_attention_nodes(&graph.tape, source, factor, count, time, windows, self.head_width, dropout: dropout, softmax: softmax)
+                packed_attention_nodes(
+                    &graph.tape,
+                    source,
+                    factor,
+                    count,
+                    time,
+                    windows,
+                    self.head_width,
+                    dropout: active_dropout,
+                    softmax: softmax,
+                )
             },
             Separate(query, key, value) => {
                 let q = graph.node_id(query)?
                 let k = graph.node_id(key)?
                 let v = graph.node_id(value)?
-                projected_attention_nodes(&graph.tape, q, k, v, factor, count, time, windows, self.head_width, dropout: dropout, softmax: softmax)
+                projected_attention_nodes(
+                    &graph.tape,
+                    q,
+                    k,
+                    v,
+                    factor,
+                    count,
+                    time,
+                    windows,
+                    self.head_width,
+                    dropout: active_dropout,
+                    softmax: softmax,
+                )
             },
         }
     }
