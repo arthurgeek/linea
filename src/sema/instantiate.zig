@@ -6169,128 +6169,51 @@ const RequestSummaries = struct {
         return substitution;
     }
 
-    fn behaviorWord(self: *RequestSummaries, bytes: *std.ArrayList(u8), value: u32) !void {
-        var word: [4]u8 = undefined;
-        std.mem.writeInt(u32, &word, value, .little);
-        try bytes.appendSlice(self.gpa, &word);
-    }
+    // LabelContext compares local modes only within one logical body.
+    // The immutable template fixes the sites, including each placement, and
+    // its output topology fixes the demanded components. Keep that order once
+    // per competing body. Each variant still supplies its own concrete modes.
+    fn behaviorSites(self: *RequestSummaries, template: *const RepresentationFacts.Facts) ![]const FactId {
+        var sites: std.ArrayList(FactId) = .empty;
+        errdefer sites.deinit(self.gpa);
+        var expressions = template.expressions.valueIterator();
+        while (expressions.next()) |fact| try sites.append(self.gpa, fact.*);
+        var placed = template.placed_expressions.valueIterator();
+        while (placed.next()) |fact| try sites.append(self.gpa, fact.*);
+        try sites.appendSlice(self.gpa, template.parameters.items);
+        var types = template.type_parameters.valueIterator();
+        while (types.next()) |fact| try sites.append(self.gpa, fact.*);
 
-    fn behaviorValue(self: *RequestSummaries, bytes: *std.ArrayList(u8), substitution: *Supports.Substitution, fact: FactId) !void {
-        try bytes.append(self.gpa, @intFromBool(try self.mode(substitution, fact)));
-    }
-
-    fn behaviorOutput(self: *RequestSummaries, bytes: *std.ArrayList(u8), substitution: *Supports.Substitution, fact: FactId, seen: *std.AutoHashMapUnmanaged(RequestValueId, void)) !void {
-        try self.behaviorValue(bytes, substitution, fact);
-        const root = self.flow.values.by_fact.get(fact) orelse {
-            try self.behaviorWord(bytes, std.math.maxInt(u32));
-            try self.behaviorWord(bytes, 0);
-            return;
-        };
-        // These are positions in the same logical body's immutable output
-        // topology, not runtime origin equality or a serialized access word.
-        try self.behaviorWord(bytes, @intFromEnum(root));
+        const first_result = sites.items.len;
+        try sites.appendSlice(self.gpa, template.results.items);
+        if (template.kept_body_store) |fact| try sites.append(self.gpa, fact);
+        if (template.kept_body_load) |fact| try sites.append(self.gpa, fact);
+        var writes = template.writebacks.valueIterator();
+        while (writes.next()) |fact| try sites.append(self.gpa, fact.*);
+        // Queue roots in template order and follow each distinct output
+        // component once. Aliases and cycles share the same value identity.
+        var seen: std.AutoHashMapUnmanaged(RequestValueId, void) = .empty;
+        defer seen.deinit(self.gpa);
         var pending: std.ArrayList(RequestValueId) = .empty;
         defer pending.deinit(self.gpa);
-        var selected: std.ArrayList(RequestValueId) = .empty;
-        defer selected.deinit(self.gpa);
-        try pending.append(self.gpa, root);
+        const values = &self.flow.values;
+        for (sites.items[first_result..]) |fact| {
+            if (values.by_fact.get(fact)) |root| try pending.append(self.gpa, root);
+        }
         while (pending.pop()) |value| {
-            const entry = try seen.getOrPut(self.gpa, value);
-            if (entry.found_existing) continue;
-            try selected.append(self.gpa, value);
-            var children = self.flow.values.childMap(value).valueIterator();
+            if ((try seen.getOrPut(self.gpa, value)).found_existing) continue;
+            try sites.append(self.gpa, values.rootFact(value));
+            var children = values.childMap(value).valueIterator();
             while (children.next()) |child| try pending.append(self.gpa, child.*);
         }
-        std.mem.sort(RequestValueId, selected.items, {}, struct {
-            fn less(_: void, a: RequestValueId, b: RequestValueId) bool {
-                return @intFromEnum(a) < @intFromEnum(b);
-            }
-        }.less);
-        try self.behaviorWord(bytes, std.math.cast(u32, selected.items.len) orelse return error.OutOfMemory);
-        for (selected.items) |value| {
-            try self.behaviorWord(bytes, @intFromEnum(value));
-            try self.behaviorValue(bytes, substitution, self.flow.values.rootFact(value));
-        }
+        return sites.toOwnedSlice(self.gpa);
     }
 
-    /// Local labels are computed from settled symbolic summaries, before the
-    /// source templates are released. All sites and demanded outputs/effects
-    /// participate; unobserved incoming component paths do not define codegen.
-    fn behaviorLabel(self: *RequestSummaries, template: *const RepresentationFacts.Facts, substitution: *Supports.Substitution) ![]u8 {
-        const ModeSite = struct {
-            expression: ExprId,
-            schedule: ExprId = .none,
-            exit: ExprId = .none,
-            fact: FactId,
-            fn less(_: void, a: @This(), b: @This()) bool {
-                if (a.expression != b.expression) return @intFromEnum(a.expression) < @intFromEnum(b.expression);
-                if (a.schedule != b.schedule) return @intFromEnum(a.schedule) < @intFromEnum(b.schedule);
-                return @intFromEnum(a.exit) < @intFromEnum(b.exit);
-            }
-        };
-        var bytes: std.ArrayList(u8) = .empty;
-        errdefer bytes.deinit(self.gpa);
-        // Shared return/writeback subgraphs are visited once for this label.
-        var output_nodes: std.AutoHashMapUnmanaged(RequestValueId, void) = .empty;
-        defer output_nodes.deinit(self.gpa);
-        var sites: std.ArrayList(ModeSite) = .empty;
-        defer sites.deinit(self.gpa);
-        var expressions = template.expressions.iterator();
-        while (expressions.next()) |entry| try sites.append(self.gpa, .{ .expression = entry.key_ptr.*, .fact = entry.value_ptr.* });
-        var placed = template.placed_expressions.iterator();
-        while (placed.next()) |entry| try sites.append(self.gpa, .{ .expression = entry.key_ptr.expression, .schedule = entry.key_ptr.placement.schedule, .exit = entry.key_ptr.placement.exit, .fact = entry.value_ptr.* });
-        std.mem.sort(ModeSite, sites.items, {}, ModeSite.less);
-        try self.behaviorWord(&bytes, std.math.cast(u32, sites.items.len) orelse return error.OutOfMemory);
-        for (sites.items) |site| {
-            try self.behaviorWord(&bytes, @intFromEnum(site.expression));
-            try self.behaviorWord(&bytes, @intFromEnum(self.flow.program.ast.exprTag(site.expression)));
-            try self.behaviorWord(&bytes, @intFromEnum(site.schedule));
-            try self.behaviorWord(&bytes, @intFromEnum(site.exit));
-            try self.behaviorValue(&bytes, substitution, site.fact);
-        }
-        try self.behaviorWord(&bytes, std.math.cast(u32, template.parameters.items.len) orelse return error.OutOfMemory);
-        for (template.parameters.items) |fact| try self.behaviorValue(&bytes, substitution, fact);
-        var type_keys: std.ArrayList(RepresentationFacts.TypeParameterKey) = .empty;
-        defer type_keys.deinit(self.gpa);
-        var type_parameters = template.type_parameters.keyIterator();
-        while (type_parameters.next()) |key| try type_keys.append(self.gpa, key.*);
-        std.mem.sort(RepresentationFacts.TypeParameterKey, type_keys.items, {}, struct {
-            fn less(_: void, a: RepresentationFacts.TypeParameterKey, b: RepresentationFacts.TypeParameterKey) bool {
-                if (a.owner != b.owner) return a.owner.index() < b.owner.index();
-                if (a.ordinal != b.ordinal) return a.ordinal < b.ordinal;
-                return a.kind == .written and b.kind == .construction;
-            }
-        }.less);
-        try self.behaviorWord(&bytes, std.math.cast(u32, type_keys.items.len) orelse return error.OutOfMemory);
-        for (type_keys.items) |key| {
-            try self.behaviorWord(&bytes, @intFromEnum(key.owner));
-            try self.behaviorWord(&bytes, key.ordinal);
-            try self.behaviorWord(&bytes, @intFromEnum(key.kind));
-            try self.behaviorValue(&bytes, substitution, template.type_parameters.get(key).?);
-        }
-        try self.behaviorWord(&bytes, std.math.cast(u32, template.results.items.len) orelse return error.OutOfMemory);
-        for (template.results.items) |fact| try self.behaviorOutput(&bytes, substitution, fact, &output_nodes);
-        for ([2]?FactId{ template.kept_body_store, template.kept_body_load }) |output| {
-            try self.behaviorWord(&bytes, @intFromBool(output != null));
-            if (output) |fact| try self.behaviorOutput(&bytes, substitution, fact, &output_nodes);
-        }
-        var write_keys: std.ArrayList(RepresentationFacts.ParameterComponent) = .empty;
-        defer write_keys.deinit(self.gpa);
-        var writes = template.writebacks.keyIterator();
-        while (writes.next()) |key| try write_keys.append(self.gpa, key.*);
-        std.mem.sort(RepresentationFacts.ParameterComponent, write_keys.items, {}, struct {
-            fn less(_: void, a: RepresentationFacts.ParameterComponent, b: RepresentationFacts.ParameterComponent) bool {
-                if (a.parameter != b.parameter) return a.parameter < b.parameter;
-                return @intFromEnum(a.component) < @intFromEnum(b.component);
-            }
-        }.less);
-        try self.behaviorWord(&bytes, std.math.cast(u32, write_keys.items.len) orelse return error.OutOfMemory);
-        for (write_keys.items) |key| {
-            try self.behaviorWord(&bytes, key.parameter);
-            try self.behaviorWord(&bytes, @intFromEnum(key.component));
-            try self.behaviorOutput(&bytes, substitution, template.writebacks.get(key).?, &output_nodes);
-        }
-        return bytes.toOwnedSlice(self.gpa);
+    fn behaviorLabel(self: *RequestSummaries, sites: []const FactId, substitution: *Supports.Substitution) ![]u8 {
+        const bytes = try self.gpa.alloc(u8, sites.len);
+        errdefer self.gpa.free(bytes);
+        for (sites, bytes) |fact, *mode_byte| mode_byte.* = @intFromBool(try self.mode(substitution, fact));
+        return bytes;
     }
 
     /// Only closed behaviors are compared. This quotient does not identify
@@ -6640,6 +6563,12 @@ const RequestSummaries = struct {
             if (!slot.found_existing) slot.value_ptr.* = 0;
             slot.value_ptr.* += 1;
         }
+        var sites_by_body: std.AutoHashMapUnmanaged(InstanceId, []const FactId) = .empty;
+        defer {
+            var rows = sites_by_body.valueIterator();
+            while (rows.next()) |sites| self.gpa.free(sites.*);
+            sites_by_body.deinit(self.gpa);
+        }
         for (pending.items) |owner| {
             const key = builder.instances.items[owner.index()].key;
             if (variants.get(key).? == 1) continue;
@@ -6659,7 +6588,12 @@ const RequestSummaries = struct {
             var substitution = try self.instanceSubstitution(logical, key);
             defer substitution.deinit();
             {
-                const label = try self.behaviorLabel(templates[logical.index()], &substitution);
+                const entry = try sites_by_body.getOrPut(self.gpa, logical);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = &.{};
+                    entry.value_ptr.* = try self.behaviorSites(templates[logical.index()]);
+                }
+                const label = try self.behaviorLabel(entry.value_ptr.*, &substitution);
                 errdefer self.gpa.free(label);
                 try self.behavior_labels.put(self.gpa, owner, label);
             }
