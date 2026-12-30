@@ -59,6 +59,8 @@ struct linea_metal_command {
     metal_object matrix_resources[4];
     uint64_t signal_value;
     int committed;
+    int observed;
+    int completed;
 };
 
 static int load_api(struct linea_metal_device *d) {
@@ -245,6 +247,14 @@ int linea_metal_buffer_read(struct linea_metal_device *d, void *buffer,
     return native_transfer(d, buffer, offset, data, NULL, bytes, 0);
 }
 
+static int metal_pipeline_compatible(struct metal_api *a, metal_object pipeline, const char *entry) {
+    if (strcmp(entry, "linea_matmul_rows") && strcmp(entry, "linea_row_softmax") &&
+            strcmp(entry, "linea_softmax_adjoint") && strncmp(entry, "linea_layer_norm_", 17) &&
+            strncmp(entry, "linea_gradient_peak_", 20)) return 1;
+    return a->number(pipeline, a->selector("threadExecutionWidth")) == 32 &&
+        a->number(pipeline, a->selector("maxTotalThreadsPerThreadgroup")) >= 64;
+}
+
 void *linea_metal_pipeline_new(struct linea_metal_device *d, const char *source,
         uint64_t source_bytes, const char *entry) {
     if (!d || !d->native_device || !source || !source_bytes || source_bytes > SIZE_MAX ||
@@ -262,9 +272,7 @@ void *linea_metal_pipeline_new(struct linea_metal_device *d, const char *source,
     metal_object function = library && name ? a->object_arg(library, a->selector("newFunctionWithName:"), name) : NULL;
     metal_object pipeline = function ? a->pipeline(d->native_device,
         a->selector("newComputePipelineStateWithFunction:error:"), function, NULL) : NULL;
-    if (pipeline && (!strcmp(entry, "linea_row_softmax") || !strcmp(entry, "linea_softmax_adjoint") || !strncmp(entry, "linea_layer_norm_", 17) || !strncmp(entry, "linea_gradient_peak_", 20)) &&
-            (a->number(pipeline, a->selector("threadExecutionWidth")) != 32 ||
-             a->number(pipeline, a->selector("maxTotalThreadsPerThreadgroup")) < 64)) {
+    if (pipeline && !metal_pipeline_compatible(a, pipeline, entry)) {
         metal_release(d, pipeline);
         pipeline = NULL;
     }
@@ -711,6 +719,7 @@ void linea_metal_command_commit(struct linea_metal_command *command) {
 
 int linea_metal_command_wait(struct linea_metal_command *command) {
     if (!command || !command->committed) return 0;
+    if (command->observed) return command->completed;
     struct linea_metal_device *d = command->device;
     struct metal_api *a = &d->api;
     void *pool = a->pool_push();
@@ -725,6 +734,8 @@ int linea_metal_command_wait(struct linea_metal_command *command) {
         completed = 0;
     }
     a->pool_pop(pool);
+    command->completed = completed;
+    command->observed = 1;
     return completed;
 }
 
@@ -753,7 +764,8 @@ uint64_t linea_metal_shader_hash(void) {
 
 void linea_metal_command_drop(struct linea_metal_command *command) {
     if (!command) return;
-    if (command->committed && !command->signal_value) (void)linea_metal_command_wait(command);
+    if (command->committed && !command->signal_value && !command->observed)
+        (void)linea_metal_command_wait(command);
     struct linea_metal_device *d = command->device;
     void *pool = d->api.pool_push();
     metal_release(d, command->command);

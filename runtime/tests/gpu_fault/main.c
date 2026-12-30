@@ -8242,6 +8242,15 @@ static void profile_command_names_follow_submissions(void) {
     REQUIRE(profile_name_submission(&submission) == 0);
     REQUIRE(command_name_calls == 0);
     device.profile.name_object = observe_command_name;
+    REQUIRE(!profile_labels_enabled());
+    REQUIRE(!profile_name_submission(&submission));
+    REQUIRE(command_name_calls == 0);
+    char path[] = "/tmp/linea-profile-names-XXXXXX";
+    const int descriptor = mkstemp(path);
+    REQUIRE(descriptor >= 0 && close(descriptor) == 0 && unlink(path) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_LABELS", "1", 1) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_CAPACITY", "8", 1) == 0);
+    REQUIRE(linea_profile_open(path, 1, "[]") == 0);
     profile_record_prepare(&submission);
     REQUIRE(profile.command_named == 1);
     REQUIRE(command_name_calls == 1);
@@ -8268,6 +8277,8 @@ static void profile_command_names_follow_submissions(void) {
     submission.profile = NULL;
     REQUIRE(profile_name_submission(&submission) == 0);
     REQUIRE(command_name_calls == 3);
+    REQUIRE(linea_profile_close() == 0 && unlink(path) == 0);
+    REQUIRE(unsetenv("LINEA_PROFILE_LABELS") == 0 && unsetenv("LINEA_PROFILE_CAPACITY") == 0);
     clean();
 }
 

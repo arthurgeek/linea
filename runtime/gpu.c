@@ -2218,6 +2218,7 @@ static void profile_prepare_submission(struct gpu_submission *s, struct profile_
  * Drivers can expose this object name on the native command buffer even
  * when nested Vulkan debug labels are absent from system trace exports. */
 static int profile_command_label(struct gpu_submission *s, unsigned long command, char *name, size_t capacity) {
+    if (!profile_labels_enabled()) return 0;
     const int length = snprintf(name, capacity, "linea-submit-%lu-%lu-%lu",
         s->device->profile_identity, s->profile->identity, command);
     return length >= 0 && (size_t)length < capacity;
@@ -2319,6 +2320,9 @@ static void profile_collect_submission(struct gpu_submission *s, int completed) 
         const int valid = s->recording.profile_queries && d->profile.results(d->logical, s->recording.profile_queries,
             0, 2 * p->count, sizeof(ticks), ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
         const uint64_t mask = d->profile_timestamp_bits == 64 ? UINT64_MAX : (UINT64_C(1) << d->profile_timestamp_bits) - 1;
+        uint64_t command_start = 0, command_end = 0;
+        if (d->native_metal && s->metal_command && profile_timestamps_enabled())
+            linea_metal_command_times(s->metal_command, &command_start, &command_end);
         for (unsigned i = 0; i < p->count; ++i) {
             struct profile_gpu_event *event = &p->stages[i];
             event->queued_at = p->queued_at;
@@ -2345,7 +2349,8 @@ static void profile_collect_submission(struct gpu_submission *s, int completed) 
                 event->native_metal = 1;
                 event->metal = p->metal;
                 event->metal_command_stage_count = p->count;
-                linea_metal_command_times(s->metal_command, &event->metal_command_start_ns, &event->metal_command_end_ns);
+                event->metal_command_start_ns = command_start;
+                event->metal_command_end_ns = command_end;
                 if (p->count == 1) {
                     event->metal_gpu_start_ns = event->metal_command_start_ns;
                     event->metal_gpu_end_ns = event->metal_command_end_ns;
@@ -2376,7 +2381,9 @@ static void profile_collect_submission(struct gpu_submission *s, int completed) 
             native.first_tick = native.last_tick = native.timestamp_bits = 0;
             native.timestamp_period = 0;
             native.metal = p->metal;
-            linea_metal_command_times(s->metal_mps_used ? s->metal_mps_command : s->metal_command, &native.metal_gpu_start_ns, &native.metal_gpu_end_ns);
+            native.metal_gpu_start_ns = native.metal_gpu_end_ns = 0;
+            if (profile_timestamps_enabled())
+                linea_metal_command_times(s->metal_mps_used ? s->metal_mps_command : s->metal_command, &native.metal_gpu_start_ns, &native.metal_gpu_end_ns);
             profile_gpu_record(&native);
         }
         /* Sparse calibration samples avoid per-dispatch host synchronization.
@@ -3844,8 +3851,9 @@ static long native_dispatch(struct gpu_buffer *a, struct gpu_buffer *b, struct g
         !a->device->metal_disabled && push_bytes == 16 && push[1] == 1 &&
         push[2] >= 32 && push[2] <= (1u << 20) && push[0] && push[0] <= UINT32_MAX / 32 &&
         native_entry(kernel.native_entries, "linea_matmul_rows", &selected)) {
-        return native_dispatch_selected(a, b, c, kernel, selected, "linea_matmul_rows", push, push_bytes,
+        const long result = native_dispatch_selected(a, b, c, kernel, selected, "linea_matmul_rows", push, push_bytes,
             ceil_div(push[0], 2), 0, predecessor, right_predecessor);
+        if (result != -ENODEV) return result;
     }
     if (!native_arithmetic_entry(a->device, kernel.native_entries, entry, &selected)) return -ENODEV;
     return native_dispatch_selected(a, b, c, kernel, selected, entry, push, push_bytes, groups, grid_rows, predecessor, right_predecessor);
@@ -3855,7 +3863,7 @@ static long native_dispatch(struct gpu_buffer *a, struct gpu_buffer *b, struct g
  * asynchronous reservation, pipeline cache, pins and completion as a map. */
 int linea_gpu_row_softmax_available(unsigned long input, unsigned long width) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    if (!a || !a->device->native_metal || !width || width > 256 ||
+    if (!a || !a->device->native_metal || !a->device->native_guarded || !width || width > 256 ||
         !a->bytes || a->bytes % (4 * width) || a->bytes / 4 > UINT32_MAX) return 0;
     const unsigned long rows = a->bytes / (4 * width);
     return ceil_div(rows, 2) <= a->device->properties.limits.maxComputeWorkGroupCount[0];
@@ -4624,7 +4632,7 @@ static long native_row_softmax_retained(unsigned long predecessor, unsigned long
     if (!a || !b || !c || !prior || !saved || !kernel || explicit_mask > 1 || a->device != b->device || a->device != c->device ||
         a->device != prior->device || a->device != saved->device || a->bytes != b->bytes || a->bytes != c->bytes ||
         a->offset % 4 || b->offset % 4 || c->offset % 4 || buffer_overlap(a, b) || buffer_overlap(c, b)) return -EINVAL;
-    if (!linea_gpu_row_softmax_available(input, width) || !a->device->native_guarded) return -ENODEV;
+    if (!linea_gpu_row_softmax_available(input, width)) return -ENODEV;
     struct gpu_kernel_selection image;
     long status = kernel_image(a->device, kernel, allow_uniform_zip, &image);
     if (status < 0) return status;
