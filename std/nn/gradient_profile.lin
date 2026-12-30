@@ -71,14 +71,16 @@ impl TrainingObserver for GradientProfile {
 
 impl GradientObservation for GradientProfile {
     fn wants_gradient_norm(self: Self) -> Bool {
-        self.expected != 0 && (!self.bounded || self.norms.length() < self.expected)
+        self.remaining_skip == 0 && self.expected != 0 && (!self.bounded || self.norms.length() < self.expected)
+    }
+
+    fn update_published(inout self: Self) {
+        if self.remaining_skip != 0 {
+            self.remaining_skip -= 1
+        }
     }
 
     fn gradient_norm(inout self: Self, norm: Float64, multiplier: Float64) {
-        if self.remaining_skip != 0 {
-            self.remaining_skip -= 1
-            return
-        }
         if self.norms.length() == self.expected {
             self.overrun = !self.bounded
             return
@@ -94,7 +96,8 @@ test "gradient profile distinguishes incomplete intervals and actual clipping" {
     defer var disabled = GradientProfile.new(0).unwrap()
     testing.assert(!disabled.wants_gradient_norm() && (&disabled.summary()).is_none(), "disabled profile")?
     defer var window = GradientProfile.new(2, skip: 1).unwrap()
-    &window.gradient_norm(100.0, 0.25)
+    testing.assert(!window.wants_gradient_norm(), "warmup requested a reduction")?
+    &window.update_published()
     &window.gradient_norm(2.0, 1.0)
     testing.assert((&window.summary()).is_none(), "incomplete window")?
     &window.gradient_norm(4.0, 0.5)
@@ -132,8 +135,9 @@ test "gradient profile window stops requesting reductions after the selected upd
             &profile.gradient_norm(Float64(update), 0.5)
             measured += 1
         }
+        &profile.update_published()
     }
-    testing.assert_eq(measured, UInt64(3), "requested a reduction outside the window")?
+    testing.assert_eq(measured, UInt64(2), "requested a reduction outside the window")?
     let result = (&profile.summary()).unwrap()
     testing.assert_eq(result.updates, UInt64(2), "wrong window size")?
     testing.assert_eq(result.clipped, UInt64(2), "wrong clipped count")?

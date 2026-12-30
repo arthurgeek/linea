@@ -65,9 +65,17 @@ pub trait GradientObservation {
 
     /// Called once per successfully published update, after all checks pass.
     fn gradient_norm(inout self: Self, norm: Float64, multiplier: Float64)
+
+    /// Advance the observation window once after a successful update,
+    /// including updates for which no norm was requested.
+    fn update_published(inout self: Self)
 }
 
 default impl[T] GradientObservation for T {
+    fn update_published(inout self: Self) {
+        let _ = borrow self
+    }
+
     fn wants_gradient_norm(self: Self) -> Bool {
         let _ = borrow self
         false
@@ -310,6 +318,7 @@ impl Trainer {
             Some(norm) => &observer.gradient_norm(norm, multiplier),
             None => (),
         }
+        &observer.update_published()
         .Ok(loss)
     }
 
@@ -654,6 +663,7 @@ impl[A: Allocator] CpuTrainer[A] {
         if measure {
             &observer.gradient_norm(norm.value(), self.clip_multiplier)
         }
+        &observer.update_published()
         .Ok(())
     }
 }
