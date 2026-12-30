@@ -69,7 +69,7 @@ impl Context {
         let target = nodes[wrt]
         let requested = [target]
         let no_targets: [UInt64; 0] = []
-        defer let program = tape.matrix_program_for_inputs(
+        let (program, indices, targets) = tape.recorded_matrix_training(
             root,
             if target > root {
                 no_targets.as_slice()
@@ -77,11 +77,10 @@ impl Context {
                 requested.as_slice()
             },
         )?
-        // This callback API currently has no separate replay index or label
-        // arguments. Refuse graphs requiring them rather than bind wrong data.
-        if program.index_count() != 0 || program.target_count() != 0 {
-            return .Err(.Gradient(.UnsupportedDerivative))
-        }
+        defer program.release()
+        defer indices.release()
+        defer targets.release()
+        defer let labels = gpu.bind_class_targets(device, program, targets.as_slice())?
         let output = program.output()
         let adjoint = program.gradient(target)
         let retained = [output, copy(adjoint).unwrap_or(output)]
@@ -120,8 +119,7 @@ impl Context {
         defer let seed = device.matrix([[Float32(1.0)]])?
         defer let upstream = gpu.ready(seed)?
         defer let selection = gpu.MatrixSelection.compile(program, retained.as_slice())?
-        let indices: [UInt32; 0] = []
-        defer var replay = selection.queue(pending, upstream, .None, indices.as_slice(), .None)?
+        defer var replay = selection.queue(pending, upstream, .Some(labels.as_slice()), indices.as_slice(), .None)?
         defer let value = (&replay.take(output)).unwrap().wait()?
         defer let gradient = match adjoint {
             Some(slot) => if slot == output {
@@ -182,6 +180,7 @@ test "execution context recorded differentiation uses CPU tape" {
     defer let context = Context.open(.Cpu).unwrap()
     verify_function_derivatives(context)?
     verify_sum_edges(context)?
+    verify_indexed_derivative(context)?
     verify_binding_edges(context)
 }
 
@@ -193,6 +192,7 @@ test "execution context recorded differentiation retains GPU inputs and results"
     }
     verify_function_derivatives(context)?
     verify_sum_edges(context)?
+    verify_indexed_derivative(context)?
     verify_binding_edges(context)?
     defer let host_context = Context.open(.Cpu).unwrap()
     defer let host = host_context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
@@ -294,6 +294,28 @@ fn verify_binding_edges(context: Context) -> Result[(), testing.Failure] {
     testing.assert_eq(actual_mask.as_slice(), expected.values(), "replayed dropout mask")?
     defer let refused = context.value_and_grad([borrow input], 0, reset_objective)
     testing.assert(match read refused { Err(Gradient(UnknownNode)) => true, _ => false }, "objective reset escaped identity validation")
+}
+
+fn indexed_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let _ = &tape.gather_rows(inputs[0], [UInt32(1)].as_slice())?
+    let rows = &tape.gather_rows(inputs[0], [UInt32(2), 0, 2].as_slice())?
+    &tape.mean_cross_entropy(rows, 1, [UInt32(1), 0, 1].as_slice())
+}
+
+fn verify_indexed_derivative(context: Context) -> Result[(), testing.Failure] {
+    defer let input = context.input([Float32(0.0), 0.0, 0.0, 0.0, 0.0, 0.0].as_slice(), [UInt64(3), 2]).unwrap()
+    let (value, derivative) = context.value_and_grad([borrow input], 0, indexed_objective).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let loss = value.snapshot().unwrap()
+    defer let actual = derivative.snapshot().unwrap()
+    testing.assert_close(loss.as_slice()[0], Float32(2.0).ln(), .Absolute(0.00001), "indexed mean loss")?
+    let expected = [Float32(-1.0) / 6.0, 1.0 / 6.0, 0.0, 0.0, 1.0 / 3.0, -1.0 / 3.0]
+    testing.assert_eq(actual.length(), expected.length(), "indexed gradient shape")?
+    for i in UInt64(0)..expected.length() {
+        testing.assert_close(actual.as_slice()[i], expected[i], .Absolute(0.00001), "repeated row adjoint")?
+    }
+    .Ok(())
 }
 
 fn policy_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {

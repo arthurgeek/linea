@@ -1169,6 +1169,51 @@ impl GradientTape[Float32, 2] {
         .Ok(program)
     }
 
+    // A function objective supplies its coordinates and labels directly to
+    // the tape. Pack only reachable sites, in the same forward order used
+    // by matrix_program_selected. Reverse steps reuse their forward ranges.
+    internal fn recorded_matrix_training(self: Self, output: UInt64, requested: mem.Slice[UInt64]) -> Result[(MatrixProgram, mem.Vec[UInt32], mem.Vec[UInt32]), GradientError] {
+        let (program, slots) = self.matrix_program_selected(output, .Some(copy(requested)))?
+        defer program.release()
+        defer slots.release()
+        defer var indices: mem.Vec[UInt32] = mem.Vec.new()
+        defer var targets: mem.Vec[UInt32] = mem.Vec.new()
+        if program.index_count() != 0 || program.target_count() != 0 {
+            &indices.reserve(program.index_count()).map_err(gradient_oom)?
+            for i in UInt64(0)..slots.slots.length() {
+                if slots.slot(i).is_none() {
+                    continue
+                }
+                let node = copy(self.nodes[i])
+                match copy(node.operation) {
+                    GatherAxis((axis, first)) => {
+                        let length = node.shape[axis]
+                        if node.count == 0 && length != 0 {
+                            return .Err(.UnsupportedDerivative)
+                        }
+                        &indices.append_slice(self.indices.as_slice().subspan(first, length).unwrap()).map_err(gradient_oom)?
+                    },
+                    ScatterAxis((axis, first)) => {
+                        let source = copy(self.nodes[node.left])
+                        let length = source.shape[axis]
+                        if source.count == 0 && length != 0 {
+                            return .Err(.UnsupportedDerivative)
+                        }
+                        &indices.append_slice(self.indices.as_slice().subspan(first, length).unwrap()).map_err(gradient_oom)?
+                    },
+                    CrossEntropy(rule) => {
+                        &targets.append_slice(self.indices.as_slice().subspan(rule.first_target, rule.groups).unwrap()).map_err(gradient_oom)?
+                    },
+                    _ => (),
+                }
+            }
+            if !program.valid_indices(indices.as_slice()) {
+                return .Err(.Shape)
+            }
+        }
+        .Ok((program, indices, targets))
+    }
+
     /// Compile a scalar loss and selected input adjoints after checking that
     /// its recorded indices and targets match the fixed-geometry binding order.
     pub fn matrix_indexed_training(self: Self, output: UInt64, requested: mem.Slice[UInt64], indices: mem.Slice[UInt32], targets: mem.Slice[UInt32]) -> Result[MatrixProgram, GradientError] {
