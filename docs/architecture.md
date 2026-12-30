@@ -1448,7 +1448,10 @@ exact-or-unknown dispatch frames and a sparse graph of parameter heights, retain
 across joins. Canonical implementation-key origins transfer those heights
 through unknown suppliers. The check computes each supplier's parameter paths
 once per implementation and shares them across its queries. Each query owns
-its frames and height edges. A maximum-path analysis refuses unbounded reentry;
+its frames and height edges. The checker resets their scratch arena after
+each query, retaining capacity for the next one. The declaration graph and
+supplier paths use separate storage and outlive those resets.
+A maximum-path analysis refuses unbounded reentry;
 finite closed specializations remain bounded. The three height queries share
 an index of outgoing edges. Each round visits only vertices whose distance
 improved, and a final improvement seeds a single traversal to mark the
@@ -3651,6 +3654,10 @@ SPIR-V is this backend's lowering rather than a new language representation.
 Runs `mlir-opt` and `mlir-translate` to produce LLVM IR and `cc` to compile
 and link it with the runtime. Device image preparation also runs `spirv-val`;
 the shared Tool enumeration owns command spelling and outcome-cache stamps.
+The driver prepares up to four independent device images concurrently.
+Each worker handles one image's arithmetic profiles in order and owns its
+temporary storage and recorded paths. The driver collects images and reports
+the first failure in source order, then releases the batch's scratch storage.
 Admitted source-loop regions carry explicit vector loads, operations and
 stores before dialect conversion. LLVM can optimize this vector IR at the
 selected `cc` optimization level. A numerical bitcast reinterprets each

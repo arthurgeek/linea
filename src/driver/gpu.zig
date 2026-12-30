@@ -96,6 +96,10 @@ pub fn prepare(
         gpa.free(sources);
     }
 
+    return prepareSources(gpa, io, module, prefix, keep, retain_failure, native_metal, sources, @min(4, std.Thread.getCpuCount() catch 1));
+}
+
+fn prepareSources(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, prefix: []const u8, keep: bool, retain_failure: bool, native_metal: bool, sources: []const backend.Source, width: usize) !Result {
     var root_count: usize = 0;
     for (sources) |source| {
         if (source.profile == .software) root_count += 1;
@@ -114,6 +118,89 @@ pub fn prepare(
         files.deinit(gpa);
     };
 
+    // Profiles for one image share state and output paths. Only independent
+    // images can run in parallel. Keep the working set bounded and publish
+    // the resulting images and diagnostics in the original source order.
+    std.debug.assert(width > 0 and width <= 4);
+    var start: usize = 0;
+    while (start < sources.len) {
+        var batch: [4]ImageJob = undefined;
+        var count: usize = 0;
+        var group: std.Io.Group = .init;
+        defer {
+            group.cancel(io);
+            for (batch[0..count]) |*job| {
+                if (!job.transferred) removeRecordedInputs(io, job.files.paths.items);
+                job.arena.deinit();
+            }
+        }
+        while (count < width and start < sources.len) : (count += 1) {
+            const first = start;
+            std.debug.assert(sources[first].profile == .software);
+            start += 1;
+            while (start < sources.len and sources[start].profile != .software) start += 1;
+            const job = &batch[count];
+            job.* = .{ .sources = sources[first..start] };
+            if (width == 1 or (count == 0 and start == sources.len)) {
+                job.run(io, module, prefix, native_metal);
+            } else {
+                group.concurrent(io, ImageJob.run, .{ job, io, module, prefix, native_metal }) catch
+                    job.run(io, module, prefix, native_metal);
+            }
+        }
+        try group.await(io);
+        for (batch[0..count]) |*job| {
+            // Transfer ownership of the recorded paths before any fallible
+            // image copy, so the existing cleanup handles allocation failure.
+            try files.paths.ensureUnusedCapacity(gpa, job.files.paths.items.len);
+            for (job.files.paths.items) |path| files.paths.appendAssumeCapacity(try gpa.dupe(u8, path));
+            job.transferred = true;
+            if (try job.result) |failure| {
+                var retained = failure;
+                retained.output = try gpa.dupe(u8, failure.output);
+                return .{ .failure = retained };
+            }
+            images[image_count] = try retainImage(gpa, job.image);
+            image_count += 1;
+        }
+    }
+    succeeded = true;
+    return .{ .images = .{ .images = images, .files = if (keep) files else .{} } };
+}
+
+const ImageJob = struct {
+    sources: []const backend.Source,
+    // The caller can supply an arena, so no two jobs may allocate through it.
+    // Scratch belongs to the driver and ends with the batch, before emission.
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    files: toolchain.GpuFiles = .{},
+    image: backend.Image = undefined,
+    result: anyerror!?toolchain.Failure = null,
+    transferred: bool = false,
+
+    fn run(self: *ImageJob, io: std.Io, module: *const mir.Module, prefix: []const u8, native_metal: bool) void {
+        self.result = prepareImage(self.arena.allocator(), io, module, prefix, native_metal, self.sources, &self.files, &self.image);
+    }
+};
+
+fn retainImage(gpa: std.mem.Allocator, source: backend.Image) !backend.Image {
+    var image = source;
+    image.bytes = try gpa.dupe(u8, source.bytes);
+    image.guarded = null;
+    image.preserve = null;
+    image.guarded_fma = null;
+    image.preserve_fma = null;
+    image.metal_entries = null;
+    errdefer freeImage(gpa, image);
+    if (source.guarded) |bytes| image.guarded = try gpa.dupe(u8, bytes);
+    if (source.preserve) |bytes| image.preserve = try gpa.dupe(u8, bytes);
+    if (source.guarded_fma) |bytes| image.guarded_fma = try gpa.dupe(u8, bytes);
+    if (source.preserve_fma) |bytes| image.preserve_fma = try gpa.dupe(u8, bytes);
+    if (source.metal_entries) |bytes| image.metal_entries = try gpa.dupe(u8, bytes);
+    return image;
+}
+
+fn prepareImage(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, prefix: []const u8, native_metal: bool, sources: []const backend.Source, files: *toolchain.GpuFiles, image: *backend.Image) !?toolchain.Failure {
     for (sources) |source| {
         var suffix: [32]u8 = undefined;
         const input: backend.ImageIdentity = .{ .function = source.function, .kind = source.kind, .other = source.other };
@@ -121,14 +208,14 @@ pub fn prepare(
         defer path.deinit(gpa);
         try files.write(gpa, io, path.source, source.mlir);
         const failure = switch (source.format) {
-            .spirv => try toolchain.gpuImage(gpa, io, path.source, path.checked, path.image, &files),
-            .staging => try toolchain.gpuStructuredImage(gpa, io, path.source, path.checked, path.image, &files),
+            .spirv => try toolchain.gpuImage(gpa, io, path.source, path.checked, path.image, files),
+            .staging => try toolchain.gpuStructuredImage(gpa, io, path.source, path.checked, path.image, files),
         };
-        if (failure) |refusal| return .{ .failure = refusal };
+        if (failure) |refusal| return refusal;
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path.image, gpa, .unlimited);
         switch (source.profile) {
             .software => {
-                images[image_count] = .{
+                image.* = .{
                     .function = source.function,
                     .other = source.other,
                     .bytes = bytes,
@@ -137,7 +224,6 @@ pub fn prepare(
                     .mixed_conversion = source.mixed_conversion,
                     .int64_storage = source.int64_storage,
                 };
-                image_count += 1;
                 if (native_metal and toolchain.Tool.metal_shader_converter.enabled() and
                     !source.strict_f64 and !source.int64_storage and !source.mixed_conversion)
                 {
@@ -145,21 +231,20 @@ pub fn prepare(
                     defer native.deinit(gpa);
                     for (metal_image.names) |entry| {
                         const semantic: NativeSpecialization = if (source.kind == .map_split_typed and source.function == module.gpu_gelu_pair and std.mem.eql(u8, entry, "linea_map_split")) .gelu else if (source.kind == .zip_uniform and source.function == module.gpu_layer_norm_inverse and std.mem.eql(u8, entry, "linea_zip")) .{ .layer_norm = source.function } else if (source.kind == .zip_uniform and source.function == module.gpu_softmax_adjoint and std.mem.eql(u8, entry, "linea_zip")) .{ .softmax_adjoint = source.function } else .none;
-                        if (try appendNativeEntry(gpa, io, &files, bytes, path.image, entry, entry, &native, semantic)) |refusal|
-                            return .{ .failure = refusal };
+                        if (try appendNativeEntry(gpa, io, files, bytes, path.image, entry, entry, &native, semantic)) |refusal|
+                            return refusal;
                     }
-                    if (native.items.len != 0) images[image_count - 1].metal_entries = try native.toOwnedSlice(gpa);
+                    if (native.items.len != 0) image.metal_entries = try native.toOwnedSlice(gpa);
                 }
             },
             .guarded, .preserve => {
-                const image = &images[image_count - 1];
                 std.debug.assert(image.function == source.function and image.kind == source.kind and image.other == source.other);
                 if (source.profile == .guarded) image.guarded = bytes else image.preserve = bytes;
                 const fma_path = path.fma_image.?;
                 if (try spirv_fma.variant(gpa, bytes)) |fma_bytes| {
                     if (source.profile == .guarded) image.guarded_fma = fma_bytes else image.preserve_fma = fma_bytes;
                     try files.write(gpa, io, fma_path, fma_bytes);
-                    if (try toolchain.validateGpuImage(gpa, io, fma_path)) |refusal| return .{ .failure = refusal };
+                    if (try toolchain.validateGpuImage(gpa, io, fma_path)) |refusal| return refusal;
                 }
                 // Matrix admission remains integer-only. Other eligible
                 // callbacks also carry the existing strict guarded profile
@@ -171,8 +256,8 @@ pub fn prepare(
                     defer native.deinit(gpa);
                     if (image.metal_entries) |previous| try native.appendSlice(gpa, previous);
                     if (source.kind == .matmul) {
-                        if (try appendNativeEntry(gpa, io, &files, bytes, path.image, metal_image.matrix_classifier, metal_image.matrix_classifier, &native, .none)) |refusal|
-                            return .{ .failure = refusal };
+                        if (try appendNativeEntry(gpa, io, files, bytes, path.image, metal_image.matrix_classifier, metal_image.matrix_classifier, &native, .none)) |refusal|
+                            return refusal;
                     } else {
                         const guarded = image.guarded_fma orelse bytes;
                         const guarded_path = if (image.guarded_fma != null) fma_path else path.image;
@@ -180,8 +265,8 @@ pub fn prepare(
                             const name = try std.fmt.allocPrint(gpa, "guarded:{s}", .{entry});
                             defer gpa.free(name);
                             const semantic: NativeSpecialization = if (source.kind == .reduce and source.function == module.gpu_add_elements and std.mem.eql(u8, entry, "linea_axis_reduce_regular")) .{ .compensated_sum = source.function } else if (source.kind == .zip_uniform and source.function == module.gpu_softmax_forward and std.mem.eql(u8, entry, "linea_zip")) .{ .softmax_forward = source.function } else .none;
-                            if (try appendNativeEntry(gpa, io, &files, guarded, guarded_path, entry, name, &native, semantic)) |refusal|
-                                return .{ .failure = refusal };
+                            if (try appendNativeEntry(gpa, io, files, guarded, guarded_path, entry, name, &native, semantic)) |refusal|
+                                return refusal;
                         }
                     }
                     if (native.items.len != 0) {
@@ -193,8 +278,7 @@ pub fn prepare(
             },
         }
     }
-    succeeded = true;
-    return .{ .images = .{ .images = images, .files = if (keep) files else .{} } };
+    return null;
 }
 
 const NativeSpecialization = union(enum) { none, gelu, layer_norm: mir.FunctionId, softmax_adjoint: mir.FunctionId, softmax_forward: mir.FunctionId, compensated_sum: mir.FunctionId };
@@ -292,6 +376,56 @@ test "driver compilation GPU cleanup removes only recorded outputs" {
     const preserved = try std.Io.Dir.cwd().readFileAlloc(io, sentinel, t.allocator, .unlimited);
     defer t.allocator.free(preserved);
     try t.expectEqualStrings("unrelated", preserved);
+}
+
+test "driver GPU parallel preparation preserves source order and cleans failed batches" {
+    if (!@import("build_options").gpu) return error.SkipZigTest;
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(directory);
+    const prefix = try std.fs.path.join(gpa, &.{ directory, "artifact" });
+    defer gpa.free(prefix);
+    // With Metal disabled, preparing explicit SPIR-V needs no MIR bodies.
+    const module: mir.Module = .{
+        .functions = &.{},
+        .external = &.{},
+        .gpu_function = .none,
+        .bytes = &.{},
+        .names = &.{},
+        .origins = &.{},
+        .layouts = &.{},
+        .entry = .none,
+    };
+    const kernel =
+        \\spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
+        \\  spirv.func @linea_map() "None" { spirv.Return }
+        \\  spirv.EntryPoint "GLCompute" @linea_map
+        \\  spirv.ExecutionMode @linea_map "LocalSize", 64, 1, 1
+        \\}
+    ;
+    var sources = [_]backend.Source{
+        .{ .function = .at(7), .mlir = kernel },
+        .{ .function = .at(2), .mlir = kernel },
+        .{ .function = .at(9), .mlir = kernel },
+    };
+    var serial = (try prepareSources(gpa, io, &module, prefix, false, false, false, &sources, 1)).images;
+    defer serial.deinit(gpa);
+    var parallel = (try prepareSources(gpa, io, &module, prefix, true, false, false, &sources, 3)).images;
+    defer parallel.deinit(gpa);
+    try t.expectEqual(sources.len, parallel.images.len);
+    for (sources, serial.images, parallel.images) |source, original, image| {
+        try t.expectEqual(source.function, image.function);
+        try t.expectEqualSlices(u8, original.bytes, image.bytes);
+    }
+    removeRecordedInputs(io, parallel.files.paths.items);
+    sources[1].mlir = "invalid";
+    const failure = (try prepareSources(gpa, io, &module, prefix, false, false, false, &sources, 3)).failure;
+    defer gpa.free(failure.output);
+    for (parallel.files.paths.items) |path| try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
 }
 
 test "CPU-only preparation bypasses device admission independently of tool arguments" {
