@@ -206,6 +206,17 @@ impl TrainingEvents {
     }
 }
 
+fn improves_best(best: Option[Float64], loss: Float64) -> Bool {
+    best.is_none() || loss < copy(best).unwrap()
+}
+
+test "best checkpoint keeps the first winner on ties and replaces only on improvement" {
+    testing.assert(improves_best(.None, 4.0), "initial score")?
+    testing.assert(!improves_best(.Some(4.0), 4.0), "equal loss displaced the first winner")?
+    testing.assert(!improves_best(.Some(4.0), 5.0), "higher loss displaced the best")?
+    testing.assert(improves_best(.Some(4.0), 3.0), "improvement ignored")
+}
+
 fn save_update(trainer: nn.SupervisedTrainer, config: TrainingConfig, digest: [UInt8; 32], cursor: nn.WindowSampler, update: UInt64, path: fs.Path, identity: Str, policy: fs.WritePolicy) -> Result[(), TrainError] {
     defer let state = config.state(cursor, update)
     trainer.save_indexed_checkpoint(path, config.contract(digest, identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock), policy: policy)?
@@ -266,23 +277,31 @@ impl DecoderSession {
             if !checkpoint && !evaluate {
                 continue
             }
-            let snapshot = &active.snapshot()?
+            var improved: Option[Float64] = .None
             if evaluate {
                 let validation = source.validation()
                 defer let selection = nn.EvaluationWindows.new(validation, config.geometry.context)?
                 let regions = nn.EvaluationRegions.new(validation)?
-                let metrics = evaluate_decoder(config, *snapshot.parameters(), definition, regions, selection, device)?
+                let parameters = &active.snapshot_parameters()?
+                let metrics = evaluate_decoder(config, *parameters, definition, regions, selection, device)?
                 io.println("update {update} validation loss {metrics.loss:.6}")?
-                if schedule.keep_best && (best.is_none() || metrics.loss < copy(best).unwrap()) {
-                    defer let path = schedule.best_name()?
-                    let policy: fs.WritePolicy = if best.is_none() {
-                        .CreateNew
-                    } else {
-                        .Replace
-                    }
-                    save_update(*snapshot, config, digest, proposed, update, fs.Path.from_str(path.view())?, schedule.identity, policy)?
-                    best = .Some(metrics.loss)
+                if schedule.keep_best && improves_best(best, metrics.loss) {
+                    improved = .Some(metrics.loss)
                 }
+            }
+            if !checkpoint && improved.is_none() {
+                continue
+            }
+            let snapshot = &active.snapshot()?
+            if improved.is_some() {
+                defer let path = schedule.best_name()?
+                let policy: fs.WritePolicy = if best.is_none() {
+                    .CreateNew
+                } else {
+                    .Replace
+                }
+                save_update(*snapshot, config, digest, proposed, update, fs.Path.from_str(path.view())?, schedule.identity, policy)?
+                best = improved
             }
             if checkpoint {
                 defer let path = schedule.periodic_name(update)?

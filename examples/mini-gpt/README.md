@@ -72,7 +72,9 @@ records the original training digest and the digest of the supplied corpus.
 Evaluation scores the entire supplied file by default. Use `--split 10` to
 score only the last 10% of its bytes, rounded down. For a training probe,
 supply the original corpus with `--training-probe training.txt`. Its digest
-must match the checkpoint. The probe uses the archived training prefix.
+must match the checkpoint. The probe uses the archived training prefix and
+requires at least one completed training update. A newly initialized model
+can still be evaluated without a training probe.
 For the same corpus, choose a suffix that starts at or after the archived
 training boundary. For a 90/10 training split, use `--split 10` or a
 smaller held-out percentage. An overlapping probe is rejected before
@@ -168,7 +170,8 @@ split's held-out validation data at the same kind of boundary. Add
 to `run.best.safetensors`. The first save requires a new path. Later
 improvements replace that file atomically. The final checkpoint still
 goes to the requested destination. The training plan stays prepared across
-these events. On a GPU each observed update downloads weights and moments.
+these events. GPU validation reads the parameters. Optimizer moments are
+downloaded for resumable checkpoints, including a new best checkpoint.
 
 Use `--export` to write model weights and `--init-from` to start a fresh
 optimizer and sampling stream from a checkpoint or a weights file. The weights metadata uses

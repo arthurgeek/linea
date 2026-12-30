@@ -332,10 +332,14 @@ impl ResidentTrainingPlan {
     /// weight-only export. The resident optimizer is settled without readback.
     pub fn download_weights(sink self: Self, inout model: Parameters) -> Result[(), TrainingError] {
         defer let current = self
+        current.snapshot_parameters(&model)
+    }
+
+    fn snapshot_parameters(self: Self, inout model: Parameters) -> Result[(), TrainingError] {
         if model.constructing {
             return .Err(.InvalidState)
         }
-        let weights = current.stage_weights(model)?
+        let weights = self.stage_weights(model)?
         mem.replace(&model.weights, weights).release()
         .Ok(())
     }

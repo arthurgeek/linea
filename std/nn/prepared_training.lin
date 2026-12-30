@@ -349,6 +349,17 @@ impl IndexedTrainingSession {
         .Ok(result)
     }
 
+    /// Obtain parameters for inference while the optimizer stays resident.
+    /// The returned borrow ends before another step can begin.
+    pub fn snapshot_parameters(inout self: Self) -> Result[borrow Parameters, TrainingError] where borrows(.Ok: self) {
+        match read self.training.backend {
+            Some(Cpu(_)) => (),
+            Some(Resident(plan)) => plan.snapshot_parameters(&self.training.session.model)?,
+            None => return .Err(.InvalidState),
+        }
+        .Ok(borrow self.training.session.model)
+    }
+
     /// Access the last completed model and optimizer for evaluation or
     /// checkpointing. Resident sessions synchronize weights and moments
     /// on demand. The borrow ends before another step can begin.
@@ -763,13 +774,20 @@ fn accumulated_indexed_fixture(device: Option[gpu.Device], physical: UInt64, dep
             if (&prepared.snapshot()).is_ok() {
                 return .Err(.InvalidState)
             }
+            if (&prepared.snapshot_parameters()).is_ok() {
+                return .Err(.InvalidState)
+            }
             return prepared.finish()
         }
         let _ = observed else |error| {
             return match error { Training(reason) => .Err(reason) }
         }
         if inspect {
+            let weights = (&prepared.snapshot_parameters())?.values(0).unwrap()[0]
             let snapshot = &prepared.snapshot()?
+            if snapshot.parameters().values(0).unwrap()[0] != weights {
+                return .Err(.InvalidState)
+            }
             let state = borrow snapshot.optimizer_state().states()[0]
             if state.steps() != starting + index + 1 {
                 return .Err(.InvalidState)

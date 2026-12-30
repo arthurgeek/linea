@@ -30,6 +30,7 @@ enum AppError {
     Configuration,
     Identity,
     OverlappingTrainingProbe,
+    UntrainedProbe,
     UnsupportedSchema(String),
     RawOutput,
 }
@@ -221,6 +222,7 @@ struct ProfileSelection {
     attention_population: Str,
     distributed: Bool,
     windows: mem.Vec[ProfileWindow, mem.SystemAllocator],
+    attention_queries_per_head: UInt64,
 }
 
 // Split the ordered selection into groups differing in size by at most one.
@@ -303,6 +305,9 @@ fn load_evaluation(path: Str, vocabulary: DecoderVocabulary, split: UInt64) -> R
 
 fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, bytes: mem.Slice[UInt8]) -> Result[UInt8, AppError] {
     let { corpus, span, samples, seed, split, probe, training_seed, profile, profile_windows, distributed, scored_attention, provenance } = invocation
+    if probe.is_some() && info.source_updates == 0 {
+        return .Err(.UntrainedProbe)
+    }
     let config = resolve_policy(info.config, request, archived: true)
     let context = span.unwrap_or(config.geometry.context)
     if context == 0 || context > config.geometry.context {
@@ -353,6 +358,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         }
         defer var ids: mem.Vec[UInt32] = mem.Vec.new()
         &ids.reserve(profile_windows * windows.span())?
+        var attention_queries_per_head = UInt64(0)
         for position in UInt64(0)..profile_windows {
             let index = if distributed {
                 profile_index(position, profile_windows, windows.length())
@@ -363,6 +369,9 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
             &chosen.push(.{ index, start, first_scored_query }).settled()?
             if scored_attention {
                 &queries.push(.{ first = first_scored_query, end = windows.span() }).settled()?
+                attention_queries_per_head += windows.span() - first_scored_query
+            } else {
+                attention_queries_per_head += windows.span()
             }
             &ids.append_slice(validation.as_slice().subspan(start, windows.span()).unwrap())?
         }
@@ -401,7 +410,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
                 }
             }
         }
-        .Some(.{ population = "all_queries", attention_population, distributed, windows = chosen })
+        .Some(.{ population = "all_queries", attention_population, distributed, windows = chosen, attention_queries_per_head })
     } else {
         .None
     }

@@ -17,6 +17,9 @@ and generation. The corpus is long enough for both regions at context 4.
   $ ./demo train corpus auto --vocabulary auto --steps 0 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --device cpu > auto.log
   $ ./demo describe auto | head -1
   vocabulary alphabet (52 symbols)
+  $ ./demo evaluate auto corpus --device cpu --split 10 > initial.log
+  $ ./demo evaluate auto corpus --device cpu --split 10 --training-probe corpus > refusal 2>&1
+  [1]
   $ printf 'bytes' > alphabet
   $ ./demo train corpus conflict --vocabulary auto --vocabulary-file alphabet --steps 0 --device cpu > refusal 2>&1
   [64]
@@ -53,7 +56,11 @@ and generation. The corpus is long enough for both regions at context 4.
   $ cmp direct.step2.safetensors direct
   $ grep -c 'validation loss' direct.log
   2
-  $ cmp -s direct.best.safetensors first || cmp direct.best.safetensors direct
+  $ cmp direct.best.safetensors first
+  $ ./demo train corpus improving --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --initialization-seed 2 --checkpoint-every 1 --evaluate-every 1 --keep-best > improving.log
+  $ cmp improving.best.safetensors improving.step2.safetensors
+  $ ./demo train corpus repeated --device cpu --steps 4 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --initialization-seed 1 --checkpoint-every 1 --evaluate-every 1 --keep-best > repeated.log
+  $ cmp repeated.best.safetensors repeated.step4.safetensors
   $ ./demo train corpus missing-evaluation --keep-best --device cpu > refusal 2>&1
   [64]
 
@@ -91,13 +98,23 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ ./demo evaluate resumed corpus --device cpu --provenance overlap.json > overlap.log
   $ grep -c '"training_relationship":"same_source_overlap"' overlap.json
   1
-  $ grep -c '"profile":{"population":"all_queries","attention_population":"all_queries","distributed":false,"windows":\[{"index":0,"start":0,"first_scored_query":0}\]}' eval.json
+  $ grep -c '"profile":{"population":"all_queries","attention_population":"all_queries","distributed":false,"windows":\[{"index":0,"start":0,"first_scored_query":0}\],"attention_queries_per_head":4}' eval.json
   1
   $ ./demo evaluate resumed corpus --device cpu --profile --profile-distributed --provenance distributed.json > distributed.log
   $ grep -c '"profile":{"population":"all_queries","attention_population":"all_queries","distributed":true,"windows":\[{"index":[1-9]' distributed.json
   1
   $ ./demo evaluate resumed corpus --device cpu --split 10 --profile --profile-distributed --profile-scored-attention --provenance scored.json > scored.log
   $ grep -c '"attention_population":"scored_queries"' scored.json
+  1
+  $ ./demo evaluate resumed corpus --device cpu --split 6 --profile --profile-distributed --profile-scored-attention --provenance tail.json > tail.log
+  $ ./demo evaluate resumed corpus --device cpu --split 6 --profile --profile-distributed --provenance all.json > all.log
+  $ grep -c '"index":1,"start":1,"first_scored_query":3}\],"attention_queries_per_head":1' tail.json
+  1
+  $ grep -c '"index":1,"start":1,"first_scored_query":3}\],"attention_queries_per_head":4' all.json
+  1
+  $ awk '/^head 0 / {print ($4 > 0.24 && $4 < 0.26 && $6 > 1.49 && $6 < 1.51); exit}' tail.log
+  1
+  $ awk '/^head 0 / {print ($4 > 0.51 && $4 < 0.53 && $6 > 0.74 && $6 < 0.76); exit}' all.log
   1
   $ ./demo evaluate resumed corpus --device cpu --profile-scored-attention > refusal 2>&1
   [64]
