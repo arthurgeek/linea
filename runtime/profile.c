@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include "profile.h"
 #include "fiber.h"
+#include "io.h"
 #include <errno.h>
 
 #include <fcntl.h>
@@ -25,7 +26,10 @@ struct profile_host_event {
 };
 static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *trace_file;
-static char *trace_path, *trace_staging;
+static int trace_parent = -1;
+static char *trace_path;
+static char trace_staging[64];
+static atomic_ulong trace_serial;
 static const char *trace_shaders;
 static struct profile_host_event *trace_events;
 static struct profile_gpu_event *trace_gpu_events;
@@ -112,51 +116,67 @@ unsigned long profile_clock(void) {
     return (unsigned long)now.tv_sec * scale + (unsigned long)now.tv_nsec;
 }
 
-/* Bind relative names at open, before the application can change directory.
- * The destination need not exist, so resolve only the working directory. */
-static char *profile_destination(const char *path) {
-    if (!path || !*path) return NULL;
-    if (*path == '/') return strdup(path);
-    char *directory = getcwd(NULL, 0);
-    if (!directory) return NULL;
-    char *destination = NULL;
-    if (asprintf(&destination, "%s/%s", directory, path) < 0) destination = NULL;
+/* Resolve the directory once. A rename or a change in the process cwd
+ * cannot redirect publication or strand a staging file. */
+static int profile_parent(const char *path, char **name) {
+    if (!path || !*path) return -1;
+    const char *separator = strrchr(path, '/');
+    const char *leaf = separator ? separator + 1 : path;
+    if (!*leaf) return -1;
+    char *directory = separator ? strndup(path, (size_t)(leaf - path)) : strdup(".");
+    if (!directory) return -1;
+    const long parent = linea_open_parent((unsigned long)(uintptr_t)directory, strlen(directory) + 1);
     free(directory);
-    return destination;
+    if (parent < 0) return -1;
+    *name = strdup(leaf);
+    if (!*name || linea_mode_at((int)parent, (unsigned long)(uintptr_t)*name, strlen(*name) + 1) != -ENOENT) {
+        free(*name);
+        close((int)parent);
+        return -1;
+    }
+    return (int)parent;
+}
+
+static int profile_stage(int parent, const char *destination, char *staging, size_t capacity) {
+    for (unsigned int attempt = 0; attempt < 128; ++attempt) {
+        const unsigned long serial = atomic_fetch_add(&trace_serial, 1);
+        const int length = snprintf(staging, capacity, ".linea-profile-%lu-%lu",
+            (unsigned long)getpid(), serial);
+        if (length < 0 || (size_t)length >= capacity) return -1;
+        if (strcmp(staging, destination) == 0) continue;
+        const long opened = linea_open_at(parent, (unsigned long)(uintptr_t)staging,
+            (unsigned long)length + 1, 1, 0600);
+        if (opened != -EEXIST) return (int)opened;
+    }
+    return -1;
+}
+
+static void profile_discard(FILE *file, int parent, const char *staging, char *destination) {
+    if (file) fclose(file);
+    unlinkat(parent, staging, 0);
+    close(parent);
+    free(destination);
 }
 
 static int profile_open(const char *path, int gpu, const char *shader_manifest, int summary, int runtime_only) {
-    char *destination = profile_destination(path);
-    if (!destination) return 1;
-    struct stat existing;
-    if (lstat(destination, &existing) == 0 || errno != ENOENT) {
+    char *destination = NULL;
+    const int parent = profile_parent(path, &destination);
+    if (parent < 0) {
+        fputs("linea profile: cannot create trace\n", stderr);
+        return 1;
+    }
+    char staging[sizeof(trace_staging)];
+    const int fd = profile_stage(parent, destination, staging, sizeof(staging));
+    if (fd < 0) {
+        close(parent);
         free(destination);
         fputs("linea profile: cannot create trace\n", stderr);
         return 1;
     }
-    const char suffix[] = ".tmp.XXXXXX";
-    const size_t length = strlen(destination);
-    if (length > SIZE_MAX - sizeof(suffix)) {
-        free(destination);
-        return 1;
-    }
-    char *staging = malloc(length + sizeof(suffix));
-    if (!staging) {
-        free(destination);
-        return 1;
-    }
-    memcpy(staging, destination, length);
-    memcpy(staging + length, suffix, sizeof(suffix));
-    const int fd = mkstemp(staging);
-    if (fd < 0) {
-        perror("linea profile: cannot create trace");
-        free(staging); free(destination);
-        return 1;
-    }
-    FILE *file = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 ? fdopen(fd, "w") : NULL;
+    FILE *file = fdopen(fd, "w");
     if (!file) {
-        close(fd); unlink(staging);
-        free(staging); free(destination);
+        close(fd);
+        profile_discard(NULL, parent, staging, destination);
         fputs("linea profile: cannot open trace stream\n", stderr);
         return 1;
     }
@@ -168,14 +188,14 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
         if (end != capacity && *end == 0 && requested > 0 && requested <= profile_max_capacity)
             trace_capacity = requested;
         else {
-            fclose(file); unlink(staging); free(staging); free(destination);
+            profile_discard(file, parent, staging, destination);
             fputs("linea profile: invalid LINEA_PROFILE_CAPACITY\n", stderr);
             return 1;
         }
     }
     const char *timestamps = gpu ? getenv("LINEA_PROFILE_TIMESTAMPS") : NULL;
     if (timestamps && strcmp(timestamps, "0") != 0 && strcmp(timestamps, "1") != 0) {
-        fclose(file); unlink(staging); free(staging); free(destination);
+        profile_discard(file, parent, staging, destination);
         fputs("linea profile: invalid LINEA_PROFILE_TIMESTAMPS (0 or 1)\n", stderr);
         return 1;
     }
@@ -185,7 +205,7 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
         char *end = NULL;
         credits = strtoul(credit_limit, &end, 10);
         if (end == credit_limit || *end || credits < 16 || credits > 128) {
-            fclose(file); unlink(staging); free(staging); free(destination);
+            profile_discard(file, parent, staging, destination);
             fputs("linea profile: invalid LINEA_PROFILE_SUBMISSION_CREDITS (16 through 128)\n", stderr);
             return 1;
         }
@@ -204,7 +224,7 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
         free(trace_gpu_events); trace_gpu_events = NULL;
         free(trace_clocks); trace_clocks = NULL;
         free(trace_devices); trace_devices = NULL;
-        fclose(file); unlink(staging); free(staging); free(destination); return 1;
+        profile_discard(file, parent, staging, destination); return 1;
     }
     trace_count = trace_dropped = trace_gpu_count = trace_gpu_dropped = 0;
     trace_clock_count = trace_clock_valid = trace_clock_dropped = 0;
@@ -220,7 +240,8 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
     trace_summary_only = summary;
     trace_shaders = shader_manifest;
     trace_path = destination;
-    trace_staging = staging;
+    trace_parent = parent;
+    strcpy(trace_staging, staging);
     trace_file = file;
     atomic_store(&trace_host_scopes, !runtime_only);
     return 0;
@@ -642,11 +663,15 @@ int linea_profile_close(void) {
     int failed = ferror(file);
     if (fclose(file) != 0) failed = 1;
     // Publish a complete file once. A competing writer keeps its destination.
-    if (!failed && !(trace_runtime_gpu_only && runtime_profile_error) &&
-            link(trace_staging, trace_path) != 0) failed = 1;
-    if (unlink(trace_staging) != 0) failed = 1;
+    if (trace_runtime_gpu_only && runtime_profile_error) failed = 1;
+    if (!failed && linea_publish_at(trace_parent,
+            (unsigned long)(uintptr_t)trace_staging, strlen(trace_staging) + 1,
+            (unsigned long)(uintptr_t)trace_path, strlen(trace_path) + 1, 0) != 0) failed = 1;
+    if (failed) unlinkat(trace_parent, trace_staging, 0);
+    if (close(trace_parent) != 0) failed = 1;
+    trace_parent = -1;
     free(trace_path); trace_path = NULL;
-    free(trace_staging); trace_staging = NULL;
+    trace_staging[0] = 0;
     free(trace_events); trace_events = NULL;
     free(trace_gpu_events); trace_gpu_events = NULL;
     free(trace_clocks); trace_clocks = NULL;

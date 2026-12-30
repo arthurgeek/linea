@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "../../fiber.h"
 #include "../../loop.h"
@@ -8231,6 +8232,36 @@ static void profile_provider_summary_bounded(void) {
     clean();
 }
 
+static void profile_directory_relocation(void) {
+    char directory[] = "/tmp/linea-profile-directory-XXXXXX";
+    const int seed = mkstemp(directory);
+    REQUIRE(seed >= 0 && close(seed) == 0 && unlink(directory) == 0);
+    REQUIRE(mkdir(directory, 0700) == 0);
+    char renamed[PATH_MAX], path[PATH_MAX], published[PATH_MAX];
+    REQUIRE(snprintf(renamed, sizeof(renamed), "%s-renamed", directory) < (int)sizeof(renamed));
+    REQUIRE(snprintf(path, sizeof(path), "%s/trace.json", directory) < (int)sizeof(path));
+    REQUIRE(snprintf(published, sizeof(published), "%s/trace.json", renamed) < (int)sizeof(published));
+    REQUIRE(linea_profile_open(path, 0, "[]") == 0);
+    REQUIRE(rename(directory, renamed) == 0);
+    REQUIRE(linea_profile_close() == 0);
+    FILE *file = fopen(published, "r");
+    REQUIRE(file != NULL && fgetc(file) == '{' && fclose(file) == 0);
+    REQUIRE(unlink(published) == 0);
+    // Recreate the original pathname while the second trace is open.
+    // A competing writer in the renamed directory must retain its file.
+    REQUIRE(linea_profile_open(published, 0, "[]") == 0);
+    REQUIRE(rename(renamed, directory) == 0);
+    file = fopen(path, "w");
+    REQUIRE(file != NULL && fputs("sentinel", file) >= 0 && fclose(file) == 0);
+    REQUIRE(linea_profile_close() != 0);
+    file = fopen(path, "r");
+    char text[9] = {0};
+    REQUIRE(file != NULL && fread(text, 1, 8, file) == 8 && fgetc(file) == EOF && fclose(file) == 0);
+    REQUIRE(strcmp(text, "sentinel") == 0);
+    // Removing the directory also proves that no staging entries survived.
+    REQUIRE(unlink(path) == 0 && rmdir(directory) == 0);
+}
+
 static void profile_command_names_follow_submissions(void) {
     reset();
     struct gpu_device device = { .logical = HANDLE(VkDevice, 4), .profile_identity = 12 };
@@ -8405,6 +8436,7 @@ int main(int argc, char **argv) {
         profile_device_identity_records(1, 0);
         profile_device_identity_records(1, 1);
         profile_provider_summary_bounded();
+        profile_directory_relocation();
         profile_command_names_follow_submissions();
         transfers(); boolean_transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
         strided_copy_checks_geometry_before_dispatch();
