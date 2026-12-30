@@ -1,4 +1,5 @@
 import std.fs
+import std.fmt
 import std.gpu
 import std.hash
 import std.mem
@@ -9,8 +10,9 @@ import std.testing
 import std.io
 import std.task
 
-@derive(Display, Debug, Release, From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[mem.Oom], From[io.IoError])
+@derive(Display, Debug, Release, From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[mem.Oom], From[io.IoError], From[fs.PathError])
 enum TrainError {
+    Path(fs.PathError),
     Dataset(DatasetError),
     Training(nn.TrainingError),
     Checkpoint(nn.CheckpointError),
@@ -159,6 +161,21 @@ struct DecoderSession {
     completed: UInt64,
 }
 
+@(copyable, derive(Release))
+struct TrainingEvents {
+    checkpoint_every: UInt64,
+    evaluate_every: UInt64,
+    keep_best: Bool,
+    destination: Str,
+    identity: Str,
+}
+
+fn save_update(trainer: nn.SupervisedTrainer, config: TrainingConfig, digest: [UInt8; 32], cursor: nn.WindowSampler, update: UInt64, path: fs.Path, identity: Str, policy: fs.WritePolicy) -> Result[(), TrainError] {
+    defer let state = config.state(cursor, update)
+    trainer.save_indexed_checkpoint(path, config.contract(digest, identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock), policy: policy)?
+    .Ok(())
+}
+
 impl DecoderSession {
     fn fresh(config: TrainingConfig, dataset: Dataset) -> Result[Self, TrainError] {
         if !config.accepts(dataset) || config.initial_weights.is_some() {
@@ -180,7 +197,7 @@ impl DecoderSession {
     // The proposed RNG lives inside this owned segment. Nothing is returned
     // on refusal and no durable cursor is overwritten. A progress callback
     // only observes completed updates; it may refuse the entire segment.
-    fn train[P: inout fn(update: UInt64, loss: Float32, multiplier: Float64) -> Result[(), TrainError]](sink self: Self, dataset: Dataset, updates: UInt64, device: Option[gpu.Device], inout progress: P, inout profile: nn.GradientProfile) -> Result[Self, TrainError] {
+    fn train[P: inout fn(update: UInt64, loss: Float32, multiplier: Float64) -> Result[(), TrainError]](sink self: Self, dataset: Dataset, updates: UInt64, device: Option[gpu.Device], inout progress: P, inout profile: nn.GradientProfile, events: Option[TrainingEvents] = .None) -> Result[Self, TrainError] {
         let DecoderSession { config, digest, layers, trainer, cursor, completed } = self
         defer let definition = layers
         defer let session = trainer
@@ -191,29 +208,52 @@ impl DecoderSession {
         let rule = tensor.Dropout.new(config.dropout).unwrap()
         var proposed = cursor
         let source = borrow dataset
-        var sample = inout [source, span, inout proposed] |_offset: UInt64, _microbatch: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), TrainError] {
-            proposed = source.sample(proposed, span, &ids, &targets)?
-            .Ok(())
+        if updates == 0 {
+            return .Ok(.{ config, digest, layers = definition, trainer = session, cursor = proposed, completed })
         }
-        var report = inout [inout progress, completed] |offset: UInt64, loss: Float32, multiplier: Float64| -> Result[(), TrainError] {
-            &progress(completed + offset + 1, loss, multiplier)
+        var scope = nn.TrainingScope.new()
+        defer var active = session.prepare_decoder(&scope, definition, config.batch, rule, config.dropout_seed, updates, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, clipping: config.clipping, replay_depth: config.replay_depth)?
+        var best: Option[Float64] = .None
+        for offset in UInt64(0)..updates {
+            var sample = inout [source, span, inout proposed] |_offset: UInt64, _microbatch: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), TrainError] {
+                proposed = source.sample(proposed, span, &ids, &targets)?
+                .Ok(())
+            }
+            let loss = &active.step_accumulated(&sample, &profile)?
+            let update = completed + offset + 1
+            &progress(update, loss, active.clip_multiplier())?
+            let schedule = copy(events) else {
+                continue
+            }
+            let checkpoint = schedule.checkpoint_every != 0 && update % schedule.checkpoint_every == 0
+            let evaluate = schedule.evaluate_every != 0 && update % schedule.evaluate_every == 0
+            if !checkpoint && !evaluate {
+                continue
+            }
+            let snapshot = &active.snapshot()?
+            if evaluate {
+                let validation = source.validation()
+                defer let selection = nn.EvaluationWindows.new(validation, config.geometry.context)?
+                let regions = nn.EvaluationRegions.new(validation)?
+                let metrics = evaluate_decoder(config, *snapshot.parameters(), definition, regions, selection, device)?
+                io.println("update {update} validation loss {metrics.loss:.6}")?
+                if schedule.keep_best && (best.is_none() || metrics.loss < copy(best).unwrap()) {
+                    defer let path = fmt.render_owned("{schedule.destination}.best.safetensors")?
+                    let policy: fs.WritePolicy = if best.is_none() {
+                        .CreateNew
+                    } else {
+                        .Replace
+                    }
+                    save_update(*snapshot, config, digest, proposed, update, fs.Path.from_str(path.view())?, schedule.identity, policy)?
+                    best = .Some(metrics.loss)
+                }
+            }
+            if checkpoint {
+                defer let path = fmt.render_owned("{schedule.destination}.step{update}.safetensors")?
+                save_update(*snapshot, config, digest, proposed, update, fs.Path.from_str(path.view())?, schedule.identity, .CreateNew)?
+            }
         }
-        let trained = session.fit_decoder_observed(
-            definition,
-            batch: config.batch,
-            dropout: rule,
-            seed: config.dropout_seed,
-            sample: &sample,
-            progress: &report,
-            observer: &profile,
-            updates: updates,
-            device: device,
-            numerics: config.numerics,
-            matrix_arithmetic: .Some(config.arithmetic),
-            workers: config.workers,
-            clipping: config.clipping,
-            replay_depth: config.replay_depth,
-        )?
+        let trained = active.finish()?.into_trainer()?
         .Ok(.{ config, digest, layers = definition, trainer = trained, cursor = proposed, completed = completed + updates })
     }
 
@@ -227,9 +267,7 @@ impl DecoderSession {
 
     fn save(self: Self, path: fs.Path, identity: Str, policy: fs.WritePolicy = .Replace) -> Result[(), TrainError] {
         let config = copy(self.config)
-        defer let state = self.checkpoint_state()
-        self.trainer.save_indexed_checkpoint(path, config.contract(self.digest, identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock), policy: policy)?
-        .Ok(())
+        save_update(self.trainer, config, self.digest, self.cursor, self.completed, path, identity, policy)
     }
 }
 

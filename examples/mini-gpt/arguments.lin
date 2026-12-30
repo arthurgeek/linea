@@ -75,6 +75,15 @@ struct TrainArguments {
     /// progress interval, zero disables progress
     @cli.option("--report-every")
     report: String = "250",
+    /// write a numbered checkpoint every N completed updates
+    @cli.option("--checkpoint-every")
+    checkpoint_every: String = "0",
+    /// score the validation split every N completed updates
+    @cli.option("--evaluate-every")
+    evaluate_every: String = "0",
+    /// save the lowest validation loss observed in this training segment
+    @cli.option("--keep-best")
+    keep_best: Bool,
     /// summarize pre-clip norms and clipping frequency
     @cli.option("--profile-gradients")
     profile_gradients: Bool,

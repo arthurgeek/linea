@@ -55,7 +55,7 @@ fn report_json[T: json.Encode](report: T) -> Result[String, AppError] {
     .Ok(encoded)
 }
 
-fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, report_every: UInt64, destination: Str, export_path: Option[Str], device: Option[gpu.Device], identity: Str, profile_gradients: Bool = false) -> Result[UInt8, AppError] {
+fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, report_every: UInt64, destination: Str, export_path: Option[Str], device: Option[gpu.Device], identity: Str, events: TrainingEvents, profile_gradients: Bool = false) -> Result[UInt8, AppError] {
     defer let initial = session
     if steps > UInt64.max - initial.completed {
         return .Err(.Configuration)
@@ -74,7 +74,7 @@ fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, 
             UInt64(0)
         },
     )?
-    defer let trained = initial.train(dataset, steps, device, &progress, &profile)?
+    defer let trained = initial.train(dataset, steps, device, &progress, &profile, events: .Some(copy(events)))?
     if profile_gradients {
         let summary = &profile.summary() else {
             return .Err(.Configuration)
@@ -96,7 +96,7 @@ fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, 
 }
 
 fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) -> Result[CommandOutcome, AppError] where carries() {
-    let { corpus, destination, steps, report_every, profile_gradients, overrides, vocabulary_file, continuation, resume, initialize, export_path } = invocation
+    let { corpus, destination, steps, report_every, events, profile_gradients, overrides, vocabulary_file, continuation, resume, initialize, export_path } = invocation
     let checkpoint = fs.Path.from_str(destination)?
     let export_file: Option[fs.Path] = match read export_path {
         Some(path) => .Some(fs.Path.from_str(path)?),
@@ -186,7 +186,9 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
         },
         None => DecoderSession.fresh(config, dataset)?,
     }
-    let status = train_session(session, dataset, steps, report_every, destination, export_path, device, identity.view(), profile_gradients: profile_gradients)?
+    var schedule = events
+    schedule.identity = identity.view()
+    let status = train_session(session, dataset, steps, report_every, destination, export_path, device, identity.view(), schedule, profile_gradients: profile_gradients)?
     .Ok(.Exit(status))
 }
 

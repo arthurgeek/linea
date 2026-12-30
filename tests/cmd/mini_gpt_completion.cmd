@@ -23,8 +23,15 @@ and generation. The corpus is long enough for both regions at context 4.
   $ ./demo train corpus resumed --device cpu --steps 1 --resume first > resumed.log
   $ grep '^saved ' resumed.log
   saved 2 updates to resumed
-  $ ./demo train corpus direct --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 > direct.log
+  $ ./demo train corpus direct --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --checkpoint-every 1 --evaluate-every 1 --keep-best > direct.log
   $ cmp direct resumed
+  $ cmp direct.step1.safetensors first
+  $ cmp direct.step2.safetensors direct
+  $ grep -c 'validation loss' direct.log
+  2
+  $ cmp -s direct.best.safetensors first || cmp direct.best.safetensors direct
+  $ ./demo train corpus missing-evaluation --keep-best --device cpu > refusal 2>&1
+  [64]
 
 
 Weights alone must reproduce the checkpoint's scores and seeded sample.

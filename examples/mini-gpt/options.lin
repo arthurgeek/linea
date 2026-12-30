@@ -156,6 +156,7 @@ struct TrainingInvocation {
     destination: Str,
     steps: UInt64,
     report_every: UInt64,
+    events: TrainingEvents,
     profile_gradients: Bool,
     overrides: TrainingOverrides,
     vocabulary_file: Option[Str],
@@ -171,6 +172,12 @@ impl TrainingInvocation {
         let destination = values.checkpoint.view()
         let steps = value_of[UInt64](values.steps.view(), "--steps")?
         let report_every = value_of[UInt64](values.report.view(), "--report-every")?
+        let checkpoint_every = value_of[UInt64](values.checkpoint_every.view(), "--checkpoint-every")?
+        let evaluate_every = value_of[UInt64](values.evaluate_every.view(), "--evaluate-every")?
+        if values.keep_best && evaluate_every == 0 {
+            return .Err(.InvalidValue("--keep-best requires a positive --evaluate-every"))
+        }
+        let events = TrainingEvents { checkpoint_every, evaluate_every, keep_best = values.keep_best, destination = copy(destination), identity = "" }
         if values.profile_gradients && steps == 0 {
             return .Err(.InvalidValue("--profile-gradients requires positive steps"))
         }
@@ -196,7 +203,7 @@ impl TrainingInvocation {
         if resume.is_none() && continuation == .Numerical {
             return .Err(.InvalidValue("--numerical-continuation requires --resume"))
         }
-        .Ok(.{ corpus, destination, steps, report_every, profile_gradients = values.profile_gradients, overrides, vocabulary_file, continuation, resume, initialize, export_path })
+        .Ok(.{ corpus, destination, steps, report_every, events, profile_gradients = values.profile_gradients, overrides, vocabulary_file, continuation, resume, initialize, export_path })
     }
 }
 

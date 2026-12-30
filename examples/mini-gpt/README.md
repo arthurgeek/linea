@@ -154,6 +154,16 @@ Use `--numerical-continuation` with `--resume` to change the execution
 device or arithmetic policy. The next checkpoint records the actual
 execution identity and policies used for its updates.
 
+Use `--checkpoint-every N` to save an additional checkpoint at each global
+update divisible by N. With destination `run`, update 500 writes
+`run.step500.safetensors`. Use `--evaluate-every N` to score the training
+split's held-out validation data at the same kind of boundary. Add
+`--keep-best` to save the lowest validation loss in this training segment
+to `run.best.safetensors`. The first save requires a new path. Later
+improvements replace that file atomically. The final checkpoint still
+goes to the requested destination. The training plan stays prepared across
+these events. On a GPU each observed update downloads weights and moments.
+
 Use `--export` to write model weights and `--init-from` to start a fresh
 optimizer and sampling stream from a checkpoint or a weights file. The weights metadata uses
 `linea-causal-decoder-weights-4`. Training checks that the complete optimizer
