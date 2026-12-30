@@ -6514,7 +6514,7 @@ const RequestSummaries = struct {
                     if (port.input != .value or port.path.len == 0) continue;
                     const requested = complete: {
                         if (self.view_evaluator) |evaluator| {
-                            if (try evaluator.componentMode(call.arguments[port.input.value], port.path, RequestViewContext{ .summaries = self })) |known| break :complete known;
+                            if (try evaluator.portMode(call.arguments[port.input.value], port.path, RequestViewContext{ .summaries = self })) |known| break :complete known;
                         }
                         break :complete try self.mode(&substitution, actual);
                     };
@@ -11722,6 +11722,10 @@ const RequestViewEvaluator = struct {
     work: Work = if (@import("builtin").is_test) .{} else {},
     paths: std.ArrayList(Path) = .empty,
     path_index: std.AutoHashMapUnmanaged(Path, PathId) = .empty,
+    // retainPortPath interns nonempty selectors for the lifetime of the
+    // summaries. Within one evaluator, all calls using that selector can
+    // reuse its linked path. Walk cursors are mutable and never keyed here.
+    port_paths: std.AutoHashMapUnmanaged([*]const ComponentProjection, PathId) = .empty,
     results: std.AutoHashMapUnmanaged(Query, State) = .empty,
     active: std.AutoHashMapUnmanaged(ViewId, void) = .empty,
     seed_results: std.AutoHashMapUnmanaged(SeedQuery, Answer) = .empty,
@@ -11734,6 +11738,7 @@ const RequestViewEvaluator = struct {
     fn deinit(self: *@This()) void {
         self.paths.deinit(self.gpa);
         self.path_index.deinit(self.gpa);
+        self.port_paths.deinit(self.gpa);
         self.results.deinit(self.gpa);
         self.active.deinit(self.gpa);
         self.seed_results.deinit(self.gpa);
@@ -11783,15 +11788,34 @@ const RequestViewEvaluator = struct {
 
     fn componentMode(self: *@This(), fact: RepresentationFacts.FactId, selector: []const ComponentProjection, context: anytype) !?bool {
         const id = self.graph.by_fact.get(fact) orelse return null;
-        const node_view = self.graph.nodes.get(id.index());
-        const typing = context.summaries.flow.out.pool.view();
-        if (selector.len == 0 and !carriesArray(&typing, node_view.ty) and !node_view.numeric_operation) return null;
+        return self.queryMode(id, try self.selectorPath(selector), context);
+    }
+
+    fn portMode(self: *@This(), fact: RepresentationFacts.FactId, selector: []const ComponentProjection, context: anytype) !?bool {
+        std.debug.assert(selector.len != 0);
+        const id = self.graph.by_fact.get(fact) orelse return null;
+        const path = self.port_paths.get(selector.ptr) orelse compiled: {
+            const compiled = try self.selectorPath(selector);
+            try self.port_paths.put(self.gpa, selector.ptr, compiled);
+            break :compiled compiled;
+        };
+        return self.queryMode(id, path, context);
+    }
+
+    fn selectorPath(self: *@This(), selector: []const ComponentProjection) !PathId {
         var selected_path: PathId = .root;
         var remaining = selector.len;
         while (remaining != 0) {
             remaining -= 1;
             selected_path = try self.prepend(selector[remaining], selected_path);
         }
+        return selected_path;
+    }
+
+    fn queryMode(self: *@This(), id: ViewId, selected_path: PathId, context: anytype) !?bool {
+        const node_view = self.graph.nodes.get(id.index());
+        const typing = context.summaries.flow.out.pool.view();
+        if (selected_path == .root and !carriesArray(&typing, node_view.ty) and !node_view.numeric_operation) return null;
         const root: Query = .{ .view = id, .path = selected_path };
         if (self.results.get(root)) |known| return value(known);
         const frames = &self.frames;
@@ -14414,6 +14438,11 @@ fn viewStackOwnership(gpa: std.mem.Allocator) !void {
     try testing.expectEqual(@as(?bool, true), try evaluator.componentMode(@enumFromInt(3), &path, context));
     try testing.expectEqual(@as(?bool, null), try evaluator.componentMode(@enumFromInt(4), &path, context));
     try testing.expectEqual(@as(?bool, false), try evaluator.componentMode(@enumFromInt(6), &path, context));
+    const selector = try summaries.retainPortPath(&path);
+    try testing.expectEqual(@as(?bool, true), try evaluator.portMode(@enumFromInt(3), selector, context));
+    try testing.expectEqual(@as(?bool, null), try evaluator.portMode(@enumFromInt(4), selector, context));
+    try testing.expectEqual(@as(?bool, false), try evaluator.portMode(@enumFromInt(6), selector, context));
+    try testing.expectEqual(@as(usize, 1), evaluator.port_paths.count());
     try testing.expectEqual(@as(usize, 0), evaluator.frames.items.len);
     try testing.expectEqual(@as(usize, 0), evaluator.dependencies.items.len);
     try testing.expectEqual(@as(usize, 0), evaluator.active.count());
