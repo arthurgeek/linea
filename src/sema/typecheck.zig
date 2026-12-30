@@ -39548,7 +39548,8 @@ const Checker = struct {
         origins: *types_mod.ImplementationOriginCache,
         edges: std.AutoHashMapUnmanaged(Edge, Weight) = .empty,
         alternatives: std.AutoHashMapUnmanaged(AlternativeKey, u32) = .empty,
-        vertices: u32 = 3,
+        rows: std.ArrayList(Alternative) = .empty,
+        vertices: u32 = first_alternative,
         input_own: []const Slot = &.{},
         input_impl: []const Slot = &.{},
         found: bool = false,
@@ -39556,6 +39557,7 @@ const Checker = struct {
         const root_source: u32 = 0;
         const closed_source: u32 = 1;
         const unbounded_source: u32 = 2;
+        const first_alternative = unbounded_source + 1;
         /// How far a height stands above a vertex: constructor steps in the
         /// low 64 bits, and in the bits above them how many unresolved
         /// projections it passed through. Adding and comparing two weights
@@ -39608,8 +39610,21 @@ const Checker = struct {
         };
         const Term = struct { vertex: u32, outer: Outer, offset: Weight = 0 };
         const TermKey = struct { vertex: u32, outer: Outer };
-        const Alternative = struct { outer: Outer, vertex: u32 };
-        const Slot = struct { alternatives: std.ArrayList(Alternative) = .empty };
+        // Each vertex beyond the three sources owns one immutable row.
+        // A slot snapshot only copies its chain head, even when a recursive
+        // call adds alternatives during the scan or grows the row store.
+        const Alternative = struct { outer: Outer, vertex: u32, previous: Slot };
+        const Slot = enum(u32) {
+            none = 0,
+            _,
+
+            fn next(self: *Slot, query: *const Reachability) ?Alternative {
+                if (self.* == .none) return null;
+                const row = query.rows.items[@intFromEnum(self.*) - first_alternative];
+                self.* = row.previous;
+                return row;
+            }
+        };
         const SlotKey = struct { declaration: DeclId, implementation: bool, index: u32 };
         const AlternativeKey = struct { slot: SlotKey, outer: Outer };
         const Frame = struct {
@@ -39626,31 +39641,20 @@ const Checker = struct {
             while (frames.next()) |frame| {
                 gpa.free(frame.own);
                 gpa.free(frame.implementation);
-                freeSlots(gpa, frame.own_slots);
-                freeSlots(gpa, frame.impl_slots);
+                gpa.free(frame.own_slots);
+                gpa.free(frame.impl_slots);
             }
             self.frames.deinit(gpa);
             self.queue.deinit(gpa);
             self.edges.deinit(self.checker.scratch);
             self.alternatives.deinit(gpa);
-        }
-
-        fn freeSlots(gpa: std.mem.Allocator, slots: []Slot) void {
-            for (slots) |*slot| slot.alternatives.deinit(gpa);
-            gpa.free(slots);
+            self.rows.deinit(gpa);
         }
 
         fn emptySlots(gpa: std.mem.Allocator, count: usize) ![]Slot {
             const slots = try gpa.alloc(Slot, count);
-            @memset(slots, .{});
+            @memset(slots, .none);
             return slots;
-        }
-
-        fn copySlots(gpa: std.mem.Allocator, slots: []const Slot) ![]Slot {
-            const copied = try emptySlots(gpa, slots.len);
-            errdefer freeSlots(gpa, copied);
-            for (slots, copied) |slot, *copy| try copy.alternatives.appendSlice(gpa, slot.alternatives.items);
-            return copied;
         }
 
         fn queueDeclaration(self: *Reachability, declaration: DeclId) !void {
@@ -39669,8 +39673,7 @@ const Checker = struct {
             const frame = self.frames.getPtr(key.declaration).?;
             const slots = if (key.implementation) frame.impl_slots else frame.own_slots;
             const slot = &slots[key.index];
-            const vertex = try self.allocateVertices(1);
-            try slot.alternatives.append(self.checker.scratch, .{ .outer = outer, .vertex = vertex });
+            const vertex = try self.addAlternative(slot, outer);
             try self.alternatives.put(self.checker.scratch, identity, vertex);
             try self.queueDeclaration(key.declaration);
             return vertex;
@@ -39681,11 +39684,13 @@ const Checker = struct {
             try self.edge(term.vertex, to, term.offset);
         }
 
-        fn allocateVertices(self: *Reachability, count: usize) !u32 {
-            const start = self.vertices;
-            const size = std.math.cast(u32, count) orelse return error.OutOfMemory;
-            self.vertices = std.math.add(u32, start, size) catch return error.OutOfMemory;
-            return start;
+        fn addAlternative(self: *Reachability, slot: *Slot, outer: Outer) !u32 {
+            const vertex = self.vertices;
+            if (vertex == std.math.maxInt(u32)) return error.OutOfMemory;
+            try self.rows.append(self.checker.scratch, .{ .outer = outer, .vertex = vertex, .previous = slot.* });
+            self.vertices += 1;
+            slot.* = @enumFromInt(vertex);
+            return vertex;
         }
 
         fn edge(self: *Reachability, from: u32, to: u32, weight: Weight) !void {
@@ -39703,12 +39708,11 @@ const Checker = struct {
             const initial_impl = try c.scratch.dupe(TypeId, if (over == .none) &.{} else c.param_types[over.index()]);
             defer c.scratch.free(initial_impl);
             const own_slots = try emptySlots(c.scratch, initial_own.len);
-            defer freeSlots(c.scratch, own_slots);
+            defer c.scratch.free(own_slots);
             const impl_slots = try emptySlots(c.scratch, initial_impl.len);
-            defer freeSlots(c.scratch, impl_slots);
+            defer c.scratch.free(impl_slots);
             for ([_][]Slot{ own_slots, impl_slots }) |slots| for (slots) |*slot| {
-                const vertex = try self.allocateVertices(1);
-                try slot.alternatives.append(c.scratch, .{ .outer = .unknown, .vertex = vertex });
+                const vertex = try self.addAlternative(slot, .unknown);
                 try self.edge(root_source, vertex, 0);
             };
             self.input_own = own_slots;
@@ -39720,10 +39724,10 @@ const Checker = struct {
             while (self.queue.pop()) |declaration| {
                 const pending = self.frames.getPtr(declaration).?;
                 pending.queued = false;
-                const pending_own_slots = try copySlots(c.scratch, pending.own_slots);
-                defer freeSlots(c.scratch, pending_own_slots);
-                const pending_impl_slots = try copySlots(c.scratch, pending.impl_slots);
-                defer freeSlots(c.scratch, pending_impl_slots);
+                const pending_own_slots = try c.scratch.dupe(Slot, pending.own_slots);
+                defer c.scratch.free(pending_own_slots);
+                const pending_impl_slots = try c.scratch.dupe(Slot, pending.impl_slots);
+                defer c.scratch.free(pending_impl_slots);
                 // Recursive edges may widen the stored frame during this visit.
                 const own = try c.scratch.dupe(TypeId, pending.own);
                 defer c.scratch.free(own);
@@ -39844,12 +39848,15 @@ const Checker = struct {
                 }
             }
             const output = self.frames.get(self.root).?;
-            for ([_][]const Slot{ output.own_slots, output.impl_slots }) |slots| for (slots) |slot| for (slot.alternatives.items) |alternative_| {
-                const vertex = alternative_.vertex;
-                if (marked[vertex]) return true;
-                if (check_positive) |positive| {
-                    if (positive and distance[vertex] != no_path and distance[vertex] > 0) return true;
-                } else if (distance[vertex] != no_path) return true;
+            for ([_][]const Slot{ output.own_slots, output.impl_slots }) |slots| for (slots) |head_slot| {
+                var slot = head_slot;
+                while (slot.next(self)) |alternative_| {
+                    const vertex = alternative_.vertex;
+                    if (marked[vertex]) return true;
+                    if (check_positive) |positive| {
+                        if (positive and distance[vertex] != no_path and distance[vertex] > 0) return true;
+                    } else if (distance[vertex] != no_path) return true;
+                }
             };
             return false;
         }
@@ -40108,7 +40115,8 @@ const Checker = struct {
                             break :blk null;
                         };
                         if (slot) |found| {
-                            for (found.alternatives.items) |alternative_| try self.contribute(terms, alternative_.vertex, alternative_.outer, 0);
+                            var cursor = found;
+                            while (cursor.next(self.query)) |alternative_| try self.contribute(terms, alternative_.vertex, alternative_.outer, 0);
                             return;
                         }
                         return self.contribute(terms, unbounded_source, .unknown, 0);
