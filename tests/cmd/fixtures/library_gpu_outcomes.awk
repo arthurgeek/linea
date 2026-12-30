@@ -223,6 +223,7 @@ BEGIN {
     gpu["gpu.recorded Strict masked softmax does not fold excluded padding"] = 1
     for (name in gpu) named_gpu++
 }
+pending_blank && !/^[0-9]+ passed, / { bad = 1 }
 substr($0, 7) in gpu {
     name = substr($0, 7)
     if (seen[name]++ || ($1 != "ok" && $1 != "SKIP")) {
@@ -240,7 +241,15 @@ substr($0, 7) in gpu {
 /^        GPU device unavailable$/ && pending_skip { pending_skip = 0; next }
 /^ok    / { observed++; observed_pass++ }
 /^(SKIP|FAIL)  / { bad = 1 }
+/^$/ {
+    if (pending_blank) bad = 1
+    pending_blank = 1
+    pending_skip = 0
+    next
+}
 /^[0-9]+ passed, [0-9]+ failed(, [0-9]+ skipped)?$/ {
+    if (!pending_blank) bad = 1
+    pending_blank = 0
     summaries++
     skipped = NF == 6 ? $5 : 0
     passed += $1
@@ -251,6 +260,7 @@ substr($0, 7) in gpu {
 { pending_skip = 0; print }
 END {
     for (name in gpu) if (seen[name] != 1) bad = 1
-    if (summaries != (parts ? parts : 1) || observed != expected || bad) exit 1
+    if (summaries != (parts ? parts : 1) || observed != expected || pending_blank || bad) exit 1
+    print ""
     print "non-GPU: " passed - (named_gpu - skipped_gpu) " passed, 0 failed"
 }
