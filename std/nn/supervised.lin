@@ -73,14 +73,11 @@ impl SupervisedTrainer {
         let SupervisedTrainer { model, optimizer } = self
         defer var parameters = model
         defer var states = optimizer
-        if rows == 0 || columns == 0 || parameters.length() == 0 || !states.matches_model(parameters) {
+        if columns == 0 || !states.admits_updates(parameters, rows, updates) {
             return .Err(E.from(TrainingError.InvalidState))
         }
         let previous = states.states()[0].steps()
         let start = states.samples_seen()
-        if updates > UInt64.max - previous || updates > (UInt64.max - start) / rows {
-            return .Err(E.from(TrainingError.InvalidState))
-        }
         if updates == 0 {
             return .Ok(.{ model = parameters, optimizer = states })
         }

@@ -354,12 +354,16 @@ impl[M: Module] ModuleTrainer[M] {
         self.session.parameters()
     }
 
+    fn accepts_objective(self: Self, requested: TrainingObjective) -> Bool {
+        self.objective.is_none() || (requested != .Anonymous && self.objective == .Some(copy(requested)))
+    }
+
     fn for_objective(sink self: Self, requested: TrainingObjective, updates: UInt64 = 1) -> Result[Self, TrainingError] {
         defer var trainer = self
         if updates == 0 {
             return .Ok(trainer)
         }
-        if trainer.objective.is_some() && (trainer.objective != .Some(copy(requested)) || requested == .Anonymous) {
+        if !trainer.accepts_objective(requested) {
             return .Err(.InvalidState)
         }
         trainer.objective = .Some(copy(requested))
@@ -367,11 +371,7 @@ impl[M: Module] ModuleTrainer[M] {
     }
 
     pub fn fit[let rows: UInt64, let columns: UInt64](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns] {
-        let classes = copy(labels)
-        var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            &graph.cross_entropy(prediction, classes.as_slice())
-        }
-        self.for_objective(.Classification, updates)?.fit_fixed(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, .Some(copy(labels)), .None, &objective, updates)
+        self.fit_batch(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, labels, updates)
     }
 
     pub fn fit_batch[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
@@ -418,11 +418,7 @@ impl[M: Module] ModuleTrainer[M] {
 
     fn fit_continuous_batches[let rows: UInt64, let columns: UInt64, let outputs: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout targets: [[Float32; outputs]; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sample: B, inout loss: F, updates: UInt64, contract: TrainingObjective) -> Result[Self, E] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
         defer let trainer = self.for_objective(contract, updates).map_err(|sink err| E.from(err))?
-        if rows == 0 || outputs == 0 || columns == 0 {
-            return .Err(E.from(TrainingError.InvalidState))
-        }
-        let optimizer = borrow trainer.session.optimizer
-        if optimizer.states().length() == 0 || updates > UInt64.max - optimizer.states()[0].steps() || updates > (UInt64.max - optimizer.samples_seen()) / rows {
+        if outputs == 0 || columns == 0 || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
             return .Err(E.from(TrainingError.InvalidState))
         }
         if updates == 0 {
@@ -498,7 +494,7 @@ impl[M: Module] ModuleTrainer[M] {
 
     fn fit_fixed[let rows: UInt64, F: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: Batch[M.Input, rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: F, updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
         defer let trainer = self
-        if rows == 0 || inputs.values.length() == 0 || !trainer.session.optimizer.matches_model(trainer.session.model) || trainer.session.model.length() == 0 || updates > UInt64.max - trainer.session.optimizer.states()[0].steps() {
+        if inputs.values.length() == 0 || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
             return .Err(.InvalidState)
         }
         if updates == 0 {

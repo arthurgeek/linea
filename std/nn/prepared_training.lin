@@ -586,6 +586,10 @@ impl[M: Module] ModuleTrainer[M] {
         if updates == 0 {
             return .Ok((self, .None))
         }
+        if columns == 0 || !self.accepts_objective(.Classification) || !self.session.optimizer.admits_updates(self.session.model, rows, updates) {
+            self.release()
+            return .Err(.InvalidState)
+        }
         var inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
         var labels: [UInt32; rows] = mem.filled(0)
         match &sample(0, &inputs, &labels) {
@@ -745,6 +749,19 @@ test "scoped changing GPU batches agree exactly with direct supervised fit" {
 
 test "recoverable supervised sampling preserves the last completed update" {
     let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    var calls = UInt64(0)
+    var counting = inout [inout calls] |_index: UInt64, inout _inputs: [[Float32; 1]; 2], inout _labels: [UInt32; 2]| -> Result[(), UInt64] {
+        calls += 1
+        .Err(0)
+    }
+    let regression = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer).unwrap()
+    let trained = regression.fit_regression([[Float32(1.0)], [2.0]], [[Float32(0.0), 1.0], [1.0, 0.0]], updates: 1).unwrap()
+    defer let incompatible = trained.fit_batches_recoverable(&counting, updates: 1)
+    testing.assert(match read incompatible { Err(InvalidState) => true, _ => false }, "classification after regression")?
+    let fresh = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer).unwrap()
+    defer let overflow = fresh.fit_batches_recoverable(&counting, updates: UInt64.max)
+    testing.assert(match read overflow { Err(InvalidState) => true, _ => false }, "sample clock overflow")?
+    testing.assert_eq(calls, UInt64(0), "invalid segment advanced the sampler")?
     let model = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer).unwrap()
     var sample = inout [] |index: UInt64, inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), UInt64] {
         if index == 0 {

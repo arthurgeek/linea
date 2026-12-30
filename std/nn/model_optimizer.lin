@@ -134,6 +134,13 @@ impl ModelOptimizer {
         self.states.as_slice()
     }
 
+    fn admits_updates(self: Self, model: Parameters, rows: UInt64, updates: UInt64) -> Bool {
+        if rows == 0 || model.length() == 0 || !self.matches_model(model) {
+            return false
+        }
+        updates <= UInt64.max - self.states[0].steps() && updates <= (UInt64.max - self.samples_seen()) / rows
+    }
+
     fn matches_model(self: Self, model: Parameters) -> Bool {
         if self.states.length() != model.length() {
             return false
