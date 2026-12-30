@@ -1,7 +1,7 @@
 import std.text
 
 /// Arithmetic defaults for ordinary numerical execution and recording.
-@(copyable, derive(Release, Equatable, Debug))
+@(copyable, derive(Release, Equatable, Debug, text.Choice))
 pub enum Numerics {
     Strict,
     Accelerated,

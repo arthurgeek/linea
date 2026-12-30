@@ -1,12 +1,13 @@
 import std.mem
 import std.testing
+import std.text
 
 // Storage owns numerical elements; tensors add checked dimensions. Returned
 // storage is adopted through the same shape check as an explicit constructor.
 /// Numerical contract for matrix contractions. Accelerated permits a
 /// qualified Float32 device algorithm; ordered arithmetic is always a
 /// valid fallback. Other element types retain their existing arithmetic.
-@(copyable, derive(Equatable, Debug))
+@(copyable, derive(Equatable, Debug, Release, text.Choice))
 pub enum MatrixArithmetic {
     Strict,
     Accelerated,

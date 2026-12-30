@@ -5,7 +5,7 @@ import std.text
 /// Select execution independently of the algorithm. The CPU choice never
 /// opens a GPU. Explicit GPU choices report unavailable devices; only Auto
 /// permits CPU fallback.
-@(copyable, derive(Equatable, Equivalent, Display, Debug, Release))
+@(copyable, derive(Equatable, Equivalent, Display, Debug, Release, text.Choice))
 pub enum DeviceRequest {
     Cpu,
     Gpu,
