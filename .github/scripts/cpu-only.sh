@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Run inside nix develop .#cpu. No GPU SDK or loader belongs to that shell.
 set -euo pipefail
-case ":$PATH:" in
-  *":$PWD/zig-out/bin:"*) ;;
-  *) echo 'CPU shell lost the common checkout PATH setup' >&2; exit 1 ;;
-esac
+if [[ ${LINEA_DEV_GPU-} != false || ${LINEA_RELEASE_PREFIX-} != "$PWD/zig-out/release-cpu" ||
+      $PATH != "$PWD/zig-out/release-cpu/bin:"* || $(command -v linea-update) != "$PWD/build/bin/linea-update" ]]; then
+  echo 'CPU shell lost the common checkout PATH setup' >&2
+  exit 1
+fi
 if test "${1-}" = --check-shell; then
   echo 'CPU shell retains common checkout setup'
   exit 0
