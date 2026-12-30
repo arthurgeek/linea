@@ -365,6 +365,25 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     ).unwrap()
     defer let trained_stream = updated
     testing.assert_eq(trained_stream.parameters().values(0).unwrap(), fitted.parameters().values(0).unwrap(), "streamed regression disagrees")?
+    let custom_layer = dense_rows("shared", [[Float32(2.0)]], [Float32(0.0)])
+    let custom = train_model(stepwise[2, 1, 1, DenseRows[1, 1]](custom_layer), group, device: device).unwrap()
+    var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        mean_squared_error(&graph, prediction, target)
+    }
+    let (custom_fit, _) = custom.with_objective_batch(
+        batch,
+        targets,
+        &loss,
+        inout [next, batch] |inout session| -> Result[(), FixedStepError] {
+            let _ = &session.step()?
+            let _ = &session.step_continuous(next, batch)?
+            .Ok(())
+        },
+        identity: "sequence-squared-v1",
+    ).unwrap()
+    defer let custom_trained = custom_fit
+    testing.assert_eq(custom_trained.parameters().values(0).unwrap(), fitted.parameters().values(0).unwrap(), "streamed custom objective disagrees")?
+    testing.assert_eq(custom_trained.parameters().values(1).unwrap(), fitted.parameters().values(1).unwrap(), "streamed custom bias disagrees")?
     var pixels = Parameters.new()
     let image_head = Dense.from_rows(&pixels, "head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0], group).unwrap()
     let image_model = ModuleTrainer.open(pixels, PixelReadout {}.then(image_head), device: device).unwrap()

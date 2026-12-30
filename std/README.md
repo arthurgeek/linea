@@ -1142,7 +1142,11 @@ For changing logical inputs, open one plan with `trainer.with_training_batch`
 or `trainer.with_regression_batch`. The callback can call `&session.step()`
 on the most recently bound batch or `&session.step_classification(batch, labels)` and
 `&session.step_regression(batch, targets)` to rebind the next batch.
-For changing batches, use `trainer.fit_regression_batches(&sample, updates: n)`
+For a custom scalar loss on sequence or image batches, use
+`trainer.with_objective_batch(inputs, targets, &loss, &body, identity: name)`.
+In the body, `&session.step_continuous(inputs, targets)` binds a new batch with
+the same logical shapes. The trainer records the loss once for the whole scope.
+For changing feature matrices, use `trainer.fit_regression_batches(&sample, updates: n)`
 or `trainer.fit_objective_batches(&sample, &loss, updates: n, identity: name)`.
 The sampler receives the update index and mutable input and target matrices.
 Fill both matrices on every call. The trainer records the objective once,
