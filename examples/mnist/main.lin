@@ -1,6 +1,5 @@
 // Train a two-layer classifier on the official uncompressed MNIST IDX files.
 import std.cli
-import std.env
 import std.fmt
 import std.fs
 import std.gpu
@@ -9,6 +8,7 @@ import std.mem
 import std.nn
 import std.num
 import std.tensor
+import std.text
 
 use nn.ModuleSpec
 
@@ -21,17 +21,17 @@ let category_count: UInt64 = 10
 alias HiddenLayer = nn.Dense[image_pixels, hidden_width]
 alias OutputLayer = nn.Dense[hidden_width, category_count]
 
-@derive(Display, Release, From[DatasetError], From[num.EpochError], From[nn.CheckpointError], From[nn.TrainingError], From[tensor.GradientError], From[tensor.OptimizerError], From[gpu.GpuError], From[mem.Oom], From[io.IoError])
+@derive(Display, Release)
 enum MnistError {
-    Data(DatasetError),
-    Sampling(num.EpochError),
-    Checkpoint(nn.CheckpointError),
-    Training(nn.TrainingError),
-    Graph(tensor.GradientError),
-    Optimizer(tensor.OptimizerError),
-    Device(gpu.GpuError),
-    Allocation(mem.Oom),
-    Output(io.IoError),
+    Data(@from DatasetError),
+    Sampling(@from num.EpochError),
+    Checkpoint(@from nn.CheckpointError),
+    Training(@from nn.TrainingError),
+    Graph(@from tensor.GradientError),
+    Optimizer(@from tensor.OptimizerError),
+    Device(@from gpu.GpuError),
+    Allocation(@from mem.Oom),
+    Output(@from io.IoError),
     Argument,
 }
 
@@ -60,73 +60,65 @@ fn report[M: nn.Module](trainer: nn.ModuleTrainer[M], data: Dataset, batches: UI
     trainer.evaluate_batches(batches: batches, sample: &sample, prepared: true)
 }
 
+@(copyable, derive(Release, Equatable, text.Parse, fmt.CanonicalText))
+type Positive = UInt64 where it in 1..=18446744073709551615
+
+@(copyable, derive(Release, Equatable, text.Parse, fmt.CanonicalText))
+type EvaluationBatches = UInt64 where it in 1..=100
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "mnist", about: "Train and evaluate a handwritten digit classifier.")
+struct Options {
+    /// Directory with the four uncompressed MNIST IDX files
+    @cli.positional("dataset")
+    directory: String,
+    /// Select cpu (default), gpu, metal, vulkan or auto
+    @cli.option("--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
+    device: Option[gpu.DeviceRequest],
+    /// Number of 100-image training updates
+    @cli.option("--updates")
+    updates: Positive = Positive(1800),
+    /// Nonzero initialization and sampling seed
+    @cli.option("--seed", conflicts: resume)
+    seed: Positive = Positive(42),
+    /// Number of held-out 100-image batches
+    @cli.option("--eval-batches")
+    eval_batches: EvaluationBatches = EvaluationBatches(100),
+    /// Resume a complete supervised training checkpoint
+    @cli.option("--resume")
+    resume: Option[String],
+    /// Atomically save model, optimizer and sampler as SafeTensors
+    @cli.option("--save")
+    save: Option[String],
+}
+
 fn main() -> Result[UInt8, MnistError] {
-    defer var command = cli.Command.new("mnist", "Train and evaluate a handwritten digit classifier.")
-    &command.positional("dataset", "Directory with the four uncompressed MNIST IDX files")
-    &command.flag("cpu", "--cpu", "Train and evaluate on the CPU (default)")
-    &command.flag("gpu", "--gpu", "Train and evaluate on the selected GPU")
-    &command.option("device", "--device", "Select cpu, gpu, metal, vulkan or auto")
-    &command.option("updates", "--updates", "Number of 100-image training updates", default: .Some("1800"))
-    &command.option("seed", "--seed", "Nonzero initialization and sampling seed", default: .Some("42"))
-    &command.option("eval-batches", "--eval-batches", "Number of held-out 100-image batches", default: .Some("100"))
-    &command.option("resume", "--resume", "Resume a complete supervised training checkpoint")
-    &command.option("save", "--save", "Atomically save model, optimizer and sampler as SafeTensors")
-    let args = env.args()
-    defer let matches = command.parse_args(args) else |error| {
-        return .Ok(command.report(args, error))
+    defer let options = match cli.parse[Options]() {
+        Run(values) => values,
+        Exit(status) => return .Ok(status),
     }
-    if matches.is_help() {
-        return .Ok(command.print_help(borrow matches))
-    }
-    let directory = matches.required_positional("dataset") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    let updates = matches.get[UInt64]("updates") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    let seed = matches.get[UInt64]("seed") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    let eval_batches = matches.get[UInt64]("eval-batches") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    if updates == 0 || seed == 0 || eval_batches == 0 || eval_batches > 100 {
-        return .Ok(command.usage_error(args, "Updates and seed must be positive; evaluation batches must be in 1..=100."))
-    }
-    if matches.flag("cpu") && matches.flag("gpu") {
-        return .Ok(command.usage_error(args, "Select either --cpu or --gpu."))
-    }
-    if matches.is_supplied("device") && (matches.flag("cpu") || matches.flag("gpu")) {
-        return .Ok(command.usage_error(args, "--device conflicts with --cpu and --gpu."))
-    }
-    let requested = matches.get_optional[gpu.DeviceRequest]("device") else |error| {
-        return .Ok(command.report(args, error))
-    }
-    if matches.is_supplied("resume") && matches.is_supplied("seed") {
-        return .Ok(command.usage_error(args, "A resumed checkpoint supplies its saved sampling state."))
-    }
-    let request = if matches.flag("gpu") {
-        gpu.DeviceRequest.Gpu
-    } else {
-        requested.unwrap_or(.Cpu)
-    }
+    let directory = options.directory.view()
+    let Positive(updates) = copy(options.updates)
+    let Positive(seed) = copy(options.seed)
+    let EvaluationBatches(eval_batches) = copy(options.eval_batches)
+    let request = copy(options.device).unwrap_or(gpu.DeviceRequest.Cpu)
     defer let training = open_split(directory, "train", 60000)?
     defer let held_out = open_split(directory, "t10k", 10000)?
     let optimizer = nn.adamw(learning_rate: 0.001)?
     defer let model = HiddenLayer.new("hidden", initializer: .Some(tensor.Initializer.kaiming(image_pixels, .Uniform).unwrap())).relu().then(OutputLayer.new("output"))
     let identity = training.identity()?
-    let (session, saved_sampler) = if matches.is_supplied("resume") {
-        let name = matches.required_option("resume") else |error| {
-            return .Ok(command.report(args, error))
-        }
-        let path = fs.Path.from_str(name) else |_| {
-            return .Err(.Argument)
-        }
-        nn.restore_model_file(model, optimizer, path, max_bytes: 16 * 1024 * 1024, data_identity: identity, sample_count: training.count, batch_size: batch_size, device: request)?
-    } else {
-        defer let fresh = nn.train_model(model, optimizer, seed: seed, device: request)?
-        let sampler = num.EpochSampler.new(training.count, seed)?
-        (fresh, sampler)
+    let (session, saved_sampler) = match read options.resume {
+        Some(name) => {
+            let path = fs.Path.from_str(name.view()) else |_| {
+                return .Err(.Argument)
+            }
+            nn.restore_model_file(model, optimizer, path, max_bytes: 16 * 1024 * 1024, data_identity: identity, sample_count: training.count, batch_size: batch_size, device: request)?
+        },
+        None => {
+            defer let fresh = nn.train_model(model, optimizer, seed: seed, device: request)?
+            let sampler = num.EpochSampler.new(training.count, seed)?
+            (fresh, sampler)
+        },
     }
     defer let trainer = session
     defer var sampler = saved_sampler
@@ -141,14 +133,14 @@ fn main() -> Result[UInt8, MnistError] {
     let final = report(trained, held_out, eval_batches)?
     io.println("Held-out loss: {initial.loss:.4} -> {final.loss:.4}")?
     io.println("Held-out accuracy: {initial.accuracy() * 100.0:.2}% -> {final.accuracy() * 100.0:.2}% ({final.samples} images)")?
-    if matches.is_supplied("save") {
-        let name = matches.required_option("save") else |error| {
-            return .Ok(command.report(args, error))
-        }
-        let path = fs.Path.from_str(name) else |_| {
-            return .Err(.Argument)
-        }
-        trained.save_checkpoint(path, sampler, identity, batch_size: batch_size)?
+    match read options.save {
+        Some(name) => {
+            let path = fs.Path.from_str(name.view()) else |_| {
+                return .Err(.Argument)
+            }
+            trained.save_checkpoint(path, sampler, identity, batch_size: batch_size)?
+        },
+        None => (),
     }
     .Ok(0)
 }
