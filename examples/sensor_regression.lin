@@ -1,0 +1,82 @@
+// Estimate two continuous sensor readings from three noisy inputs.
+import std.cli
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.nn
+import std.num
+import std.tensor
+
+@derive(Display, Release)
+enum Error {
+    Optimizer(@from tensor.OptimizerError),
+    Training(@from nn.TrainingError),
+    Output(@from io.IoError),
+}
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "sensor_regression", about: "Fit two continuous targets and score independent sensor readings.")
+struct Options {
+    /// cpu, metal, vulkan, gpu or auto
+    @cli.option("--device")
+    device: Option[gpu.DeviceRequest],
+    /// Number of training batches
+    @cli.option("--steps", short: "-n", min: 1)
+    steps: UInt64 = 200,
+}
+
+fn reading(inout random: num.XorShift64) -> ([Float32; 3], [Float32; 2]) {
+    let a = Float32((&random.index(101)).unwrap()) / 50.0 - 1.0
+    let b = Float32((&random.index(101)).unwrap()) / 50.0 - 1.0
+    let c = Float32((&random.index(101)).unwrap()) / 50.0 - 1.0
+    let noise = Float32((&random.index(21)).unwrap()) / 500.0 - 0.02
+    ([a, b, c], [1.0 + a - 0.5 * b + c + noise, -0.5 + b + 0.25 * c - a - noise])
+}
+
+fn main() -> Result[UInt8, Error] {
+    defer let schema = cli.argument_schema[Options]() else |error| {
+        io.eprintln("error: {error}")
+        return .Ok(1)
+    }
+    defer let options = schema.parse_process(env.args()) else |status| {
+        return .Ok(status)
+    }
+    let optimizer = nn.adamw(learning_rate: 0.03)?
+    let trainer = nn.train_model(nn.seeded_dense[3, 2](), optimizer, device: copy(options.device).unwrap_or(.Cpu))?
+    var random = num.XorShift64.new(41).unwrap()
+    var totals = [Float64(0.0), 0.0]
+    var sample = inout [inout random, inout totals] |_index: UInt64, inout inputs: [[Float32; 3]; 16], inout targets: [[Float32; 2]; 16]| -> Result[(), Error] {
+        for row in UInt64(0)..16 {
+            let (features, values) = reading(&random)
+            inputs[row] = features
+            targets[row] = copy(values)
+            for column in UInt64(0)..2 {
+                totals[column] += Float64(values[column])
+            }
+        }
+        .Ok(())
+    }
+    defer let trained = trainer.fit_regression_batches(&sample, updates: options.steps)?
+    let count = Float64(options.steps) * 16.0
+    // A separate stream supplies the 37 held-out observations.
+    var held = num.XorShift64.new(1729).unwrap()
+    var inputs: [[Float32; 3]; 37] = mem.filled([Float32(0.0), 0.0, 0.0])
+    var targets: [[Float32; 2]; 37] = mem.filled([Float32(0.0), 0.0])
+    var baseline = Float64(0.0)
+    for row in UInt64(0)..37 {
+        let (features, values) = reading(&held)
+        inputs[row] = features
+        targets[row] = copy(values)
+        for column in UInt64(0)..2 {
+            let residual = Float64(values[column]) - totals[column] / count
+            baseline += residual * residual
+        }
+    }
+    let metrics = trained.evaluate_regression(inputs, targets)?
+    let prediction: [[Float32; 2]; 1] = trained.forward([copy(inputs[0])])?
+    io.println("Training-mean MSE: {baseline / 74.0:.4}")?
+    io.println("Held-out MAE: {metrics.mae:.4} MSE: {metrics.mse:.4} RMSE: {metrics.rmse:.4}")?
+    io.println("First prediction: {prediction[0][0]:.3} {prediction[0][1]:.3}")?
+    .Ok(0)
+}

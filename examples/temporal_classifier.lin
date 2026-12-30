@@ -1,0 +1,131 @@
+// Classify a rise or fall from three two-channel observations.
+import std.cli
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.nn
+import std.num
+import std.tensor
+import std.testing
+
+use nn.Module
+use nn.ModuleSpec
+
+@derive(Display, Release)
+enum Error {
+    Optimizer(@from tensor.OptimizerError),
+    Training(@from nn.TrainingError),
+    Output(@from io.IoError),
+}
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "temporal_classifier", about: "Classify the direction of a signal using its two successive changes.")
+struct Options {
+    /// cpu, metal, vulkan, gpu or auto
+    @cli.option("--device")
+    device: Option[gpu.DeviceRequest],
+    /// Number of training updates
+    @cli.option("--steps", short: "-n", min: 1)
+    steps: UInt64 = 120,
+}
+
+// A shared learned filter reads both changes before pooling their responses.
+@derive(Release)
+struct Changes {
+    filter: nn.Dense[2, 4],
+}
+
+impl nn.Module for Changes {
+    type Input = nn.Sequence[3, 2]
+    type Output = nn.Features[4]
+
+    fn record[A: mem.Allocator](self: Self, inout graph: nn.Graph, bindings: nn.ParameterBindings[A], input: nn.Value) -> Result[nn.Value, tensor.GradientError] where carries(graph), carries(.Ok: graph) {
+        let count = graph.shape(input)?[0] / 3
+        let ordered = &graph.swap_row_groups(input, count, 3)?
+        let before = &graph.slice(ordered, [UInt64(0), 0], [count * 2, 2])?
+        let after = &graph.slice(ordered, [count, 0], [count * 2, 2])?
+        let difference = &graph.subtract(after, before)?
+        let projected = self.filter.forward(&graph, bindings, difference)?
+        let responses = &graph.activation(projected, .Relu)?
+        let first = &graph.slice(responses, [UInt64(0), 0], [count, 4])?
+        let second = &graph.slice(responses, [count, 0], [count, 4])?
+        &graph.add(first, second)
+    }
+}
+
+@derive(Release)
+struct ChangeSpec {}
+
+impl nn.ModuleSpec for ChangeSpec {
+    type Built = Changes
+
+    fn build(self: Self, inout parameters: nn.ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Changes, nn.TrainingError] where carries() {
+        let _ = borrow self
+        let filter = &parameters.build(nn.seeded_dense[2, 4]("change"), group, key, &stream)?
+        .Ok(.{ filter })
+    }
+}
+
+fn data(seed: UInt64) -> ([[[Float32; 2]; 3]; 32], [UInt32; 32]) {
+    var source = num.XorShift64.new(seed).unwrap()
+    var samples: [[[Float32; 2]; 3]; 32] = mem.filled(mem.filled[[Float32; 2], 3]([Float32(0.0), 0.0]))
+    var labels: [UInt32; 32] = mem.filled(0)
+    for pair in UInt64(0)..16 {
+        let end = Float32((&source.index(101)).unwrap()) / 50.0 - 1.0
+        let delta = 0.3 + Float32((&source.index(71)).unwrap()) / 100.0
+        let offset = Float32((&source.index(101)).unwrap()) / 50.0 - 1.0
+        // Match the final observation across opposite classes.
+        samples[pair * 2] = [[end - 2.0 * delta, offset + delta], [end - delta, offset], [end, offset - delta]]
+        samples[pair * 2 + 1] = [[end + 2.0 * delta, offset - 3.0 * delta], [end + delta, offset - 2.0 * delta], [end, offset - delta]]
+        labels[pair * 2 + 1] = 1
+    }
+    (samples, labels)
+}
+
+fn main() -> Result[UInt8, Error] {
+    defer let schema = cli.argument_schema[Options]() else |error| {
+        io.eprintln("error: {error}")
+        return .Ok(1)
+    }
+    defer let options = schema.parse_process(env.args()) else |status| {
+        return .Ok(status)
+    }
+    let device = copy(options.device).unwrap_or(.Cpu)
+    let optimizer = nn.adamw(learning_rate: 0.03)?
+    let (train, labels) = data(37)
+    let (held, expected) = data(1729)
+    let training = nn.sequences(train)?
+    let validation = nn.sequences(held)?
+    let model = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
+    let trainer = nn.train_model(model, optimizer, device: device)?
+    defer let learned = trainer.fit_batch(training, labels, updates: options.steps)?
+    let baseline = nn.LastStepSpec[3, 2] {}.then(nn.seeded_dense[2, 2]())
+    let control = nn.train_model(baseline, optimizer, device: device)?
+    defer let last = control.fit_batch(training, labels, updates: options.steps)?
+    let scores = learned.evaluate_batch[32, 2](validation, expected)?
+    let reference = last.evaluate_batch[32, 2](validation, expected)?
+    defer var predictor = learned.batch_predictor[1]()?
+    let prediction = &predictor.forward_sequences[2]([copy(held[0])])?
+    io.println("Last step: {reference.accuracy() * 100.0:.1}%")?
+    io.println("Temporal accuracy: {scores.accuracy() * 100.0:.1}%")?
+    io.println("First logits: {prediction[0][0]:.3} {prediction[0][1]:.3}")?
+    .Ok(0)
+}
+
+test "reversing the sequence changes the learned direction" {
+    let (train, labels) = data(37)
+    let (held, expected) = data(1729)
+    let optimizer = nn.adamw(learning_rate: 0.03).unwrap()
+    let model = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
+    let trainer = nn.train_model(model, optimizer).unwrap()
+    defer let learned = trainer.fit_batch(nn.sequences(train).unwrap(), labels, updates: 120).unwrap()
+    let report = learned.evaluate_batch[32, 2](nn.sequences(held).unwrap(), expected).unwrap()
+    testing.assert_eq(report.accuracy(), Float64(1.0), "held-out direction")?
+    defer var predictor = learned.batch_predictor[1]().unwrap()
+    let original = copy(held[0])
+    let reversed = [copy(original[2]), copy(original[1]), copy(original[0])]
+    let rising = (&predictor.forward_sequences[2]([original])).unwrap()
+    let falling = (&predictor.forward_sequences[2]([reversed])).unwrap()
+    testing.assert(rising[0][0] > rising[0][1] && falling[0][0] < falling[0][1], "the classifier ignored temporal order")
+}

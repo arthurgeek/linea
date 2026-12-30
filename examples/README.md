@@ -118,6 +118,11 @@ device results resident. See the [tensor chapter](../docs/learn/15-gpu-tensors.m
 - [xor_basic.lin](xor_basic.lin) trains a seeded classifier with statically compatible dense layers and reports accuracy and initial and final loss. Pass `-- --device metal` or `-- --device vulkan` to select resident execution.
 - [MNIST](mnist/main.lin) trains a handwritten-digit classifier with shared CPU/GPU execution, shuffled batches, held-out evaluation and full training checkpoints. Supply a directory containing the four uncompressed official IDX files. The `--help` option lists training, evaluation, device and checkpoint settings.
 - [MiniGPT](mini-gpt/README.md) trains a configurable Transformer on characters or bytes, evaluates held-out text, resumes checkpoints and generates continuations. Use `--device cpu` or select a GPU backend.
+- [sensor_regression.lin](sensor_regression.lin) predicts two noisy continuous readings from three inputs using changing batches. The training mean is the baseline. The independent test stream contains 37 readings. Run `linea run examples/sensor_regression.lin -- --device cpu`. The default run reports training-mean MSE 1.0056 and held-out RMSE 0.0133.
+- [temporal_classifier.lin](temporal_classifier.lin) learns a shared filter on successive two-channel changes. Each pair ends at the same observation, so a last-step classifier can only get one of the pair right. Run `linea run examples/temporal_classifier.lin -- --device cpu`. The default run reports 50% for the baseline and 100% for the temporal model.
+
+Both commands support `--help`, `--steps` and explicit device selection. The
+reference output files use the default CPU settings.
 
 ## TCP servers
 
