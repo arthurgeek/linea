@@ -15,6 +15,7 @@ pub enum ExecutionError {
     Gpu(gpu.GpuError),
     Allocation(mem.Oom),
     Gradient(tensor.GradientError),
+    Shape,
     DeviceMismatch,
 }
 
@@ -195,7 +196,7 @@ impl[let rank: UInt64] Array[Float32, rank] {
     /// Require equal extents and a shared execution location.
     pub fn add(self: Self, right: Self) -> Result[Self, ExecutionError] {
         if self.dimensions() != right.dimensions() {
-            return .Err(.Gradient(.Shape))
+            return .Err(.Shape)
         }
         self.zip_broadcast(right, tensor.add_elements)
     }
@@ -283,6 +284,8 @@ fn verify_plan(context: Context) -> Result[(), testing.Failure] {
     testing.assert_eq(integers.as_slice(), [Float32(10.0).to_bits()].as_slice(), "typed output")?
     defer let left = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
     defer let right = context.input([Float32(3.0), 4.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let wrong_shape = left.add(right)
+    testing.assert(match read wrong_shape { Err(Shape) => true, _ => false }, "addition shape error")?
     defer let product = context.matmul(left, right).unwrap()
     defer let scalar = product.snapshot().unwrap()
     testing.assert_eq(scalar.as_slice(), [Float32(11.0)].as_slice(), "matrix product uses selected context")?
