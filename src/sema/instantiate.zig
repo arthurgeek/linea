@@ -9931,6 +9931,50 @@ const RequestValues = struct {
     };
     const Edge = struct { source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, backward_demand: bool, body: InstanceId = .none, filter: enum { all, type_arguments, creator_result } = .all };
     const Projection = struct { value: ValueId, key: Key };
+    // The closure worklist probes these tables for every incident edge,
+    // including hits. Hash only the active payload and the typed ordinals
+    // in one pass, without reading padding or inactive union storage.
+    fn projectionWords(key: ?Key) [3]u32 {
+        const projection = key orelse return .{ 0, 0, 0 };
+        const tag = @as(u32, @intFromEnum(std.meta.activeTag(projection))) + 1;
+        return switch (projection) {
+            .element, .creator_result => .{ tag, 0, 0 },
+            .field => |field| .{ tag, @intFromEnum(field), 0 },
+            .type_argument => |ordinal| .{ tag, ordinal, 0 },
+            .payload => |part| .{ tag, @intFromEnum(part.variant), part.index },
+        };
+    }
+
+    const ProjectionContext = struct {
+        pub fn hash(_: @This(), entry: Projection) u32 {
+            const words = [1]u32{@intFromEnum(entry.value)} ++ projectionWords(entry.key);
+            return @truncate(std.hash.Wyhash.hash(0, std.mem.asBytes(&words)));
+        }
+
+        pub fn eql(_: @This(), a: Projection, b: Projection, _: usize) bool {
+            return a.value == b.value and std.meta.eql(a.key, b.key);
+        }
+    };
+
+    const EdgeContext = struct {
+        pub fn hash(_: @This(), edge: Edge) u32 {
+            const words = [7]u32{
+                @intFromEnum(edge.source),
+                @intFromEnum(edge.destination),
+                @intFromEnum(edge.body),
+                @intFromEnum(edge.filter),
+                @intFromBool(edge.modes),
+                @intFromBool(edge.projected_modes),
+                @intFromBool(edge.backward_demand),
+            } ++ projectionWords(edge.blocked);
+            return @truncate(std.hash.Wyhash.hash(0, std.mem.asBytes(&words)));
+        }
+
+        pub fn eql(_: @This(), a: Edge, b: Edge, _: usize) bool {
+            return std.meta.eql(a, b);
+        }
+    };
+
     // One cursor per demanded child, sized by actual projection keys. Child
     // identities and incident edge runs are append-only; new seeds still
     // schedule seedChild even when there are no new incident edges.
@@ -9973,7 +10017,7 @@ const RequestValues = struct {
     // A source projection observes a referent owned by its exact recipe,
     // logical context and seed kind. Observers keep separate value facts.
     projection_inputs: std.AutoHashMapUnmanaged(Seed, ValueId) = .empty,
-    projection_progress: std.AutoArrayHashMapUnmanaged(Projection, ProjectionProgress) = .empty,
+    projection_progress: std.array_hash_map.Custom(Projection, ProjectionProgress, ProjectionContext, true) = .empty,
     by_fact: FactIndex = .{},
     nodes: std.MultiArrayList(Node) = .empty,
     topologies: std.MultiArrayList(Topology) = .empty,
@@ -9982,7 +10026,7 @@ const RequestValues = struct {
     seeds: std.ArrayList(SeedRow) = .empty,
     // Append-only entries give each edge its incident-list index and store
     // the deduplication key in the same dense allocation.
-    edges: std.AutoArrayHashMapUnmanaged(Edge, EdgeLinks) = .empty,
+    edges: std.array_hash_map.Custom(Edge, EdgeLinks, EdgeContext, true) = .empty,
     // Projection rows are append-only. A queued child ID survives table
     // growth and avoids hashing the same projection again during replay.
     pending: std.ArrayList(ChildId) = .empty,
