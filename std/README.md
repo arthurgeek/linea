@@ -1131,6 +1131,15 @@ Use `&predictor.forward_batch[2](batch)` for the corresponding raw scores.
 The optimizer counts samples, even when the input uses several physical
 rows per sample. For continuous targets, `fit_regression_batch` and
 `fit_objective_batch` accept a second batch with the model's output shape.
+Use `nn.stepwise[2, 1, 1, nn.DenseRows[1, 1]](layer)` to apply the same
+feature module at both time steps. For such a model, `predictor.output_shape()`
+gives the physical row and channel counts. `&predictor.forward_values(batch)`
+returns every output in sample order, and `trainer.evaluate_regression_batch`
+compares every position with the corresponding target.
+For changing logical inputs, open one plan with `trainer.with_training_batch`
+or `trainer.with_regression_batch`. The callback can call `&session.step()`
+on the most recently bound batch or `&session.step_classification(batch, labels)` and
+`&session.step_regression(batch, targets)` to rebind the next batch.
 For changing batches, use `trainer.fit_regression_batches(&sample, updates: n)`
 or `trainer.fit_objective_batches(&sample, &loss, updates: n, identity: name)`.
 The sampler receives the update index and mutable input and target matrices.

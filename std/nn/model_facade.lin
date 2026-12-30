@@ -187,6 +187,23 @@ impl[S: FeatureShape] ModuleSpec for ReluSpec[S] {
 }
 
 @derive(Release)
+struct StepwiseSpec[phantom let steps: UInt64, phantom let channels: UInt64, phantom let outputs: UInt64, S: ModuleSpec] {
+    layer: S,
+}
+
+pub fn stepwise[let steps: UInt64, let channels: UInt64, let outputs: UInt64, S: ModuleSpec](sink layer: S) -> StepwiseSpec[steps, channels, outputs, S] where S.Built.Input == Features[channels], S.Built.Output == Features[outputs], carries(layer) {
+    .{ layer }
+}
+
+impl[let steps: UInt64, let channels: UInt64, let outputs: UInt64, S: ModuleSpec] ModuleSpec for StepwiseSpec[steps, channels, outputs, S] where S.Built.Input == Features[channels], S.Built.Output == Features[outputs] {
+    type Built = Stepwise[steps, channels, outputs, S.Built]
+
+    fn build(self: Self, inout parameters: ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        .Ok(.{ layer = &parameters.build(self.layer, group, key, &stream)? })
+    }
+}
+
+@derive(Release)
 pub struct LastStepSpec[phantom let steps: UInt64, phantom let channels: UInt64] {}
 
 impl[let steps: UInt64, let channels: UInt64] ModuleSpec for LastStepSpec[steps, channels] {
@@ -342,6 +359,12 @@ pub struct RegressionMetrics {
     rmse: Float64,
 }
 
+fn mean_squared_error(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+    let error = &graph.subtract(prediction, target)?
+    let squared = &graph.multiply(error, error)?
+    &graph.mean(squared)
+}
+
 impl[M: Module] ModuleTrainer[M] {
     fn open(sink parameters: Parameters, sink model: M, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, TrainingError] {
         defer let network = model
@@ -389,9 +412,7 @@ impl[M: Module] ModuleTrainer[M] {
 
     pub fn fit_regression_batch[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
         var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            let error = &graph.subtract(prediction, target)?
-            let squared = &graph.multiply(error, error)?
-            &graph.mean(squared)
+            mean_squared_error(&graph, prediction, target)
         }
         self.for_objective(.MeanSquaredError, updates)?.fit_continuous(inputs, targets, &loss, updates)
     }
@@ -401,9 +422,7 @@ impl[M: Module] ModuleTrainer[M] {
     /// either binding refresh, including on resident execution.
     pub fn fit_regression_batches[let rows: UInt64, let columns: UInt64, let outputs: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout targets: [[Float32; outputs]; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[Self, E] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
         var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            let error = &graph.subtract(prediction, target)?
-            let squared = &graph.multiply(error, error)?
-            &graph.mean(squared)
+            mean_squared_error(&graph, prediction, target)
         }
         self.fit_continuous_batches(&sample, &loss, updates, .MeanSquaredError)
     }
@@ -534,24 +553,40 @@ impl[M: Module] ModuleTrainer[M] {
     /// Score a fixed batch of continuous targets using the model's selected
     /// device. Accumulate residuals in Float64 before squaring them.
     pub fn evaluate_regression[let rows: UInt64, let columns: UInt64, let outputs: UInt64](self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows]) -> Result[RegressionMetrics, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs] {
-        if rows == 0 || outputs == 0 {
+        self.evaluate_regression_batch(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, Batch[M.Output, rows] { values = targets.as_slice().flatten() })
+    }
+
+    /// Score every logical output position without copying the prediction
+    /// into a second host buffer.
+    pub fn evaluate_regression_batch[let rows: UInt64](self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows]) -> Result[RegressionMetrics, TrainingError] {
+        let expected = copy(targets.values)
+        if expected.length() == 0 || inputs.values.length() == 0 {
             return .Err(.InvalidState)
         }
-        let expected = targets.as_slice().flatten()
         if !state_dict_finite(expected) {
             return .Err(.Nonfinite)
         }
-        let predictions: [[Float32; outputs]; rows] = self.forward(inputs)?
-        let actual = predictions.as_slice().flatten()
-        var absolute = num.Moments.new()
-        var squared = num.Moments.new()
-        for i in UInt64(0)..expected.length() {
-            let residual = Float64(actual[i]) - Float64(expected[i])
-            &absolute.add(residual.abs())
-            &squared.add(residual * residual)
-        }
-        let mse = squared.mean()
-        .Ok(.{ mae = absolute.mean(), mse, rmse = mse.sqrt() })
+        defer var predictor = self.batch_predictor[rows]()?
+        &predictor.observe(
+            inputs.values,
+            [expected] |actual: mem.Slice[Float32]| -> Result[RegressionMetrics, TrainingError] {
+                if actual.length() != expected.length() {
+                    return .Err(.Graph(.Shape))
+                }
+                if !state_dict_finite(actual) {
+                    return .Err(.Nonfinite)
+                }
+                var absolute = num.Moments.new()
+                var squared = num.Moments.new()
+                for i in UInt64(0)..expected.length() {
+                    let residual = Float64(actual[i]) - Float64(expected[i])
+                    &absolute.add(residual.abs())
+                    &squared.add(residual * residual)
+                }
+                let mse = squared.mean()
+                .Ok(.{ mae = absolute.mean(), mse, rmse = mse.sqrt() })
+            },
+        )
     }
 
     /// Return the finite model outputs without applying a classification

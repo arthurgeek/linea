@@ -155,6 +155,28 @@ pub trait Module: Release + ModuleArchitecture {
     }
 }
 
+/// Apply one shared module to the features at each position. The module
+/// receives all positions at once and preserves their sample order.
+@(opaque, derive(Release))
+struct Stepwise[phantom let steps: UInt64, phantom let channels: UInt64, phantom let outputs: UInt64, M: Module] {
+    layer: M,
+}
+
+impl[let steps: UInt64, let channels: UInt64, let outputs: UInt64, M: Module] Module for Stepwise[steps, channels, outputs, M] where M.Input == Features[channels], M.Output == Features[outputs] {
+    type Input = Sequence[steps, channels]
+    type Output = Sequence[steps, outputs]
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        self.layer.forward(&graph, bindings, input)
+    }
+}
+
+impl[let steps: UInt64, let channels: UInt64, let outputs: UInt64, M: Module] ModuleArchitecture for Stepwise[steps, channels, outputs, M] {
+    fn write_architecture(self: Self, inout digest: hash.Sha256) -> Bool {
+        architecture_field(&digest, mem.type_spelling[Self]()) && self.layer.write_architecture(&digest)
+    }
+}
+
 /// Select the final step of each sequence, preserving the batch dimension.
 @derive(Release)
 pub struct LastStep[phantom let steps: UInt64, phantom let channels: UInt64] {}

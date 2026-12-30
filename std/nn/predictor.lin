@@ -51,15 +51,8 @@ impl[M: Module] ModuleTrainer[M] {
     }
 
     pub fn batch_predictor[let rows: UInt64](self: Self) -> Result[Predictor[M.Input, rows], TrainingError] where borrows(self), carries(.Ok: self) {
-        let width = feature_width[M.Input]()
-        let outputs = feature_width[M.Output]()
-        let input_rows = tensor.element_count([rows, sample_rows[M.Input]()]) else {
-            return .Err(.InvalidState)
-        }
-        if input_rows == 0 || width == 0 || outputs == 0 || sample_rows[M.Output]() != 1 {
-            return .Err(.InvalidState)
-        }
-        let shape = [input_rows, width]
+        let shape = batch_shape[M.Input](rows)?
+        let output_shape = batch_shape[M.Output](rows)?
         let count = tensor.element_count(shape) else {
             return .Err(.InvalidState)
         }
@@ -70,7 +63,7 @@ impl[M: Module] ModuleTrainer[M] {
         defer let bindings = parameters.bind(&graph, shapes_only: true)?
         let input = &graph.input(sample.as_slice(), shape)?
         let output = self.model.forward(&graph, bindings, input)?
-        if graph.shape(output)? != [rows, outputs] {
+        if graph.shape(output)? != output_shape {
             return .Err(.Graph(.Shape))
         }
         let none: [UInt32; 0] = []
@@ -88,7 +81,7 @@ impl[M: Module] ModuleTrainer[M] {
                 .Gpu(plan)
             },
         }
-        let inference = IndexedInference { backend = .Some(backend), shape = [rows, outputs], numerics = self.numerics, workers = copy(self.workers) }
+        let inference = IndexedInference { backend = .Some(backend), shape = output_shape, numerics = self.numerics, workers = copy(self.workers) }
         .Ok(.{ inference, device = borrow self.device, download = mem.Vec.new() })
     }
 }
@@ -112,6 +105,28 @@ impl[Input: FeatureShape, let rows: UInt64] Predictor[Input, rows] {
         .Ok(())
     }
 
+    /// Output rows and channels in the physical matrix, including every
+    /// position of a sequence or pixel of an image.
+    pub fn output_shape(self: Self) -> [UInt64; 2] {
+        self.inference.output_shape()
+    }
+
+    /// Read the complete output in sample order. A one-row-per-example
+    /// model can use forward_batch to return a fixed array instead.
+    pub fn forward_values(inout self: Self, batch: Batch[Input, rows]) -> Result[mem.Vec[Float32, mem.SystemAllocator], TrainingError] {
+        &self.observe(
+            batch.values,
+            [] |values: mem.Slice[Float32]| -> Result[mem.Vec[Float32], TrainingError] {
+                if !state_dict_finite(values) {
+                    return .Err(.Nonfinite)
+                }
+                defer var output: mem.Vec[Float32] = mem.Vec.new()
+                &output.append_slice(values)?
+                .Ok(output)
+            },
+        )
+    }
+
     pub fn forward_batch[let outputs: UInt64](inout self: Self, batch: Batch[Input, rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
         &self.forward_features[outputs](batch.values)
     }
@@ -123,10 +138,8 @@ impl[Input: FeatureShape, let rows: UInt64] Predictor[Input, rows] {
         &self.observe(
             features,
             [] |values: mem.Slice[Float32]| -> Result[[[Float32; outputs]; rows], TrainingError] {
-                for value in copy(values) {
-                    if !(*value).is_finite() {
-                        return .Err(.Nonfinite)
-                    }
+                if !state_dict_finite(values) {
+                    return .Err(.Nonfinite)
                 }
                 let output = tensor.fixed_matrix[rows, outputs, Float32](values) else {
                     return .Err(.Graph(.Shape))
@@ -190,6 +203,9 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
     /// Return classes to the host. A checked, reusable download of the logits
     /// avoids another device dispatch on small and unified-memory workloads.
     pub fn predict_batch(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[[UInt32; rows], TrainingError] {
+        if self.output_shape()[0] != rows {
+            return .Err(.Graph(.Shape))
+        }
         let classes = self.inference.output_shape()[1]
         &self.observe(
             inputs.as_slice().flatten(),
@@ -203,6 +219,9 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
     /// Use download_checked for host results. CPU predictors have no
     /// resident output.
     pub fn predict_resident(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[ResidentPredictions[rows], TrainingError] {
+        if self.output_shape()[0] != rows {
+            return .Err(.Graph(.Shape))
+        }
         let features = inputs.as_slice().flatten()
         self.validate_features(features)?
         let active = mem.exchange(&self.inference.backend, .None) else {
@@ -294,6 +313,58 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     let report = trained.evaluate_batch[2, 2](batch, [UInt32(0), 1]).unwrap()
     testing.assert_eq(report.logits, scores, "sequence evaluation and prediction disagree")?
     testing.assert(scores[0][0] != 1.0 && scores[1][0] != 4.0, "sequence parameters were not updated")?
+    let typed_head = dense_rows("head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0])
+    let streamed = train_model(LastStepSpec[2, 1] {}.then(typed_head), group, device: device).unwrap()
+    let different = [[[Float32(2.0)], [3.0]], [[1.0], [-1.0]]]
+    let next = sequences(different).unwrap()
+    let (changed, _) = streamed.with_training_batch(
+        batch,
+        [UInt32(0), 1],
+        inout [next] |inout session| -> Result[(), FixedStepError] {
+            let _ = &session.step()?
+            let invalid = &session.step_classification(next, [UInt32(2), 0])
+            match invalid {
+                Err(InvalidState) => (),
+                _ => return .Err(.Training(.InvalidState)),
+            }
+            let _ = &session.step_classification(next, [UInt32(1), 0])?
+            .Ok(())
+        },
+    ).unwrap()
+    defer let replay = changed
+    let reference_head = dense_rows("head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0])
+    let reference = train_model(LastStepSpec[2, 1] {}.then(reference_head), group, device: device).unwrap()
+    let first = reference.fit_batch(batch, [UInt32(0), 1], updates: 1).unwrap()
+    defer let second = first.fit_batch(next, [UInt32(1), 0], updates: 1).unwrap()
+    testing.assert_eq(replay.parameters().values(0).unwrap(), second.parameters().values(0).unwrap(), "streamed classification disagrees")?
+    let projection = dense_rows("shared", [[Float32(2.0)]], [Float32(0.0)])
+    let model = train_model(stepwise[2, 1, 1, DenseRows[1, 1]](projection), group, device: device).unwrap()
+    let zeros = [[[Float32(0.0)], [0.0]], [[0.0], [0.0]]]
+    let targets = sequences(zeros).unwrap()
+    let initial = model.evaluate_regression_batch(batch, targets).unwrap()
+    let first_fit = model.fit_regression_batch(batch, targets, updates: 1).unwrap()
+    defer let fitted = first_fit.fit_regression_batch(next, batch, updates: 1).unwrap()
+    testing.assert_eq(initial.mse, Float64(51.0), "mean over all four positions")?
+    testing.assert(fitted.evaluate_regression_batch(batch, targets).unwrap().mse < initial.mse, "sequence loss did not improve")?
+    defer var values = fitted.batch_predictor[2]().unwrap()
+    testing.assert_eq(values.output_shape(), [UInt64(4), 1], "output contains every time step")?
+    defer let predicted = (&values.forward_values(batch)).unwrap()
+    testing.assert_eq(predicted.length(), UInt64(4), "output row count")?
+    testing.assert(predicted[2] > predicted[3] && predicted[0] > predicted[1], "output sample order")?
+    testing.assert((&values.forward_batch[1](batch)).is_err(), "multiple output positions accepted as one")?
+    let shared = dense_rows("shared", [[Float32(2.0)]], [Float32(0.0)])
+    let stream = train_model(stepwise[2, 1, 1, DenseRows[1, 1]](shared), group, device: device).unwrap()
+    let (updated, _) = stream.with_regression_batch(
+        batch,
+        targets,
+        inout [next, batch] |inout session| -> Result[(), FixedStepError] {
+            let _ = &session.step()?
+            let _ = &session.step_regression(next, batch)?
+            .Ok(())
+        },
+    ).unwrap()
+    defer let trained_stream = updated
+    testing.assert_eq(trained_stream.parameters().values(0).unwrap(), fitted.parameters().values(0).unwrap(), "streamed regression disagrees")?
     var pixels = Parameters.new()
     let image_head = Dense.from_rows(&pixels, "head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0], group).unwrap()
     let image_model = ModuleTrainer.open(pixels, PixelReadout {}.then(image_head), device: device).unwrap()
