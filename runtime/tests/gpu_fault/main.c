@@ -1459,6 +1459,9 @@ static void native_medium_matrix_padding(void) {
         }}},
         .metal = {blob, length},
     };
+    state.matrix_alloc_failure = 1;
+    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 384, 65) == -ENOMEM);
+    state.matrix_alloc_failure = 0;
     REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 384, 65) == 63);
     REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 65, 384) == (31u << 8));
     REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 384, 2048, 65) == 63);

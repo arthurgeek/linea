@@ -125,16 +125,17 @@ void linea_metal_close(struct linea_metal_device *d) {
     free(d);
 }
 
-struct linea_metal_device *linea_metal_open(void *device, void *event) {
+struct linea_metal_device *linea_metal_open(void *device, void *event, int *failure) {
+    *failure = -ENODEV;
     if (!device || !event) return NULL;
     struct linea_metal_device *d = calloc(1, sizeof(*d));
-    if (!d) return NULL;
+    if (!d) { *failure = -ENOMEM; return NULL; }
     if (!load_api(d)) { linea_metal_close(d); return NULL; }
     struct metal_api *a = &d->api;
     void *pool = a->pool_push();
     d->native_device = a->object(device, a->selector("retain"));
-    int failure;
-    if (linea_metal_matrix_pipeline(d, &failure)) {
+    if (linea_metal_matrix_pipeline(d, failure)) {
+        *failure = -EIO;
         d->queue = a->object(device, a->selector("newCommandQueue"));
         if (d->queue) d->event = a->object(event, a->selector("retain"));
     }
@@ -779,7 +780,9 @@ void linea_metal_command_drop(struct linea_metal_command *command) {
 }
 #else
 
-struct linea_metal_device *linea_metal_open(void *device, void *event) { (void)device; (void)event; return NULL; }
+struct linea_metal_device *linea_metal_open(void *device, void *event, int *failure) {
+    (void)device; (void)event; *failure = -ENODEV; return NULL;
+}
 struct linea_metal_device *linea_metal_open_default(void) { return NULL; }
 uint64_t linea_metal_max_buffer_length(struct linea_metal_device *device) { (void)device; return 0; }
 int linea_metal_memory_observation(struct linea_metal_device *d, uint64_t *allocated, uint64_t *recommended) {

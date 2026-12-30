@@ -69,7 +69,7 @@ void linea_gpu_submission_drop(unsigned long submission);
 
 /* Library adapters keep addresses confined to checked mem operations. */
 long linea_gpu_buffer_like(unsigned long buffer);
-unsigned long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel, unsigned long batches,
+long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel, unsigned long batches,
                                      unsigned long rows, unsigned long inner, unsigned long columns);
 long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes);
 /* Private job output. Publish only after a successful full write. */

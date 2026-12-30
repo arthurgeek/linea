@@ -1015,7 +1015,10 @@ long linea_gpu_open_backend(unsigned long request) {
         identity.name[sizeof(identity.name) - 1] = 0;
         profile_device_record(&identity);
     }
-    if (d->metal_mps && !metal_matrix_available(d)) goto fail;
+    if (d->metal_mps) {
+        const int available = metal_matrix_available(d);
+        if (available <= 0) { error = available < 0 ? available : -ENODEV; goto fail; }
+    }
     if (calibrated_proc) {
         PFN_vkGetDeviceProcAddr device_proc = (PFN_vkGetDeviceProcAddr)instance_proc(d->instance, "vkGetDeviceProcAddr");
         if (device_proc) d->profile.calibrate = (PFN_vkGetCalibratedTimestampsKHR)device_proc(d->logical, calibrated_proc);
@@ -3337,9 +3340,10 @@ static int submission_follow_pending(struct gpu_submission *s) {
 static int metal_matrix_available(struct gpu_device *d) {
     if (!d->metal_export || d->metal_disabled) return 0;
     if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
+    int failure = -ENODEV;
     if (!d->metal_attempted) {
-        d->metal_attempted = 1;
-        d->metal = linea_metal_open(d->metal_device_object, d->metal_event_object);
+        d->metal = linea_metal_open(d->metal_device_object, d->metal_event_object, &failure);
+        d->metal_attempted = d->metal != NULL || failure == -ENODEV;
         if (d->metal_mps && !linea_metal_enable_mps(d->metal)) {
             linea_metal_close(d->metal);
             d->metal = NULL;
@@ -3352,7 +3356,7 @@ static int metal_matrix_available(struct gpu_device *d) {
             d->metal_shader_hash = (unsigned long)linea_metal_shader_hash();
         }
     }
-    const int available = d->metal != NULL;
+    const int available = d->metal ? 1 : (failure == -ENODEV ? 0 : failure);
     if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
     return available;
 }
@@ -3938,8 +3942,13 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
 #define GPU_CHECK(expr) do { r = (expr); if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d); error = gpu_error(r); goto fail; } } while (0)
     int native = kernel.matrix_accelerated && classified && groups && push_bytes == 16 &&
         push_words[1] % 64 == 0 && push_words[2] % 32 == 0 && push_words[3] % 64 == 0 &&
-        push_words[2] <= (1u << 20) && (uint64_t)push_words[0] * push_words[2] >= (UINT64_C(1) << 27) &&
-        metal_matrix_available(d);
+        push_words[2] <= (1u << 20) && (uint64_t)push_words[0] * push_words[2] >= (UINT64_C(1) << 27);
+    if (native) native = metal_matrix_available(d);
+    if (native < 0) {
+        submission_detach(s, 0, 0);
+        submission_release(s);
+        return native;
+    }
     if (native) {
         memcpy(s->metal_dimensions, push_words, 4 * sizeof(uint32_t));
         s->metal_dimensions[4] = (uint32_t)kernel.matrix_layout;
@@ -4783,7 +4792,7 @@ static int matrix_geometry(unsigned long rows, unsigned long inner, unsigned lon
 /* Return the three trailing zero-padding extents packed in bytes. Only
  * native Metal has a measured benefit here. Keep the added work bounded
  * and check all shader index and allocation limits before allocating. */
-unsigned long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel,
+long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel,
         unsigned long batches, unsigned long rows, unsigned long inner, unsigned long columns) {
     if (!buffer || !kernel || !batches || !rows || !inner || !columns ||
         rows > UINT32_MAX - 63u || inner > (1u << 20) || columns > UINT32_MAX - 63u) return 0;
@@ -4813,8 +4822,9 @@ unsigned long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kerne
     if (kernel_image(d, kernel, 1u << 2, &image) < 0 || image.input_bytes != 4 ||
         image.right_bytes != 4 || image.output_bytes != 4 ||
         !native_entry(image.native_entries, "linea_matmul_classify_accelerated", &classifier) ||
-        !matrix_classified_grid(d, push, 1, &grid) || (!d->metal_mps && !native_matrix_pipeline(d, &failure))) return 0;
-    return ((m - rows) << 16) | ((k - inner) << 8) | (n - columns);
+        !matrix_classified_grid(d, push, 1, &grid)) return 0;
+    if (!d->metal_mps && !native_matrix_pipeline(d, &failure)) return failure == -ENODEV ? 0 : failure;
+    return (long)(((m - rows) << 16) | ((k - inner) << 8) | (n - columns));
 }
 
 static int outer_result_count(unsigned long width, unsigned long height, unsigned long *count) {

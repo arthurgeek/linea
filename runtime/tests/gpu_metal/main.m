@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "gpu_metal.h"
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -193,8 +194,9 @@ int main(void) {
         if (!native_queue_fixture() || !native_mps_fixture()) return 1;
         id<MTLSharedEvent> event = [device newSharedEvent];
         if (!event) return 77;
-        struct linea_metal_device *provider = linea_metal_open((__bridge void *)device, (__bridge void *)event);
-        if (!provider) return 77;
+        int failure;
+        struct linea_metal_device *provider = linea_metal_open((__bridge void *)device, (__bridge void *)event, &failure);
+        if (!provider) return failure == -ENODEV ? 77 : 1;
         id<MTLBuffer> left = [device newBufferWithLength:2 * rows * inner * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> right = [device newBufferWithLength:2 * inner * columns * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> output = [device newBufferWithLength:2 * cells * sizeof(float) options:MTLResourceStorageModeShared];

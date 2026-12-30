@@ -205,7 +205,7 @@ extern fn linea_gpu_matmul(left: UInt64, right: UInt64, output: UInt64, kernel: 
 
 extern fn linea_gpu_batched_matmul(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
 
-extern fn linea_gpu_matrix_padding(buffer: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> UInt64
+extern fn linea_gpu_matrix_padding(buffer: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
 
 extern fn linea_gpu_batched_matmul_policy(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Int64
 
@@ -1361,10 +1361,13 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
     internal fn batched_matmul(left: B, right: B, kernel: GpuKernel, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64, accelerated: Bool = false) -> Result[Self, Int64] where carries(.Ok: left) {
         if accelerated && output_bytes == 4 {
             let padding = linea_gpu_matrix_padding(gpu_identity(left), kernel.handle, batches, rows, inner, columns)
+            if padding < 0 {
+                return .Err(padding)
+            }
             if padding != 0 {
                 defer let first = GpuJob.ready(left)?
                 let second = GpuJob.ready(right)?
-                return first.padded_product(second, kernel, batches, rows, inner, columns, padding, transpose_right: false)
+                return first.padded_product(second, kernel, batches, rows, inner, columns, UInt64(padding), transpose_right: false)
             }
         }
         GpuJob.batched_matmul_direct(left, right, kernel, batches, rows, inner, columns, output_bytes: output_bytes, accelerated: accelerated)
@@ -1940,8 +1943,13 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let right_job = right
         if accelerated && output_bytes == 4 {
             let padding = linea_gpu_matrix_padding(gpu_identity(left_job.output), kernel.handle, batches, rows, inner, columns)
+            if padding < 0 {
+                left_job.release()
+                right_job.release()
+                return .Err(padding)
+            }
             if padding != 0 {
-                return left_job.padded_product(right_job, kernel, batches, rows, inner, columns, padding, transpose_right: transpose_right, transpose_left: transpose_left)
+                return left_job.padded_product(right_job, kernel, batches, rows, inner, columns, UInt64(padding), transpose_right: transpose_right, transpose_left: transpose_left)
             }
         }
         left_job.matrix_join(right_job, kernel, batches, rows, inner, columns, output_bytes: output_bytes, retained_pair: retained_pair, transpose_right: transpose_right, accelerated: accelerated, transpose_left: transpose_left)

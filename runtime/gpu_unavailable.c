@@ -105,7 +105,7 @@ long linea_gpu_buffer_like(unsigned long buffer) {
     return -ENODEV;
 }
 
-unsigned long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel, unsigned long batches,
+long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel, unsigned long batches,
                                      unsigned long rows, unsigned long inner, unsigned long columns) {
     (void)buffer;
     (void)kernel;

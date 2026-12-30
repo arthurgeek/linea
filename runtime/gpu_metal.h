@@ -10,7 +10,7 @@
 struct linea_metal_device;
 struct linea_metal_command;
 
-struct linea_metal_device *linea_metal_open(void *device, void *event);
+struct linea_metal_device *linea_metal_open(void *device, void *event, int *failure);
 void linea_metal_close(struct linea_metal_device *device);
 
 /* Standalone native backend primitives. The shared GPU runtime owns device,
