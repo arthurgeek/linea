@@ -57,8 +57,12 @@ fn summarize_field(csv: Str, operation: Str, field: TimingField) -> Option[Summa
                 _ => host,
             }
         }
-        let first = &fields.next().unwrap_or("").parse[Float64]() else |_| { return .None }
-        let last = &fields.next().unwrap_or("").parse[Float64]() else |_| { return .None }
+        let first = &fields.next().unwrap_or("").parse[Float64]() else |_| {
+            return .None
+        }
+        let last = &fields.next().unwrap_or("").parse[Float64]() else |_| {
+            return .None
+        }
         let infinity = Float64.from_bits(9218868437227405312)
         if index != samples.length() || host == 0 || (elapsed == 0 && field != .NativeEncode) || !(first.abs() < infinity && last.abs() < infinity) || &fields.next().is_some() {
             return .None
@@ -137,7 +141,11 @@ fn read_pair(directory: Str, source: PairSource, pair: UInt64, side: Str) -> Opt
     defer let data = fs.read_text(fs.Path.from_str(path.view()).unwrap(), max_bytes: 1048576) else |_| {
         return .None
     }
-    let entry = if side == source.reference { copy(source.reference_entry) } else { copy(source.entry) }
+    let entry = if side == source.reference {
+        copy(source.reference_entry)
+    } else {
+        copy(source.entry)
+    }
     summarize_field(data.view(), entry, source.field)
 }
 
@@ -158,59 +166,92 @@ struct QualifiedPairIdentity {
 
 fn manifest_text(value: borrow json.Value, key: Str) -> Option[String] {
     let field = value.get(key)?.as_str()?
-    if field.length() == 0 { return .None }
+    if field.length() == 0 {
+        return .None
+    }
     var text = String.new()
     &text.append(field).unwrap()
     .Some(text)
 }
 
 fn manifest_value(value: borrow json.Value, key: Str) -> Option[UInt64] {
-    let number = value.get(key)?.as_uint64() else |_| { return .None }
+    let number = value.get(key)?.as_uint64() else |_| {
+        return .None
+    }
     .Some(number)
 }
 
 fn numerical_report_valid(csv: Str, expected: UInt64, max_l2: Float64, exact: Bool, max_absolute: Float64, max_relative: Float64) -> Bool {
     var lines = csv.lines()
-    if &lines.next() != .Some("elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit") { return false }
+    if &lines.next() != .Some("elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit") {
+        return false
+    }
     let row = &lines.next().unwrap_or("")
     var fields = row.split(",").unwrap()
     let count = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
     let mismatches = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
     let finite = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(0)
     let nonfinite = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
-    if count != expected || count == 0 || finite != count || nonfinite != 0 || mismatches > count { return false }
-    if exact && mismatches != 0 { return false }
+    if count != expected || count == 0 || finite != count || nonfinite != 0 || mismatches > count {
+        return false
+    }
+    if exact && mismatches != 0 {
+        return false
+    }
     for index in UInt64(0)..5 {
         if index == 1 {
             let worst = &fields.next().unwrap_or("").parse[UInt64]().unwrap_or(UInt64.max)
-            if worst >= count { return false }
+            if worst >= count {
+                return false
+            }
         } else {
             let value = &fields.next().unwrap_or("").parse[Float64]().unwrap_or(-1.0)
-            if !(value >= 0.0 && value < Float64.from_bits(9218868437227405312)) || (index == 3 && value > max_l2) { return false }
+            if !(value >= 0.0 && value < Float64.from_bits(9218868437227405312)) || (index == 3 && value > max_l2) {
+                return false
+            }
         }
     }
-    let failures = &fields.next().unwrap_or("").parse[UInt64]() else |_| { return false }
-    let reported_absolute = &fields.next().unwrap_or("").parse[Float64]() else |_| { return false }
-    let reported_relative = &fields.next().unwrap_or("").parse[Float64]() else |_| { return false }
-    let reported_l2 = &fields.next().unwrap_or("").parse[Float64]() else |_| { return false }
-    failures == 0 && reported_absolute == max_absolute && reported_relative == max_relative && reported_l2 == max_l2 &&
-        &fields.next().is_none() && &lines.next().is_none()
+    let failures = &fields.next().unwrap_or("").parse[UInt64]() else |_| {
+        return false
+    }
+    let reported_absolute = &fields.next().unwrap_or("").parse[Float64]() else |_| {
+        return false
+    }
+    let reported_relative = &fields.next().unwrap_or("").parse[Float64]() else |_| {
+        return false
+    }
+    let reported_l2 = &fields.next().unwrap_or("").parse[Float64]() else |_| {
+        return false
+    }
+    failures == 0 && reported_absolute == max_absolute && reported_relative == max_relative && reported_l2 == max_l2 && &fields.next().is_none() && &lines.next().is_none()
 }
 
 fn sha256_text(value: Str) -> Bool {
-    if value.length() != 64 { return false }
+    if value.length() != 64 {
+        return false
+    }
     for byte in value.as_bytes() {
         let digit = *byte
-        if !((digit >= 48 && digit <= 57) || (digit >= 97 && digit <= 102)) { return false }
+        if !((digit >= 48 && digit <= 57) || (digit >= 97 && digit <= 102)) {
+            return false
+        }
     }
     true
 }
 
 fn matches_sha256(path: Str, digest: Str) -> Bool {
-    if !sha256_text(digest) { return false }
-    defer let output = process.Command.new("shasum").arg("-a").arg("256").arg("--").arg(path).output(max_bytes: 65536) else |_| { return false }
-    if !output.status.success() { return false }
-    let text = Str.from_bytes(output.stdout.as_slice()) else |_| { return false }
+    if !sha256_text(digest) {
+        return false
+    }
+    defer let output = process.Command.new("shasum").arg("-a").arg("256").arg("--").arg(path).output(max_bytes: 65536) else |_| {
+        return false
+    }
+    if !output.status.success() {
+        return false
+    }
+    let text = Str.from_bytes(output.stdout.as_slice()) else |_| {
+        return false
+    }
     text.length() > 64 && text.slice(0, 64) == .Some(copy(digest)) && text.as_bytes()[64] == 32
 }
 
@@ -223,25 +264,43 @@ test "benchmark digest fields require canonical hexadecimal SHA-256" {
 // Attention retains the token-major forward output and the packed QKV
 // adjoint, in that order. Planes are not an extra output dimension.
 fn attention_workload_valid(config: borrow json.Value) -> Bool {
-    let physical = manifest_value(config, "physical_windows") else { return false }
-    if physical == 0 || physical > 64 || 64 % physical != 0 { return false }
-    let layout = config.get("attention_layout") else { return false }
-    let softmax = config.get("softmax_policy") else { return false }
-    let causal = config.get("causal_mask") else { return false }
-    let scale = config.get("attention_scale") else { return false }
-    let dropout = config.get("dropout_probability") else { return false }
-    let rng = config.get("dropout_rng") else { return false }
-    if layout.as_str() != .Some("packed") || softmax.as_str() != .Some("accelerated") ||
-        causal.as_bool() != .Some(true) || scale.as_float64().unwrap_or(-1.0) != 0.125 ||
-        dropout.as_float64().unwrap_or(-1.0) != 0.0 || rng.as_str() != .Some("disabled") { return false }
+    let physical = manifest_value(config, "physical_windows") else {
+        return false
+    }
+    if physical == 0 || physical > 64 || 64 % physical != 0 {
+        return false
+    }
+    let layout = config.get("attention_layout") else {
+        return false
+    }
+    let softmax = config.get("softmax_policy") else {
+        return false
+    }
+    let causal = config.get("causal_mask") else {
+        return false
+    }
+    let scale = config.get("attention_scale") else {
+        return false
+    }
+    let dropout = config.get("dropout_probability") else {
+        return false
+    }
+    let rng = config.get("dropout_rng") else {
+        return false
+    }
+    if layout.as_str() != .Some("packed") || softmax.as_str() != .Some("accelerated") || causal.as_bool() != .Some(true) || scale.as_float64().unwrap_or(-1.0) != 0.125 || dropout.as_float64().unwrap_or(-1.0) != 0.0 || rng.as_str() != .Some("disabled") {
+        return false
+    }
     let rows = physical * 256
-    if manifest_value(config, "rows") != .Some(rows) ||
-        manifest_value(config, "inner") != .Some(UInt64(64)) ||
-        manifest_value(config, "columns") != .Some(UInt64(1152)) ||
-        manifest_value(config, "batches") != .Some(physical * 6) ||
-        manifest_value(config, "output_elements") != .Some(rows * 1536) { return false }
-    let order = config.get("output_order") else { return false }
-    let entries = order.elements() else { return false }
+    if manifest_value(config, "rows") != .Some(rows) || manifest_value(config, "inner") != .Some(UInt64(64)) || manifest_value(config, "columns") != .Some(UInt64(1152)) || manifest_value(config, "batches") != .Some(physical * 6) || manifest_value(config, "output_elements") != .Some(rows * 1536) {
+        return false
+    }
+    let order = config.get("output_order") else {
+        return false
+    }
+    let entries = order.elements() else {
+        return false
+    }
     entries.length() == 2 && entries[0].as_str() == .Some("forward") && entries[1].as_str() == .Some("gradient")
 }
 
@@ -267,35 +326,72 @@ test "attention qualification rejects stale physical geometry and gradient-only 
 }
 
 fn normalization_workload_valid(config: borrow json.Value, operation: Str) -> Bool {
-    let physical = manifest_value(config, "physical_windows") else { return false }
-    if physical == 0 || physical > 64 { return false }
+    let physical = manifest_value(config, "physical_windows") else {
+        return false
+    }
+    if physical == 0 || physical > 64 {
+        return false
+    }
     let softmax = operation == "softmax" || operation.starts_with("causal-softmax")
-    let rows = physical * 256 * (if softmax { UInt64(6) } else { 1 })
-    let columns = if softmax { UInt64(256) } else { UInt64(384) }
-    let epsilon = if softmax { Float64(0.0) } else { 0.00001 }
-    let requested_epsilon = config.get("normalization_epsilon") else { return false }
-    let causal = config.get("causal_mask") else { return false }
-    manifest_value(config, "rows") == .Some(rows) && manifest_value(config, "columns") == .Some(columns) &&
-        manifest_value(config, "batches") == .Some(UInt64(1)) && manifest_value(config, "inner") == .Some(UInt64(0)) &&
-        manifest_value(config, "output_elements") == .Some(rows * columns) && manifest_value(config, "normalization_axis") == .Some(UInt64(1)) &&
-        requested_epsilon.as_float64().unwrap_or(-1.0) == epsilon && causal.as_bool() == .Some(operation.starts_with("causal-"))
+    let rows = physical * 256 * (if softmax {
+        UInt64(6)
+    } else {
+        1
+    })
+    let columns = if softmax {
+        UInt64(256)
+    } else {
+        UInt64(384)
+    }
+    let epsilon = if softmax {
+        Float64(0.0)
+    } else {
+        0.00001
+    }
+    let requested_epsilon = config.get("normalization_epsilon") else {
+        return false
+    }
+    let causal = config.get("causal_mask") else {
+        return false
+    }
+    manifest_value(config, "rows") == .Some(rows) && manifest_value(config, "columns") == .Some(columns) && manifest_value(config, "batches") == .Some(UInt64(1)) && manifest_value(config, "inner") == .Some(UInt64(0)) && manifest_value(config, "output_elements") == .Some(rows * columns) && manifest_value(config, "normalization_axis") == .Some(UInt64(1)) && requested_epsilon.as_float64().unwrap_or(-1.0) == epsilon && causal.as_bool() == .Some(operation.starts_with("causal-"))
 }
 
 fn reduction_workload_valid(config: borrow json.Value, operation: Str) -> Bool {
     let column = operation.starts_with("sum-columns-")
-    let prefix = if column { "sum-columns-" } else { "sum-" }
-    let suffix = operation.slice(prefix.length(), operation.length()) else { return false }
+    let prefix = if column {
+        "sum-columns-"
+    } else {
+        "sum-"
+    }
+    let suffix = operation.slice(prefix.length(), operation.length()) else {
+        return false
+    }
     var fields = suffix.split("-").unwrap()
-    let first = &fields.next() else { return false }
-    let second = &fields.next() else { return false }
-    if &fields.next().is_some() { return false }
+    let first = &fields.next() else {
+        return false
+    }
+    let second = &fields.next() else {
+        return false
+    }
+    if &fields.next().is_some() {
+        return false
+    }
     let rows = first.parse[UInt64]().unwrap_or(0)
     let columns = second.parse[UInt64]().unwrap_or(0)
-    let block = manifest_value(config, "reduction_block") else { return false }
-    if rows == 0 || columns == 0 || block > rows || (block != 0 && (!column || rows % block != 0)) { return false }
-    manifest_value(config, "rows") == .Some(rows) && manifest_value(config, "columns") == .Some(columns) &&
-        manifest_value(config, "batches") == .Some(UInt64(1)) && manifest_value(config, "inner") == .Some(UInt64(0)) &&
-        manifest_value(config, "output_elements") == .Some(if column { columns } else { rows })
+    let block = manifest_value(config, "reduction_block") else {
+        return false
+    }
+    if rows == 0 || columns == 0 || block > rows || (block != 0 && (!column || rows % block != 0)) {
+        return false
+    }
+    manifest_value(config, "rows") == .Some(rows) && manifest_value(config, "columns") == .Some(columns) && manifest_value(config, "batches") == .Some(UInt64(1)) && manifest_value(config, "inner") == .Some(UInt64(0)) && manifest_value(config, "output_elements") == .Some(
+        if column {
+            columns
+        } else {
+            rows
+        },
+    )
 }
 
 test "normalization qualification binds physical geometry and the causal mask" {
@@ -309,21 +405,32 @@ test "normalization qualification binds physical geometry and the causal mask" {
 // Multi-result evidence follows the logical output order and binds each
 // independently qualified partition to its own report digest.
 fn partition_evidence_valid(binding: borrow json.Value, first: UInt64, total: UInt64) -> Bool {
-    if first == 0 || first >= total { return false }
-    let entry = binding.get("partitions") else { return false }
-    let parts = entry.elements() else { return false }
-    if parts.length() != 2 { return false }
+    if first == 0 || first >= total {
+        return false
+    }
+    let entry = binding.get("partitions") else {
+        return false
+    }
+    let parts = entry.elements() else {
+        return false
+    }
+    if parts.length() != 2 {
+        return false
+    }
     let names = ["forward", "gradient"]
     let offsets = [UInt64(0), first]
     let sizes = [first, total - first]
     for i in UInt64(0)..2 {
         let part = borrow parts[i]
-        let name = part.get("name") else { return false }
-        let digest = part.get("report_sha256") else { return false }
-        if name.as_str() != .Some(copy(names[i])) ||
-            manifest_value(part, "offset") != .Some(offsets[i]) ||
-            manifest_value(part, "elements") != .Some(sizes[i]) ||
-            !sha256_text(digest.as_str().unwrap_or("")) { return false }
+        let name = part.get("name") else {
+            return false
+        }
+        let digest = part.get("report_sha256") else {
+            return false
+        }
+        if name.as_str() != .Some(copy(names[i])) || manifest_value(part, "offset") != .Some(offsets[i]) || manifest_value(part, "elements") != .Some(sizes[i]) || !sha256_text(digest.as_str().unwrap_or("")) {
+            return false
+        }
     }
     true
 }
@@ -341,76 +448,111 @@ test "partition evidence rejects missing and swapped logical outputs" {
 }
 
 fn nonzero_hex(value: Str, length: UInt64) -> Bool {
-    if value.length() != length { return false }
+    if value.length() != length {
+        return false
+    }
     var nonzero = false
     for byte in value.as_bytes() {
         let digit = *byte
-        if !((digit >= 48 && digit <= 57) || (digit >= 97 && digit <= 102)) { return false }
-        if digit != 48 { nonzero = true }
+        if !((digit >= 48 && digit <= 57) || (digit >= 97 && digit <= 102)) {
+            return false
+        }
+        if digit != 48 {
+            nonzero = true
+        }
     }
     nonzero
 }
 
 fn reference_device_valid(reference: borrow json.Value, registry: Str, name: Str) -> Option[()] {
-    if !(nonzero_hex(registry, 16) && name.length() > 0 &&
-        reference.get("metal_registry_id")?.as_str() == .Some(copy(registry)) &&
-        reference.get("device_name")?.as_str() == .Some(copy(name)) &&
-        manifest_value(reference, "metal_device_count") == .Some(UInt64(1)) &&
-        manifest_value(reference, "mps_device_count") == .Some(UInt64(1))) { return .None }
+    if !(nonzero_hex(registry, 16) && name.length() > 0 && reference.get("metal_registry_id")?.as_str() == .Some(copy(registry)) && reference.get("device_name")?.as_str() == .Some(copy(name)) && manifest_value(reference, "metal_device_count") == .Some(UInt64(1)) && manifest_value(reference, "mps_device_count") == .Some(UInt64(1))) {
+        return .None
+    }
     .Some(())
 }
 
 fn physical_device_matches(trace: Str, registry: Str, name: Str, backend: Str) -> Option[()] {
     let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
-    defer let document = json.parse(trace, limits: limits) else |_| { return .None }
+    defer let document = json.parse(trace, limits: limits) else |_| {
+        return .None
+    }
     physical_device_document_matches(borrow document, registry, name, backend)
 }
 
 fn physical_device_document_matches(document: borrow json.Value, registry: Str, name: Str, backend: Str) -> Option[()] {
-    let footer = document.get("linea") else { return .None }
-    if manifest_value(footer, "schema") != .Some(UInt64(2)) ||
-        footer.get("runtime_gpu_only")?.as_bool() != .Some(true) ||
-        footer.get("gpu_requested")?.as_bool() != .Some(true) ||
-        manifest_value(footer, "dropped_events") != .Some(UInt64(0)) ||
-        manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) ||
-        manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) { return .None }
-    let devices = footer.get("gpu_devices") else { return .None }
-    let entries = devices.elements() else { return .None }
-    if entries.length() != 1 { return .None }
+    let footer = document.get("linea") else {
+        return .None
+    }
+    if manifest_value(footer, "schema") != .Some(UInt64(2)) || footer.get("runtime_gpu_only")?.as_bool() != .Some(true) || footer.get("gpu_requested")?.as_bool() != .Some(true) || manifest_value(footer, "dropped_events") != .Some(UInt64(0)) || manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) || manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) {
+        return .None
+    }
+    let devices = footer.get("gpu_devices") else {
+        return .None
+    }
+    let entries = devices.elements() else {
+        return .None
+    }
+    if entries.length() != 1 {
+        return .None
+    }
     let device = borrow entries[0]
     let storage = device.get("storage")?
-    if storage.get("complete")?.as_bool() != .Some(true) ||
-        storage.get("allocated_bytes")?.as_str() != .Some("0") ||
-        storage.get("live_bytes")?.as_str() != .Some("0") { return .None }
+    if storage.get("complete")?.as_bool() != .Some(true) || storage.get("allocated_bytes")?.as_str() != .Some("0") || storage.get("live_bytes")?.as_str() != .Some("0") {
+        return .None
+    }
     let id = manifest_value(device, "device_id").unwrap_or(0)
-    if id == 0 || device.get("backend")?.as_str() != .Some(copy(backend)) { return .None }
+    if id == 0 || device.get("backend")?.as_str() != .Some(copy(backend)) {
+        return .None
+    }
     let metal = device.get("metal_registry_id")?.as_str().unwrap_or("")
     if backend == "vulkan" {
         let uuid = device.get("vulkan_uuid")?.as_str().unwrap_or("")
-        if !nonzero_hex(uuid, 32) || manifest_value(device, "vulkan_physical_count") != .Some(UInt64(1)) ||
-            manifest_value(device, "vulkan_vendor_id") != .Some(UInt64(4203)) ||
-            device.get("name")?.as_str() != .Some(copy(name)) { return .None }
+        if !nonzero_hex(uuid, 32) || manifest_value(device, "vulkan_physical_count") != .Some(UInt64(1)) || manifest_value(device, "vulkan_vendor_id") != .Some(UInt64(4203)) || device.get("name")?.as_str() != .Some(copy(name)) {
+            return .None
+        }
         // With a single Apple GPU visible to both APIs, the Vulkan UUID and
         // singleton Metal registry establish the same physical device. Interop
         // must additionally report the actual exported Metal registry ID.
-        if metal != "0000000000000000" && (metal != registry || device.get("metal_name")?.as_str() != .Some(copy(name))) { return .None }
+        if metal != "0000000000000000" && (metal != registry || device.get("metal_name")?.as_str() != .Some(copy(name))) {
+            return .None
+        }
     } else if backend == "metal" {
-        if metal != registry || device.get("metal_name")?.as_str() != .Some(copy(name)) { return .None }
-    } else { return .None }
-    let raw_events = document.get("traceEvents") else { return .None }
-    let events = raw_events.elements() else { return .None }
+        if metal != registry || device.get("metal_name")?.as_str() != .Some(copy(name)) {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let raw_events = document.get("traceEvents") else {
+        return .None
+    }
+    let events = raw_events.elements() else {
+        return .None
+    }
     var dispatches = UInt64(0)
     for index in UInt64(0)..events.length() {
         let event = borrow events[index]
         let category = event.get("cat")?.as_str().unwrap_or("")
-        if category != "gpu.dispatch" && category != "gpu.metal.command" { continue }
-        if backend == "metal" && category != "gpu.metal.command" { return .None }
-        let args = event.get("args") else { return .None }
-        if manifest_value(args, "device_id") != .Some(id) { return .None }
-        if category == "gpu.metal.command" && metal != registry { return .None }
+        if category != "gpu.dispatch" && category != "gpu.metal.command" {
+            continue
+        }
+        if backend == "metal" && category != "gpu.metal.command" {
+            return .None
+        }
+        let args = event.get("args") else {
+            return .None
+        }
+        if manifest_value(args, "device_id") != .Some(id) {
+            return .None
+        }
+        if category == "gpu.metal.command" && metal != registry {
+            return .None
+        }
         dispatches += 1
     }
-    if dispatches == 0 { return .None }
+    if dispatches == 0 {
+        return .None
+    }
     .Some(())
 }
 
@@ -443,18 +585,19 @@ test "physical identity rejects ambiguous or mismatched GPU evidence" {
 }
 
 fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observations: UInt64, actual_report: Option[Str] = .None, expected_purpose: Str = "primary") -> Option[QualifiedPairIdentity] {
-    defer let record = json.parse(manifest) else |_| { return .None }
-    if manifest_value(borrow record, "schema") != .Some(UInt64(3)) ||
-        record.get("implementation")?.as_str() != .Some(copy(side)) ||
-        !record.get("numerical_qualification")?.as_bool().unwrap_or(false) ||
-        record.get("timing_text")?.as_str() != .Some(copy(csv)) { return .None }
+    defer let record = json.parse(manifest) else |_| {
+        return .None
+    }
+    if manifest_value(borrow record, "schema") != .Some(UInt64(3)) || record.get("implementation")?.as_str() != .Some(copy(side)) || !record.get("numerical_qualification")?.as_bool().unwrap_or(false) || record.get("timing_text")?.as_str() != .Some(copy(csv)) {
+        return .None
+    }
     defer let workload = manifest_text(borrow record, "workload_json")?
-    defer let config = json.parse(workload.view()) else |_| { return .None }
-    if manifest_value(borrow config, "schema") != .Some(UInt64(1)) ||
-        config.get("operation")?.as_str() != .Some(copy(operation)) ||
-        manifest_value(borrow config, "measured") != .Some(observations) ||
-        config.get("precision")?.as_str() != .Some("Float32") ||
-        !config.get("complete_output")?.as_bool().unwrap_or(false) { return .None }
+    defer let config = json.parse(workload.view()) else |_| {
+        return .None
+    }
+    if manifest_value(borrow config, "schema") != .Some(UInt64(1)) || config.get("operation")?.as_str() != .Some(copy(operation)) || manifest_value(borrow config, "measured") != .Some(observations) || config.get("precision")?.as_str() != .Some("Float32") || !config.get("complete_output")?.as_bool().unwrap_or(false) {
+        return .None
+    }
     let expected = manifest_value(borrow config, "output_elements")?
     let rows = manifest_value(borrow config, "rows")?
     let columns = manifest_value(borrow config, "columns")?
@@ -463,7 +606,11 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     let softmax = family == "scalable" && (operation == "softmax" || operation == "causal-softmax" || operation == "causal-softmax-backward")
     let normalization = softmax || (family == "scalable" && (operation == "layernorm" || operation == "layernorm-backward"))
     let reduction = (family == "fixed" || family == "blocked_sum") && operation.starts_with("sum-")
-    let row_limit = if softmax { UInt64(98304) } else { 16384 }
+    let row_limit = if softmax {
+        UInt64(98304)
+    } else {
+        16384
+    }
     if rows == 0 || columns == 0 || batches == 0 || rows > row_limit || columns > 16384 || batches > 384 {
         return .None
     }
@@ -473,84 +620,167 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     let scalar = gelu || normalization || reduction
     if gelu {
         let physical = manifest_value(borrow config, "physical_windows")?
-        if physical == 0 || physical > 64 || rows != physical * 256 || columns != 1536 || batches != 1 || expected != elements * (if family == "gelu_pair" { UInt64(2) } else { 1 }) { return .None }
+        if physical == 0 || physical > 64 || rows != physical * 256 || columns != 1536 || batches != 1 || expected != elements * (if family == "gelu_pair" {
+            UInt64(2)
+        } else {
+            1
+        }) {
+            return .None
+        }
     } else if attention {
-        if !attention_workload_valid(borrow config) { return .None }
+        if !attention_workload_valid(borrow config) {
+            return .None
+        }
     } else if normalization {
-        if !normalization_workload_valid(borrow config, operation) { return .None }
+        if !normalization_workload_valid(borrow config, operation) {
+            return .None
+        }
     } else if reduction {
-        if !reduction_workload_valid(borrow config, operation) { return .None }
+        if !reduction_workload_valid(borrow config, operation) {
+            return .None
+        }
     } else if family == "dense" || family == "batched" {
-        if expected != elements { return .None }
-    } else { return .None }
+        if expected != elements {
+            return .None
+        }
+    } else {
+        return .None
+    }
     let policy = config.get("matrix_policy")?.as_str()?
-    if policy != "strict" && policy != "accelerated" { return .None }
+    if policy != "strict" && policy != "accelerated" {
+        return .None
+    }
     let purpose = config.get("purpose")?.as_str()?
     let request = config.get("provider_request")?.as_str()?
     let backend = match config.get("gpu_backend") {
         Some(field) => field.as_str()?,
         None => "vulkan",
     }
-    if backend != "vulkan" && backend != "metal" { return .None }
-    if request == "generated" && backend != "metal" { return .None }
-    if purpose != expected_purpose || (request != "auto" && request != "vulkan" && request != "mps" && request != "generated") { return .None }
+    if backend != "vulkan" && backend != "metal" {
+        return .None
+    }
+    if request == "generated" && backend != "metal" {
+        return .None
+    }
+    if purpose != expected_purpose || (request != "auto" && request != "vulkan" && request != "mps" && request != "generated") {
+        return .None
+    }
     if purpose == "strict-control" {
-        if policy != "strict" { return .None }
-    } else if policy != "accelerated" { return .None }
+        if policy != "strict" {
+            return .None
+        }
+    } else if policy != "accelerated" {
+        return .None
+    }
     let exact = reduction || (!scalar && !attention && policy == "strict")
-    let l2_limit = if exact { 0.0 } else if gelu || softmax { 0.000002 } else { 0.00001 }
+    let l2_limit = if exact {
+        0.0
+    } else if gelu || softmax {
+        0.000002
+    } else {
+        0.00001
+    }
     let report = record.get("numerical_report")?.as_str()?
-    if actual_report.is_some() && actual_report != .Some(copy(report)) { return .None }
-    let absolute_limit = if exact { 0.0 } else if gelu || softmax { 0.0000002 } else if attention || normalization { 0.00001 } else { 0.001 }
-    let relative_limit = if exact { 0.0 } else if gelu || softmax { 0.000002 } else { 0.00001 }
-    if !numerical_report_valid(report, expected, max_l2: l2_limit, exact: exact, max_absolute: absolute_limit, max_relative: relative_limit) { return .None }
+    if actual_report.is_some() && actual_report != .Some(copy(report)) {
+        return .None
+    }
+    let absolute_limit = if exact {
+        0.0
+    } else if gelu || softmax {
+        0.0000002
+    } else if attention || normalization {
+        0.00001
+    } else {
+        0.001
+    }
+    let relative_limit = if exact {
+        0.0
+    } else if gelu || softmax {
+        0.000002
+    } else {
+        0.00001
+    }
+    if !numerical_report_valid(report, expected, max_l2: l2_limit, exact: exact, max_absolute: absolute_limit, max_relative: relative_limit) {
+        return .None
+    }
     defer let hardware = manifest_text(borrow record, "hardware_id")?
     defer let physical_registry = manifest_text(borrow record, "physical_registry")?
     defer let physical_name = manifest_text(borrow record, "physical_device_name")?
     let device_adapter = record.get("device_adapter_sha256")?.as_str()?
-    if !nonzero_hex(physical_registry.view(), 16) || !sha256_text(device_adapter) || !sha256_text(record.get("reference_device_sha256")?.as_str()?) { return .None }
+    if !nonzero_hex(physical_registry.view(), 16) || !sha256_text(device_adapter) || !sha256_text(record.get("reference_device_sha256")?.as_str()?) {
+        return .None
+    }
     defer let model = manifest_text(borrow record, "device_model")?
     defer let os = manifest_text(borrow record, "os")?
     defer let revision = manifest_text(borrow record, "source_revision")?
     defer let input = manifest_text(borrow record, "input_sha256")?
     defer let numerical = manifest_text(borrow record, "numerical_evidence_json")?
-    defer let binding = json.parse(numerical.view()) else |_| { return .None }
-    if manifest_value(borrow binding, "schema") != .Some(UInt64(2)) ||
-        binding.get("comparison_algorithm")?.as_str() != .Some("f32-elementwise-or-relative-v1") ||
-        !sha256_text(binding.get("comparator_sha256")?.as_str()?) ||
-        binding.get("absolute_limit")?.as_float64().unwrap_or(-1.0) != absolute_limit ||
-        binding.get("relative_limit")?.as_float64().unwrap_or(-1.0) != relative_limit ||
-        binding.get("l2_limit")?.as_float64().unwrap_or(-1.0) != l2_limit { return .None }
+    defer let binding = json.parse(numerical.view()) else |_| {
+        return .None
+    }
+    if manifest_value(borrow binding, "schema") != .Some(UInt64(2)) || binding.get("comparison_algorithm")?.as_str() != .Some("f32-elementwise-or-relative-v1") || !sha256_text(binding.get("comparator_sha256")?.as_str()?) || binding.get("absolute_limit")?.as_float64().unwrap_or(-1.0) != absolute_limit || binding.get("relative_limit")?.as_float64().unwrap_or(-1.0) != relative_limit || binding.get("l2_limit")?.as_float64().unwrap_or(-1.0) != l2_limit {
+        return .None
+    }
     if family == "gelu_pair" || attention {
         let order = config.get("output_order")?.elements()?
-        if order.length() != 2 || order[0].as_str() != .Some("forward") || order[1].as_str() != .Some("gradient") { return .None }
-        let first = if attention { rows * 384 } else { rows * columns }
-        if !partition_evidence_valid(borrow binding, first, expected) { return .None }
+        if order.length() != 2 || order[0].as_str() != .Some("forward") || order[1].as_str() != .Some("gradient") {
+            return .None
+        }
+        let first = if attention {
+            rows * 384
+        } else {
+            rows * columns
+        }
+        if !partition_evidence_valid(borrow binding, first, expected) {
+            return .None
+        }
     }
     let candidate_input = binding.get("candidate_input_sha256")?.as_str()?
     let reference_input = binding.get("reference_input_sha256")?.as_str()?
     let candidate_output = binding.get("candidate_output_sha256")?.as_str()?
     let reference_output = binding.get("reference_output_sha256")?.as_str()?
-    if candidate_input != reference_input || candidate_input != input.view() ||
-        !sha256_text(candidate_output) || !sha256_text(reference_output) ||
-        !sha256_text(binding.get("report_sha256")?.as_str()?) { return .None }
-    let side_output = if side == "linea" { candidate_output } else { reference_output }
-    if record.get("output_sha256")?.as_str() != .Some(side_output) { return .None }
+    if candidate_input != reference_input || candidate_input != input.view() || !sha256_text(candidate_output) || !sha256_text(reference_output) || !sha256_text(binding.get("report_sha256")?.as_str()?) {
+        return .None
+    }
+    let side_output = if side == "linea" {
+        candidate_output
+    } else {
+        reference_output
+    }
+    if record.get("output_sha256")?.as_str() != .Some(side_output) {
+        return .None
+    }
     let provider = record.get("effective_provider")?.as_str()?
     let admissions = manifest_value(borrow record, "observed_native_admissions")?
     let _rejections = manifest_value(borrow record, "observed_native_rejections")?
     let native_provider = provider == "metal_admitted" || provider == "mps_admitted" || provider == "mixed_metal_mps_admitted"
-    if native_provider && (admissions == 0 || policy != "accelerated") || !native_provider && admissions != 0 { return .None }
-    if side == "linea" && (scalar != (provider == "scalar_contract")) { return .None }
+    if native_provider && (admissions == 0 || policy != "accelerated") || !native_provider && admissions != 0 {
+        return .None
+    }
+    if side == "linea" && (scalar != (provider == "scalar_contract")) {
+        return .None
+    }
     if side == "linea" && !scalar {
         if purpose == "primary" || purpose == "provider-control" {
-            if request == "mps" && (provider != "mps_admitted" || _rejections != 0) { return .None }
-            if request == "generated" && (provider != "metal_admitted" || _rejections != 0) { return .None }
-            if request == "vulkan" && admissions != 0 { return .None }
-            if request == "auto" && (purpose == "provider-control" || admissions == 0) { return .None }
+            if request == "mps" && (provider != "mps_admitted" || _rejections != 0) {
+                return .None
+            }
+            if request == "generated" && (provider != "metal_admitted" || _rejections != 0) {
+                return .None
+            }
+            if request == "vulkan" && admissions != 0 {
+                return .None
+            }
+            if request == "auto" && (purpose == "provider-control" || admissions == 0) {
+                return .None
+            }
         } else if purpose == "strict-control" || purpose == "fallback-control" {
-            if admissions != 0 { return .None }
-        } else { return .None }
+            if admissions != 0 {
+                return .None
+            }
+        } else {
+            return .None
+        }
     }
     let compiler = record.get("compiler_sha256")?.as_str()?
     let adapter = record.get("adapter_sha256")?.as_str()?
@@ -560,11 +790,12 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     let version = record.get("implementation_version")?.as_str()?
     let trace_hash = record.get("provider_trace_sha256")?.as_str()?
     let provider_binary = record.get("provider_executable_sha256")?.as_str()?
-    if side == "linea" && (!sha256_text(trace_hash) || provider_binary != binary) { return .None }
-    if provider.length() == 0 || provider == "unknown" || !sha256_text(hardware.view()) || !sha256_text(input.view()) ||
-        !sha256_text(record.get("output_sha256")?.as_str()?) || !sha256_text(record.get("timing_sha256")?.as_str()?) ||
-        !sha256_text(binary) || !sha256_text(compiler) || !sha256_text(adapter) || !sha256_text(source) || !sha256_text(interpreter) ||
-        version.length() == 0 || (side == "linea" && version != revision.view()) { return .None }
+    if side == "linea" && (!sha256_text(trace_hash) || provider_binary != binary) {
+        return .None
+    }
+    if provider.length() == 0 || provider == "unknown" || !sha256_text(hardware.view()) || !sha256_text(input.view()) || !sha256_text(record.get("output_sha256")?.as_str()?) || !sha256_text(record.get("timing_sha256")?.as_str()?) || !sha256_text(binary) || !sha256_text(compiler) || !sha256_text(adapter) || !sha256_text(source) || !sha256_text(interpreter) || version.length() == 0 || (side == "linea" && version != revision.view()) {
+        return .None
+    }
     var builds = String.new()
     "{compiler}/{adapter}/{source}/{interpreter}/{device_adapter}".fmt(&builds).unwrap()
     var executable = String.new()
@@ -575,8 +806,12 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
 fn raw_artifact_path(directory: Str, source: PairSource, pair: UInt64, side: Str, suffix: Str) -> Option[String] {
     defer var path = String.new()
     "{directory}/{source.prefix}-{pair}-{side}.{suffix}.f32".fmt(&path).unwrap()
-    let exists = process.Command.new("test").arg("-e").arg(path.view()).status() else |_| { return .None }
-    if exists.success() || pair == 1 { return .Some(path) }
+    let exists = process.Command.new("test").arg("-e").arg(path.view()).status() else |_| {
+        return .None
+    }
+    if exists.success() || pair == 1 {
+        return .Some(path)
+    }
     // Identical later pairs may omit their raw bytes. The selected first
     // pair's digest is checked by the caller before any numerical comparison.
     var first = String.new()
@@ -585,7 +820,9 @@ fn raw_artifact_path(directory: Str, source: PairSource, pair: UInt64, side: Str
 }
 
 fn raw_artifact_matches(directory: Str, source: PairSource, pair: UInt64, side: Str, suffix: Str, digest: Str) -> Bool {
-    defer let path = raw_artifact_path(directory, source, pair, side, suffix) else { return false }
+    defer let path = raw_artifact_path(directory, source, pair, side, suffix) else {
+        return false
+    }
     matches_sha256(path.view(), digest)
 }
 
@@ -602,7 +839,9 @@ fn report_metric(value: Float64, expected: Float64) -> Bool {
 // Independently recompute the raw output checks. The candidate report is
 // checked against the retained bytes even when its own digest is correct.
 fn verify_raw_report(reference: mem.Slice[UInt8], candidate: mem.Slice[UInt8], count: UInt64, report: Str, absolute: Float64, relative: Float64, l2_limit: Float64) -> Bool {
-    if count == 0 || count > 67108864 || reference.length() != count * 4 || candidate.length() != count * 4 { return false }
+    if count == 0 || count > 67108864 || reference.length() != count * 4 || candidate.length() != count * 4 {
+        return false
+    }
     let strict = absolute == 0.0 && relative == 0.0 && l2_limit == 0.0
     var mismatches = UInt64(0)
     var maximum = Float64(0.0)
@@ -614,29 +853,49 @@ fn verify_raw_report(reference: mem.Slice[UInt8], candidate: mem.Slice[UInt8], c
     for index in UInt64(0)..count {
         let a = f32_word(reference, index * 4)
         let b = f32_word(candidate, index * 4)
-        if (a & exponent) == exponent || (b & exponent) == exponent { return false }
+        if (a & exponent) == exponent || (b & exponent) == exponent {
+            return false
+        }
         if a != b {
-            if strict { return false }
+            if strict {
+                return false
+            }
             mismatches += 1
         }
         let expected = Float64(Float32.from_bits(a))
         let actual = Float64(Float32.from_bits(b))
         let error = (actual - expected).abs()
         let scale = expected.abs()
-        if error > absolute && (scale == 0.0 || error / scale > relative) { return false }
+        if error > absolute && (scale == 0.0 || error / scale > relative) {
+            return false
+        }
         if error > maximum {
             maximum = error
             worst = index
         }
-        let relative_error = error / (if scale < 1e-38 { Float64(1e-38) } else { scale })
-        if relative_error > max_relative { max_relative = relative_error }
+        let relative_error = error / (if scale < 1e-38 {
+            Float64(1e-38)
+        } else {
+            scale
+        })
+        if relative_error > max_relative {
+            max_relative = relative_error
+        }
         squared += error * error
         norm += expected * expected
     }
-    if norm == 0.0 && squared != 0.0 { return false }
-    let l2 = if norm == 0.0 { Float64(0.0) } else { (squared / norm).sqrt() }
+    if norm == 0.0 && squared != 0.0 {
+        return false
+    }
+    let l2 = if norm == 0.0 {
+        Float64(0.0)
+    } else {
+        (squared / norm).sqrt()
+    }
     let rms = (squared / Float64(count)).sqrt()
-    if !(l2 <= l2_limit) || !numerical_report_valid(report, count, l2_limit, strict, absolute, relative) { return false }
+    if !(l2 <= l2_limit) || !numerical_report_valid(report, count, l2_limit, strict, absolute, relative) {
+        return false
+    }
     var lines = report.lines()
     let _ = &lines.next()
     var fields = (&lines.next().unwrap()).split(",").unwrap()
@@ -649,29 +908,35 @@ fn verify_raw_report(reference: mem.Slice[UInt8], candidate: mem.Slice[UInt8], c
     let observed_relative = &fields.next().unwrap().parse[Float64]().unwrap()
     let observed_l2 = &fields.next().unwrap().parse[Float64]().unwrap()
     let observed_rms = &fields.next().unwrap().parse[Float64]().unwrap()
-    observed_mismatches == mismatches && observed_worst == worst &&
-        report_metric(observed_max, maximum) && report_metric(observed_relative, max_relative) &&
-        report_metric(observed_l2, l2) && report_metric(observed_rms, rms)
+    observed_mismatches == mismatches && observed_worst == worst && report_metric(observed_max, maximum) && report_metric(observed_relative, max_relative) && report_metric(observed_l2, l2) && report_metric(observed_rms, rms)
 }
 
 fn causal_output_valid(candidate: mem.Slice[UInt8], reference: mem.Slice[UInt8], count: UInt64, width: UInt64) -> Bool {
-    if width == 0 || count > 67108864 || candidate.length() != count * 4 || reference.length() != count * 4 { return false }
+    if width == 0 || count > 67108864 || candidate.length() != count * 4 || reference.length() != count * 4 {
+        return false
+    }
     for i in UInt64(0)..count {
-        if i % width > (i / width) % width && (f32_word(candidate, i * 4) != 0 || (f32_word(reference, i * 4) & 2147483647) != 0) { return false }
+        if i % width > (i / width) % width && (f32_word(candidate, i * 4) != 0 || (f32_word(reference, i * 4) & 2147483647) != 0) {
+            return false
+        }
     }
     true
 }
 
 test "causal output qualification refuses nonzero or negative zero masked candidates" {
-    let good = [UInt8(0),0,128,63,0,0,0,0,0,0,0,63,0,0,0,63]
-    let wrong = [UInt8(0),0,128,63,0,0,0,128,0,0,0,63,0,0,0,63]
+    let good = [UInt8(0), 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 63, 0, 0, 0, 63]
+    let wrong = [UInt8(0), 0, 128, 63, 0, 0, 0, 128, 0, 0, 0, 63, 0, 0, 0, 63]
     testing.assert(causal_output_valid(good.as_slice(), wrong.as_slice(), 4, 2), "reference signed zero is allowed")?
     testing.assert(!causal_output_valid(wrong.as_slice(), good.as_slice(), 4, 2), "candidate masked value must be positive zero")
 }
 
 fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: QualifiedPairIdentity) -> Bool {
-    defer let workload = json.parse(identity.workload.view()) else |_| { return false }
-    defer let evidence = json.parse(identity.numerical.view()) else |_| { return false }
+    defer let workload = json.parse(identity.workload.view()) else |_| {
+        return false
+    }
+    defer let evidence = json.parse(identity.numerical.view()) else |_| {
+        return false
+    }
     let count = manifest_value(borrow workload, "output_elements").unwrap_or(0)
     let rows = manifest_value(borrow workload, "rows").unwrap_or(0)
     let inner = manifest_value(borrow workload, "inner").unwrap_or(0)
@@ -680,32 +945,70 @@ fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: Q
     let family = workload.get("family").unwrap().as_str().unwrap()
     let operation = workload.get("operation").unwrap().as_str().unwrap()
     let softmax = family == "scalable" && (operation == "softmax" || operation.starts_with("causal-softmax"))
-    let row_limit = if softmax { UInt64(98304) } else { 16384 }
-    if inner > 16384 || rows > row_limit || columns > 16384 || batches > 384 { return false }
+    let row_limit = if softmax {
+        UInt64(98304)
+    } else {
+        16384
+    }
+    if inner > 16384 || rows > row_limit || columns > 16384 || batches > 384 {
+        return false
+    }
     let inputs = if family == "dense" || family == "batched" {
         (rows * inner + inner * columns) * batches
-    } else if family == "attention" { rows * 1536 } else { rows * columns * 2 }
-    if inputs == 0 || inputs > 67108864 || count == 0 || count > 67108864 { return false }
-    {
-        defer let path = raw_artifact_path(directory, source, pair, source.candidate, "input") else { return false }
-        defer let bytes = fs.read_file(fs.Path.from_str(path.view()).unwrap(), max_bytes: inputs * 4).settled() else |_| { return false }
-        if bytes.length() != inputs * 4 { return false }
+    } else if family == "attention" {
+        rows * 1536
+    } else {
+        rows * columns * 2
     }
-    defer let reference_path = raw_artifact_path(directory, source, pair, source.reference, "output") else { return false }
-    defer let candidate_path = raw_artifact_path(directory, source, pair, source.candidate, "output") else { return false }
-    defer let reference = fs.read_file(fs.Path.from_str(reference_path.view()).unwrap(), max_bytes: count * 4).settled() else |_| { return false }
-    defer let candidate = fs.read_file(fs.Path.from_str(candidate_path.view()).unwrap(), max_bytes: count * 4).settled() else |_| { return false }
-    if operation.starts_with("causal-softmax") && !causal_output_valid(candidate.as_slice(), reference.as_slice(), count, columns) { return false }
+    if inputs == 0 || inputs > 67108864 || count == 0 || count > 67108864 {
+        return false
+    }
+    {
+        defer let path = raw_artifact_path(directory, source, pair, source.candidate, "input") else {
+            return false
+        }
+        defer let bytes = fs.read_file(fs.Path.from_str(path.view()).unwrap(), max_bytes: inputs * 4).settled() else |_| {
+            return false
+        }
+        if bytes.length() != inputs * 4 {
+            return false
+        }
+    }
+    defer let reference_path = raw_artifact_path(directory, source, pair, source.reference, "output") else {
+        return false
+    }
+    defer let candidate_path = raw_artifact_path(directory, source, pair, source.candidate, "output") else {
+        return false
+    }
+    defer let reference = fs.read_file(fs.Path.from_str(reference_path.view()).unwrap(), max_bytes: count * 4).settled() else |_| {
+        return false
+    }
+    defer let candidate = fs.read_file(fs.Path.from_str(candidate_path.view()).unwrap(), max_bytes: count * 4).settled() else |_| {
+        return false
+    }
+    if operation.starts_with("causal-softmax") && !causal_output_valid(candidate.as_slice(), reference.as_slice(), count, columns) {
+        return false
+    }
     defer var report_path = String.new()
     "{directory}/{source.prefix}-{pair}-numerical.csv".fmt(&report_path).unwrap()
-    defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| { return false }
+    defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| {
+        return false
+    }
     let absolute = evidence.get("absolute_limit").unwrap().as_float64().unwrap()
     let relative = evidence.get("relative_limit").unwrap().as_float64().unwrap()
     let l2_limit = evidence.get("l2_limit").unwrap().as_float64().unwrap()
-    if !verify_raw_report(reference.as_slice(), candidate.as_slice(), count, report.view(), absolute, relative, l2_limit) { return false }
+    if !verify_raw_report(reference.as_slice(), candidate.as_slice(), count, report.view(), absolute, relative, l2_limit) {
+        return false
+    }
     if family == "gelu_pair" || family == "attention" {
-        let first = if family == "attention" { rows * 384 } else { rows * columns }
-        if !partition_evidence_valid(borrow evidence, first, count) { return false }
+        let first = if family == "attention" {
+            rows * 384
+        } else {
+            rows * columns
+        }
+        if !partition_evidence_valid(borrow evidence, first, count) {
+            return false
+        }
         let parts = evidence.get("partitions").unwrap().elements().unwrap()
         let sizes = [first, count - first]
         let offsets = [UInt64(0), first]
@@ -714,11 +1017,21 @@ fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: Q
             let part = borrow parts[i]
             defer var part_path = String.new()
             "{directory}/{source.prefix}-{pair}-numerical-{names[i]}.csv".fmt(&part_path).unwrap()
-            if !matches_sha256(part_path.view(), part.get("report_sha256").unwrap().as_str().unwrap()) { return false }
-            defer let part_report = fs.read_text(fs.Path.from_str(part_path.view()).unwrap(), max_bytes: 1048576) else |_| { return false }
-            let a = reference.as_slice().subspan(offsets[i] * 4, sizes[i] * 4) else { return false }
-            let b = candidate.as_slice().subspan(offsets[i] * 4, sizes[i] * 4) else { return false }
-            if !verify_raw_report(a, b, sizes[i], part_report.view(), absolute, relative, l2_limit) { return false }
+            if !matches_sha256(part_path.view(), part.get("report_sha256").unwrap().as_str().unwrap()) {
+                return false
+            }
+            defer let part_report = fs.read_text(fs.Path.from_str(part_path.view()).unwrap(), max_bytes: 1048576) else |_| {
+                return false
+            }
+            let a = reference.as_slice().subspan(offsets[i] * 4, sizes[i] * 4) else {
+                return false
+            }
+            let b = candidate.as_slice().subspan(offsets[i] * 4, sizes[i] * 4) else {
+                return false
+            }
+            if !verify_raw_report(a, b, sizes[i], part_report.view(), absolute, relative, l2_limit) {
+                return false
+            }
         }
     }
     true
@@ -762,16 +1075,24 @@ struct ProviderStage {
 }
 
 fn classified_geometry_matches(first: ProviderStage, second: ProviderStage, third: ProviderStage) -> Bool {
-    let scan = copy(first.push) else { return false }
-    let product = copy(second.push) else { return false }
-    let fallback = copy(third.push) else { return false }
+    let scan = copy(first.push) else {
+        return false
+    }
+    let product = copy(second.push) else {
+        return false
+    }
+    let fallback = copy(third.push) else {
+        return false
+    }
     if second.layout != third.layout || product != fallback || product[0] == 0 || product[1] == 0 || product[2] == 0 || product[3] == 0 {
         return false
     }
     // All words are checked UInt32 extents. The output plane must divide
     // the result exactly, and both operand word counts follow its geometry.
     let plane = product[1] * product[3]
-    if product[0] % plane != 0 { return false }
+    if product[0] % plane != 0 {
+        return false
+    }
     let planes = product[0] / plane
     scan == [planes * product[1] * product[2], planes * product[2] * product[3], UInt64(0), 0]
 }
@@ -786,27 +1107,46 @@ fn provider_stage_layout(name: Str, args: borrow json.Value, hardware: Bool) -> 
             Some(field) => field.as_bool()?,
             None => false,
         }
-        return .Some((if left { UInt64(2) } else { 0 }) | (if right { UInt64(1) } else { 0 }))
+        return .Some(
+            (if left {
+                UInt64(2)
+            } else {
+                0
+            }) | (if right {
+                UInt64(1)
+            } else {
+                0
+            }),
+        )
     }
-    .Some(if name.ends_with("_both_transposed") { UInt64(3) } else if name.ends_with("_lhs_transposed") { 2 } else if name.ends_with("_rhs_transposed") { 1 } else { 0 })
+    .Some(
+        if name.ends_with("_both_transposed") {
+            UInt64(3)
+        } else if name.ends_with("_lhs_transposed") {
+            2
+        } else if name.ends_with("_rhs_transposed") {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 fn runtime_provider_evidence(trace: Str, runtime_only: Bool = true) -> Option[ProviderEvidence] {
     // Runtime captures can contain more events than the ordinary JSON
     // document defaults. Keep an explicit bounded diagnostic input budget.
     let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
-    defer let document = json.parse(trace, limits: limits) else |_| { return .None }
+    defer let document = json.parse(trace, limits: limits) else |_| {
+        return .None
+    }
     runtime_provider_document_evidence(borrow document, runtime_only)
 }
 
 fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only: Bool = true) -> Option[ProviderEvidence] {
     let footer = document.get("linea")?
-    if manifest_value(footer, "schema") != .Some(UInt64(2)) ||
-        (runtime_only && footer.get("runtime_gpu_only")?.as_bool() != .Some(true)) ||
-        footer.get("gpu_requested")?.as_bool() != .Some(true) ||
-        manifest_value(footer, "dropped_events") != .Some(UInt64(0)) ||
-        manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) ||
-        manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) { return .None }
+    if manifest_value(footer, "schema") != .Some(UInt64(2)) || (runtime_only && footer.get("runtime_gpu_only")?.as_bool() != .Some(true)) || footer.get("gpu_requested")?.as_bool() != .Some(true) || manifest_value(footer, "dropped_events") != .Some(UInt64(0)) || manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) || manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) {
+        return .None
+    }
     let events = document.get("traceEvents")?.elements()?
     defer var stages: collections.Map[(UInt64, UInt64, UInt64), ProviderStage] = collections.Map.new()
     defer var metal: mem.Vec[(UInt64, UInt64, Int64)] = mem.Vec.new()
@@ -819,19 +1159,29 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
     for index in UInt64(0)..events.length() {
         let event = borrow events[index]
         let category = event.get("cat")?.as_str()?
-        if category != "gpu.dispatch" && category != "gpu.metal.command" { continue }
+        if category != "gpu.dispatch" && category != "gpu.metal.command" {
+            continue
+        }
         let args = event.get("args")?
         let device = manifest_value(args, "device_id")?
         let submission = manifest_value(args, "submission_id")?
         let command = manifest_value(args, "command_id")?
         let stage = manifest_value(args, "stage")?
         let scope = manifest_value(args, "metal_command_stage_count").unwrap_or(0)
-        if device == 0 || submission == 0 || command == 0 || stage > UInt64(UInt32.max) || scope > 64 { return .None }
-        if trace_device != 0 && trace_device != device { return .None }
+        if device == 0 || submission == 0 || command == 0 || stage > UInt64(UInt32.max) || scope > 64 {
+            return .None
+        }
+        if trace_device != 0 && trace_device != device {
+            return .None
+        }
         trace_device = device
-        let outcome = args.get("classifier_outcome")?.as_int64() else |_| { return .None }
+        let outcome = args.get("classifier_outcome")?.as_int64() else |_| {
+            return .None
+        }
         let key = (device, submission, stage)
-        if stages.get(key).is_some() { return .None }
+        if stages.get(key).is_some() {
+            return .None
+        }
         let name = event.get("name")?.as_str()?
         let classifier = name == "linea_matmul_classify" || name == "linea_matmul_classify_accelerated"
         let row_product = name == "linea_matmul_rows"
@@ -841,15 +1191,33 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
         let tiled = name.starts_with("linea_matmul_tiled")
         let accelerated_classifier = name == "linea_matmul_classify_accelerated"
         let native = category == "gpu.metal.command"
-        if standalone && (stage != 0 || outcome != -1 || (row_product && !native)) { return .None }
-        if outcome < -1 || outcome > 1 { return .None }
-        let start_ns = if scope > 0 { args.get("metal_command_start_ns")?.as_str()?.parse[UInt64]().unwrap_or(0) } else { UInt64(0) }
-        let end_ns = if scope > 0 { args.get("metal_command_end_ns")?.as_str()?.parse[UInt64]().unwrap_or(0) } else { UInt64(0) }
-        if scope > 0 && (!native || start_ns == 0 || end_ns <= start_ns) { return .None }
-        if classifier { &classifiers.push(copy(key)).unwrap() }
+        if standalone && (stage != 0 || outcome != -1 || (row_product && !native)) {
+            return .None
+        }
+        if outcome < -1 || outcome > 1 {
+            return .None
+        }
+        let start_ns = if scope > 0 {
+            args.get("metal_command_start_ns")?.as_str()?.parse[UInt64]().unwrap_or(0)
+        } else {
+            UInt64(0)
+        }
+        let end_ns = if scope > 0 {
+            args.get("metal_command_end_ns")?.as_str()?.parse[UInt64]().unwrap_or(0)
+        } else {
+            UInt64(0)
+        }
+        if scope > 0 && (!native || start_ns == 0 || end_ns <= start_ns) {
+            return .None
+        }
+        if classifier {
+            &classifiers.push(copy(key)).unwrap()
+        }
         &stages.insert(key, .{ outcome, command, scope, classifier, product, hardware, accelerated_classifier, tiled, metal = native, start_ns, end_ns, push = fixture_push(args), layout = provider_stage_layout(name, args, hardware)? }).unwrap().release()
         if category == "gpu.dispatch" {
-            if scope != 0 || hardware { return .None }
+            if scope != 0 || hardware {
+                return .None
+            }
             &vulkan_stages.push((device, submission, stage)).unwrap()
             dispatches += 1
             if stage == 0 && (name.starts_with("linea_matmul") || name.starts_with("linea_batched_matmul")) {
@@ -858,59 +1226,90 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
             continue
         }
         if scope > 0 {
-            if stage >= scope { return .None }
+            if stage >= scope {
+                return .None
+            }
             evidence.native_backend = true
             &native_groups.push((device, submission, command, scope)).unwrap()
             if classifier {
-                if stage != 0 || scope != 3 || (outcome != 0 && outcome != 1) { return .None }
+                if stage != 0 || scope != 3 || (outcome != 0 && outcome != 1) {
+                    return .None
+                }
                 evidence.products += 1
                 continue
             }
             if product {
-                if outcome == -1 { evidence.products += 1 }
-                else if stage != 2 || scope != 3 || (outcome != 0 && outcome != 1) { return .None }
+                if outcome == -1 {
+                    evidence.products += 1
+                } else if stage != 2 || scope != 3 || (outcome != 0 && outcome != 1) {
+                    return .None
+                }
                 continue
             }
-            if outcome == -1 { continue }
+            if outcome == -1 {
+                continue
+            }
         }
-        if stage != 1 || (name != "linea_metal_matrix_product" && name != "linea_mps_matrix_product") { return .None }
+        if stage != 1 || (name != "linea_metal_matrix_product" && name != "linea_mps_matrix_product") {
+            return .None
+        }
         if outcome == 1 {
             evidence.admitted += 1
-            if name == "linea_mps_matrix_product" { evidence.mps += 1 }
+            if name == "linea_mps_matrix_product" {
+                evidence.mps += 1
+            }
         } else if outcome == 0 {
             evidence.rejected += 1
-        } else { return .None }
+        } else {
+            return .None
+        }
         &metal.push((device, submission, outcome)).unwrap()
     }
     if evidence.native_backend {
-        if dispatches != 0 { return .None }
+        if dispatches != 0 {
+            return .None
+        }
         for read entry in native_groups {
             let (device, submission, command, scope) = copy(entry)
             for stage in UInt64(0)..scope {
                 let record = stages.get((device, submission, stage))?
-                if (*record).command != command || (*record).scope != scope { return .None }
+                if (*record).command != command || (*record).scope != scope {
+                    return .None
+                }
             }
             let first = stages.get((device, submission, UInt64(0)))?
             for stage in UInt64(0)..scope {
                 let record = stages.get((device, submission, stage))?
-                if !(*record).metal || (*record).start_ns != (*first).start_ns || (*record).end_ns != (*first).end_ns { return .None }
+                if !(*record).metal || (*record).start_ns != (*first).start_ns || (*record).end_ns != (*first).end_ns {
+                    return .None
+                }
             }
             if (*first).classifier {
-                if scope != 3 { return .None }
+                if scope != 3 {
+                    return .None
+                }
                 let accelerated = stages.get((device, submission, UInt64(1)))?
                 let fallback = stages.get((device, submission, UInt64(2)))?
-                if !(*accelerated).hardware || !(*fallback).product || (*accelerated).outcome != (*first).outcome || (*fallback).outcome != (*first).outcome { return .None }
+                if !(*accelerated).hardware || !(*fallback).product || (*accelerated).outcome != (*first).outcome || (*fallback).outcome != (*first).outcome {
+                    return .None
+                }
             }
         }
-    } else if dispatches == 0 { return .None }
+    } else if dispatches == 0 {
+        return .None
+    }
     for read entry in vulkan_stages {
         let (device, submission, stage) = copy(entry)
-        if stage == 0 { continue }
+        if stage == 0 {
+            continue
+        }
         let _ = stages.get((device, submission, stage - 1))?
         let record = stages.get((device, submission, stage))?
         if (*record).outcome >= 0 && ((*record).product || (*record).tiled) {
             let first = stages.get((device, submission, UInt64(0)))?
-            if !(*first).classifier { return .None }
+            if !(*first).classifier {
+                return .None
+            }
         }
     }
     // Every classifier needs its complete classified composition, even if
@@ -918,18 +1317,30 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
     // command for each stage; ordinary tiled Vulkan uses one command.
     for read entry in classifiers {
         let (device, submission, stage) = copy(entry)
-        if stage != 0 { return .None }
+        if stage != 0 {
+            return .None
+        }
         let first = stages.get((device, submission, UInt64(0)))?
         let second = stages.get((device, submission, UInt64(1)))?
         let third = stages.get((device, submission, UInt64(2)))?
-        if stages.get((device, submission, UInt64(3))).is_some() || !classified_geometry_matches(*first, *second, *third) { return .None }
-        if !(*third).product || (*first).outcome != (*second).outcome || (*first).outcome != (*third).outcome { return .None }
+        if stages.get((device, submission, UInt64(3))).is_some() || !classified_geometry_matches(*first, *second, *third) {
+            return .None
+        }
+        if !(*third).product || (*first).outcome != (*second).outcome || (*first).outcome != (*third).outcome {
+            return .None
+        }
         if (*first).metal {
-            if !(*first).accelerated_classifier || (*first).scope != 3 || !(*second).hardware || !(*second).metal || !(*third).metal { return .None }
+            if !(*first).accelerated_classifier || (*first).scope != 3 || !(*second).hardware || !(*second).metal || !(*third).metal {
+                return .None
+            }
         } else if (*first).accelerated_classifier {
-            if (*first).scope != 0 || (*second).scope != 0 || (*third).scope != 0 || !(*second).metal || !(*second).hardware || (*third).metal || (*first).outcome < 0 || (*first).command == (*second).command || (*first).command == (*third).command || (*second).command == (*third).command { return .None }
+            if (*first).scope != 0 || (*second).scope != 0 || (*third).scope != 0 || !(*second).metal || !(*second).hardware || (*third).metal || (*first).outcome < 0 || (*first).command == (*second).command || (*first).command == (*third).command || (*second).command == (*third).command {
+                return .None
+            }
         } else {
-            if (*first).scope != 0 || (*second).scope != 0 || (*third).scope != 0 || (*second).metal || (*third).metal || !(*second).tiled || (*first).command != (*second).command || (*first).command != (*third).command { return .None }
+            if (*first).scope != 0 || (*second).scope != 0 || (*third).scope != 0 || (*second).metal || (*third).metal || !(*second).tiled || (*first).command != (*second).command || (*first).command != (*third).command {
+                return .None
+            }
         }
     }
     for read entry in metal {
@@ -937,8 +1348,12 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
         let classifier = stages.get((device, submission, UInt64(0)))?
         let accelerated = stages.get((device, submission, UInt64(1)))?
         let fallback = stages.get((device, submission, UInt64(2)))?
-        if !(*classifier).accelerated_classifier || !(*accelerated).hardware || !(*accelerated).metal || !(*fallback).product || (*classifier).outcome != outcome || (*fallback).outcome != outcome { return .None }
-        if evidence.native_backend && ((*classifier).scope != 3 || (*accelerated).scope != 3 || (*fallback).scope != 3) { return .None }
+        if !(*classifier).accelerated_classifier || !(*accelerated).hardware || !(*accelerated).metal || !(*fallback).product || (*classifier).outcome != outcome || (*fallback).outcome != outcome {
+            return .None
+        }
+        if evidence.native_backend && ((*classifier).scope != 3 || (*accelerated).scope != 3 || (*fallback).scope != 3) {
+            return .None
+        }
     }
     .Some(evidence)
 }
@@ -954,11 +1369,15 @@ struct FixtureProduct {
 
 fn fixture_push(args: borrow json.Value) -> Option[[UInt64; 4]] {
     let values = args.get("push")?.elements()?
-    if values.length() != 4 { return .None }
+    if values.length() != 4 {
+        return .None
+    }
     var push: [UInt64; 4] = mem.filled(0)
     for i in UInt64(0)..4 {
         push[i] = values[i].as_uint64().unwrap_or(UInt64.max)
-        if push[i] > UInt64(UInt32.max) { return .None }
+        if push[i] > UInt64(UInt32.max) {
+            return .None
+        }
     }
     .Some(push)
 }
@@ -967,50 +1386,94 @@ fn fixture_push(args: borrow json.Value) -> Option[[UInt64; 4]] {
 // transposed, rejected, selected adjoint and padded products. Validate its
 // intended geometry only after the general trace reconciler has succeeded.
 fn matrix_provider_fixture(trace: Str, backend: Str, provider: Str, require_packed: Bool) -> Bool {
-    if (backend != "metal" && backend != "vulkan") || (provider != "linea_mps_matrix_product" && provider != "linea_metal_matrix_product") { return false }
+    if (backend != "metal" && backend != "vulkan") || (provider != "linea_mps_matrix_product" && provider != "linea_metal_matrix_product") {
+        return false
+    }
     let native = backend == "metal"
-    let evidence = runtime_provider_evidence(trace, runtime_only: false) else { return false }
-    if evidence.native_backend != native { return false }
-    defer let document = json.parse(trace) else |_| { return false }
+    let evidence = runtime_provider_evidence(trace, runtime_only: false) else {
+        return false
+    }
+    if evidence.native_backend != native {
+        return false
+    }
+    defer let document = json.parse(trace) else |_| {
+        return false
+    }
     let events = document.get("traceEvents").unwrap().elements().unwrap()
     defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
     var irregular_fallback = UInt64(0)
     var packed_scans = UInt64(0)
     for read event in events {
-        if event.get("cat").unwrap().as_str() != .Some("gpu.metal.command") { continue }
+        if event.get("cat").unwrap().as_str() != .Some("gpu.metal.command") {
+            continue
+        }
         let args = event.get("args").unwrap()
         let entry = event.get("name").unwrap().as_str().unwrap()
-        let push = fixture_push(args) else { return false }
+        let push = fixture_push(args) else {
+            return false
+        }
         let outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2)
         if entry == "linea_metal_matrix_product" || entry == "linea_mps_matrix_product" {
-            if (native || outcome == 1) && entry != provider { return false }
-            let transposed = args.get("metal_right_transposed") else { return false }
-            let right = transposed.as_bool() else { return false }
-            let left_field = args.get("metal_left_transposed") else { return false }
-            let left = left_field.as_bool() else { return false }
+            if (native || outcome == 1) && entry != provider {
+                return false
+            }
+            let transposed = args.get("metal_right_transposed") else {
+                return false
+            }
+            let right = transposed.as_bool() else {
+                return false
+            }
+            let left_field = args.get("metal_left_transposed") else {
+                return false
+            }
+            let left = left_field.as_bool() else {
+                return false
+            }
             &products.push(.{ submission = manifest_value(args, "submission_id").unwrap(), outcome, transposed = right, left_transposed = left, push }).unwrap()
         } else if entry == "linea_batched_matmul_rhs_transposed" && push == [UInt64(3146496), 4097, 65, 384] {
-            if outcome != -1 || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) { return false }
+            if outcome != -1 || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) {
+                return false
+            }
             irregular_fallback += 1
         } else if require_packed && entry == "linea_matmul_classify_accelerated" {
-            if args.get("classifier_algorithm").is_none() || args.get("classifier_algorithm").unwrap().as_str() != .Some("packed_uint4") || manifest_value(args, "elements_per_thread") != .Some(UInt64(4)) { return false }
+            if args.get("classifier_algorithm").is_none() || args.get("classifier_algorithm").unwrap().as_str() != .Some("packed_uint4") || manifest_value(args, "elements_per_thread") != .Some(UInt64(4)) {
+                return false
+            }
             let x = manifest_value(args, "groups_x").unwrap_or(0)
             let y = manifest_value(args, "groups_y").unwrap_or(0)
-            let scan = if push[0] > push[1] { push[0] } else { push[1] }
-            if x == 0 || y == 0 || x > UInt64(UInt32.max) || y > UInt64(UInt32.max) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || x * y != (scan + 255) / 256 { return false }
+            let scan = if push[0] > push[1] {
+                push[0]
+            } else {
+                push[1]
+            }
+            if x == 0 || y == 0 || x > UInt64(UInt32.max) || y > UInt64(UInt32.max) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || x * y != (scan + 255) / 256 {
+                return false
+            }
             packed_scans += 1
         }
     }
     &products.sort_by(|a, b| a.submission < b.submission)
-    let total = if native { UInt64(13) } else { 10 }
-    if (native && irregular_fallback != 1) || (require_packed && (!native || packed_scans != total)) { return false }
+    let total = if native {
+        UInt64(13)
+    } else {
+        10
+    }
+    if (native && irregular_fallback != 1) || (require_packed && (!native || packed_scans != total)) {
+        return false
+    }
     matrix_fixture_products_match(products.as_slice(), native)
 }
 
 fn matrix_fixture_products_match(products: mem.Slice[FixtureProduct], native: Bool) -> Bool {
-    let expected: [Int64; 13] = [1,1,1,0,0,0,1,1,1,1,1,0,1]
-    let total = if native { UInt64(13) } else { 10 }
-    if products.length() != total { return false }
+    let expected: [Int64; 13] = [1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 0, 1]
+    let total = if native {
+        UInt64(13)
+    } else {
+        10
+    }
+    if products.length() != total {
+        return false
+    }
     for i in UInt64(0)..total {
         let product = copy(products[i])
         let dimensions = if i < 6 {
@@ -1022,19 +1485,27 @@ fn matrix_fixture_products_match(products: mem.Slice[FixtureProduct], native: Bo
         } else {
             [UInt64(3194880), 4160, 96, 384]
         }
-        if product.submission == 0 || (i > 0 && product.submission <= products[i - 1].submission) ||
-            product.outcome != expected[i] || product.transposed != (i == 2 || i == 8 || i == 12) ||
-            product.left_transposed != (i == 9) || product.push != dimensions { return false }
+        if product.submission == 0 || (i > 0 && product.submission <= products[i - 1].submission) || product.outcome != expected[i] || product.transposed != (i == 2 || i == 8 || i == 12) || product.left_transposed != (i == 9) || product.push != dimensions {
+            return false
+        }
     }
     true
 }
 
 test "native matrix fixture requires direct adjoint layouts" {
     let shapes = [[UInt64(262144), 256, 512, 512], [262144, 512, 512, 512], [1048576, 8192, 384, 128], [3194880, 4160, 96, 384]]
-    let outcomes: [Int64; 13] = [1,1,1,0,0,0,1,1,1,1,1,0,1]
+    let outcomes: [Int64; 13] = [1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 0, 1]
     defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
     for i in UInt64(0)..13 {
-        let shape = if i < 6 { UInt64(0) } else if i < 10 { 1 } else if i < 12 { 2 } else { 3 }
+        let shape = if i < 6 {
+            UInt64(0)
+        } else if i < 10 {
+            1
+        } else if i < 12 {
+            2
+        } else {
+            3
+        }
         &products.push(.{ submission = i + 1, outcome = outcomes[i], transposed = i == 2 || i == 8 || i == 12, left_transposed = i == 9, push = copy(shapes[shape]) }).unwrap()
     }
     testing.assert(matrix_fixture_products_match(products.as_slice(), true), "direct layout fixture")?
@@ -1051,11 +1522,19 @@ test "native matrix fixture requires direct adjoint layouts" {
 // logical geometry; padding to 64 would conceal a missing direct MPS path.
 fn medium_matrix_products_match(products: mem.Slice[FixtureProduct]) -> Bool {
     let shapes = [[UInt64(98304), 128, 128, 768], [98304, 768, 128, 128], [16384, 128, 768, 128], [393216, 128, 32, 128], [98304, 128, 128, 32], [98304, 32, 128, 128], [1024, 32, 8192, 32]]
-    if products.length() != 42 { return false }
+    if products.length() != 42 {
+        return false
+    }
     for i in UInt64(0)..products.length() {
         let product = copy(products[i])
-        let outcome = if i % 3 == 1 { Int64(0) } else { Int64(1) }
-        if product.submission == 0 || (i > 0 && product.submission <= products[i - 1].submission) || product.outcome != outcome || product.transposed != (i / 3 % 2 == 1) || product.left_transposed || product.push != shapes[i / 6] { return false }
+        let outcome = if i % 3 == 1 {
+            Int64(0)
+        } else {
+            Int64(1)
+        }
+        if product.submission == 0 || (i > 0 && product.submission <= products[i - 1].submission) || product.outcome != outcome || product.transposed != (i / 3 % 2 == 1) || product.left_transposed || product.push != shapes[i / 6] {
+            return false
+        }
     }
     true
 }
@@ -1064,7 +1543,19 @@ test "medium matrix fixture refuses a substituted layout or outcome" {
     let shapes = [[UInt64(98304), 128, 128, 768], [98304, 768, 128, 128], [16384, 128, 768, 128], [393216, 128, 32, 128], [98304, 128, 128, 32], [98304, 32, 128, 128], [1024, 32, 8192, 32]]
     defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
     for i in UInt64(0)..42 {
-        &products.push(.{ submission = i + 1, outcome = if i % 3 == 1 { Int64(0) } else { Int64(1) }, transposed = i / 3 % 2 == 1, left_transposed = false, push = copy(shapes[i / 6]) }).unwrap()
+        &products.push(
+            .{
+                submission = i + 1,
+                outcome = if i % 3 == 1 {
+                    Int64(0)
+                } else {
+                    Int64(1)
+                },
+                transposed = i / 3 % 2 == 1,
+                left_transposed = false,
+                push = copy(shapes[i / 6]),
+            },
+        ).unwrap()
     }
     testing.assert(medium_matrix_products_match(products.as_slice()), "valid medium fixture rejected")?
     products[3].transposed = false
@@ -1081,22 +1572,44 @@ test "medium matrix fixture refuses a substituted layout or outcome" {
 }
 
 fn medium_matrix_provider_fixture(trace: Str) -> Bool {
-    defer let document = json.parse(trace) else |_| { return false }
-    let evidence = runtime_provider_document_evidence(borrow document, runtime_only: true) else { return false }
-    if !evidence.native_backend || evidence.admitted != 28 || evidence.rejected != 14 || evidence.mps != 28 { return false }
+    defer let document = json.parse(trace) else |_| {
+        return false
+    }
+    let evidence = runtime_provider_document_evidence(borrow document, runtime_only: true) else {
+        return false
+    }
+    if !evidence.native_backend || evidence.admitted != 28 || evidence.rejected != 14 || evidence.mps != 28 {
+        return false
+    }
     let events = document.get("traceEvents").unwrap().elements().unwrap()
     defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
     for read event in events {
-        if event.get("cat").unwrap().as_str() != .Some("gpu.metal.command") { continue }
+        if event.get("cat").unwrap().as_str() != .Some("gpu.metal.command") {
+            continue
+        }
         let entry = event.get("name").unwrap().as_str().unwrap()
-        if entry == "linea_metal_matrix_product" { return false }
-        if entry != "linea_mps_matrix_product" { continue }
+        if entry == "linea_metal_matrix_product" {
+            return false
+        }
+        if entry != "linea_mps_matrix_product" {
+            continue
+        }
         let args = event.get("args").unwrap()
-        let push = fixture_push(args) else { return false }
-        let transposed = args.get("metal_right_transposed") else { return false }
-        let right = transposed.as_bool() else { return false }
-        let left_field = args.get("metal_left_transposed") else { return false }
-        let left = left_field.as_bool() else { return false }
+        let push = fixture_push(args) else {
+            return false
+        }
+        let transposed = args.get("metal_right_transposed") else {
+            return false
+        }
+        let right = transposed.as_bool() else {
+            return false
+        }
+        let left_field = args.get("metal_left_transposed") else {
+            return false
+        }
+        let left = left_field.as_bool() else {
+            return false
+        }
         &products.push(.{ submission = manifest_value(args, "submission_id").unwrap(), outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2), transposed = right, left_transposed = left, push }).unwrap()
     }
     &products.sort_by(|a, b| a.submission < b.submission)
@@ -1110,44 +1623,61 @@ fn summary_stage_count(stages: borrow json.Value, name: Str, maximum: UInt64) ->
     var result: [UInt64; 3] = mem.filled(0)
     let fields = ["unknown", "rejected", "admitted"]
     for index in UInt64(0)..3 {
-        let count = stage.get(fields[index])?.as_str()?.parse[UInt64]() else |_| { return .None }
-        if count > maximum { return .None }
+        let count = stage.get(fields[index])?.as_str()?.parse[UInt64]() else |_| {
+            return .None
+        }
+        if count > maximum {
+            return .None
+        }
         result[index] = count
     }
     .Some(result)
 }
 
 fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] = .None) -> Option[ProviderEvidence] {
-    defer let document = json.parse(summary) else |_| { return .None }
+    defer let document = json.parse(summary) else |_| {
+        return .None
+    }
     let footer = document.get("linea")?
-    if manifest_value(footer, "schema") != .Some(UInt64(2)) ||
-        footer.get("runtime_gpu_only")?.as_bool() != .Some(true) ||
-        footer.get("runtime_summary_only")?.as_bool() != .Some(true) ||
-        footer.get("classifier_readback")?.as_bool() != .Some(true) ||
-        footer.get("gpu_requested")?.as_bool() != .Some(true) ||
-        manifest_value(footer, "dropped_events") != .Some(UInt64(0)) ||
-        manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) ||
-        manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) { return .None }
+    if manifest_value(footer, "schema") != .Some(UInt64(2)) || footer.get("runtime_gpu_only")?.as_bool() != .Some(true) || footer.get("runtime_summary_only")?.as_bool() != .Some(true) || footer.get("classifier_readback")?.as_bool() != .Some(true) || footer.get("gpu_requested")?.as_bool() != .Some(true) || manifest_value(footer, "dropped_events") != .Some(UInt64(0)) || manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) || manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) {
+        return .None
+    }
     let devices = footer.get("gpu_devices")?.elements()?
-    if devices.length() != 1 { return .None }
+    if devices.length() != 1 {
+        return .None
+    }
     let device = borrow devices[0]
     let backend = device.get("backend")?.as_str()?
-    if manifest_value(device, "device_id").unwrap_or(0) == 0 { return .None }
+    if manifest_value(device, "device_id").unwrap_or(0) == 0 {
+        return .None
+    }
     if backend == "metal" {
-        if !nonzero_hex(device.get("metal_registry_id")?.as_str()?, 16) { return .None }
+        if !nonzero_hex(device.get("metal_registry_id")?.as_str()?, 16) {
+            return .None
+        }
     } else if backend == "vulkan" {
-        if !nonzero_hex(device.get("vulkan_uuid")?.as_str()?, 32) { return .None }
-    } else { return .None }
+        if !nonzero_hex(device.get("vulkan_uuid")?.as_str()?, 32) {
+            return .None
+        }
+    } else {
+        return .None
+    }
     let events = document.get("traceEvents")?.elements()?
     for index in UInt64(0)..events.length() {
-        if events[index].get("cat")?.as_str()?.starts_with("gpu.") { return .None }
+        if events[index].get("cat")?.as_str()?.starts_with("gpu.") {
+            return .None
+        }
     }
     let storage = device.get("storage")?
-    if storage.get("complete")?.as_bool() != .Some(true) ||
-        storage.get("allocated_bytes")?.as_str() != .Some("0") ||
-        storage.get("live_bytes")?.as_str() != .Some("0") { return .None }
-    let observed = device.get("observed_events")?.as_str()?.parse[UInt64]() else |_| { return .None }
-    if observed == 0 || observed > UInt64.max / 32 { return .None }
+    if storage.get("complete")?.as_bool() != .Some(true) || storage.get("allocated_bytes")?.as_str() != .Some("0") || storage.get("live_bytes")?.as_str() != .Some("0") {
+        return .None
+    }
+    let observed = device.get("observed_events")?.as_str()?.parse[UInt64]() else |_| {
+        return .None
+    }
+    if observed == 0 || observed > UInt64.max / 32 {
+        return .None
+    }
     let stages = device.get("provider_stages")?
     let ordered = summary_stage_count(stages, "ordered_classifier", observed)?
     let accelerated = summary_stage_count(stages, "accelerated_classifier", observed)?
@@ -1155,7 +1685,9 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     let metal = summary_stage_count(stages, "metal_product", observed)?
     let tiled = summary_stage_count(stages, "tiled_product", observed)?
     let portable = summary_stage_count(stages, "portable_product", observed)?
-    if ordered[0] != 0 || accelerated[0] != 0 || mps[0] != 0 || metal[0] != 0 { return .None }
+    if ordered[0] != 0 || accelerated[0] != 0 || mps[0] != 0 || metal[0] != 0 {
+        return .None
+    }
     var stage_total = UInt64(0)
     for counts in [copy(ordered), copy(accelerated), copy(mps), copy(metal), copy(tiled), copy(portable)] {
         stage_total += counts[0] + counts[1] + counts[2]
@@ -1166,16 +1698,23 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     if stages.get("row_product").is_some() || stages.get("seeded_product").is_some() {
         let rows = summary_stage_count(stages, "row_product", observed)?
         let seeded = summary_stage_count(stages, "seeded_product", observed)?
-        if rows[1] != 0 || rows[2] != 0 || seeded[1] != 0 || seeded[2] != 0 { return .None }
-        if rows[0] != 0 && (backend != "metal" || policy == "strict") { return .None }
+        if rows[1] != 0 || rows[2] != 0 || seeded[1] != 0 || seeded[2] != 0 {
+            return .None
+        }
+        if rows[0] != 0 && (backend != "metal" || policy == "strict") {
+            return .None
+        }
         standalone = rows[0] + seeded[0]
         stage_total += standalone
     }
-    if stage_total > observed { return .None }
+    if stage_total > observed {
+        return .None
+    }
     for outcome in UInt64(1)..3 {
         let classified = ordered[outcome] + accelerated[outcome]
-        if mps[outcome] + metal[outcome] != accelerated[outcome] ||
-            tiled[outcome] != ordered[outcome] || portable[outcome] != classified { return .None }
+        if mps[outcome] + metal[outcome] != accelerated[outcome] || tiled[outcome] != ordered[outcome] || portable[outcome] != classified {
+            return .None
+        }
     }
     let admitted = mps[2] + metal[2]
     let rejected = mps[1] + metal[1]
@@ -1183,31 +1722,54 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     let metal_observed = metal[1] + metal[2]
     // Vulkan interop retires a rejected MPS candidate through its indirect
     // Metal alternative. Native Metal records the provisional MPS stage.
-    let incompatible_mps_stages = if backend == "metal" { metal_observed } else { metal[2] }
+    let incompatible_mps_stages = if backend == "metal" {
+        metal_observed
+    } else {
+        metal[2]
+    }
     let requested = device.get("requested_matrix_provider")?.as_str()?
     let float_mode = device.get("float32_mode")?.as_str()?
-    if (requested != "auto" && requested != "mps" && requested != "vulkan" && requested != "generated") ||
-        (float_mode != "software" && float_mode != "guarded" && float_mode != "native") { return .None }
-    if requested == "mps" && incompatible_mps_stages != 0 || requested == "generated" && (backend != "metal" || mps_observed != 0) || requested == "vulkan" && (mps_observed != 0 || metal_observed != 0) { return .None }
+    if (requested != "auto" && requested != "mps" && requested != "vulkan" && requested != "generated") || (float_mode != "software" && float_mode != "guarded" && float_mode != "native") {
+        return .None
+    }
+    if requested == "mps" && incompatible_mps_stages != 0 || requested == "generated" && (backend != "metal" || mps_observed != 0) || requested == "vulkan" && (mps_observed != 0 || metal_observed != 0) {
+        return .None
+    }
     match device.get("resolved_matrix_provider") {
         Some(resolution) => {
             let resolved = resolution.as_str()?
-            if requested != "auto" && requested != resolved { return .None }
+            if requested != "auto" && requested != resolved {
+                return .None
+            }
             if resolved == "auto" {
-                if backend != "vulkan" || mps_observed != 0 { return .None }
+                if backend != "vulkan" || mps_observed != 0 {
+                    return .None
+                }
             } else if resolved == "mps" {
-                if incompatible_mps_stages != 0 { return .None }
+                if incompatible_mps_stages != 0 {
+                    return .None
+                }
             } else if resolved == "generated" {
-                if backend != "metal" || mps_observed != 0 { return .None }
+                if backend != "metal" || mps_observed != 0 {
+                    return .None
+                }
             } else if resolved == "vulkan" {
-                if mps_observed != 0 || metal_observed != 0 { return .None }
-            } else { return .None }
+                if mps_observed != 0 || metal_observed != 0 {
+                    return .None
+                }
+            } else {
+                return .None
+            }
         },
         None => (),
     }
-    if policy == "strict" && (admitted != 0 || accelerated[1] != 0 || accelerated[2] != 0) { return .None }
+    if policy == "strict" && (admitted != 0 || accelerated[1] != 0 || accelerated[2] != 0) {
+        return .None
+    }
     let products = ordered[1] + ordered[2] + accelerated[1] + accelerated[2] + tiled[0] + portable[0] + standalone
-    if products == 0 || (expected.is_some() && expected != .Some(products)) { return .None }
+    if products == 0 || (expected.is_some() && expected != .Some(products)) {
+        return .None
+    }
     .Some(.{ admitted, rejected, mps = mps[2], products, native_backend = backend == "metal" })
 }
 
@@ -1269,21 +1831,49 @@ struct FixtureOrder {
 // small and partial-group case. The fixture also submits ordinary reductions
 // and maps, so only the expected pair stages are counted here.
 fn finite_pair_fixture(trace: Str, collection: Bool = false) -> Bool {
-    defer let document = json.parse(trace) else |_| { return false }
-    let evidence = runtime_provider_document_evidence(borrow document) else { return false }
-    if !evidence.native_backend { return false }
-    let footer = document.get("linea") else { return false }
-    let devices = footer.get("gpu_devices") else { return false }
-    let entries = devices.elements() else { return false }
-    if entries.length() != 1 { return false }
+    defer let document = json.parse(trace) else |_| {
+        return false
+    }
+    let evidence = runtime_provider_document_evidence(borrow document) else {
+        return false
+    }
+    if !evidence.native_backend {
+        return false
+    }
+    let footer = document.get("linea") else {
+        return false
+    }
+    let devices = footer.get("gpu_devices") else {
+        return false
+    }
+    let entries = devices.elements() else {
+        return false
+    }
+    if entries.length() != 1 {
+        return false
+    }
     let device = borrow entries[0]
-    let registry_field = device.get("metal_registry_id") else { return false }
-    let registry = registry_field.as_str() else { return false }
-    let name_field = device.get("metal_name") else { return false }
-    let name = name_field.as_str() else { return false }
-    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() { return false }
-    let raw_events = document.get("traceEvents") else { return false }
-    let events = raw_events.elements() else { return false }
+    let registry_field = device.get("metal_registry_id") else {
+        return false
+    }
+    let registry = registry_field.as_str() else {
+        return false
+    }
+    let name_field = device.get("metal_name") else {
+        return false
+    }
+    let name = name_field.as_str() else {
+        return false
+    }
+    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() {
+        return false
+    }
+    let raw_events = document.get("traceEvents") else {
+        return false
+    }
+    let events = raw_events.elements() else {
+        return false
+    }
     let pushes = [[UInt64(128), 1, 1, 0], [128, 1, 0, 0], [128, 1, 0, 0], [4097, 1, 1, 0], [4097, 1, 0, 0], [4097, 1, 0, 0]]
     var index = UInt64(0)
     var previous_submission = UInt64(0)
@@ -1294,12 +1884,24 @@ fn finite_pair_fixture(trace: Str, collection: Bool = false) -> Bool {
     defer var ordered: mem.Vec[FixtureOrder] = mem.Vec.new()
     for i in UInt64(0)..events.length() {
         let entry = borrow events[i]
-        let kernel = entry.get("name") else { return false }
-        let name = kernel.as_str() else { return false }
-        if collection && name.starts_with("linea_zip") { return false }
-        if name == "linea_axis_reduce_regular" { reductions += 1 }
-        if name != "linea_finite_pair" && name != "linea_finite_accumulate" { continue }
-        let args = entry.get("args") else { return false }
+        let kernel = entry.get("name") else {
+            return false
+        }
+        let name = kernel.as_str() else {
+            return false
+        }
+        if collection && name.starts_with("linea_zip") {
+            return false
+        }
+        if name == "linea_axis_reduce_regular" {
+            reductions += 1
+        }
+        if name != "linea_finite_pair" && name != "linea_finite_accumulate" {
+            continue
+        }
+        let args = entry.get("args") else {
+            return false
+        }
         let submission = manifest_value(args, "submission_id").unwrap_or(0)
         &ordered.push(.{ submission, stage = manifest_value(args, "stage").unwrap_or(UInt64.max), event = i }).unwrap()
     }
@@ -1307,96 +1909,197 @@ fn finite_pair_fixture(trace: Str, collection: Bool = false) -> Bool {
     &ordered.sort_by(|a, b| a.submission < b.submission || (a.submission == b.submission && a.stage < b.stage))
     for i in UInt64(0)..ordered.length() {
         let entry = borrow events[ordered[i].event]
-        let kernel = entry.get("name") else { return false }
-        let name = kernel.as_str() else { return false }
+        let kernel = entry.get("name") else {
+            return false
+        }
+        let name = kernel.as_str() else {
+            return false
+        }
         let accumulate = name == "linea_finite_accumulate"
         var expected = [UInt64(0), 0, 0, 0]
         if collection {
-            if index >= 152 { return false }
+            if index >= 152 {
+                return false
+            }
             let case_index = index / 38
             let position = index % 38
-            if accumulate != (position != 0) { return false }
+            if accumulate != (position != 0) {
+                return false
+            }
             let bad = (case_index == 1 && position == 0) || (case_index == 2 && position == 18) || (case_index == 3 && position == 36)
-            let size = if position == 37 { UInt64(1) } else if bad || position % 2 == 1 { UInt64(4097) } else { UInt64(128) }
-            let groups = if position > 0 && size == 4097 { UInt64(64) } else { UInt64(1) }
-            expected = [size, groups, if bad { UInt64(0) } else { UInt64(1) }, 0]
+            let size = if position == 37 {
+                UInt64(1)
+            } else if bad || position % 2 == 1 {
+                UInt64(4097)
+            } else {
+                UInt64(128)
+            }
+            let groups = if position > 0 && size == 4097 {
+                UInt64(64)
+            } else {
+                UInt64(1)
+            }
+            expected = [
+                size,
+                groups,
+                if bad {
+                    UInt64(0)
+                } else {
+                    UInt64(1)
+                },
+                0,
+            ]
         } else {
-            if accumulate || index >= pushes.length() { return false }
+            if accumulate || index >= pushes.length() {
+                return false
+            }
             expected = copy(pushes[index])
         }
-        let args = entry.get("args") else { return false }
+        let args = entry.get("args") else {
+            return false
+        }
         let submission = manifest_value(args, "submission_id").unwrap_or(0)
         let command = manifest_value(args, "command_id").unwrap_or(0)
-        let category = entry.get("cat") else { return false }
+        let category = entry.get("cat") else {
+            return false
+        }
         // The first pair initializes the flag. The remaining 37 checks
         // execute in four eight-stage buffers and one five-stage buffer.
         let position = index % 38
-        let expected_stage = if collection && position > 0 { (position - 1) % 8 } else { UInt64(0) }
+        let expected_stage = if collection && position > 0 {
+            (position - 1) % 8
+        } else {
+            UInt64(0)
+        }
         let remaining = 38 - position + expected_stage
-        let expected_scope = if collection && position > 0 { if remaining < 8 { remaining } else { UInt64(8) } } else { UInt64(1) }
+        let expected_scope = if collection && position > 0 {
+            if remaining < 8 {
+                remaining
+            } else {
+                UInt64(8)
+            }
+        } else {
+            UInt64(1)
+        }
         let new_command = expected_stage == 0
         let valid_identity = if new_command {
             submission > previous_submission && command > previous_command
         } else {
             submission == previous_submission && command == previous_command
         }
-        if category.as_str() != .Some("gpu.metal.command") || !valid_identity ||
-            manifest_value(args, "stage") != .Some(expected_stage) ||
-            manifest_value(args, "metal_command_stage_count") != .Some(expected_scope) ||
-            manifest_value(args, "workgroup_width") != .Some(UInt64(64)) ||
-            fixture_push(args) != .Some(copy(expected)) ||
-            manifest_value(args, "groups_x") != .Some(expected[1]) ||
-            manifest_value(args, "groups_y") != .Some(UInt64(1)) { return false }
-        let shader = args.get("shader_hash") else { return false }
-        let hash = shader.as_str() else { return false }
-        if !nonzero_hex(hash, 16) { return false }
+        if category.as_str() != .Some("gpu.metal.command") || !valid_identity || manifest_value(args, "stage") != .Some(expected_stage) || manifest_value(args, "metal_command_stage_count") != .Some(expected_scope) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || fixture_push(args) != .Some(copy(expected)) || manifest_value(args, "groups_x") != .Some(expected[1]) || manifest_value(args, "groups_y") != .Some(UInt64(1)) {
+            return false
+        }
+        let shader = args.get("shader_hash") else {
+            return false
+        }
+        let hash = shader.as_str() else {
+            return false
+        }
+        if !nonzero_hex(hash, 16) {
+            return false
+        }
         if accumulate {
-            if accumulation_image.view().length() == 0 { &accumulation_image.append(hash).unwrap() }
-            else if accumulation_image.view() != hash { return false }
-            if image.view() == hash { return false }
+            if accumulation_image.view().length() == 0 {
+                &accumulation_image.append(hash).unwrap()
+            } else if accumulation_image.view() != hash {
+                return false
+            }
+            if image.view() == hash {
+                return false
+            }
         } else {
-            if index == 0 { &image.append(hash).unwrap() }
-            else if image.view() != hash { return false }
+            if index == 0 {
+                &image.append(hash).unwrap()
+            } else if image.view() != hash {
+                return false
+            }
         }
         previous_submission = submission
         previous_command = command
         index += 1
     }
-    if collection { index == 152 && reductions == 4 } else { index == pushes.length() }
+    if collection {
+        index == 152 && reductions == 4
+    } else {
+        index == pushes.length()
+    }
 }
 
 // Every regular axis fold in this fixture is the canonical Float32
 // addition, through eager, retained and advancing entry points. A
 // portable fallback must not establish native ordered-sum execution.
 fn ordered_sum_fixture(trace: Str) -> Bool {
-    defer let document = json.parse(trace) else |_| { return false }
-    let evidence = runtime_provider_document_evidence(borrow document) else { return false }
-    if !evidence.native_backend { return false }
-    let footer = document.get("linea") else { return false }
-    let devices = footer.get("gpu_devices") else { return false }
-    let entries = devices.elements() else { return false }
-    if entries.length() != 1 { return false }
+    defer let document = json.parse(trace) else |_| {
+        return false
+    }
+    let evidence = runtime_provider_document_evidence(borrow document) else {
+        return false
+    }
+    if !evidence.native_backend {
+        return false
+    }
+    let footer = document.get("linea") else {
+        return false
+    }
+    let devices = footer.get("gpu_devices") else {
+        return false
+    }
+    let entries = devices.elements() else {
+        return false
+    }
+    if entries.length() != 1 {
+        return false
+    }
     let device = borrow entries[0]
-    let registry_field = device.get("metal_registry_id") else { return false }
-    let registry = registry_field.as_str() else { return false }
-    let name_field = device.get("metal_name") else { return false }
-    let name = name_field.as_str() else { return false }
-    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() { return false }
-    let raw_events = document.get("traceEvents") else { return false }
-    let events = raw_events.elements() else { return false }
+    let registry_field = device.get("metal_registry_id") else {
+        return false
+    }
+    let registry = registry_field.as_str() else {
+        return false
+    }
+    let name_field = device.get("metal_name") else {
+        return false
+    }
+    let name = name_field.as_str() else {
+        return false
+    }
+    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() {
+        return false
+    }
+    let raw_events = document.get("traceEvents") else {
+        return false
+    }
+    let events = raw_events.elements() else {
+        return false
+    }
     defer var ordered: mem.Vec[FixtureOrder] = mem.Vec.new()
     for i in UInt64(0)..events.length() {
         let event = borrow events[i]
-        let category_field = event.get("cat") else { return false }
-        let category = category_field.as_str() else { return false }
-        if !category.starts_with("gpu.") { continue }
-        let kernel = event.get("name") else { return false }
-        if category != "gpu.metal.command" || kernel.as_str() != .Some("linea_ordered_sum") { return false }
-        let args = event.get("args") else { return false }
+        let category_field = event.get("cat") else {
+            return false
+        }
+        let category = category_field.as_str() else {
+            return false
+        }
+        if !category.starts_with("gpu.") {
+            continue
+        }
+        let kernel = event.get("name") else {
+            return false
+        }
+        if category != "gpu.metal.command" || kernel.as_str() != .Some("linea_ordered_sum") {
+            return false
+        }
+        let args = event.get("args") else {
+            return false
+        }
         let submission = manifest_value(args, "submission_id").unwrap_or(0)
         &ordered.push(.{ submission, stage = manifest_value(args, "stage").unwrap_or(UInt64.max), event = i }).unwrap()
     }
-    if ordered.length() != 16 { return false }
+    if ordered.length() != 16 {
+        return false
+    }
     &ordered.sort_by(|a, b| a.submission < b.submission)
     let shapes = [[UInt64(768), 128], [768, 512], [6, 16384], [130, 17]]
     var previous_submission = UInt64(0)
@@ -1404,25 +2107,36 @@ fn ordered_sum_fixture(trace: Str) -> Bool {
     defer var shader = String.new()
     for i in UInt64(0)..ordered.length() {
         let event = borrow events[ordered[i].event]
-        let args = event.get("args") else { return false }
+        let args = event.get("args") else {
+            return false
+        }
         let submission = ordered[i].submission
         let command = manifest_value(args, "command_id").unwrap_or(0)
         let rows = shapes[i / 4][0]
         let columns = shapes[i / 4][1]
-        let expected = if i % 4 == 3 { [rows, UInt64(1), columns, 0] } else { [columns, columns, rows, 0] }
+        let expected = if i % 4 == 3 {
+            [rows, UInt64(1), columns, 0]
+        } else {
+            [columns, columns, rows, 0]
+        }
         let groups = (expected[0] + 63) / 64
-        if submission <= previous_submission || command <= previous_command ||
-            manifest_value(args, "stage") != .Some(UInt64(0)) ||
-            manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) ||
-            manifest_value(args, "workgroup_width") != .Some(UInt64(64)) ||
-            fixture_push(args) != .Some(expected) ||
-            manifest_value(args, "groups_x") != .Some(groups) ||
-            manifest_value(args, "groups_y") != .Some(UInt64(1)) { return false }
-        let hash_field = args.get("shader_hash") else { return false }
-        let hash = hash_field.as_str() else { return false }
-        if !nonzero_hex(hash, 16) { return false }
-        if i == 0 { &shader.append(hash).unwrap() }
-        else if shader.view() != hash { return false }
+        if submission <= previous_submission || command <= previous_command || manifest_value(args, "stage") != .Some(UInt64(0)) || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || fixture_push(args) != .Some(expected) || manifest_value(args, "groups_x") != .Some(groups) || manifest_value(args, "groups_y") != .Some(UInt64(1)) {
+            return false
+        }
+        let hash_field = args.get("shader_hash") else {
+            return false
+        }
+        let hash = hash_field.as_str() else {
+            return false
+        }
+        if !nonzero_hex(hash, 16) {
+            return false
+        }
+        if i == 0 {
+            &shader.append(hash).unwrap()
+        } else if shader.view() != hash {
+            return false
+        }
         previous_submission = submission
         previous_command = command
     }
@@ -1432,56 +2146,106 @@ fn ordered_sum_fixture(trace: Str) -> Bool {
 // The generated masked row fixture executes all 30 geometries through the
 // resident public API. Every geometry must select the same native image.
 fn native_row_softmax_fixture(trace: Str) -> Bool {
-    defer let document = json.parse(trace) else |_| { return false }
-    let evidence = runtime_provider_document_evidence(borrow document) else { return false }
-    if !evidence.native_backend { return false }
-    let footer = document.get("linea") else { return false }
-    let devices = footer.get("gpu_devices") else { return false }
-    let entries = devices.elements() else { return false }
-    if entries.length() != 1 { return false }
+    defer let document = json.parse(trace) else |_| {
+        return false
+    }
+    let evidence = runtime_provider_document_evidence(borrow document) else {
+        return false
+    }
+    if !evidence.native_backend {
+        return false
+    }
+    let footer = document.get("linea") else {
+        return false
+    }
+    let devices = footer.get("gpu_devices") else {
+        return false
+    }
+    let entries = devices.elements() else {
+        return false
+    }
+    if entries.length() != 1 {
+        return false
+    }
     let device = borrow entries[0]
-    let registry_field = device.get("metal_registry_id") else { return false }
-    let registry = registry_field.as_str() else { return false }
-    let name_field = device.get("metal_name") else { return false }
-    let name = name_field.as_str() else { return false }
-    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() { return false }
-    let raw_events = document.get("traceEvents") else { return false }
-    let events = raw_events.elements() else { return false }
+    let registry_field = device.get("metal_registry_id") else {
+        return false
+    }
+    let registry = registry_field.as_str() else {
+        return false
+    }
+    let name_field = device.get("metal_name") else {
+        return false
+    }
+    let name = name_field.as_str() else {
+        return false
+    }
+    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_document_matches(borrow document, registry, name, "metal").is_none() {
+        return false
+    }
+    let raw_events = document.get("traceEvents") else {
+        return false
+    }
+    let events = raw_events.elements() else {
+        return false
+    }
     defer var ordered: mem.Vec[FixtureOrder] = mem.Vec.new()
     for i in UInt64(0)..events.length() {
         let event = borrow events[i]
-        let category_field = event.get("cat") else { return false }
-        let category = category_field.as_str() else { return false }
-        if !category.starts_with("gpu.") { continue }
-        let kernel = event.get("name") else { return false }
-        if category != "gpu.metal.command" || kernel.as_str() != .Some("linea_row_softmax") { return false }
-        let args = event.get("args") else { return false }
+        let category_field = event.get("cat") else {
+            return false
+        }
+        let category = category_field.as_str() else {
+            return false
+        }
+        if !category.starts_with("gpu.") {
+            continue
+        }
+        let kernel = event.get("name") else {
+            return false
+        }
+        if category != "gpu.metal.command" || kernel.as_str() != .Some("linea_row_softmax") {
+            return false
+        }
+        let args = event.get("args") else {
+            return false
+        }
         &ordered.push(.{ submission = manifest_value(args, "submission_id").unwrap_or(0), stage = manifest_value(args, "stage").unwrap_or(UInt64.max), event = i }).unwrap()
     }
     let widths = [UInt64(1), 2, 3, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256]
-    if ordered.length() != 2 * widths.length() { return false }
+    if ordered.length() != 2 * widths.length() {
+        return false
+    }
     &ordered.sort_by(|a, b| a.submission < b.submission)
     var previous_submission = UInt64(0)
     var previous_command = UInt64(0)
     defer var shader = String.new()
     for i in UInt64(0)..ordered.length() {
         let event = borrow events[ordered[i].event]
-        let args = event.get("args") else { return false }
+        let args = event.get("args") else {
+            return false
+        }
         let submission = ordered[i].submission
         let command = manifest_value(args, "command_id").unwrap_or(0)
         let width = widths[i / 2]
         let rows = 32 * width + 1
-        if submission <= previous_submission || command <= previous_command ||
-            ordered[i].stage != 0 || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) ||
-            manifest_value(args, "workgroup_width") != .Some(UInt64(64)) ||
-            fixture_push(args) != .Some([rows, width, UInt64(0), 0]) ||
-            manifest_value(args, "groups_x") != .Some((rows + 1) / 2) ||
-            manifest_value(args, "groups_y") != .Some(UInt64(1)) { return false }
-        let hash_field = args.get("shader_hash") else { return false }
-        let hash = hash_field.as_str() else { return false }
-        if !nonzero_hex(hash, 16) { return false }
-        if i == 0 { &shader.append(hash).unwrap() }
-        else if shader.view() != hash { return false }
+        if submission <= previous_submission || command <= previous_command || ordered[i].stage != 0 || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || fixture_push(args) != .Some([rows, width, UInt64(0), 0]) || manifest_value(args, "groups_x") != .Some((rows + 1) / 2) || manifest_value(args, "groups_y") != .Some(UInt64(1)) {
+            return false
+        }
+        let hash_field = args.get("shader_hash") else {
+            return false
+        }
+        let hash = hash_field.as_str() else {
+            return false
+        }
+        if !nonzero_hex(hash, 16) {
+            return false
+        }
+        if i == 0 {
+            &shader.append(hash).unwrap()
+        } else if shader.view() != hash {
+            return false
+        }
         previous_submission = submission
         previous_command = command
     }
@@ -1501,28 +2265,48 @@ struct AdamwFixtureStage {
 // rates. The owned case first maps the weights. Native Metal publishes
 // four dependent stages together; Vulkan submits four separate commands.
 fn adamw_fixture_topology(stages: mem.Slice[AdamwFixtureStage], native: Bool) -> Bool {
-    if stages.length() != 27 { return false }
+    if stages.length() != 27 {
+        return false
+    }
     var offset = UInt64(0)
     var previous_submission = UInt64(0)
     var previous_command = UInt64(0)
     for group in UInt64(0)..6 {
         if group % 2 == 0 {
             let mapped = copy(stages[offset])
-            if mapped.operation != 6 || mapped.stage != 0 || mapped.scope != (if native { UInt64(1) } else { 0 }) || mapped.submission <= previous_submission || mapped.command == 0 || (native && mapped.command <= previous_command) { return false }
+            if mapped.operation != 6 || mapped.stage != 0 || mapped.scope != (if native {
+                UInt64(1)
+            } else {
+                0
+            }) || mapped.submission <= previous_submission || mapped.command == 0 || (native && mapped.command <= previous_command) {
+                return false
+            }
             previous_submission = mapped.submission
             previous_command = mapped.command
             offset += 1
         }
         let first = copy(stages[offset])
-        if first.submission <= previous_submission || first.command == 0 || (native && first.command <= previous_command) { return false }
+        if first.submission <= previous_submission || first.command == 0 || (native && first.command <= previous_command) {
+            return false
+        }
         for stage in UInt64(0)..4 {
             let item = copy(stages[offset + stage])
-            let expected_operation = if stage == 3 { 3 + group / 2 } else { stage }
-            if item.operation != expected_operation { return false }
-            if native {
-                if item.submission != first.submission || item.command != first.command || item.stage != stage || item.scope != 4 { return false }
+            let expected_operation = if stage == 3 {
+                3 + group / 2
             } else {
-                if item.submission <= previous_submission || item.command == 0 || item.stage != 0 || item.scope != 0 { return false }
+                stage
+            }
+            if item.operation != expected_operation {
+                return false
+            }
+            if native {
+                if item.submission != first.submission || item.command != first.command || item.stage != stage || item.scope != 4 {
+                    return false
+                }
+            } else {
+                if item.submission <= previous_submission || item.command == 0 || item.stage != 0 || item.scope != 0 {
+                    return false
+                }
                 previous_submission = item.submission
             }
         }
@@ -1540,14 +2324,50 @@ fn adamw_fixture_test_stages(native: Bool) -> mem.Vec[AdamwFixtureStage] {
     var submission = UInt64(1)
     for group in UInt64(0)..6 {
         if group % 2 == 0 {
-            &stages.push(.{ submission, command = submission, stage = 0, scope = if native { UInt64(1) } else { 0 }, operation = 6 }).unwrap()
+            &stages.push(
+                .{
+                    submission,
+                    command = submission,
+                    stage = 0,
+                    scope = if native {
+                        UInt64(1)
+                    } else {
+                        0
+                    },
+                    operation = 6,
+                },
+            ).unwrap()
             submission += 1
         }
         for stage in UInt64(0)..4 {
-            &stages.push(.{ submission, command = submission, stage = if native { stage } else { UInt64(0) }, scope = if native { UInt64(4) } else { 0 }, operation = if stage == 3 { 3 + group / 2 } else { stage } }).unwrap()
-            if !native { submission += 1 }
+            &stages.push(
+                .{
+                    submission,
+                    command = submission,
+                    stage = if native {
+                        stage
+                    } else {
+                        UInt64(0)
+                    },
+                    scope = if native {
+                        UInt64(4)
+                    } else {
+                        0
+                    },
+                    operation = if stage == 3 {
+                        3 + group / 2
+                    } else {
+                        stage
+                    },
+                },
+            ).unwrap()
+            if !native {
+                submission += 1
+            }
         }
-        if native { submission += 1 }
+        if native {
+            submission += 1
+        }
     }
     stages
 }
@@ -1586,18 +2406,40 @@ test "AdamW fixture requires the native four-stage submission and separate porta
 // rates. Require one classified image for each of the four elementwise
 // expressions with exact per-dispatch scalar words, without hidden maps.
 fn adamw_fusion_fixture(trace: Str, backend: Str) -> Bool {
-    defer let document = json.parse(trace) else |_| { return false }
-    let evidence = runtime_provider_document_evidence(borrow document) else { return false }
-    if (backend != "metal" && backend != "vulkan") || evidence.native_backend != (backend == "metal") { return false }
-    let footer = document.get("linea") else { return false }
-    let devices = footer.get("gpu_devices") else { return false }
-    let entries = devices.elements() else { return false }
-    if entries.length() != 1 { return false }
+    defer let document = json.parse(trace) else |_| {
+        return false
+    }
+    let evidence = runtime_provider_document_evidence(borrow document) else {
+        return false
+    }
+    if (backend != "metal" && backend != "vulkan") || evidence.native_backend != (backend == "metal") {
+        return false
+    }
+    let footer = document.get("linea") else {
+        return false
+    }
+    let devices = footer.get("gpu_devices") else {
+        return false
+    }
+    let entries = devices.elements() else {
+        return false
+    }
+    if entries.length() != 1 {
+        return false
+    }
     let device = borrow entries[0]
-    let backend_field = device.get("backend") else { return false }
-    if backend_field.as_str() != .Some(copy(backend)) { return false }
-    let raw_events = document.get("traceEvents") else { return false }
-    let events = raw_events.elements() else { return false }
+    let backend_field = device.get("backend") else {
+        return false
+    }
+    if backend_field.as_str() != .Some(copy(backend)) {
+        return false
+    }
+    let raw_events = document.get("traceEvents") else {
+        return false
+    }
+    let events = raw_events.elements() else {
+        return false
+    }
     let pushes = [[UInt64(4097), 1065336439, 0, 0], [4097, 1063675494, 0, 0], [4097, 1062835047, 1016214809, 841731191], [4097, 1065353216, 0, 0], [4097, 1065351538, 981668463, 0], [4097, 1064933786, 1048576000, 0], [4097, 0, 0, 0]]
     let expected = [UInt64(6), 6, 6, 2, 2, 2, 3]
     var counts: [UInt64; 7] = mem.filled(0)
@@ -1605,47 +2447,107 @@ fn adamw_fusion_fixture(trace: Str, backend: Str) -> Bool {
     var images: [Str; 5] = mem.filled("")
     defer var topology: mem.Vec[AdamwFixtureStage] = mem.Vec.new()
     for read event in events {
-        let name = event.get("name") else { return false }
-        let category = event.get("cat") else { return false }
-        let kind = category.as_str() else { return false }
-        if kind != "gpu.metal.command" && kind != "gpu.dispatch" { continue }
-        if kind != (if backend == "metal" { "gpu.metal.command" } else { "gpu.dispatch" }) { return false }
-        let args = event.get("args") else { return false }
-        let outcome_field = args.get("classifier_outcome") else { return false }
-        let outcome = outcome_field.as_int64() else |_| { return false }
-        if outcome != -1 { return false }
-        let push = fixture_push(args) else { return false }
+        let name = event.get("name") else {
+            return false
+        }
+        let category = event.get("cat") else {
+            return false
+        }
+        let kind = category.as_str() else {
+            return false
+        }
+        if kind != "gpu.metal.command" && kind != "gpu.dispatch" {
+            continue
+        }
+        if kind != (if backend == "metal" {
+            "gpu.metal.command"
+        } else {
+            "gpu.dispatch"
+        }) {
+            return false
+        }
+        let args = event.get("args") else {
+            return false
+        }
+        let outcome_field = args.get("classifier_outcome") else {
+            return false
+        }
+        let outcome = outcome_field.as_int64() else |_| {
+            return false
+        }
+        if outcome != -1 {
+            return false
+        }
+        let push = fixture_push(args) else {
+            return false
+        }
         var found = false
         for index in UInt64(0)..pushes.length() {
-            if push != pushes[index] { continue }
-            let expected_name = if index == 6 { "linea_map" } else { "linea_zip" }
-            if name.as_str() != .Some(expected_name) { return false }
+            if push != pushes[index] {
+                continue
+            }
+            let expected_name = if index == 6 {
+                "linea_map"
+            } else {
+                "linea_zip"
+            }
+            if name.as_str() != .Some(expected_name) {
+                return false
+            }
             let pipeline = manifest_value(args, "pipeline_id").unwrap_or(0)
-            let shader = args.get("shader_hash") else { return false }
-            let hash = shader.as_str() else { return false }
-            if pipeline == 0 || !nonzero_hex(hash, 16) { return false }
-            let slot = if index < 3 { index } else if index < 6 { UInt64(3) } else { UInt64(4) }
+            let shader = args.get("shader_hash") else {
+                return false
+            }
+            let hash = shader.as_str() else {
+                return false
+            }
+            if pipeline == 0 || !nonzero_hex(hash, 16) {
+                return false
+            }
+            let slot = if index < 3 {
+                index
+            } else if index < 6 {
+                UInt64(3)
+            } else {
+                UInt64(4)
+            }
             if pipelines[slot] == 0 {
                 pipelines[slot] = pipeline
                 images[slot] = hash
-            } else if pipelines[slot] != pipeline || images[slot] != hash { return false }
-            let submission = manifest_value(args, "submission_id") else { return false }
-            let command = manifest_value(args, "command_id") else { return false }
-            let stage = manifest_value(args, "stage") else { return false }
+            } else if pipelines[slot] != pipeline || images[slot] != hash {
+                return false
+            }
+            let submission = manifest_value(args, "submission_id") else {
+                return false
+            }
+            let command = manifest_value(args, "command_id") else {
+                return false
+            }
+            let stage = manifest_value(args, "stage") else {
+                return false
+            }
             let scope = manifest_value(args, "metal_command_stage_count").unwrap_or(0)
             &topology.push(.{ submission, command, stage, scope, operation = index }).unwrap()
             counts[index] += 1
             found = true
             break
         }
-        if !found { return false }
+        if !found {
+            return false
+        }
     }
-    if counts != expected { return false }
+    if counts != expected {
+        return false
+    }
     &topology.sort_by(|a, b| a.submission < b.submission || (a.submission == b.submission && a.stage < b.stage))
-    if !adamw_fixture_topology(topology.as_slice(), backend == "metal") { return false }
+    if !adamw_fixture_topology(topology.as_slice(), backend == "metal") {
+        return false
+    }
     for i in UInt64(0)..pipelines.length() {
         for j in UInt64(0)..i {
-            if pipelines[i] == pipelines[j] || images[i] == images[j] { return false }
+            if pipelines[i] == pipelines[j] || images[i] == images[j] {
+                return false
+            }
         }
     }
     true
@@ -1655,19 +2557,43 @@ fn adamw_fusion_fixture(trace: Str, backend: Str) -> Bool {
 // additionally prove both specialized native algorithms and the odd-width
 // portable fallback were actually selected.
 fn strided_copy_fixture(trace: Str) -> Bool {
-    defer let document = json.parse(trace) else |_| { return false }
-    let footer = document.get("linea") else { return false }
-    let devices = footer.get("gpu_devices") else { return false }
-    let entries = devices.elements() else { return false }
-    if entries.length() != 1 { return false }
+    defer let document = json.parse(trace) else |_| {
+        return false
+    }
+    let footer = document.get("linea") else {
+        return false
+    }
+    let devices = footer.get("gpu_devices") else {
+        return false
+    }
+    let entries = devices.elements() else {
+        return false
+    }
+    if entries.length() != 1 {
+        return false
+    }
     let device = borrow entries[0]
-    let registry_field = device.get("metal_registry_id") else { return false }
-    let registry = registry_field.as_str() else { return false }
-    let name_field = device.get("metal_name") else { return false }
-    let name = name_field.as_str() else { return false }
-    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_matches(trace, registry, name, "metal").is_none() { return false }
-    let raw_events = document.get("traceEvents") else { return false }
-    let events = raw_events.elements() else { return false }
+    let registry_field = device.get("metal_registry_id") else {
+        return false
+    }
+    let registry = registry_field.as_str() else {
+        return false
+    }
+    let name_field = device.get("metal_name") else {
+        return false
+    }
+    let name = name_field.as_str() else {
+        return false
+    }
+    if !nonzero_hex(registry, 16) || name.length() == 0 || physical_device_matches(trace, registry, name, "metal").is_none() {
+        return false
+    }
+    let raw_events = document.get("traceEvents") else {
+        return false
+    }
+    let events = raw_events.elements() else {
+        return false
+    }
     let names = ["linea_transpose_tile", "linea_copy_four", "linea_broadcast"]
     let pushes = [[UInt64(129), 132, 0, 0], [UInt64(6144), 4, 1, 0], [UInt64(17028), 2, 1, 0]]
     let groups = [[UInt64(5), 5], [UInt64(96), 1], [UInt64(267), 1]]
@@ -1677,34 +2603,60 @@ fn strided_copy_fixture(trace: Str) -> Bool {
     defer var image = String.new()
     for i in UInt64(0)..events.length() {
         let entry = borrow events[i]
-        let category = entry.get("cat") else { return false }
-        if category.as_str() != .Some("gpu.metal.command") { continue }
-        if index >= names.length() { return false }
-        let kernel = entry.get("name") else { return false }
-        if kernel.as_str() != .Some(copy(names[index])) { return false }
-        let args = entry.get("args") else { return false }
+        let category = entry.get("cat") else {
+            return false
+        }
+        if category.as_str() != .Some("gpu.metal.command") {
+            continue
+        }
+        if index >= names.length() {
+            return false
+        }
+        let kernel = entry.get("name") else {
+            return false
+        }
+        if kernel.as_str() != .Some(copy(names[index])) {
+            return false
+        }
+        let args = entry.get("args") else {
+            return false
+        }
         let submission = manifest_value(args, "submission_id").unwrap_or(0)
         let command = manifest_value(args, "command_id").unwrap_or(0)
-        if submission <= previous_submission || command <= previous_command ||
-            manifest_value(args, "stage") != .Some(UInt64(0)) ||
-            manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) ||
-            manifest_value(args, "workgroup_width") != .Some(UInt64(64)) ||
-            fixture_push(args) != .Some(copy(pushes[index])) ||
-            manifest_value(args, "groups_x") != .Some(groups[index][0]) ||
-            manifest_value(args, "groups_y") != .Some(groups[index][1]) { return false }
-        let outcome_field = args.get("classifier_outcome") else { return false }
-        let outcome = outcome_field.as_int64() else |_| { return false }
-        let start_field = args.get("metal_command_start_ns") else { return false }
-        let end_field = args.get("metal_command_end_ns") else { return false }
+        if submission <= previous_submission || command <= previous_command || manifest_value(args, "stage") != .Some(UInt64(0)) || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || fixture_push(args) != .Some(copy(pushes[index])) || manifest_value(args, "groups_x") != .Some(groups[index][0]) || manifest_value(args, "groups_y") != .Some(groups[index][1]) {
+            return false
+        }
+        let outcome_field = args.get("classifier_outcome") else {
+            return false
+        }
+        let outcome = outcome_field.as_int64() else |_| {
+            return false
+        }
+        let start_field = args.get("metal_command_start_ns") else {
+            return false
+        }
+        let end_field = args.get("metal_command_end_ns") else {
+            return false
+        }
         let start = start_field.as_str().unwrap_or("").parse[UInt64]().unwrap_or(0)
         let end = end_field.as_str().unwrap_or("").parse[UInt64]().unwrap_or(0)
-        if outcome != -1 || start == 0 || end <= start { return false }
-        let shader = args.get("shader_hash") else { return false }
-        let hash = shader.as_str() else { return false }
-        if !nonzero_hex(hash, 16) { return false }
+        if outcome != -1 || start == 0 || end <= start {
+            return false
+        }
+        let shader = args.get("shader_hash") else {
+            return false
+        }
+        let hash = shader.as_str() else {
+            return false
+        }
+        if !nonzero_hex(hash, 16) {
+            return false
+        }
         if index == 0 {
             &image.append(hash).unwrap()
-        } else if (index == 1) != (image.view() == hash) { return false }
+        } else if (index == 1) != (image.view() == hash) {
+            return false
+        }
         previous_submission = submission
         previous_command = command
         index += 1
@@ -1746,17 +2698,23 @@ fn provider_label(evidence: ProviderEvidence, policy: Str) -> Str {
 }
 
 fn provider_claim_matches(trace: Str, record: borrow json.Value, policy: Str, products: UInt64 = 1, backend: Str = "vulkan") -> Bool {
-    if backend != "metal" && backend != "vulkan" { return false }
-    let evidence = runtime_provider_evidence(trace) else { return false }
+    if backend != "metal" && backend != "vulkan" {
+        return false
+    }
+    let evidence = runtime_provider_evidence(trace) else {
+        return false
+    }
     provider_evidence_matches(evidence, record, policy, products, backend)
 }
 
 fn provider_evidence_matches(evidence: ProviderEvidence, record: borrow json.Value, policy: Str, products: UInt64, backend: Str) -> Bool {
-    let claimed = record.get("effective_provider") else { return false }
-    if evidence.native_backend != (backend == "metal") || evidence.products != products || evidence.admitted + evidence.rejected > products { return false }
-    manifest_value(record, "observed_native_admissions") == .Some(evidence.admitted) &&
-        manifest_value(record, "observed_native_rejections") == .Some(evidence.rejected) &&
-        claimed.as_str() == .Some(provider_label(evidence, policy))
+    let claimed = record.get("effective_provider") else {
+        return false
+    }
+    if evidence.native_backend != (backend == "metal") || evidence.products != products || evidence.admitted + evidence.rejected > products {
+        return false
+    }
+    manifest_value(record, "observed_native_admissions") == .Some(evidence.admitted) && manifest_value(record, "observed_native_rejections") == .Some(evidence.rejected) && claimed.as_str() == .Some(provider_label(evidence, policy))
 }
 
 test "provider evidence rejects invented admissions and incomplete submissions" {
@@ -1836,7 +2794,9 @@ fn classifier_algorithms(document: borrow json.Value) -> Option[Str] {
     var packed = false
     for read event in events {
         let entry = event.get("name")?.as_str()?
-        if entry != "linea_matmul_classify" && entry != "linea_matmul_classify_accelerated" { continue }
+        if entry != "linea_matmul_classify" && entry != "linea_matmul_classify_accelerated" {
+            continue
+        }
         let args = event.get("args")?
         let algorithm = args.get("classifier_algorithm")?.as_str()?
         let lanes = manifest_value(args, "elements_per_thread")?
@@ -1844,27 +2804,34 @@ fn classifier_algorithms(document: borrow json.Value) -> Option[Str] {
             scalar = true
         } else if entry == "linea_matmul_classify_accelerated" && algorithm == "packed_uint4" && lanes == 4 {
             packed = true
-        } else { return .None }
+        } else {
+            return .None
+        }
     }
-    .Some(if packed && scalar { "packed_uint4,scalar" } else if packed { "packed_uint4" } else if scalar { "scalar" } else { "none" })
+    .Some(
+        if packed && scalar {
+            "packed_uint4,scalar"
+        } else if packed {
+            "packed_uint4"
+        } else if scalar {
+            "scalar"
+        } else {
+            "none"
+        },
+    )
 }
 
 fn runtime_configuration_matches(document: borrow json.Value, workload: borrow json.Value) -> Option[Bool] {
     let devices = document.get("linea")?.get("gpu_devices")?.elements()?
-    if devices.length() != 1 { return .None }
+    if devices.length() != 1 {
+        return .None
+    }
     let device = borrow devices[0]
     let request = workload.get("provider_request")?.as_str()?
     let requested_float = workload.get("requested_float32_mode")?.as_str()?
     let resolved_float = workload.get("resolved_float32_mode")?.as_str()?
     let backend = workload.get("gpu_backend")?.as_str()?
-    .Some((request == "auto" || request == "mps" || request == "vulkan" || (request == "generated" && backend == "metal")) &&
-        (requested_float == "auto" || requested_float == "software" || requested_float == "guarded") &&
-        (resolved_float == "software" || resolved_float == "guarded" || resolved_float == "native") &&
-        (backend == "vulkan" || (backend == "metal" && resolved_float != "native" && (requested_float == "auto" || requested_float == resolved_float))) &&
-        device.get("backend")?.as_str() == .Some(backend) &&
-        device.get("requested_matrix_provider")?.as_str() == .Some(request) &&
-        device.get("requested_float32_mode")?.as_str() == .Some(requested_float) &&
-        device.get("float32_mode")?.as_str() == .Some(resolved_float))
+    .Some((request == "auto" || request == "mps" || request == "vulkan" || (request == "generated" && backend == "metal")) && (requested_float == "auto" || requested_float == "software" || requested_float == "guarded") && (resolved_float == "software" || resolved_float == "guarded" || resolved_float == "native") && (backend == "vulkan" || (backend == "metal" && resolved_float != "native" && (requested_float == "auto" || requested_float == resolved_float))) && device.get("backend")?.as_str() == .Some(backend) && device.get("requested_matrix_provider")?.as_str() == .Some(request) && device.get("requested_float32_mode")?.as_str() == .Some(requested_float) && device.get("float32_mode")?.as_str() == .Some(resolved_float))
 }
 
 test "classifier evidence records the actual algorithm and rejects inference from geometry" {
@@ -1902,27 +2869,47 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
     "{path.view()}.manifest.json".fmt(&manifest_path).unwrap()
     defer var csv_path = String.new()
     "{path.view()}.csv".fmt(&csv_path).unwrap()
-    defer let manifest = fs.read_text(fs.Path.from_str(manifest_path.view()).unwrap(), max_bytes: 4194304) else |_| { return .None }
-    defer let csv = fs.read_text(fs.Path.from_str(csv_path.view()).unwrap(), max_bytes: 1048576) else |_| { return .None }
+    defer let manifest = fs.read_text(fs.Path.from_str(manifest_path.view()).unwrap(), max_bytes: 4194304) else |_| {
+        return .None
+    }
+    defer let csv = fs.read_text(fs.Path.from_str(csv_path.view()).unwrap(), max_bytes: 1048576) else |_| {
+        return .None
+    }
     defer var report_path = String.new()
     "{directory}/{source.prefix}-{pair}-numerical.csv".fmt(&report_path).unwrap()
-    defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| { return .None }
-    defer let record = json.parse(manifest.view()) else |_| { return .None }
-    if !matches_sha256(csv_path.view(), record.get("timing_sha256")?.as_str()?) { return .None }
-    defer let binding = json.parse(record.get("numerical_evidence_json")?.as_str()?) else |_| { return .None }
-    if !matches_sha256(report_path.view(), binding.get("report_sha256")?.as_str()?) ||
-        !raw_artifact_matches(directory, source, pair, side, "input", record.get("input_sha256")?.as_str()?) ||
-        !raw_artifact_matches(directory, source, pair, side, "output", record.get("output_sha256")?.as_str()?) { return .None }
+    defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| {
+        return .None
+    }
+    defer let record = json.parse(manifest.view()) else |_| {
+        return .None
+    }
+    if !matches_sha256(csv_path.view(), record.get("timing_sha256")?.as_str()?) {
+        return .None
+    }
+    defer let binding = json.parse(record.get("numerical_evidence_json")?.as_str()?) else |_| {
+        return .None
+    }
+    if !matches_sha256(report_path.view(), binding.get("report_sha256")?.as_str()?) || !raw_artifact_matches(directory, source, pair, side, "input", record.get("input_sha256")?.as_str()?) || !raw_artifact_matches(directory, source, pair, side, "output", record.get("output_sha256")?.as_str()?) {
+        return .None
+    }
     defer var device_adapter_path = String.new()
     "{directory}/device-adapter.py".fmt(&device_adapter_path).unwrap()
-    if !matches_sha256(device_adapter_path.view(), record.get("device_adapter_sha256")?.as_str()?) { return .None }
+    if !matches_sha256(device_adapter_path.view(), record.get("device_adapter_sha256")?.as_str()?) {
+        return .None
+    }
     let registry = record.get("physical_registry")?.as_str()?
     let name = record.get("physical_device_name")?.as_str()?
     defer var reference_path = String.new()
     "{directory}/{source.prefix}-{pair}-torch.device.json".fmt(&reference_path).unwrap()
-    if !matches_sha256(reference_path.view(), record.get("reference_device_sha256")?.as_str()?) { return .None }
-    defer let reference_text = fs.read_text(fs.Path.from_str(reference_path.view()).unwrap(), max_bytes: 4096) else |_| { return .None }
-    defer let reference = json.parse(reference_text.view()) else |_| { return .None }
+    if !matches_sha256(reference_path.view(), record.get("reference_device_sha256")?.as_str()?) {
+        return .None
+    }
+    defer let reference_text = fs.read_text(fs.Path.from_str(reference_path.view()).unwrap(), max_bytes: 4096) else |_| {
+        return .None
+    }
+    defer let reference = json.parse(reference_text.view()) else |_| {
+        return .None
+    }
     reference_device_valid(borrow reference, registry, name)?
     let trace_hash = record.get("provider_trace_sha256")?.as_str()?
     // The first candidate verifies the capture and binds its verified digest,
@@ -1931,45 +2918,65 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
     if side == "linea" && pair == 1 {
         defer var trace_path = String.new()
         "{directory}/{source.prefix}-provider.json".fmt(&trace_path).unwrap()
-        if !matches_sha256(trace_path.view(), trace_hash) { return .None }
-        defer let trace = fs.read_text(fs.Path.from_str(trace_path.view()).unwrap(), max_bytes: 268435456) else |_| { return .None }
-        defer let workload = json.parse(record.get("workload_json")?.as_str()?) else |_| { return .None }
+        if !matches_sha256(trace_path.view(), trace_hash) {
+            return .None
+        }
+        defer let trace = fs.read_text(fs.Path.from_str(trace_path.view()).unwrap(), max_bytes: 268435456) else |_| {
+            return .None
+        }
+        defer let workload = json.parse(record.get("workload_json")?.as_str()?) else |_| {
+            return .None
+        }
         let backend = workload.get("gpu_backend")?.as_str()?
         let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
-        defer let document = json.parse(trace.view(), limits: limits) else |_| { return .None }
+        defer let document = json.parse(trace.view(), limits: limits) else |_| {
+            return .None
+        }
         physical_device_document_matches(borrow document, registry, name, backend)?
         let algorithms = classifier_algorithms(borrow document)?
-        if !runtime_configuration_matches(borrow document, borrow workload)? ||
-            workload.get("classifier_algorithms")?.as_str() != .Some(algorithms) { return .None }
+        if !runtime_configuration_matches(borrow document, borrow workload)? || workload.get("classifier_algorithms")?.as_str() != .Some(algorithms) {
+            return .None
+        }
         let family = workload.get("family")?.as_str()?
         if family == "dense" || family == "batched" || family == "attention" {
             let warmup = manifest_value(borrow workload, "warmup")?
             let measured = manifest_value(borrow workload, "measured")?
             let group = manifest_value(borrow workload, "group")?
-            if warmup > 1000 || measured == 0 || measured > 1000 || group == 0 || group > 64 { return .None }
+            if warmup > 1000 || measured == 0 || measured > 1000 || group == 0 || group > 64 {
+                return .None
+            }
             let products_per_sample = if workload.get("family")?.as_str() == .Some("attention") {
                 match workload.get("attention_layout") {
                     Some(layout) => {
-                        if layout.as_str() != .Some("packed") { return .None }
+                        if layout.as_str() != .Some("packed") {
+                            return .None
+                        }
                         UInt64(6)
                     },
-                    None => if manifest_value(borrow workload, "physical_windows") == .Some(UInt64(1)) { UInt64(36) } else { UInt64(6) },
+                    None => if manifest_value(borrow workload, "physical_windows") == .Some(UInt64(1)) {
+                        UInt64(36)
+                    } else {
+                        UInt64(6)
+                    },
                 }
-            } else { UInt64(1) }
+            } else {
+                UInt64(1)
+            }
             let products = (warmup + measured) * group * products_per_sample
             let evidence = runtime_provider_document_evidence(borrow document)?
-            if !provider_evidence_matches(evidence, borrow record, workload.get("matrix_policy")?.as_str()?, products, backend) { return .None }
-            if workload.get("provider_request")?.as_str() == .Some("mps") && (purpose == "primary" || purpose == "provider-control") && manifest_value(borrow record, "observed_native_admissions") != .Some(products) { return .None }
+            if !provider_evidence_matches(evidence, borrow record, workload.get("matrix_policy")?.as_str()?, products, backend) {
+                return .None
+            }
+            if workload.get("provider_request")?.as_str() == .Some("mps") && (purpose == "primary" || purpose == "provider-control") && manifest_value(borrow record, "observed_native_admissions") != .Some(products) {
+                return .None
+            }
         }
     }
     qualified_identity(manifest.view(), csv.view(), source.prefix, side, observations, actual_report: .Some(report.view()), expected_purpose: purpose)
 }
 
 fn same_qualified_identity(a: QualifiedPairIdentity, b: QualifiedPairIdentity) -> Bool {
-    a.workload.view() == b.workload.view() && a.hardware.view() == b.hardware.view() &&
-        a.model.view() == b.model.view() && a.os.view() == b.os.view() &&
-        a.physical_registry.view() == b.physical_registry.view() && a.physical_name.view() == b.physical_name.view() &&
-        a.revision.view() == b.revision.view() && a.input.view() == b.input.view() && a.builds.view() == b.builds.view()
+    a.workload.view() == b.workload.view() && a.hardware.view() == b.hardware.view() && a.model.view() == b.model.view() && a.os.view() == b.os.view() && a.physical_registry.view() == b.physical_registry.view() && a.physical_name.view() == b.physical_name.view() && a.revision.view() == b.revision.view() && a.input.view() == b.input.view() && a.builds.view() == b.builds.view()
 }
 
 test "numerical report validation rejects incomplete or nonfinite results" {
@@ -2014,9 +3021,17 @@ fn paired(directory: Str, source: PairSource, pairs: UInt64, budget: Option[(UIn
     defer var differences: mem.Vec[Float64] = mem.Vec.new()
     defer var rows = String.new()
     defer var panel: QualifiedPairIdentity = .{
-        workload = String.new(), hardware = String.new(), physical_registry = String.new(), physical_name = String.new(), model = String.new(),
-        os = String.new(), revision = String.new(), input = String.new(),
-        builds = String.new(), executable = String.new(), numerical = String.new(),
+        workload = String.new(),
+        hardware = String.new(),
+        physical_registry = String.new(),
+        physical_name = String.new(),
+        model = String.new(),
+        os = String.new(),
+        revision = String.new(),
+        input = String.new(),
+        builds = String.new(),
+        executable = String.new(),
+        numerical = String.new(),
     }
     defer var reference_binary = String.new()
     for pair in UInt64(1)..(pairs + 1) {
@@ -2026,11 +3041,19 @@ fn paired(directory: Str, source: PairSource, pairs: UInt64, budget: Option[(UIn
         let b = read_pair(directory, source, pair, source.reference) else {
             return 1
         }
-        if a.count != b.count { return 1 }
+        if a.count != b.count {
+            return 1
+        }
         if qualified {
-            defer let left = qualified_pair_identity(directory, source, pair, source.candidate, a.count, purpose) else { return 1 }
-            defer let right = qualified_pair_identity(directory, source, pair, source.reference, b.count, purpose) else { return 1 }
-            if !same_qualified_identity(left, right) || left.numerical.view() != right.numerical.view() || !verify_raw_pair(directory, source, pair, left) { return 1 }
+            defer let left = qualified_pair_identity(directory, source, pair, source.candidate, a.count, purpose) else {
+                return 1
+            }
+            defer let right = qualified_pair_identity(directory, source, pair, source.reference, b.count, purpose) else {
+                return 1
+            }
+            if !same_qualified_identity(left, right) || left.numerical.view() != right.numerical.view() || !verify_raw_pair(directory, source, pair, left) {
+                return 1
+            }
             if pair == 1 {
                 &panel.workload.append(left.workload.view()).unwrap()
                 &panel.hardware.append(left.hardware.view()).unwrap()
@@ -2097,7 +3120,9 @@ fn summarize_interop(csv: Str, operation: Str, warmup: UInt64) -> Option[Interop
     var lines = csv.lines()
     let header = &lines.next().unwrap_or("")
     let identified = header == "device_id,os,device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms"
-    if !identified && header != "device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms" { return .None }
+    if !identified && header != "device,operation,trial,chain,words,shared_bytes,timeline,mismatches,metal_gpu_ms,roundtrip_ms,submit_ms" {
+        return .None
+    }
     defer var device_name = String.new()
     defer var device_id = String.new()
     defer var os_id = String.new()
@@ -2112,11 +3137,15 @@ fn summarize_interop(csv: Str, operation: Str, warmup: UInt64) -> Option[Interop
         if identified {
             let id = &fields.next().unwrap_or("")
             let os = &fields.next().unwrap_or("")
-            if id.length() != 64 || os.length() == 0 { return .None }
+            if id.length() != 64 || os.length() == 0 {
+                return .None
+            }
             if trial == 0 {
                 &device_id.append(id).unwrap()
                 &os_id.append(os).unwrap()
-            } else if id != device_id.view() || os != os_id.view() { return .None }
+            } else if id != device_id.view() || os != os_id.view() {
+                return .None
+            }
         }
         let name = &fields.next().unwrap_or("")
         if name.length() == 0 || &fields.next() != .Some(copy(operation)) {
@@ -2191,8 +3220,7 @@ fn read_interop_pair(directory: Str, side: Str, pair: UInt64, warmup: UInt64) ->
 }
 
 fn interop_compatible(a: InteropSummary, b: InteropSummary) -> Bool {
-    a.device_name.view() == b.device_name.view() && a.device_id.view() == b.device_id.view() && a.os.view() == b.os.view() && a.count == b.count &&
-        a.chain == b.chain && a.words == b.words && a.shared_bytes == b.shared_bytes
+    a.device_name.view() == b.device_name.view() && a.device_id.view() == b.device_id.view() && a.os.view() == b.os.view() && a.count == b.count && a.chain == b.chain && a.words == b.words && a.shared_bytes == b.shared_bytes
 }
 
 test "interop pair rejects distinct device identities with identical geometry" {
@@ -2244,7 +3272,9 @@ fn paired_interop(directory: Str, pairs: UInt64, warmup: UInt64, allow_legacy: B
             &panel_id.append(strict.device_id.view()).unwrap()
             &panel_os.append(strict.os.view()).unwrap()
             panel_geometry = geometry
-        } else if panel_device.view() != strict.device_name.view() || panel_id.view() != strict.device_id.view() || panel_os.view() != strict.os.view() || panel_geometry != geometry { return 1 }
+        } else if panel_device.view() != strict.device_name.view() || panel_id.view() != strict.device_id.view() || panel_os.view() != strict.os.view() || panel_geometry != geometry {
+            return 1
+        }
         let a = strict.roundtrip_ms / Float64(strict.chain)
         let b = fused.roundtrip_ms / Float64(fused.chain)
         let device_ratio = fused.device_ms / strict.device_ms
@@ -2255,7 +3285,12 @@ fn paired_interop(directory: Str, pairs: UInt64, warmup: UInt64, allow_legacy: B
         &savings.push(a - b).unwrap()
         io.println("{pair},{a},{b},{b / a},{device_ratio},{a - b}").unwrap()
     }
-    io.eprintln("qualification={if allow_legacy { "exploratory" } else { "device_identity_verified" }}")
+    let qualification = if allow_legacy {
+        "exploratory"
+    } else {
+        "device_identity_verified"
+    }
+    io.eprintln("qualification={qualification}")
     io.println("median,{median(&strict_elapsed)},{median(&fused_elapsed)},{median(&elapsed_ratios)},{median(&device_ratios)},{median(&savings)}").unwrap()
     0
 }
@@ -2265,45 +3300,75 @@ fn main() -> UInt8 {
     if (args.count() == 5 || args.count() == 6) && args.at(1) == .Some("--matrix-provider-fixture") {
         let backend = args.at(3).unwrap()
         let packed = args.at(5) == .Some("packed")
-        if args.count() == 6 && !packed { return 2 }
-        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 268435456) else |_| { return 1 }
-        if !matrix_provider_fixture(trace.view(), backend, args.at(4).unwrap(), packed) { return 1 }
+        if args.count() == 6 && !packed {
+            return 2
+        }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 268435456) else |_| {
+            return 1
+        }
+        if !matrix_provider_fixture(trace.view(), backend, args.at(4).unwrap(), packed) {
+            return 1
+        }
         io.println("true").unwrap()
         return 0
     }
     if args.count() == 3 && args.at(1) == .Some("--matrix-medium-provider-fixture") {
-        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
-        if !medium_matrix_provider_fixture(trace.view()) { return 1 }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| {
+            return 1
+        }
+        if !medium_matrix_provider_fixture(trace.view()) {
+            return 1
+        }
         io.println("true").unwrap()
         return 0
     }
     if args.count() == 4 && args.at(1) == .Some("--adamw-fusion-fixture") {
-        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
-        if !adamw_fusion_fixture(trace.view(), args.at(3).unwrap()) { return 1 }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| {
+            return 1
+        }
+        if !adamw_fusion_fixture(trace.view(), args.at(3).unwrap()) {
+            return 1
+        }
         io.println("true").unwrap()
         return 0
     }
     if args.count() == 3 && (args.at(1) == .Some("--finite-pair-fixture") || args.at(1) == .Some("--finite-collection-fixture")) {
-        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
-        if !finite_pair_fixture(trace.view(), collection: args.at(1) == .Some("--finite-collection-fixture")) { return 1 }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| {
+            return 1
+        }
+        if !finite_pair_fixture(trace.view(), collection: args.at(1) == .Some("--finite-collection-fixture")) {
+            return 1
+        }
         io.println("true").unwrap()
         return 0
     }
     if args.count() == 3 && args.at(1) == .Some("--native-row-softmax-fixture") {
-        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
-        if !native_row_softmax_fixture(trace.view()) { return 1 }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| {
+            return 1
+        }
+        if !native_row_softmax_fixture(trace.view()) {
+            return 1
+        }
         io.println("true").unwrap()
         return 0
     }
     if args.count() == 3 && args.at(1) == .Some("--ordered-sum-fixture") {
-        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
-        if !ordered_sum_fixture(trace.view()) { return 1 }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| {
+            return 1
+        }
+        if !ordered_sum_fixture(trace.view()) {
+            return 1
+        }
         io.println("true").unwrap()
         return 0
     }
     if args.count() == 3 && args.at(1) == .Some("--strided-copy-fixture") {
-        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| { return 1 }
-        if !strided_copy_fixture(trace.view()) { return 1 }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 1048576) else |_| {
+            return 1
+        }
+        if !strided_copy_fixture(trace.view()) {
+            return 1
+        }
         io.println("true").unwrap()
         return 0
     }
@@ -2311,25 +3376,39 @@ fn main() -> UInt8 {
     if qualified_summary || (args.count() == 5 && (args.at(1) == .Some("--provider-evidence") || args.at(1) == .Some("--provider-summary"))) {
         let backend = args.at(3).unwrap()
         let policy = args.at(4).unwrap()
-        if (backend != "metal" && backend != "vulkan") || (policy != "strict" && policy != "accelerated") { return 2 }
-        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 268435456) else |_| { return 1 }
+        if (backend != "metal" && backend != "vulkan") || (policy != "strict" && policy != "accelerated") {
+            return 2
+        }
+        defer let trace = fs.read_text(fs.Path.from_arg(args, 2).unwrap(), max_bytes: 268435456) else |_| {
+            return 1
+        }
         let resolved = if qualified_summary {
-            let expected = args.at(5).unwrap().parse[UInt64]() else |_| { return 2 }
-            if expected == 0 { return 2 }
+            let expected = args.at(5).unwrap().parse[UInt64]() else |_| {
+                return 2
+            }
+            if expected == 0 {
+                return 2
+            }
             runtime_provider_summary(trace.view(), policy, expected: .Some(expected))
         } else if args.at(1) == .Some("--provider-summary") {
             runtime_provider_summary(trace.view(), policy)
         } else {
             runtime_provider_evidence(trace.view())
         }
-        let evidence = resolved else { return 1 }
-        if evidence.native_backend != (backend == "metal") { return 1 }
+        let evidence = resolved else {
+            return 1
+        }
+        if evidence.native_backend != (backend == "metal") {
+            return 1
+        }
         io.println("{evidence.admitted},{evidence.rejected},{evidence.mps},{evidence.products},{provider_label(evidence, policy)}").unwrap()
         return 0
     }
     if args.count() == 6 && args.at(1) == .Some("--qualified-control") {
         let purpose = args.at(5).unwrap()
-        if purpose != "strict-control" && purpose != "provider-control" && purpose != "fallback-control" { return 2 }
+        if purpose != "strict-control" && purpose != "provider-control" && purpose != "fallback-control" {
+            return 2
+        }
         let op = args.at(3).unwrap()
         let source: PairSource = .{ prefix = copy(op), entry = copy(op), reference_entry = op, candidate = "linea", reference = "torch", field = .Elapsed }
         return paired(args.at(2).unwrap(), source, args.at(4).unwrap().parse[UInt64]().unwrap_or(0), .None, qualified: true, purpose: purpose)
@@ -2384,14 +3463,14 @@ fn main() -> UInt8 {
     if (args.count() == 5 || args.count() == 6) && args.at(1) == .Some("--paired-timing") {
         let op = args.at(3).unwrap()
         let reference = args.at(5).unwrap_or("baseline")
-        if reference != "baseline" && reference != "torch" { return 2 }
+        if reference != "baseline" && reference != "torch" {
+            return 2
+        }
         let source: PairSource = .{ prefix = copy(op), entry = copy(op), reference_entry = op, candidate = "linea", reference, field = .Elapsed }
         return paired(args.at(2).unwrap(), source, args.at(4).unwrap().parse[UInt64]().unwrap_or(0), .None)
     }
     if args.count() == 9 && args.at(1) == .Some("--native-provider-timing") {
-        let source: PairSource = .{ prefix = args.at(3).unwrap(), entry = args.at(4).unwrap(),
-            reference_entry = args.at(5).unwrap(), candidate = args.at(6).unwrap(),
-            reference = args.at(7).unwrap(), field = .NativeDevice }
+        let source: PairSource = .{ prefix = args.at(3).unwrap(), entry = args.at(4).unwrap(), reference_entry = args.at(5).unwrap(), candidate = args.at(6).unwrap(), reference = args.at(7).unwrap(), field = .NativeDevice }
         io.eprintln("qualification=exploratory_timing_only")
         return paired(args.at(2).unwrap(), source, args.at(8).unwrap().parse[UInt64]().unwrap_or(0), .None)
     }
