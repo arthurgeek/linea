@@ -26,6 +26,10 @@ pub fn converterArgs(input: []const u8, output: []const u8) [9][]const u8 {
     return .{ converter, "-si", input, "-mo", output, "-mv", "2.4", "-mp", "macos" };
 }
 
+pub fn directoryArgs(directory: []const u8) [9][]const u8 {
+    return .{ converter, "-d", directory, "-si", "-mo", "-mv", "2.4", "-mp", "macos" };
+}
+
 pub const Entry = struct {
     name: []const u8,
     source: []const u8,

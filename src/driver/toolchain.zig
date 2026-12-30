@@ -729,6 +729,59 @@ pub fn selectGpuEntry(
     return validateGpuImage(gpa, io, image_path);
 }
 
+/// Batch only entries selected and validated for this image. The converter
+/// scans its directory, so never point it at the user's output directory.
+pub fn metalShaderSet(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bytes: []const u8,
+    path: []const u8,
+    files: *GpuFiles,
+    entries: []const []const u8,
+    outputs: []?[]u8,
+) !?Failure {
+    std.debug.assert(entries.len == outputs.len);
+    @memset(outputs, null);
+    errdefer for (outputs) |output| {
+        if (output) |source| gpa.free(source);
+    };
+    const cwd = std.Io.Dir.cwd();
+    const directory = try std.fmt.allocPrint(gpa, "{s}.translation", .{path});
+    defer gpa.free(directory);
+    try cwd.createDir(io, directory, .default_dir);
+    defer cwd.deleteTree(io, directory) catch {};
+    var count: usize = 0;
+    for (entries, outputs) |entry, *output| {
+        const selected = try std.fmt.allocPrint(gpa, "{s}.{s}.spv", .{ path, entry });
+        defer gpa.free(selected);
+        const failure = selectGpuEntry(gpa, io, bytes, entry, selected, files) catch |err| switch (err) {
+            error.EntryNotFound => continue,
+            else => return err,
+        };
+        if (failure) |refusal| return refusal;
+        const input = try std.fmt.allocPrint(gpa, "{s}/{s}.spv", .{ directory, entry });
+        defer gpa.free(input);
+        try cwd.copyFile(selected, cwd, input, io, .{});
+        output.* = &.{};
+        count += 1;
+    }
+    if (count == 0) return null;
+    const args = @import("../backend/gpu/metal_image.zig").directoryArgs(directory);
+    if (try runTool(gpa, io, .metal_shader_converter, &args)) |failure| return failure;
+    for (entries, outputs) |entry, *output| {
+        if (output.* == null) continue;
+        const source_path = try std.fmt.allocPrint(gpa, "{s}/{s}_spv.metal", .{ directory, entry });
+        defer gpa.free(source_path);
+        const source = try cwd.readFileAlloc(io, source_path, gpa, .unlimited);
+        output.* = source;
+        if (source.len == 0) return error.EmptyMetalShader;
+        const msl = try std.fmt.allocPrint(gpa, "{s}.{s}.metal", .{ path, entry });
+        defer gpa.free(msl);
+        try files.write(gpa, io, msl, source);
+    }
+    return null;
+}
+
 /// Translate the validated selected entry to the native macOS MSL deployment
 /// language. The selected SPIR-V and generated MSL remain separate artifacts.
 pub fn metalShader(
@@ -818,6 +871,21 @@ test "GPU images are serialized and checked against Vulkan" {
                 defer gpa.free(msl);
                 try testing.expect(std.mem.indexOf(u8, msl, "kernel void linea_map_other(") != null);
                 try testing.expect(std.mem.indexOf(u8, msl, "kernel void linea_map(") == null);
+                var files: GpuFiles = .{};
+                defer files.deinit(gpa);
+                const entries = [_][]const u8{ "linea_map", "absent", "linea_map_other" };
+                var outputs: [entries.len]?[]u8 = undefined;
+                if (try metalShaderSet(gpa, io, bytes, image, &files, &entries, &outputs)) |failed| {
+                    defer gpa.free(failed.output);
+                    return error.UnexpectedGpuToolFailure;
+                }
+                defer for (outputs) |output| {
+                    if (output) |text| gpa.free(text);
+                };
+                try testing.expect(std.mem.indexOf(u8, outputs[0].?, "kernel void linea_map(") != null);
+                try testing.expect(outputs[1] == null);
+                try testing.expectEqualSlices(u8, msl, outputs[2].?);
+                try testing.expectEqual(@as(usize, 4), files.paths.items.len);
             }
         }
     }
@@ -1153,6 +1221,11 @@ fn captureToolInput(gpa: std.mem.Allocator, io: std.Io, tool: Tool, argv: []cons
     };
     switch (result.term) {
         .exited => |code| if (code == 0) {
+            // Directory conversion can report a failed shader with exit zero.
+            if (tool == .metal_shader_converter and std.mem.indexOf(u8, result.stderr, "[mvk-error]") != null) {
+                gpa.free(result.stdout);
+                return .{ .failure = .{ .tool = tool, .output = result.stderr } };
+            }
             gpa.free(result.stderr);
             return .{ .output = result.stdout };
         },

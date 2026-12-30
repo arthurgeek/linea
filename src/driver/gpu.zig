@@ -247,11 +247,7 @@ fn prepareImage(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, p
                 {
                     var native: std.ArrayList(u8) = .empty;
                     defer native.deinit(gpa);
-                    for (metal_image.names) |entry| {
-                        const semantic: NativeSpecialization = if (source.kind == .map_split_typed and source.function == module.gpu_gelu_pair and std.mem.eql(u8, entry, "linea_map_split")) .gelu else if (source.kind == .zip_uniform and source.function == module.gpu_layer_norm_inverse and std.mem.eql(u8, entry, "linea_zip")) .{ .layer_norm = source.function } else if (source.kind == .zip_uniform and source.function == module.gpu_softmax_adjoint and std.mem.eql(u8, entry, "linea_zip")) .{ .softmax_adjoint = source.function } else .none;
-                        if (try appendNativeEntry(gpa, io, files, bytes, path.image, entry, entry, &native, semantic)) |refusal|
-                            return refusal;
-                    }
+                    if (try appendNativeEntries(gpa, io, files, module, source, bytes, path.image, &native)) |refusal| return refusal;
                     if (native.items.len != 0) image.metal_entries = try native.toOwnedSlice(gpa);
                 }
             },
@@ -273,20 +269,9 @@ fn prepareImage(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, p
                     var native: std.ArrayList(u8) = .empty;
                     defer native.deinit(gpa);
                     if (image.metal_entries) |previous| try native.appendSlice(gpa, previous);
-                    if (source.kind == .matmul) {
-                        if (try appendNativeEntry(gpa, io, files, bytes, path.image, metal_image.matrix_classifier, metal_image.matrix_classifier, &native, .none)) |refusal|
-                            return refusal;
-                    } else {
-                        const guarded = image.guarded_fma orelse bytes;
-                        const guarded_path = if (image.guarded_fma != null) fma_path else path.image;
-                        for (metal_image.names) |entry| {
-                            const name = try std.fmt.allocPrint(gpa, "guarded:{s}", .{entry});
-                            defer gpa.free(name);
-                            const semantic: NativeSpecialization = if (source.kind == .reduce and source.function == module.gpu_add_elements and std.mem.eql(u8, entry, "linea_axis_reduce_regular")) .{ .compensated_sum = source.function } else if (source.kind == .zip_uniform and source.function == module.gpu_softmax_forward and std.mem.eql(u8, entry, "linea_zip")) .{ .softmax_forward = source.function } else .none;
-                            if (try appendNativeEntry(gpa, io, files, guarded, guarded_path, entry, name, &native, semantic)) |refusal|
-                                return refusal;
-                        }
-                    }
+                    const guarded = if (source.kind == .matmul) bytes else image.guarded_fma orelse bytes;
+                    const guarded_path = if (source.kind != .matmul and image.guarded_fma != null) fma_path else path.image;
+                    if (try appendNativeEntries(gpa, io, files, module, source, guarded, guarded_path, &native)) |refusal| return refusal;
                     if (native.items.len != 0) {
                         const combined = try native.toOwnedSlice(gpa);
                         if (image.metal_entries) |previous| gpa.free(previous);
@@ -301,18 +286,41 @@ fn prepareImage(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, p
 
 const NativeSpecialization = union(enum) { none, gelu, layer_norm: mir.FunctionId, softmax_adjoint: mir.FunctionId, softmax_forward: mir.FunctionId, compensated_sum: mir.FunctionId };
 
-fn appendNativeEntry(gpa: std.mem.Allocator, io: std.Io, files: *toolchain.GpuFiles, bytes: []const u8, path: []const u8, entry: []const u8, name: []const u8, out: *std.ArrayList(u8), semantic: NativeSpecialization) !?toolchain.Failure {
-    const selected = try std.fmt.allocPrint(gpa, "{s}.{s}.spv", .{ path, entry });
-    defer gpa.free(selected);
-    const msl = try std.fmt.allocPrint(gpa, "{s}.{s}.metal", .{ path, entry });
-    defer gpa.free(msl);
-    const refusal = toolchain.metalShader(gpa, io, bytes, entry, selected, msl, files) catch |err| switch (err) {
-        error.EntryNotFound => return null,
-        else => return err,
+fn appendNativeEntries(gpa: std.mem.Allocator, io: std.Io, files: *toolchain.GpuFiles, module: *const mir.Module, source: backend.Source, bytes: []const u8, path: []const u8, out: *std.ArrayList(u8)) !?toolchain.Failure {
+    const guarded = source.profile == .guarded;
+    const classifier = guarded and source.kind == .matmul;
+    const entries: []const []const u8 = if (classifier) &.{metal_image.matrix_classifier} else &metal_image.names;
+    var translated: [metal_image.names.len]?[]u8 = undefined;
+    const shaders = translated[0..entries.len];
+    if (try toolchain.metalShaderSet(gpa, io, bytes, path, files, entries, shaders)) |failure| return failure;
+    defer for (shaders) |shader| {
+        if (shader) |text| gpa.free(text);
     };
-    if (refusal) |failure| return failure;
-    const source = try std.Io.Dir.cwd().readFileAlloc(io, msl, gpa, .unlimited);
-    defer gpa.free(source);
+    for (entries, shaders) |entry, shader| {
+        const msl = shader orelse continue;
+        const name = if (guarded and !classifier) try std.fmt.allocPrint(gpa, "guarded:{s}", .{entry}) else entry;
+        defer if (guarded and !classifier) gpa.free(name);
+        const semantic = specialization(module, source, entry);
+        try appendNativeEntry(gpa, io, files, bytes, path, entry, name, out, semantic, msl);
+    }
+    return null;
+}
+
+fn specialization(module: *const mir.Module, source: backend.Source, entry: []const u8) NativeSpecialization {
+    if (source.profile == .guarded) {
+        if (source.kind == .reduce and source.function == module.gpu_add_elements and std.mem.eql(u8, entry, "linea_axis_reduce_regular")) return .{ .compensated_sum = source.function };
+        if (source.kind == .zip_uniform and source.function == module.gpu_softmax_forward and std.mem.eql(u8, entry, "linea_zip")) return .{ .softmax_forward = source.function };
+        return .none;
+    }
+    if (source.kind == .map_split_typed and source.function == module.gpu_gelu_pair and std.mem.eql(u8, entry, "linea_map_split")) return .gelu;
+    if (source.kind == .zip_uniform and std.mem.eql(u8, entry, "linea_zip")) {
+        if (source.function == module.gpu_layer_norm_inverse) return .{ .layer_norm = source.function };
+        if (source.function == module.gpu_softmax_adjoint) return .{ .softmax_adjoint = source.function };
+    }
+    return .none;
+}
+
+fn appendNativeEntry(gpa: std.mem.Allocator, io: std.Io, files: *toolchain.GpuFiles, bytes: []const u8, path: []const u8, entry: []const u8, name: []const u8, out: *std.ArrayList(u8), semantic: NativeSpecialization, source: []const u8) !void {
     if (try metal_image.bindingLayout(bytes, source, entry)) |layout| {
         try (metal_image.Entry{ .name = name, .source = source, .bindings = layout }).append(gpa, out);
         if (std.mem.eql(u8, name, "linea_batched_matmul_rhs_transposed")) {
@@ -358,7 +366,6 @@ fn appendNativeEntry(gpa: std.mem.Allocator, io: std.Io, files: *toolchain.GpuFi
             },
         }
     }
-    return null;
 }
 
 fn appendSpecializedEntry(gpa: std.mem.Allocator, io: std.Io, files: *toolchain.GpuFiles, bytes: []const u8, path: []const u8, entry: []const u8, specialized: []const u8, layout: u32, out: *std.ArrayList(u8)) !void {
