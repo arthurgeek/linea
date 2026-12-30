@@ -28,17 +28,29 @@ and generation. The corpus is long enough for both regions at context 4.
   saved 2 updates to resumed
   $ ./demo train corpus clash --device cpu --steps 1 --resume first --checkpoint-every 2 --export ./clash.step2.safetensors > refusal 2>&1
   [1]
+  $ grep -c '^execution ' refusal
+  0
+  [1]
   $ test ! -e clash
   $ test ! -e clash.step2.safetensors
   $ ./demo train corpus clash --device cpu --steps 1 --resume first --evaluate-every 2 --keep-best --export clash.best.safetensors > refusal 2>&1
+  [1]
+  $ grep -c '^execution ' refusal
+  0
   [1]
   $ test ! -e clash
   $ test ! -e clash.best.safetensors
   $ ./demo train corpus clash --device cpu --steps 1 --resume first --export ./clash > refusal 2>&1
   [1]
+  $ grep -c '^execution ' refusal
+  0
+  [1]
   $ test ! -e clash
   $ printf sentinel > clash.step3.safetensors
   $ ./demo train corpus clash --device cpu --steps 2 --resume first --checkpoint-every 1 > refusal 2>&1
+  [1]
+  $ grep -c '^execution ' refusal
+  0
   [1]
   $ test ! -e clash
   $ test ! -e clash.step2.safetensors
@@ -46,6 +58,9 @@ and generation. The corpus is long enough for both regions at context 4.
   1
   $ printf sentinel > clash.best.safetensors
   $ ./demo train corpus clash --device cpu --steps 1 --resume first --evaluate-every 2 --keep-best > refusal 2>&1
+  [1]
+  $ grep -c '^execution ' refusal
+  0
   [1]
   $ test ! -e clash
   $ grep -c '^sentinel$' clash.best.safetensors
@@ -99,12 +114,18 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ cp corpus duplicate
   $ ./demo evaluate resumed duplicate --device cpu --training-probe corpus > refusal 2>&1
   [1]
+  $ grep -c '^error: OverlappingTrainingProbe$' refusal
+  1
   $ ./demo evaluate resumed duplicate --device cpu --split 10 --training-probe corpus > matched.log
   $ ./demo evaluate resumed corpus --device cpu --training-probe corpus --provenance overlap.json > refusal 2>&1
   [1]
+  $ grep -c '^error: OverlappingTrainingProbe$' refusal
+  1
   $ test ! -e overlap.json
   $ ./demo evaluate resumed corpus --device cpu --split 20 --training-probe corpus > refusal 2>&1
   [1]
+  $ grep -c '^error: OverlappingTrainingProbe$' refusal
+  1
   $ ./demo evaluate resumed corpus --device cpu --provenance overlap.json > overlap.log
   $ grep -c '"training_relationship":"same_source_overlap"' overlap.json
   1
@@ -186,6 +207,9 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
 Check that unusable destinations and unsupported geometry fail before training.
 
   $ ./demo train corpus clash --device cpu --steps 1 --export ./clash > refusal 2>&1
+  [1]
+  $ grep -c '^execution ' refusal
+  0
   [1]
   $ test ! -e clash
   $ ./demo train corpus missing/child --device cpu --steps 1 > refusal 2>&1
