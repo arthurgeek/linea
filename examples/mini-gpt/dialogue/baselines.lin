@@ -19,16 +19,33 @@ impl Fraction {
 }
 
 let names = ["strict", "inclusive", "effective", "known", "after_eviction", "visible", "repeat", "canonical_repeat", "prompt_repeat", "transition", "conditional", "original_tokens", "original_headings", "drift", "recovery", "coriolanus_destination", "alternative_consistency", "first_seen", "longest_run", "headings", "switches", "first_other", "max_run", "longest_original", "first_drift", "drifts", "recoveries", "settings", "unresolved", "recovery_tokens", "post_eviction_effective"]
+
 alias Fractions = [Fraction; 31]
 
 fn rates(row: Observation) -> Fractions {
     let counts = copy(row.cast)
     let known = counts.inclusive_total()
     let scene = copy(row.scene)
-    let resolved = if scene.origin == 0 { UInt64(0) } else { UInt64(1) }
-    let drifted = if scene.first_drift == 0 { UInt64(0) } else { UInt64(1) }
-    let returned = if scene.recoveries == 0 { UInt64(0) } else { UInt64(1) }
-    let destination = if scene.destination == 1 { UInt64(1) } else { UInt64(0) }
+    let resolved = if scene.origin == 0 {
+        UInt64(0)
+    } else {
+        UInt64(1)
+    }
+    let drifted = if scene.first_drift == 0 {
+        UInt64(0)
+    } else {
+        UInt64(1)
+    }
+    let returned = if scene.recoveries == 0 {
+        UInt64(0)
+    } else {
+        UInt64(1)
+    }
+    let destination = if scene.destination == 1 {
+        UInt64(1)
+    } else {
+        UInt64(0)
+    }
     let unresolved = counts.headings - counts.strict_total()
     [
         .{ count = counts.compatible, total = counts.strict_total() },
@@ -52,7 +69,14 @@ fn rates(row: Observation) -> Fractions {
         .{ count = row.longest_run, total = resolved },
         .{ count = counts.headings, total = 1 },
         .{ count = row.raw.pairs - row.raw.same, total = 1 },
-        .{ count = scene.first_other, total = if scene.first_other == 0 { UInt64(0) } else { UInt64(1) } },
+        .{
+            count = scene.first_other,
+            total = if scene.first_other == 0 {
+                UInt64(0)
+            } else {
+                UInt64(1)
+            },
+        },
         .{ count = row.raw.max_run, total = 1 },
         .{ count = scene.longest_original, total = resolved },
         .{ count = scene.first_drift, total = drifted },
@@ -99,6 +123,7 @@ impl Control {
 }
 
 let control_names = ["independent", "first_order", "matched_passage"]
+
 alias Controls = [Control; 31]
 
 fn eligible_starts(reference: Reference, prompt: Str, tokens: UInt64) -> Result[mem.Vec[UInt64], mem.Oom] {
@@ -136,7 +161,11 @@ fn simulate(reference: Reference, prompt: Str, original: mem.Slice[Heading], tok
             next += 1
         }
     } else {
-        var prior = if reference.labels.get(prompt).is_some() { *reference.labels.get(prompt).unwrap() } else { UInt64.max }
+        var prior = if reference.labels.get(prompt).is_some() {
+            *reference.labels.get(prompt).unwrap()
+        } else {
+            UInt64.max
+        }
         for item in copy(original) {
             let id = if kind == 1 && prior != UInt64.max && reference.speakers[prior].following.length() > 0 {
                 let options = reference.speakers[prior].following.as_slice()

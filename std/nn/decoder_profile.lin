@@ -174,13 +174,23 @@ fn head_profiles(matrix: tensor.HostMatrix, windows: UInt64, heads: UInt64, span
             }
         }
         let eligible = Float64(windows * (span - 1))
-        &result.push(.{
-            mean_peak = pool.mean_peak().unwrap(),
-            mean_distance = pool.mean_distance().unwrap(),
-            normalized_entropy = pool.normalized_entropy(),
-            previous_mass = if span > 1 { .Some(previous / eligible) } else { .None },
-            previous_peak_rate = if span > 1 { .Some(Float64(peaks) / eligible) } else { .None },
-        }).unwrap()
+        &result.push(
+            .{
+                mean_peak = pool.mean_peak().unwrap(),
+                mean_distance = pool.mean_distance().unwrap(),
+                normalized_entropy = pool.normalized_entropy(),
+                previous_mass = if span > 1 {
+                    .Some(previous / eligible)
+                } else {
+                    .None
+                },
+                previous_peak_rate = if span > 1 {
+                    .Some(Float64(peaks) / eligible)
+                } else {
+                    .None
+                },
+            },
+        ).unwrap()
     }
     .Ok(result)
 }

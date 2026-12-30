@@ -57,7 +57,14 @@ fn group(inout output: String, rows: mem.Slice[ResultRow], label: Str, inout ran
             let stats = summary(&values)
             let (low, high) = interval(values, &random)?
             ",{stats.mean:.8},{stats.median:.8},{stats.low:.8},{stats.high:.8}".fmt(&output)?
-            field(&output, if values.length() > 1 { .Some(stats.sd) } else { .None })?
+            field(
+                &output,
+                if values.length() > 1 {
+                    .Some(stats.sd)
+                } else {
+                    .None
+                },
+            )?
             field(&output, low)?
             field(&output, high)?
         }
@@ -98,7 +105,13 @@ fn grouped(directory: Str, rows: mem.Slice[ResultRow]) -> Result[(), AnalysisErr
                 defer let seed = fmt.render_owned("{sample.seed}")?
                 group(&output, selected.as_slice(), seed.view(), &random)?
             } else {
-                let label = if mode == 1 { copy(sample.prompt) } else if mode == 3 { play_name(sample.origin) } else { "all" }
+                let label = if mode == 1 {
+                    copy(sample.prompt)
+                } else if mode == 3 {
+                    play_name(sample.origin)
+                } else {
+                    "all"
+                }
                 group(&output, selected.as_slice(), label, &random)?
             }
             if mode == 0 {

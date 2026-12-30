@@ -44,7 +44,13 @@ fn multiple_commands(device: gpu.Device, count: UInt64) -> Result[UInt8, gpu.Gpu
     let pending = third.submit()?
     defer let result = pending.wait()?
     defer let actual = gpu.download(result)?
-    .Ok(if actual.length() == count && actual[0] == increase(arithmetic(2.0)) { 0 } else { 3 })
+    .Ok(
+        if actual.length() == count && actual[0] == increase(arithmetic(2.0)) {
+            0
+        } else {
+            3
+        },
+    )
 }
 
 // A separate heavy queue workload distinguishes isolated timestamp
@@ -64,7 +70,11 @@ fn overlapping(device: gpu.Device, count: UInt64, grouped: Bool) -> Result[UInt8
         }
         &jobs.push(pending).unwrap()
     }
-    let expected = if grouped { increase(arithmetic(2.0)) } else { 2.0 }
+    let expected = if grouped {
+        increase(arithmetic(2.0))
+    } else {
+        2.0
+    }
     while jobs.length() > 0 {
         let pending = &jobs.pop().unwrap()
         defer let result = pending.wait()?
@@ -81,14 +91,20 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if env.args().at(1) == .Some("--named-capture") {
         // Leave time for an external system trace to attach after warmup.
         let warmed = single_and_repeated(device, 65536)?
-        if warmed != 0 { return .Ok(warmed) }
+        if warmed != 0 {
+            return .Ok(warmed)
+        }
         io.eprintln("ready for named command capture")
         time.sleep(time.Duration.from_seconds(3))
         for _ in UInt64(0)..32 {
             let single = single_and_repeated(device, 65536)?
-            if single != 0 { return .Ok(single) }
+            if single != 0 {
+                return .Ok(single)
+            }
             let multiple = multiple_commands(device, 65536)?
-            if multiple != 0 { return .Ok(multiple) }
+            if multiple != 0 {
+                return .Ok(multiple)
+            }
         }
         return .Ok(0)
     }

@@ -67,7 +67,11 @@ impl Repetition {
         if self.length == 0 {
             return
         }
-        let id = if self.length >= 5 { UInt64(4) } else { self.length - 1 }
+        let id = if self.length >= 5 {
+            UInt64(4)
+        } else {
+            self.length - 1
+        }
         self.runs[id] += 1
         if self.length > self.max_run {
             self.max_run = self.length
@@ -137,7 +141,11 @@ impl Observation {
         }
         &self.raw.include(previous, item.name)
         let first = self.cast.headings == 1
-        let prior = if first { copy(prompt) } else { copy(previous) }
+        let prior = if first {
+            copy(prompt)
+        } else {
+            copy(previous)
+        }
         if first {
             &self.prompted.include("", prompt)
         }

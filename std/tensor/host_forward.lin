@@ -1128,7 +1128,15 @@ test "CPU forward plan admits a shared transposed operand and refuses exceptiona
     testing.assert_eq(cpu_matrix_admissions(), start, "ordinary single-row product reached the provider")?
     testing.assert_eq(ordinary.values(), expected.values(), "ordinary row changed the contraction")?
     defer let projected = host_product(row, weights, 1, .Accelerated, .Sequential, shared_source: false, transpose_left: false, transpose_right: true).unwrap()
-    testing.assert_eq(cpu_matrix_admissions() - start, if available { UInt64(1) } else { 0 }, "transposed row provider selection")?
+    testing.assert_eq(
+        cpu_matrix_admissions() - start,
+        if available {
+            UInt64(1)
+        } else {
+            0
+        },
+        "transposed row provider selection",
+    )?
     testing.assert_eq(projected.values(), expected.values(), "single-row projection changed the contraction")?
 }
 

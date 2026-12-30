@@ -5,8 +5,11 @@ import std.mem
 import std.testing
 
 pub let reference_sha256 = "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed"
+
 pub let training_length = UInt64(1003854)
+
 let bounds = [UInt64(0), 154470, 317027, 442994, 576460, 710427, 846171, 966133, training_length]
+
 let plays = ["Coriolanus", "Richard III", "Richard II", "Romeo and Juliet", "Henry VI Part 3", "The Winter's Tale", "Measure for Measure", "The Taming of the Shrew"]
 
 fn play_name(id: UInt64) -> Str where carries() {

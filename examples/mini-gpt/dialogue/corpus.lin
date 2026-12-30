@@ -38,7 +38,11 @@ fn training_stats(inout tables: Tables, reference: Reference, training: Str) -> 
             let current = reference.entry(begin)
             let offset = current.offset
             let name = copy(current.name)
-            let end = if begin + 1 < reference.sequence.length() && reference.play_ids[begin + 1] == id { reference.positions[begin + 1] } else { bounds[id] }
+            let end = if begin + 1 < reference.sequence.length() && reference.play_ids[begin + 1] == id {
+                reference.positions[begin + 1]
+            } else {
+                bounds[id]
+            }
             let size = end - offset
             let after = offset + name.length() + 2
             let speech = training.slice(after, end).unwrap()
@@ -193,7 +197,13 @@ fn generated_dialogue(inout tables: Tables, reference: Reference, result: Result
     }
     field(&tables.generation, measured[4].value())?
     position(&tables.generation, scene.first_drift)?
-    let censored = if result.origin == 0 { "unknown" } else if scene.first_drift == 0 { "yes" } else { "no" }
+    let censored = if result.origin == 0 {
+        "unknown"
+    } else if scene.first_drift == 0 {
+        "yes"
+    } else {
+        "no"
+    }
     ",{censored},{scene.recoveries},{final_play}".fmt(&tables.generation)?
     defer var labels: Counts = collections.Map.new()
     defer var outgoing: Counts = collections.Map.new()
@@ -212,7 +222,11 @@ fn generated_dialogue(inout tables: Tables, reference: Reference, result: Result
         }
         if name.length() != 0 {
             count(&labels, name)?
-            let end = if i + 1 < sequence.length() { sequence[i + 1].offset } else { row.tokens }
+            let end = if i + 1 < sequence.length() {
+                sequence[i + 1].offset
+            } else {
+                row.tokens
+            }
             if name != previous {
                 &lengths.push(end - item.offset).settled()?
             } else {
@@ -220,14 +234,34 @@ fn generated_dialogue(inout tables: Tables, reference: Reference, result: Result
                 lengths[last] += end - item.offset
             }
         }
-        let first = if i == 0 { copy(prompt) } else { copy(sequence[i - 1].name) }
+        let first = if i == 0 {
+            copy(prompt)
+        } else {
+            copy(sequence[i - 1].name)
+        }
         if first.length() != 0 && name.length() != 0 {
             defer let key = fmt.render_owned("{first}>{name}")?
             let occurrences = frequency(reference.edges, key.view())
-            let scope = if i == 0 { "prompt" } else { "generated" }
-            let a = if reference.labels.get(first).is_some() { UInt64(1) } else { UInt64(0) }
-            let b = if item.cast.mask != 0 { UInt64(1) } else { UInt64(0) }
-            let lag = if i == 0 { item.offset + prompt.length() + 1 } else { item.offset - prior_offset }
+            let scope = if i == 0 {
+                "prompt"
+            } else {
+                "generated"
+            }
+            let a = if reference.labels.get(first).is_some() {
+                UInt64(1)
+            } else {
+                UInt64(0)
+            }
+            let b = if item.cast.mask != 0 {
+                UInt64(1)
+            } else {
+                UInt64(0)
+            }
+            let lag = if i == 0 {
+                item.offset + prompt.length() + 1
+            } else {
+                item.offset - prior_offset
+            }
             line(&tables.transitions, "{scope},{prompt},{seed},\"{first}\",\"{name}\",1,{occurrences},{a},{b},{item.offset},{lag}")?
             if i != 0 {
                 count(&outgoing, first)?

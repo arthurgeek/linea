@@ -18,7 +18,9 @@ fn main() -> UInt8 {
         Ok(device) => {
             defer let owner = device
             // Reference both diagnostic entries in a CPU-only linked program.
-            if owner.execution_identity().is_none() { return 6 }
+            if owner.execution_identity().is_none() {
+                return 6
+            }
             let _ = owner.take_storage_observation().unwrap()
             // The compiler sees a reachable device root even though the
             // unavailable provider prevents reaching it at run time.

@@ -130,7 +130,17 @@ fn cast_fields(inout output: String, value: CastCounts, origin: UInt64) -> Resul
     ",{value.headings},{value.known},{value.compatible},{value.incompatible},{value.ambiguous_match},{value.ambiguous_other},{value.generic_roles},{value.unknown},{value.malformed},{strict},{inclusive}".fmt(&output)?
     field(&output, Fraction { count = value.compatible, total = strict }.value())?
     field(&output, Fraction { count = value.compatible + value.ambiguous_match, total = inclusive }.value())?
-    field(&output, Fraction { count = value.compatible, total = if origin == 0 { UInt64(0) } else { value.headings } }.value())
+    field(
+        &output,
+        Fraction {
+            count = value.compatible,
+            total = if origin == 0 {
+                UInt64(0)
+            } else {
+                value.headings
+            },
+        }.value(),
+    )
 }
 
 fn write_cast(inout tables: Tables, result: ResultRow, sequence: mem.Slice[Heading], context: UInt64, cuts: [UInt64; 3]) -> Result[(), mem.Oom] {
@@ -146,7 +156,11 @@ fn write_cast(inout tables: Tables, result: ResultRow, sequence: mem.Slice[Headi
     }
     "{prompt},{seed},{play}".fmt(&tables.cast)?
     cast_fields(&tables.cast, row.cast, result.origin)?
-    let full = if prompt.length() + 1 > context { UInt64(0) } else { context - prompt.length() }
+    let full = if prompt.length() + 1 > context {
+        UInt64(0)
+    } else {
+        context - prompt.length()
+    }
     ",{distinct.length()},{full},{context + 1}".fmt(&tables.cast)?
     let measured = rates(row)
     field(&tables.cast, difference(measured[4].value(), measured[5].value()))?
@@ -157,7 +171,11 @@ fn write_cast(inout tables: Tables, result: ResultRow, sequence: mem.Slice[Headi
         if first > row.tokens {
             continue
         }
-        let last = if intervals[i + 1] > row.tokens { row.tokens } else { intervals[i + 1] }
+        let last = if intervals[i + 1] > row.tokens {
+            row.tokens
+        } else {
+            intervals[i + 1]
+        }
         "{prompt},{seed},bucket{i},{first},{last}".fmt(&tables.buckets)?
         cast_fields(&tables.buckets, row.buckets[i], result.origin)?
         &tables.buckets.append("\n")?
@@ -197,8 +215,16 @@ fn write_scene(inout tables: Tables, result: ResultRow, sequence: mem.Slice[Head
         let event = &scene.observe(*item)
         let now = play_name(scene.current)
         let canonical = canonical(item.name)
-        let remaining = if item.offset < context { context - item.offset } else { UInt64(0) }
-        let visible = if remaining > prompt.length() + 1 { prompt.length() + 1 } else { remaining }
+        let remaining = if item.offset < context {
+            context - item.offset
+        } else {
+            UInt64(0)
+        }
+        let visible = if remaining > prompt.length() + 1 {
+            prompt.length() + 1
+        } else {
+            remaining
+        }
         "{prompt},{seed},{threshold},{item.offset + 1},{item.offset},\"{item.name}\",\"{canonical}\",".fmt(&tables.events)?
         candidates(&tables.events, item.cast.mask)?
         line(&tables.events, ",{class},{prior},{now},{event},{visible}")?
@@ -208,9 +234,20 @@ fn write_scene(inout tables: Tables, result: ResultRow, sequence: mem.Slice[Head
     "{prompt},{seed},{threshold},{original}".fmt(&tables.drift)?
     position(&tables.drift, scene.first_other)?
     position(&tables.drift, scene.first_drift)?
-    position(&tables.drift, if scene.first_drift == 0 && result.origin != 0 { result.row.tokens } else { UInt64(0) })?
+    position(
+        &tables.drift,
+        if scene.first_drift == 0 && result.origin != 0 {
+            result.row.tokens
+        } else {
+            UInt64(0)
+        },
+    )?
     ",{scene.drifts},{scene.settings()},{scene.longest_original},{result.row.longest_run},{scene.original_tokens},{scene.original_headings}".fmt(&tables.drift)?
-    let resolved = if result.origin == 0 { UInt64(0) } else { UInt64(1) }
+    let resolved = if result.origin == 0 {
+        UInt64(0)
+    } else {
+        UInt64(1)
+    }
     field(&tables.drift, Fraction { count = scene.original_tokens, total = result.row.tokens * resolved }.value())?
     field(&tables.drift, Fraction { count = scene.original_headings, total = counts.headings * resolved }.value())?
     ",{scene.recoveries}".fmt(&tables.drift)?
@@ -223,7 +260,11 @@ fn write_scene(inout tables: Tables, result: ResultRow, sequence: mem.Slice[Head
     &tables.drift.append("\n")?
     for id in UInt64(1)..plays.length() + 1 {
         let destination = play_name(id)
-        let first = if scene.destination == id { UInt64(1) } else { UInt64(0) }
+        let first = if scene.destination == id {
+            UInt64(1)
+        } else {
+            UInt64(0)
+        }
         line(&tables.destinations, "{prompt},{seed},{threshold},{original},{destination},{scene.destinations[id - 1]},{first}")?
     }
     .Ok(())
@@ -237,13 +278,26 @@ fn write_baselines(inout output: String, result: ResultRow, trials: UInt64) -> R
             let value = copy(result.baseline[k][i])
             let mean = value.average()
             let observed = actual[i].value()
-            let repetitions = if k == 2 && result.passage_count == 0 { UInt64(0) } else { trials }
+            let repetitions = if k == 2 && result.passage_count == 0 {
+                UInt64(0)
+            } else {
+                trials
+            }
             "{result.prompt},{result.seed},{name},{names[i]},{repetitions},{result.passage_count},{value.defined},{value.numerator},{value.denominator}".fmt(&output)?
             field(&output, Fraction { count = value.numerator, total = value.denominator }.value())?
             field(&output, mean)?
             if value.defined > 1 {
                 let variance = (value.squares - value.sum * mean.unwrap()) / Float64(value.defined - 1)
-                field(&output, .Some(if variance > 0.0 { variance.sqrt() } else { Float64(0.0) }))?
+                field(
+                    &output,
+                    .Some(
+                        if variance > 0.0 {
+                            variance.sqrt()
+                        } else {
+                            Float64(0.0)
+                        },
+                    ),
+                )?
             } else {
                 field(&output, .None)?
             }
@@ -271,7 +325,14 @@ fn write_repetition(inout output: String, prompt: Str, seed: UInt64, scope: Str,
     ",{lengths.length()}".fmt(&output)?
     let values = length_stats(lengths)
     for i in [UInt64(0), 1, 2, 4] {
-        field(&output, if lengths.length() == 0 { .None } else { .Some(values[i]) })?
+        field(
+            &output,
+            if lengths.length() == 0 {
+                .None
+            } else {
+                .Some(values[i])
+            },
+        )?
     }
     &output.append("\n")
 }
@@ -287,7 +348,14 @@ fn quality(inout output: String, reference: Reference, prompt: Str, seed: UInt64
     "{prompt},{seed}".fmt(&output)?
     for i in UInt64(0)..metrics.length() {
         let missing = (i == 10 && graph.pairs == 0) || (i == 12 && graph.edges.length() == 0) || (i == 13 && graph.pairs == association(reference.graph, graph).unknown) || (i == 15 && graph.pairs == 0) || (i == 17 && graph.triples == 0) || (i >= 19 && i <= 21 && graph.pairs == 0) || (i >= 24 && i <= 25 && graph.size == 0) || (i >= 31 && i <= 32 && graph.returning == 0) || (i == 33 && graph.starts.length() == 0) || (i >= 35 && i <= 52 && graph.bytes.length() == 0) || (i >= 66 && i <= 68 && row[54] == 0.0) || (i == 69 && graph.prompts == 0)
-        field(&output, if missing { .None } else { .Some(row[i]) })?
+        field(
+            &output,
+            if missing {
+                .None
+            } else {
+                .Some(row[i])
+            },
+        )?
     }
     &output.append("\n")
 }
