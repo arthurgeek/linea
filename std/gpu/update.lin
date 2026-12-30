@@ -48,6 +48,43 @@ fn restore_moments[let rank: UInt64, A: mem.Allocator](inout state: tensor.Optim
     }
 }
 
+/// Read completed moments without taking the resident optimizer's right to
+/// advance. Only the retained read dependencies enter the export operation.
+pub fn snapshot_optimizer_group[let rank: UInt64, A: mem.Allocator](
+    inout states: mem.Vec[tensor.OptimizerState[rank, mem.SystemAllocator], A],
+    slots: mem.Slice[Option[OptimizerState[rank]]],
+    completed: UInt64,
+) -> Result[(), UpdateError] {
+    if slots.length() != states.length() {
+        return .Err(.Device(.Shape))
+    }
+    defer var retained: mem.Vec[Option[OptimizerState[rank]], mem.SystemAllocator] = mem.Vec.new_in(mem.system())
+    if (&retained.reserve(slots.length())).is_err() {
+        return .Err(.Device(.Allocation))
+    }
+    for index in UInt64(0)..slots.length() {
+        let state = match read slots[index] {
+            Some(current) => borrow current,
+            None => return .Err(.Configuration),
+        }
+        if state.steps() != completed {
+            return .Err(.Configuration)
+        }
+        state.check_destination(states[index])?
+        defer let first = match read state.first {
+            Some(chain) => Option.Some(chain.retain_binding()?),
+            None => .None,
+        }
+        let second = match read state.second {
+            Some(chain) => Option.Some(chain.retain_binding()?),
+            None => .None,
+        }
+        let snapshot: OptimizerState[rank] = .{ shape = copy(state.shape), rule = copy(state.rule), schedule = copy(state.schedule), completed, first, second }
+        &retained.push(.Some(snapshot)).unwrap()
+    }
+    download_optimizer_group(&states, retained, completed)
+}
+
 /// Consume one update's pending slots and replace the CPU group only after
 /// all clocks, settings and downloaded values have passed validation.
 pub fn download_optimizer_group[let rank: UInt64, A: mem.Allocator, B: mem.Allocator](

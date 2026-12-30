@@ -182,21 +182,37 @@ impl SupervisedTrainer {
         O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
         T: TrainingObserver,
     ](sink self: Self, decoder: CausalDecoder, batch: BatchGeometry, dropout: tensor.Dropout, seed: UInt64, inout sample: S, inout progress: O, inout observer: T, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[Self, E] {
+        if updates == 0 {
+            return .Ok(self)
+        }
+        var scope = TrainingScope.new()
+        defer var active = self.prepare_decoder(&scope, decoder, batch, dropout, seed, updates, device, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth).map_err(|sink error| E.from(error))?
+        for offset in UInt64(0)..updates {
+            let loss = &active.step_accumulated(&sample, &observer)?
+            &progress(offset, loss, active.clip_multiplier())?
+        }
+        let fitted = active.finish().map_err(|sink error| E.from(error))?
+        fitted.into_trainer().map_err(|sink error| E.from(error))
+    }
+
+    /// Prepare a decoder once for a segment with explicit update boundaries.
+    /// The update limit checks the dropout stream before the first step.
+    pub fn prepare_decoder(sink self: Self, inout scope: TrainingScope, decoder: CausalDecoder, batch: BatchGeometry, dropout: tensor.Dropout, seed: UInt64, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[IndexedTrainingSession, TrainingError] where borrows(scope, device), carries(.Ok: scope) {
         defer let session = self
         let physical = batch.physical()
         let effective = batch.effective()
         let dimensions = decoder.dimensions()
         let rows = tensor.element_count([physical, dimensions.context]) else {
-            return .Err(E.from(TrainingError.InvalidState))
+            return .Err(.InvalidState)
         }
         let states = session.optimizer_state().states()
         if states.length() == 0 || updates > UInt64.max - states[0].steps() {
-            return .Err(E.from(TrainingError.InvalidState))
+            return .Err(.InvalidState)
         }
         // Check the last requested window before admitting the first update.
         // A stream that would overflow partway through cannot publish a prefix.
         if updates != 0 && DecoderDropout.new(dimensions, dropout, seed, effective, states[0].steps() + updates, effective - physical, physical).is_none() {
-            return .Err(E.from(TrainingError.InvalidState))
+            return .Err(.InvalidState)
         }
         let held = borrow decoder
         var forward = inout [held, physical, effective, seed, dropout] |inout graph: Graph, bindings: ParameterBindings, ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64, microbatch: UInt64| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
@@ -205,24 +221,7 @@ impl SupervisedTrainer {
             }
             held.loss(&graph, bindings, ids, targets, physical, keys)
         }
-        let fitted = session.fit_indexed_observed(
-            index_count: rows,
-            label_count: rows,
-            samples: physical,
-            microbatches: batch.microbatches(),
-            sample: &sample,
-            forward: &forward,
-            progress: &progress,
-            observer: &observer,
-            updates: updates,
-            device: device,
-            numerics: numerics,
-            matrix_arithmetic: matrix_arithmetic,
-            workers: workers,
-            clipping: clipping,
-            replay_depth: replay_depth,
-        )?
-        fitted.into_trainer().map_err(|sink error| E.from(error))
+        session.prepare_indexed_accumulated(&scope, device, rows, rows, physical, batch.microbatches(), &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)
     }
 
     /// Fit an indexed model using one prepared recording and one update per

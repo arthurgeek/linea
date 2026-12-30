@@ -313,6 +313,14 @@ impl Trainer {
         .Ok(loss)
     }
 
+    fn snapshot_model(self: Self, model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64) -> Result[(), TrainingError] {
+        if self.failed || self.loss_targets.length() != 0 || !optimizer.matches_model(model) {
+            return .Err(.InvalidState)
+        }
+        gpu.snapshot_optimizer_group(&optimizer.states, self.slots.as_slice(), completed)?
+        .Ok(())
+    }
+
     pub fn download_model(sink self: Self, model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64) -> Result[(), TrainingError] {
         defer let trainer = self
         if !optimizer.matches_model(model) {

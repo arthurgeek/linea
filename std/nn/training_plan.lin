@@ -340,6 +340,19 @@ impl ResidentTrainingPlan {
         .Ok(())
     }
 
+    // Stage both groups before exposing a completed update to the caller.
+    // The device remains authoritative while the plan is live.
+    fn snapshot(self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64) -> Result[(), TrainingError] {
+        if model.constructing || !optimizer.matches_model(model) {
+            return .Err(.InvalidState)
+        }
+        defer let weights = self.stage_weights(model)?
+        self.trainer.snapshot_model(model, &optimizer, completed)?
+        optimizer.supervised_samples = self.supervised_samples
+        mem.replace(&model.weights, weights).release()
+        .Ok(())
+    }
+
     /// Extract complete model state after a successful sequence. Download all
     /// weights before publishing the independently validated optimizer group.
     pub fn download(sink self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64) -> Result[(), TrainingError] {

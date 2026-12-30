@@ -1366,12 +1366,20 @@ target-weighted loss into reusable host accumulation storage.
 `step_model` checks the named model schema and scheduled optimizer groups,
 then publishes the complete update atomically and returns the mean loss.
 The lower-level `step` accepts externally accumulated gradients.
+`prepare_decoder` returns a live indexed session for repeated updates.
+Use `&active.snapshot()?` at a completed update to borrow a synchronized
+trainer for validation or an indexed checkpoint. The next step reuses the
+plan. On a resident device this operation reads both weights and optimizer
+moments, so request it only at observation boundaries.
 Both trainers accept a static `TrainingObserver` for phase measurements.
 The optional gradient observation runs once per published update. Pass an
 `nn.GradientProfile.new(updates)` observer to `fit_decoder_observed` to
 collect the global norm before clipping and count multipliers below one.
 Use `skip: n` to ignore the first n observations and reserve space only
 for the measured interval.
+`nn.GradientProfile.window(updates, skip: n)` keeps the completed interval
+through subsequent updates and stops requesting norm reductions after it.
+`new` checks the full interval and rejects extra observations.
 `summary()` returns nearest-rank percentiles for a complete interval only.
 Use a zero-length profile to disable measurement. Device profiling adds
 reductions and scalar readbacks. Ordinary phase observers opt out by default.
