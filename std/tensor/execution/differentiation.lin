@@ -3,10 +3,107 @@ import std.mem
 import std.tensor
 import std.testing
 
+/// A value belongs to one objective recording. Its marker is independent
+/// of the tape's storage, so growing the tape cannot invalidate the value.
+@(opaque, copyable, derive(Release))
+struct ObjectiveValue {
+    identity: mem.Slice[UInt8],
+    node: UInt64,
+}
+
+/// Only scalar reductions can be returned from a typed objective.
+@(opaque, copyable, derive(Release))
+struct ScalarValue {
+    value: ObjectiveValue,
+}
+
+@(opaque, linear, derive(Release))
+struct ObjectiveGraph {
+    tape: tensor.GradientTape[Float32, 2],
+    identity: mem.Slice[UInt8],
+}
+
+impl ObjectiveGraph {
+    fn wrap(self: Self, node: UInt64) -> ObjectiveValue where carries(self.identity) {
+        .{ identity = copy(self.identity), node }
+    }
+
+    fn resolve(self: Self, value: ObjectiveValue) -> Result[UInt64, tensor.GradientError] {
+        if !self.identity.same_storage(value.identity) {
+            return .Err(.UnknownNode)
+        }
+        .Ok(value.node)
+    }
+
+    pub fn subtract(inout self: Self, left: ObjectiveValue, right: ObjectiveValue) -> Result[ObjectiveValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let a = self.resolve(left)?
+        let b = self.resolve(right)?
+        let node = &self.tape.binary_broadcast(a, b, .Subtract)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn square(inout self: Self, input: ObjectiveValue) -> Result[ObjectiveValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(input)?
+        let node = &self.tape.binary(source, source, .Multiply)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn mean(inout self: Self, input: ObjectiveValue) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(input)?
+        let node = &self.tape.mean_axes_keep_dims(source, [UInt64(0), 1])?
+        .Ok(.{ value = self.wrap(node) })
+    }
+
+    pub fn sum(inout self: Self, input: ObjectiveValue) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(input)?
+        let node = &self.tape.sum(source)?
+        .Ok(.{ value = self.wrap(node) })
+    }
+
+    pub fn gather_rows(inout self: Self, input: ObjectiveValue, indices: mem.Slice[UInt32]) -> Result[ObjectiveValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(input)?
+        let node = &self.tape.gather_rows(source, indices)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn cross_entropy(inout self: Self, logits: ObjectiveValue, labels: mem.Slice[UInt32]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(logits)?
+        let node = &self.tape.mean_cross_entropy(source, 1, labels)?
+        .Ok(.{ value = self.wrap(node) })
+    }
+}
+
+impl Context {
+    /// Record a scalar objective and return its value and selected gradient
+    /// in the context's execution domain. The callback cannot forge a node ID.
+    pub fn differentiate[let count: UInt64](self: Self, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: fn(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; count]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph)) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
+        let record = [objective] |inout tape: tensor.GradientTape[Float32, 2], nodes: [UInt64; count]| -> Result[UInt64, tensor.GradientError] {
+            let marker = [UInt8(0)]
+            let empty: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+            let active = mem.replace(&tape, empty)
+            defer var graph = ObjectiveGraph { tape = active, identity = marker.as_slice() }
+            var values: [ObjectiveValue; count] = mem.filled(graph.wrap(0))
+            for i in UInt64(0)..count {
+                values[i] = graph.wrap(nodes[i])
+            }
+            let scalar = objective(&graph, values)?
+            let root = graph.resolve(scalar.value)?
+            let ObjectiveGraph { tape: recorded, identity: _ } = graph
+            mem.replace(&tape, recorded).release()
+            .Ok(root)
+        }
+        self.differentiate_with(inputs, wrt, record)
+    }
+}
+
 // The public result stays in the selected domain. The same typed recording
 // callback runs on the eager CPU tape or on a shape-only resident tape.
 impl Context {
     pub fn value_and_grad[let count: UInt64](self: Self, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
+        self.differentiate_with(inputs, wrt, objective)
+    }
+
+    fn differentiate_with[let count: UInt64, F: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]](self: Self, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: F) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
         if wrt >= count {
             return .Err(.Gradient(.Shape))
         }
@@ -24,7 +121,7 @@ impl Context {
         .Ok(derivative)
     }
 
-    fn cpu_value_and_grad[let count: UInt64](self: Self, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
+    fn cpu_value_and_grad[let count: UInt64, F: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]](self: Self, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: F) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
         let first = match read *inputs[wrt] {
             Host(value) => borrow value,
             Device(_, _) => return .Err(.DeviceMismatch),
@@ -36,12 +133,12 @@ impl Context {
                 Device(_, _) => return .Err(.DeviceMismatch),
             }
         }
-        let (value, derivative) = tensor.value_and_grad(host, wrt, objective, arithmetic: .Some(self.arithmetic), numerics: self.numerics)?
+        let (value, derivative) = tensor.value_and_grad_with(host, wrt, objective, workers: .Sequential, arithmetic: .Some(self.arithmetic), numerics: self.numerics)?
         defer derivative.release()
         .Ok((.Host(tensor.matrix([[value]])?), .Host(derivative)))
     }
 
-    fn device_value_and_grad[let count: UInt64](self: Self, device: gpu.Device, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
+    fn device_value_and_grad[let count: UInt64, F: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]](self: Self, device: gpu.Device, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: F) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
         let instance = device.instance()
         let selected = match read *inputs[wrt] {
             Host(_) => return .Err(.DeviceMismatch),
@@ -181,6 +278,7 @@ test "execution context recorded differentiation uses CPU tape" {
     verify_function_derivatives(context)?
     verify_sum_edges(context)?
     verify_indexed_derivative(context)?
+    verify_objective_values(context)?
     verify_binding_edges(context)
 }
 
@@ -193,6 +291,7 @@ test "execution context recorded differentiation retains GPU inputs and results"
     verify_function_derivatives(context)?
     verify_sum_edges(context)?
     verify_indexed_derivative(context)?
+    verify_objective_values(context)?
     verify_binding_edges(context)?
     defer let host_context = Context.open(.Cpu).unwrap()
     defer let host = host_context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
@@ -294,6 +393,35 @@ fn verify_binding_edges(context: Context) -> Result[(), testing.Failure] {
     testing.assert_eq(actual_mask.as_slice(), expected.values(), "replayed dropout mask")?
     defer let refused = context.value_and_grad([borrow input], 0, reset_objective)
     testing.assert(match read refused { Err(Gradient(UnknownNode)) => true, _ => false }, "objective reset escaped identity validation")
+}
+
+fn squared_error(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 2]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+    let error = &graph.subtract(inputs[0], inputs[1])?
+    let squared = &graph.square(error)?
+    &graph.mean(squared)
+}
+
+fn indexed_loss(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+    let rows = &graph.gather_rows(inputs[0], [UInt32(2), 0, 2].as_slice())?
+    &graph.cross_entropy(rows, [UInt32(1), 0, 1].as_slice())
+}
+
+fn verify_objective_values(context: Context) -> Result[(), testing.Failure] {
+    defer let prediction = context.input([Float32(2.0), -1.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let target = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let (value, derivative) = context.differentiate([borrow prediction, borrow target], 0, squared_error).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let loss = value.snapshot().unwrap()
+    defer let dx = derivative.snapshot().unwrap()
+    testing.assert_eq(loss.as_slice(), [Float32(5.0)].as_slice(), "typed scalar loss")?
+    testing.assert_eq(dx.as_slice(), [Float32(1.0), -3.0].as_slice(), "typed gradient")?
+    defer let table = context.input([Float32(0.0), 0.0, 0.0, 0.0, 0.0, 0.0].as_slice(), [UInt64(3), 2]).unwrap()
+    let (indexed, gradient) = context.differentiate([borrow table], 0, indexed_loss).unwrap()
+    defer indexed.release()
+    defer gradient.release()
+    defer let rows = gradient.snapshot().unwrap()
+    testing.assert_close(rows.as_slice()[4], Float32(1.0) / 3.0, .Absolute(0.00001), "typed indexed gradient")
 }
 
 fn indexed_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {

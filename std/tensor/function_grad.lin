@@ -6,6 +6,10 @@ import std.testing
 /// with respect to one explicitly selected input. The returned tensor owns
 /// its values independently of the inputs and recording.
 pub fn value_and_grad[T: GradientFloat + Owned + Shareable, let rank: UInt64, S: CpuValues[T], let count: UInt64](inputs: [borrow Tensor[T, rank, S]; count], wrt: UInt64, objective: fn(inout tape: GradientTape[T, rank], inputs: [UInt64; count]) -> Result[UInt64, GradientError], workers: task.Policy = .Sequential, arithmetic: Option[MatrixArithmetic] = .None, numerics: Numerics = .Accelerated) -> Result[(T, Tensor[T, rank, Cpu[mem.SystemAllocator, T]]), GradientError] {
+    value_and_grad_with(inputs, wrt, objective, workers, arithmetic, numerics: numerics)
+}
+
+internal fn value_and_grad_with[T: GradientFloat + Owned + Shareable, let rank: UInt64, S: CpuValues[T], let count: UInt64, F: fn(inout tape: GradientTape[T, rank], inputs: [UInt64; count]) -> Result[UInt64, GradientError]](inputs: [borrow Tensor[T, rank, S]; count], wrt: UInt64, objective: F, workers: task.Policy = .Sequential, arithmetic: Option[MatrixArithmetic] = .None, numerics: Numerics = .Accelerated) -> Result[(T, Tensor[T, rank, Cpu[mem.SystemAllocator, T]]), GradientError] {
     if wrt >= count || workers.worker_limit() == 0 {
         return .Err(.Shape)
     }
@@ -21,7 +25,7 @@ pub fn value_and_grad[T: GradientFloat + Owned + Shareable, let rank: UInt64, S:
 }
 
 // Shared by the eager and resident function-level entry points.
-internal fn record_scalar_objective[T: GradientFloat + Owned + Shareable, let rank: UInt64, let count: UInt64](inout tape: GradientTape[T, rank], nodes: [UInt64; count], objective: fn(inout tape: GradientTape[T, rank], inputs: [UInt64; count]) -> Result[UInt64, GradientError]) -> Result[UInt64, GradientError] {
+internal fn record_scalar_objective[T: GradientFloat + Owned + Shareable, let rank: UInt64, let count: UInt64, F: fn(inout tape: GradientTape[T, rank], inputs: [UInt64; count]) -> Result[UInt64, GradientError]](inout tape: GradientTape[T, rank], nodes: [UInt64; count], objective: F) -> Result[UInt64, GradientError] {
     // The witness retains this recording's unique lease table independently
     // of the tape. Reset or replacement invalidates it even if node numbers
     // and allocation addresses are reused by the callback.
