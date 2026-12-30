@@ -2,6 +2,7 @@
 import std.cli
 import std.env
 import std.gpu
+import std.fmt
 import std.io
 import std.nn
 import std.tensor
@@ -20,6 +21,9 @@ enum ClassifierError {
 
 @(copyable, derive(Release))
 type Bit = UInt8 where it in 0..=1
+
+@(copyable, derive(Release, Equatable, text.Parse, fmt.CanonicalText))
+type Steps = UInt64 where it in 1..=18446744073709551615
 
 impl text.Parse for Bit {
     fn parse(text: Str) -> Result[Bit, text.ParseError] where carries() {
@@ -67,10 +71,10 @@ struct Options {
     gpu: Bool,
     /// Select cpu, gpu, metal, vulkan or auto
     @cli.option("--device")
-    device: Option[String],
+    device: Option[gpu.DeviceRequest],
     /// Number of training updates
-    @cli.option("--steps", short: "-n", min: 1)
-    steps: UInt64 = 150,
+    @cli.option("--steps", short: "-n")
+    steps: Steps = Steps(150),
     /// First binary input (0 or 1)
     @cli.positional("A")
     a: Option[Bit],
@@ -99,22 +103,16 @@ fn main() -> Result[UInt8, ClassifierError] {
         (None, None) => .None,
         _ => return .Ok(command.report(args, .InvalidValue("Supply either zero or two binary inputs."))),
     }
-    let request = match read options.device {
-        Some(value) => {
-            let selected_device = value.view().parse[gpu.DeviceRequest]() else |_| {
-                return .Ok(command.report(args, .InvalidOptionValue("--device", value.view())))
-            }
-            selected_device
-        },
-        None => if options.gpu {
-            gpu.DeviceRequest.Gpu
-        } else {
-            gpu.DeviceRequest.Cpu
-        },
+    let fallback = if options.gpu {
+        gpu.DeviceRequest.Gpu
+    } else {
+        gpu.DeviceRequest.Cpu
     }
+    let request = copy(options.device).unwrap_or(fallback)
+    let Steps(steps) = copy(options.steps)
     defer let session = classifier(request)?
     let initial = session.evaluate(examples(), classes, ties: .Last)?
-    defer let model = session.fit(examples(), classes, updates: options.steps)?
+    defer let model = session.fit(examples(), classes, updates: steps)?
     let trained = model.evaluate(examples(), classes, ties: .Last)?
     io.println("Training loss: {initial.loss:.4} -> {trained.loss:.4}")?
     io.println("A B | Expected Predicted | Class scores (0, 1)")?

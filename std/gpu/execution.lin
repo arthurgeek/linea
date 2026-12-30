@@ -1,3 +1,4 @@
+import std.fmt
 import std.mem
 import std.testing
 import std.text
@@ -12,6 +13,19 @@ pub enum DeviceRequest {
     Metal,
     Vulkan,
     Auto,
+}
+
+impl fmt.CanonicalText for DeviceRequest {
+    fn write_canonical[W: fmt.Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let spelling = match self {
+            Cpu => "cpu",
+            Gpu => "gpu",
+            Metal => "metal",
+            Vulkan => "vulkan",
+            Auto => "auto",
+        }
+        fmt.Display.fmt(spelling, &w)
+    }
 }
 
 impl text.Parse for DeviceRequest {

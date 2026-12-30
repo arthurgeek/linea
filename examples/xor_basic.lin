@@ -1,6 +1,7 @@
 // Learn XOR from seeded weights with one training implementation.
 import std.cli
-import std.env
+import std.fmt
+import std.text
 import std.gpu
 import std.io
 import std.nn
@@ -8,45 +9,45 @@ import std.tensor
 
 use nn.ModuleSpec
 
-alias Hidden = nn.Dense[2, 4]
-alias Output = nn.Dense[4, 2]
-
-@derive(Display, Release, From[tensor.OptimizerError], From[nn.TrainingError], From[io.IoError])
+@derive(Display, Release)
 enum XorError {
-    Optimizer(tensor.OptimizerError),
-    Training(nn.TrainingError),
-    Output(io.IoError),
+    Optimizer(@from tensor.OptimizerError),
+    Training(@from nn.TrainingError),
+    Output(@from io.IoError),
+}
+
+@(copyable, derive(Release, Equatable, text.Parse, fmt.CanonicalText))
+type Steps = UInt64 where it in 1..=18446744073709551615
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "xor_basic", about: "Learn XOR with seeded layers.")
+struct Options {
+    @cli.option("--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
+    device: Option[gpu.DeviceRequest],
+    @cli.option("--steps", short: "-n")
+    steps: Steps = Steps(150),
 }
 
 fn main() -> Result[UInt8, XorError] {
-    defer var command = cli.Command.new("xor_basic", "Learn XOR with seeded layers.")
-    &command.option("device", "--device", "Select cpu, gpu, metal, vulkan or auto", default: .Some("cpu"))
-    let args = env.args()
-    defer let options = command.parse_args(args) else |error| {
-        return .Ok(command.report(args, error))
+    defer let options = match cli.parse[Options]() {
+        Run(values) => values,
+        Exit(status) => return .Ok(status),
     }
-    if options.is_help() {
-        return .Ok(command.print_help(borrow options))
-    }
-    let request = options.get[gpu.DeviceRequest]("device") else |error| {
-        return .Ok(command.report(args, error))
-    }
+    let request = copy(options.device).unwrap_or(gpu.DeviceRequest.Cpu)
+    let Steps(steps) = copy(options.steps)
     let inputs = [[Float32(0.0), 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
     let labels = [UInt32(0), 1, 1, 0]
     let optimizer = nn.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0)?
-    let model = Hidden.new().relu().then(Output.new())
+    let model = nn.seeded_dense[2, 4]().relu().then(nn.seeded_dense[4, 2]())
     defer let trainer = nn.train_model(model, optimizer, seed: 1, device: request)?
     let initial = trainer.evaluate(inputs, labels)?.loss
-    defer let trained = trainer.fit(inputs, labels, updates: 150)?
+    defer let trained = trainer.fit(inputs, labels, updates: steps)?
     let report = trained.evaluate(inputs, labels)?
     io.println("Accuracy: {report.accuracy() * 100.0:.2}%")?
     io.println("Initial loss: {initial:.4}")?
     io.println("Loss: {report.loss:.4}")?
-    .Ok(
-        if report.all_correct() {
-            0
-        } else {
-            1
-        },
-    )
+    if !report.all_correct() {
+        return .Ok(1)
+    }
+    .Ok(0)
 }
