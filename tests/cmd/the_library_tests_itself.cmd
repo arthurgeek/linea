@@ -1,9 +1,12 @@
+Exclusive transcript.
 The library tests itself. Only the named GPU outcomes vary with hardware;
 GPU marks a separately validated pass or skip. The summary counts non-GPU passes;
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
-  $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2935 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ for part in 1 2 3 4; do
+  >     linea test "$LINEA_ROOT"/std --shard "$part/4" >> out || exit 1
+  > done
+  $ awk -v parts=4 -v expected=2935 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement

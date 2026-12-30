@@ -16,6 +16,34 @@ pub fn selectCases(gpa: std.mem.Allocator, all: []const Test, filter: []const u8
     return selected.toOwnedSlice(gpa);
 }
 
+/// Split the filtered cases in transcript order. Each case belongs to one
+/// shard, and earlier shards get the remainder when the division is uneven.
+pub const Shard = struct {
+    index: usize,
+    count: usize,
+
+    pub fn parse(text: []const u8) ?Shard {
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return null;
+        const index = std.fmt.parseInt(usize, text[0..slash], 10) catch return null;
+        const count = std.fmt.parseInt(usize, text[slash + 1 ..], 10) catch return null;
+        if (index == 0 or index > count) return null;
+        return .{ .index = index - 1, .count = count };
+    }
+
+    fn before(_: void, a: Test, b: Test) bool {
+        return std.mem.lessThan(u8, a.qualified_name, b.qualified_name);
+    }
+
+    pub fn select(self: Shard, cases: []Test) []const Test {
+        std.mem.sort(Test, cases, {}, before);
+        const width = cases.len / self.count;
+        const extra = cases.len % self.count;
+        const first = self.index * width + @min(self.index, extra);
+        const end = first + width + @intFromBool(self.index < extra);
+        return cases[first..end];
+    }
+};
+
 /// What one test's child process said.
 const Outcome = struct {
     /// The name the test is known by, which is what selected it and what the
@@ -588,6 +616,27 @@ test "a failure is printed under the name it belongs to" {
     try testing.expect(std.mem.indexOf(u8, text, "FAIL  m.broke") != null);
     try testing.expect(std.mem.indexOf(u8, text, "        error: nope") != null);
     try testing.expect(std.mem.indexOf(u8, text, "0 passed, 1 failed") != null);
+}
+
+test "test shards partition filtered names in transcript order" {
+    const cases = [_]Test{
+        .{ .decl = .none, .expects_trap = false, .qualified_name = "z.keep" },
+        .{ .decl = .none, .expects_trap = false, .qualified_name = "a.keep" },
+        .{ .decl = .none, .expects_trap = false, .qualified_name = "y.other" },
+        .{ .decl = .none, .expects_trap = false, .qualified_name = "m.keep" },
+    };
+    const selected = try selectCases(testing.allocator, &cases, "keep");
+    defer testing.allocator.free(selected);
+    const first = Shard.parse("1/2").?.select(selected);
+    try testing.expectEqual(@as(usize, 2), first.len);
+    try testing.expectEqualStrings("a.keep", first[0].qualified_name);
+    try testing.expectEqualStrings("m.keep", first[1].qualified_name);
+    const second = Shard.parse("2/2").?.select(selected);
+    try testing.expectEqual(@as(usize, 1), second.len);
+    try testing.expectEqualStrings("z.keep", second[0].qualified_name);
+    try testing.expectEqual(@as(usize, 0), Shard.parse("4/4").?.select(selected).len);
+    for ([_][]const u8{ "", "1", "0/2", "1/0", "3/2", "1/2/3", "-1/2", "1/" }) |invalid|
+        try testing.expect(Shard.parse(invalid) == null);
 }
 
 test "case filters preserve source order and release selection allocations" {

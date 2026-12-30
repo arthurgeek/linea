@@ -241,12 +241,14 @@ substr($0, 7) in gpu {
 /^[0-9]+ passed, [0-9]+ failed(, [0-9]+ skipped)?$/ {
     summaries++
     skipped = NF == 6 ? $5 : 0
-    if ($3 != 0 || $1 + skipped != expected || skipped != skipped_gpu || observed != expected || observed_pass != $1) bad = 1
-    print "non-GPU: " $1 - (named_gpu - skipped_gpu) " passed, " $3 " failed"
+    passed += $1
+    total_skipped += skipped
+    if ($3 != 0 || total_skipped != skipped_gpu || observed != passed + total_skipped || observed_pass != passed) bad = 1
     next
 }
 { pending_skip = 0; print }
 END {
     for (name in gpu) if (seen[name] != 1) bad = 1
-    if (summaries != 1 || bad) exit 1
+    if (summaries != (parts ? parts : 1) || observed != expected || bad) exit 1
+    print "non-GPU: " passed - (named_gpu - skipped_gpu) " passed, 0 failed"
 }

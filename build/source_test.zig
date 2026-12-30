@@ -273,7 +273,8 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     , try stepText(unit, "The guide's programs print what it shows"));
     try testing.expectEqualStrings(
         \\      - name: The library's own tests pass
-        \\        run: nix develop --command zig build run -- test std
+        \\        run: |
+        \\          nix develop --command sh -ec 'for part in 1 2 3 4; do zig build run -- test std --shard "$part/4"; done'
     , try stepText(unit, "The library's own tests pass"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, "zig build example-tests "));
     try testing.expectEqualStrings(

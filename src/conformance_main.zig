@@ -1177,6 +1177,7 @@ fn checkTranscript(
         .runtime = runtime,
         .sanitize = sanitize,
         .library_cache = library_cache,
+        .timeout_seconds = transcripts.deadlineSeconds(text),
     }, parsed) catch |e| {
         try failures.append(gpa, .{
             .path = case.display_path,
@@ -1194,7 +1195,7 @@ fn checkTranscript(
         try failures.append(gpa, .{
             .path = case.display_path,
             .what = "running the transcript",
-            .expected = try std.fmt.allocPrint(gpa, "every command finishes within {d} seconds", .{transcripts.default_timeout_seconds}),
+            .expected = try std.fmt.allocPrint(gpa, "the transcript finishes within {d} seconds", .{transcripts.deadlineSeconds(text)}),
             .actual = try std.fmt.allocPrint(gpa, "timed out; what ran before the deadline, with its files in {s}:\n{s}", .{ directory, rendered }),
         });
         return;
@@ -18997,6 +18998,8 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         {
             var commands: std.ArrayList(CommandCase) = .empty;
             defer commands.deinit(gpa);
+            var exclusive: std.ArrayList(CommandCase) = .empty;
+            defer exclusive.deinit(gpa);
             // What the compiler under test offers, from its own usage text:
             // a ReleaseSafe runner may be driving a Debug compiler. Asked once,
             // and only of a walk that holds a transcript.
@@ -19036,7 +19039,8 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
                     continue;
                 }
                 markRulesTranscriptRecords(text, &rules_reached);
-                try commands.append(gpa, .{
+                const queue = if (transcripts.exclusive(text)) &exclusive else &commands;
+                try queue.append(gpa, .{
                     .text = text,
                     .stem = stem,
                     .display_path = display,
@@ -19060,8 +19064,10 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
             // Sanitized builds can hold several gigabytes each during native
             // compilation. Serialize their transcripts, while leaving the
             // separately joined corpus walk at the requested concurrency.
-            const cmd_workers = @min(commands.items.len, if (sanitize != null) 1 else walkers);
-            if (cmd_workers > 0) {
+            const parallel_count = commands.items.len;
+            try commands.appendSlice(gpa, exclusive.items);
+            const cmd_workers = @min(@max(1, parallel_count), if (sanitize != null) 1 else walkers);
+            if (commands.items.len > 0) {
                 // A transcript names the checkout as `LINEA_ROOT`; the runner
                 // runs from the checkout root.
                 const checkout_root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
@@ -19131,11 +19137,14 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
                     errdefer for (threads[0..spawned]) |t| t.join();
                     for (threads, 0..) |*t, me| {
                         t.* = try std.Thread.spawn(compiler_stack.spawn_config, Commands.run, .{
-                            io, compiler, environ, runtime_path, sanitize, checkout_root, cmd_scratch, commands.items, &cmd_work[me], &cmd_arenas[me], me, cmd_workers, update,
+                            io, compiler, environ, runtime_path, sanitize, checkout_root, cmd_scratch, commands.items[0..parallel_count], &cmd_work[me], &cmd_arenas[me], me, cmd_workers, update,
                         });
                         spawned += 1;
                     }
                     for (threads) |t| t.join();
+                    if (exclusive.items.len != 0) {
+                        Commands.run(io, compiler, environ, runtime_path, sanitize, checkout_root, cmd_scratch, commands.items, &cmd_work[0], &cmd_arenas[0], parallel_count, 1, update);
+                    }
                 }
 
                 for (cmd_work) |*one| {

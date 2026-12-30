@@ -972,6 +972,8 @@ missing prerequisite; allocation, submission and computation errors fail tests.
   an inherent `impl`, or inside a trait, beside the operation it tests.
 - `test trap` marks a test that must stop the program.
 - `linea test --filter TEXT` runs only the tests whose names hold `TEXT`.
+- `linea test std --shard 2/4` compiles and runs the second of four groups
+  in report order. With `--filter`, the runner divides only the matching tests.
 - `testing.each_allocation_failure(allocator, body, is_refusal)` refuses each
   allocation in turn and checks that every one is handled.
 - `testing.TestAllocator.open(backing, fail_at: .Some(n))` counts what its

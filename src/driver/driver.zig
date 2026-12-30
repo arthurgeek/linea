@@ -517,6 +517,7 @@ pub const spec: cli.Spec = .{
             .options = &.{
                 optLevelOption(toolchain.run_level),
                 .{ .name = "--filter", .arity = .value, .metavar = "<text>", .help = "run only the tests whose names hold this text" },
+                .{ .name = "--shard", .arity = .value, .metavar = "<index/count>", .help = "run one numbered share of the selected tests in name order" },
                 .{ .name = "--deny-skips", .arity = .flag, .help = "fail when a selected test skips an unavailable prerequisite" },
             },
         },
@@ -1035,6 +1036,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     defer trace_calls.deinit(gpa);
     var keep = false;
     var filter: []const u8 = "";
+    var shard: ?runner.Shard = null;
     var deny_skips = false;
     var storage: toolchain.Storage = if (cmd.tag == .@"test") .checked else .unchecked;
     // Inspection uses the authored entry or a case-only root's production
@@ -1111,6 +1113,11 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                 deny_skips = true;
             } else if (std.mem.eql(u8, o.name, "--filter")) {
                 filter = o.value;
+            } else if (std.mem.eql(u8, o.name, "--shard")) {
+                shard = runner.Shard.parse(o.value) orelse {
+                    try stderr_w.writeAll("error: --shard expects index/count with 1 <= index <= count\n");
+                    return exit_usage;
+                };
             } else if (std.mem.eql(u8, o.name, "--check-storage")) {
                 storage = .checked;
             } else if (std.mem.eql(u8, o.name, "--tests") or std.mem.eql(u8, o.name, "--benchmarks")) {
@@ -1534,8 +1541,9 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
 
                 if (is_test) {
                     if (!sink.hasErrors()) {
-                        const case_roots = try runner.selectCases(gpa, res.tests, filter);
-                        defer gpa.free(case_roots);
+                        const selected = try runner.selectCases(gpa, res.tests, filter);
+                        defer gpa.free(selected);
+                        const case_roots = if (shard) |part| part.select(selected) else selected;
                         // A library's dispatcher can reach many numerical bodies.
                         // Let discovery return its temporary tables as they grow
                         // and settle, independently of the retained frontend.
@@ -1575,7 +1583,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                                 .native = program.native,
                                 .link = program.link,
                                 .foreign_symbols = foreign_symbols,
-                            }, .{ .tests = .{ .all = res.tests, .root = file_path, .filter = filter, .benchmarks = cmd.tag == .bench, .deny_skips = deny_skips } });
+                            }, .{ .tests = .{ .all = if (shard != null) case_roots else res.tests, .root = file_path, .filter = filter, .benchmarks = cmd.tag == .bench, .deny_skips = deny_skips } });
                             switch (prepared) {
                                 .stop => |status| {
                                     if (status != exit_defect) {

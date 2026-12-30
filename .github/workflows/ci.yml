@@ -230,7 +230,8 @@ jobs:
       # its own behalf.
       - name: The library's own tests pass
         if: ${{ github.event_name == 'push' }}
-        run: nix develop --command zig build run -- test std
+        run: |
+          nix develop --command sh -ec 'for part in 1 2 3 4; do zig build run -- test std --shard "$part/4"; done'
 
       # The examples', for the same reason and against the same hole: the suite
       # runs one of these as a case and compares its transcript, so a run that
@@ -547,7 +548,8 @@ jobs:
       # is red, which is the one claim about the library a golden cannot make on
       # its own behalf.
       - name: The library's own tests pass
-        run: nix develop --command zig build run -- test std
+        run: |
+          nix develop --command sh -ec 'for part in 1 2 3 4; do zig build run -- test std --shard "$part/4"; done'
 
       - name: Keep the newest checked libraries
         if: ${{ !cancelled() && steps.outcomes_restore.outcome == 'success' && steps.outcomes_restore.outputs.cache-hit != 'true' }}

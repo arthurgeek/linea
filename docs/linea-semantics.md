@@ -515,9 +515,13 @@ a `\` is written `\\`, so the one directory `a.b` names its test `a\.b.holds`,
 the two directories `a/b` name theirs `a.b.holds`, and `test "1.5 rounds up"` in
 `a` is `a.1\.5 rounds up`. Every other byte is written as the directory name or
 the string holds it, so `my-lib/ledger` names its test `my-lib.ledger.holds`.
-The test runner reports each test by this name, ordered by it;
-`linea test --filter TEXT` runs only the tests whose names hold `TEXT`; and a
-test binary runs the test whose name it is given.
+The test runner reports each test by this name, ordered by it.
+`linea test --filter TEXT` runs only the tests whose names hold `TEXT`.
+`linea test --shard INDEX/COUNT` partitions the filtered names into contiguous
+groups in report order. The index starts at one and cannot exceed the count.
+The first groups receive one extra test each when the division leaves a
+remainder. Only the selected group supplies compilation roots and runs.
+A test binary runs the test whose name it is given.
 
 A named benchmark has the same declaration sites and quoted name rules as a
 test. `bench "lookup" { … }` recognizes `bench` contextually before a string,
