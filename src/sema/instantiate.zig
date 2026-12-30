@@ -6071,11 +6071,9 @@ const RequestSummaries = struct {
             const call = self.flow.calls.items[ordinal];
             const range = self.by_body[call.logical.index()];
             const ports = self.ports.items[range.start..range.end];
-            const bindings = try self.gpa.alloc(Supports.Binding, ports.len);
-            defer self.gpa.free(bindings);
-            for (ports, self.calls[ordinal].inputs, bindings) |port, actual, *binding| binding.* = .{ .origin = port.origin, .value = self.roots[actual.index()] };
-            var substitution = try Supports.Substitution.init(self.gpa, &self.supports, bindings);
+            var substitution = try Supports.Substitution.withCapacity(self.gpa, &self.supports, ports.len);
             defer substitution.deinit();
+            for (ports, self.calls[ordinal].inputs) |port, actual| substitution.bind(port.origin, self.roots[actual.index()]);
             for (self.calls[ordinal].outputs.items) |output| try self.merge(output.destination, try substitution.apply(self.roots[output.source.index()]));
         }
         // Materialization needs the solved roots, not the work lists.
@@ -6133,13 +6131,13 @@ const RequestSummaries = struct {
     fn instanceSubstitution(self: *RequestSummaries, logical: InstanceId, key: InstanceKey) !Supports.Substitution {
         const range = self.by_body[logical.index()];
         const ports = self.ports.items[range.start..range.end];
-        const bindings = try self.gpa.alloc(Supports.Binding, ports.len);
-        defer self.gpa.free(bindings);
+        var substitution = try Supports.Substitution.withCapacity(self.gpa, &self.supports, ports.len);
+        errdefer substitution.deinit();
         var component_cursor: usize = 0;
         var type_cursor: usize = 0;
         var creator_cursor: usize = 0;
         var schema_cursor: usize = 0;
-        for (ports, bindings) |port, *binding| {
+        for (ports) |port| {
             const requested = switch (port.input) {
                 .value => |parameter| if (port.path.len == 0)
                     key.representations.len != 0 and key.representations[parameter]
@@ -6160,9 +6158,9 @@ const RequestSummaries = struct {
                     break :selected schema_cursor < key.schema_requests.len and key.schema_requests[schema_cursor].input == input and samePath(key.schema_requests[schema_cursor].path, port.path);
                 },
             };
-            binding.* = .{ .origin = port.origin, .value = if (requested) try self.supports.input(.constant) else .empty };
+            substitution.bind(port.origin, if (requested) try self.supports.input(.constant) else .empty);
         }
-        return Supports.Substitution.init(self.gpa, &self.supports, bindings);
+        return substitution;
     }
 
     fn behaviorWord(self: *RequestSummaries, bytes: *std.ArrayList(u8), value: u32) !void {
