@@ -73,13 +73,17 @@ fn classification_report[let rows: UInt64, let classes: UInt64](sink logits: [[F
 /// The resident path compiles only forward operations and retains just the
 /// logits and loss. Both paths explicitly return the requested host scores.
 pub fn evaluate_classifier[let rows: UInt64, let columns: UInt64, let classes: UInt64, F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], inout forward: F, device: Option[gpu.Device], ties: ClassificationTie = .First, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic) -> Result[ClassificationReport[rows, classes], TrainingError] {
-    if rows == 0 || columns == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) {
+    evaluate_classifier_values(model, inputs.as_slice().flatten(), [rows, columns], labels, &forward, device, ties: ties, numerics: numerics, workers: workers)
+}
+
+fn evaluate_classifier_values[let rows: UInt64, let classes: UInt64, F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, inputs: mem.Slice[Float32], shape: [UInt64; 2], labels: [UInt32; rows], inout forward: F, device: Option[gpu.Device], ties: ClassificationTie = .First, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic) -> Result[ClassificationReport[rows, classes], TrainingError] {
+    if rows == 0 || shape[0] == 0 || shape[1] == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) {
         return .Err(.InvalidState)
     }
     var scope = GraphScope.new()
     defer var graph = &scope.record(planning: device.is_some(), workers: workers, numerics: numerics, training: false)
     defer let bindings = model.bind(&graph)?
-    let input = &graph.input(inputs.as_slice().flatten(), [rows, columns])?
+    let input = &graph.input(inputs, shape)?
     let logits = &forward(&graph, bindings, input)?
     let logits_node = graph.node_id(logits)?
     if graph.recording().node_shape(logits_node)? != [rows, classes] {

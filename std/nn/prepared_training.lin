@@ -431,27 +431,27 @@ impl IndexedTrainingSession {
 /// One fixed-geometry supervised recording. Immutable batches may reuse their
 /// device bindings; changed batches replace only features and labels.
 @(opaque, derive(Release))
-struct ModuleTrainingSession[M: Module, let rows: UInt64, let columns: UInt64] {
+struct ModuleTrainingSession[M: Module, let rows: UInt64] {
     training: PreparedTraining,
     model: borrow M,
-    inputs: [[Float32; columns]; rows],
     labels: Option[[UInt32; rows]],
     feature_slot: UInt64,
     target_slot: Option[UInt64],
 }
 
-impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, rows, columns] where M.Input == Features[columns] {
-    fn prepare[F: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink session: SupervisedTrainer, model: M, inout scope: TrainingScope, device: Option[gpu.Device], inputs: [[Float32; columns]; rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: F, numerics: Numerics, workers: task.Policy, clipping: GradientClipping) -> Result[Self, TrainingError] where borrows(scope, device, model), carries(.Ok: scope) {
+impl[M: Module, let rows: UInt64] ModuleTrainingSession[M, rows] {
+    fn prepare[F: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink session: SupervisedTrainer, model: M, inout scope: TrainingScope, device: Option[gpu.Device], inputs: Batch[M.Input, rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: F, numerics: Numerics, workers: task.Policy, clipping: GradientClipping) -> Result[Self, TrainingError] where borrows(scope, device, model), carries(.Ok: scope) {
         let SupervisedTrainer { model: parameters, optimizer } = session
         defer let registry = parameters
         defer let states = optimizer
-        if rows == 0 || columns == 0 || registry.length() == 0 || !states.matches_model(registry) {
+        if rows == 0 || registry.length() == 0 || !states.matches_model(registry) {
             return .Err(.InvalidState)
         }
         let previous = states.states()[0].steps()
         defer var graph = &scope.graph.record(planning: true, numerics: numerics)
         defer let bindings = registry.bind(&graph)?
-        let input = &graph.input(inputs.as_slice().flatten(), [rows, columns])?
+        let shape = batch_shape[M.Input](rows)?
+        let input = &graph.input(inputs.values, shape)?
         let input_node = graph.node_id(input)?
         let prediction = model.forward(&graph, bindings, input)?
         let target = match read continuous {
@@ -496,23 +496,22 @@ impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, 
                 (selected, feature, extra, .None)
             },
         }
-        .Ok(.{ training = .{ session = .{ model = registry, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0, weights_at = .None, moments_at = .None }, model = borrow model, inputs = copy(inputs), labels = copy(labels), feature_slot = slot, target_slot })
+        .Ok(.{ training = .{ session = .{ model = registry, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0, weights_at = .None, moments_at = .None }, model = borrow model, labels = copy(labels), feature_slot = slot, target_slot })
     }
 
     /// Complete one update on the bound batch; no device reupload is needed.
     pub fn step(inout self: Self) -> Result[Float32, TrainingError] where retains(self: self) {
-        &self.step_impl(changed: false)
+        &self.step_impl(.None)
     }
 
     /// Complete one update with new features and labels of the same dimensions.
-    pub fn step_batch(inout self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows]) -> Result[Float32, TrainingError] where retains(self: self) {
-        self.inputs = copy(inputs)
+    pub fn step_batch[let columns: UInt64](inout self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows]) -> Result[Float32, TrainingError] where M.Input == Features[columns], retains(self: self) {
         self.labels = .Some(copy(labels))
-        &self.step_impl(changed: true)
+        &self.step_impl(.Some(inputs.as_slice().flatten()))
     }
 
-    fn step_impl(inout self: Self, changed: Bool, continuous: Option[mem.Slice[Float32]] = .None) -> Result[Float32, TrainingError] where retains(self: self) {
-        if changed && self.target_slot.is_some() && continuous.is_none() {
+    fn step_impl(inout self: Self, changed: Option[mem.Slice[Float32]], continuous: Option[mem.Slice[Float32]] = .None) -> Result[Float32, TrainingError] where retains(self: self) {
+        if changed.is_some() && self.target_slot.is_some() && continuous.is_none() {
             return .Err(.InvalidState)
         }
         if self.training.completed == UInt64.max || self.training.session.optimizer.samples_seen() > UInt64.max - rows {
@@ -531,8 +530,8 @@ impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, 
             Cpu(plan) => {
                 defer var cpu = plan
                 &cpu.refresh_weights(self.training.session.model)?
-                if changed {
-                    &cpu.refresh_features(self.feature_slot, self.inputs.as_slice().flatten())?
+                if changed.is_some() {
+                    &cpu.refresh_features(self.feature_slot, copy(changed).unwrap())?
                     if self.target_slot.is_some() {
                         &cpu.refresh_features(copy(self.target_slot).unwrap(), copy(continuous).unwrap())?
                     }
@@ -547,8 +546,8 @@ impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, 
                 defer var resident = plan
                 match read self.training.device {
                     Some(accelerator) => {
-                        if changed {
-                            &resident.refresh_supervised_batch(*accelerator, self.feature_slot, self.inputs.as_slice().flatten(), classes)?
+                        if changed.is_some() {
+                            &resident.refresh_supervised_batch(*accelerator, self.feature_slot, copy(changed).unwrap(), classes)?
                             if self.target_slot.is_some() {
                                 &resident.refresh_supervised_batch(*accelerator, copy(self.target_slot).unwrap(), copy(continuous).unwrap(), classes)?
                             }
@@ -572,7 +571,7 @@ impl[M: Module, let rows: UInt64, let columns: UInt64] ModuleTrainingSession[M, 
     }
 
     fn finish(sink self: Self) -> Result[SupervisedTrainer, TrainingError] {
-        let ModuleTrainingSession { training, model: _, inputs: _, labels: _, feature_slot: _, target_slot: _ } = self
+        let ModuleTrainingSession { training, model: _, labels: _, feature_slot: _, target_slot: _ } = self
         let result = training.finish()?
         let (parameters, optimizer) = result.into_parts()
         SupervisedTrainer.restore(parameters, optimizer.unwrap())
@@ -596,16 +595,17 @@ impl[M: Module] ModuleTrainer[M] {
         let result = self.with_training(
             inputs,
             labels,
-            inout [inout sample, updates] |inout session| -> Result[Option[E], FixedStepError] {
+            inout [inout sample, updates, inputs] |inout session| -> Result[Option[E], FixedStepError] {
                 let _ = &session.step()?
+                var next_inputs = copy(inputs)
                 for index in UInt64(1)..updates {
                     var next_labels = copy(session.labels).unwrap()
-                    match &sample(index, &session.inputs, &next_labels) {
+                    match &sample(index, &next_inputs, &next_labels) {
                         Err(error) => return .Ok(.Some(error)),
                         Ok(_) => (),
                     }
                     session.labels = .Some(next_labels)
-                    let _ = &session.step_impl(changed: true)?
+                    let _ = &session.step_impl(.Some(next_inputs.as_slice().flatten()))?
                 }
                 .Ok(.None)
             },
@@ -619,14 +619,14 @@ impl[M: Module] ModuleTrainer[M] {
     /// Drive repeated supervised steps in one identity scope. The callback
     /// cannot return plan-borrowed values; the updated model and optimizer are
     /// published only when the scoped plan finishes successfully.
-    pub fn with_training[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, F: inout fn(inout training: ModuleTrainingSession[M, rows, columns]) -> Result[R, E]](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], inout body: F) -> Result[(Self, R), E] where M.Input == Features[columns], carries(.Ok: self) {
+    pub fn with_training[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, F: inout fn(inout training: ModuleTrainingSession[M, rows]) -> Result[R, E]](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], inout body: F) -> Result[(Self, R), E] where M.Input == Features[columns], carries(.Ok: self) {
         let classes = copy(labels)
         var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             &graph.cross_entropy(prediction, classes.as_slice())
         }
         let initial = copy(self.objective)
         let trainer = self.for_objective(.Classification).map_err(|sink err| E.from(err))?
-        let (published, outcome) = trainer.with_objective(inputs, .Some(copy(labels)), .None, &objective, &body)?
+        let (published, outcome) = trainer.with_objective(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, .Some(copy(labels)), .None, &objective, &body)?
         var trained = published
         if trained.session.optimizer.states()[0].steps() == 0 {
             trained.objective = initial
@@ -634,7 +634,7 @@ impl[M: Module] ModuleTrainer[M] {
         .Ok((trained, outcome))
     }
 
-    fn with_objective[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows, columns]) -> Result[R, E]](sink self: Self, inputs: [[Float32; columns]; rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: O, inout body: F) -> Result[(Self, R), E] where M.Input == Features[columns], carries(.Ok: self) {
+    fn with_objective[let rows: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: O, inout body: F) -> Result[(Self, R), E] where carries(.Ok: self) {
         let ModuleTrainer { model, session, device, numerics, workers, clipping, objective: contract } = self
         defer let network = model
         defer let execution = device

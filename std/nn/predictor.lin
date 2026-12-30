@@ -3,6 +3,8 @@ import std.mem
 import std.tensor
 import std.testing
 
+use mem.Allocator
+
 /// A prepared predictor captures one snapshot of the weights and the selected
 /// device. Its loan keeps the trainer alive and prevents a weight replacement
 /// until the predictor is released. Only input features vary between queries.
@@ -108,6 +110,10 @@ impl[Input: FeatureShape, let rows: UInt64] Predictor[Input, rows] {
             }
         }
         .Ok(())
+    }
+
+    pub fn forward_batch[let outputs: UInt64](inout self: Self, batch: Batch[Input, rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
+        &self.forward_features[outputs](batch.values)
     }
 
     fn forward_features[let outputs: UInt64](inout self: Self, features: mem.Slice[Float32]) -> Result[[[Float32; outputs]; rows], TrainingError] {
@@ -261,7 +267,47 @@ fn predict_rows[let rows: UInt64](scores: mem.Slice[Float32], classes: UInt64, t
     .Ok(result)
 }
 
+@derive(Release)
+struct PixelReadout {}
+
+impl Module for PixelReadout {
+    type Input = Image[1, 1, 2]
+    type Output = Features[1]
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let _ = borrow self
+        defer let final_pixel = LastStep[2, 1] {}
+        final_pixel.record(&graph, bindings, input)
+    }
+}
+
+fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
+    let sequence = [[[Float32(3.0)], [1.0]], [[5.0], [4.0]]]
+    let batch = sequences(sequence).unwrap()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    let head = dense_rows("head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0])
+    let classifier = train_model(LastStepSpec[2, 1] {}.then(head), group, device: device).unwrap()
+    defer let trained = classifier.fit_batch(batch, [UInt32(0), 1], updates: 2).unwrap()
+    testing.assert_eq(trained.session.optimizer.samples_seen(), UInt64(4), "used time steps as samples")?
+    defer var inference = trained.batch_predictor[2]().unwrap()
+    let scores = (&inference.forward_sequences[2](sequence)).unwrap()
+    let report = trained.evaluate_batch[2, 2](batch, [UInt32(0), 1]).unwrap()
+    testing.assert_eq(report.logits, scores, "sequence evaluation and prediction disagree")?
+    testing.assert(scores[0][0] != 1.0 && scores[1][0] != 4.0, "sequence parameters were not updated")?
+    var pixels = Parameters.new()
+    let image_head = Dense.from_rows(&pixels, "head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0], group).unwrap()
+    let image_model = ModuleTrainer.open(pixels, PixelReadout {}.then(image_head), device: device).unwrap()
+    let pictures = [[[[Float32(3.0)], [1.0]]], [[[5.0], [4.0]]]]
+    let images_batch = images(pictures).unwrap()
+    defer let image_trained = image_model.fit_batch(images_batch, [UInt32(0), 1], updates: 2).unwrap()
+    defer var image_inference = image_trained.batch_predictor[2]().unwrap()
+    testing.assert_eq((&image_inference.forward_batch[2](images_batch)).unwrap(), scores, "image and sequence predictions disagree")?
+    testing.assert_eq(image_trained.parameters().values(0).unwrap(), trained.parameters().values(0).unwrap(), "image sample grouping")?
+    testing.assert_eq(image_trained.parameters().values(1).unwrap(), trained.parameters().values(1).unwrap(), "image bias update")
+}
+
 test "logical module shapes replay sequence batches through a prepared predictor" {
+    check_logical_training(.Cpu)?
     var parameters = Parameters.new()
     let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
     let projection = Dense.from_rows(&parameters, "output", [[Float32(2.0)]], [Float32(0.0)], optimizer).unwrap()
@@ -292,6 +338,7 @@ test "resident predictors remain reusable after rejected inputs" {
         Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
         Err(_) => return testing.assert(false, "GPU opening failed"),
     }
+    check_logical_training(.Gpu)?
     check_predictor(.Gpu)
 }
 

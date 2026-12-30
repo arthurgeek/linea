@@ -55,6 +55,43 @@ impl[let channels: UInt64, let height: UInt64, let pixels_across: UInt64] Featur
     }
 }
 
+/// A batch borrows contiguous scalar storage in sample order. Its shape
+/// identifies the model input; the batch size determines logical examples,
+/// independently of the physical rows used by a module.
+@(opaque, copyable, derive(Release))
+struct Batch[phantom S: FeatureShape, phantom let count: UInt64] {
+    values: mem.Slice[Float32],
+}
+
+impl[S: FeatureShape, let count: UInt64] Batch[S, count] {
+    pub fn from_slice(values: mem.Slice[Float32]) -> Result[Self, TrainingError] where carries(.Ok: values) {
+        let shape = batch_shape[S](count)?
+        if tensor.element_count(shape) != .Some(values.length()) {
+            return .Err(.InvalidState)
+        }
+        .Ok(.{ values = copy(values) })
+    }
+}
+
+fn batch_shape[S: FeatureShape](count: UInt64) -> Result[[UInt64; 2], TrainingError] {
+    let rows = tensor.element_count([count, sample_rows[S]()]) else {
+        return .Err(.InvalidState)
+    }
+    let width = feature_width[S]()
+    if rows == 0 || width == 0 {
+        return .Err(.InvalidState)
+    }
+    .Ok([rows, width])
+}
+
+pub fn sequences[let count: UInt64, let steps: UInt64, let channels: UInt64](inputs: [[[Float32; channels]; steps]; count]) -> Result[Batch[Sequence[steps, channels], count], TrainingError] where borrows(inputs), carries(.Ok: inputs) {
+    Batch.from_slice(inputs.as_slice().flatten().flatten())
+}
+
+pub fn images[let count: UInt64, let height: UInt64, let width: UInt64, let channels: UInt64](inputs: [[[[Float32; channels]; width]; height]; count]) -> Result[Batch[Image[channels, height, width], count], TrainingError] where borrows(inputs), carries(.Ok: inputs) {
+    Batch.from_slice(inputs.as_slice().flatten().flatten().flatten())
+}
+
 fn feature_width[T: FeatureShape]() -> UInt64 {
     T.width()
 }

@@ -1121,6 +1121,16 @@ of squared residuals across all rows and output columns. For a custom loss,
 callback once with the graph, prediction and target. Return a scalar graph
 value, for example by reducing the elementwise loss with `&graph.mean(values)`.
 Both methods use the same prepared execution and optimizer as classification.
+For logical inputs, `nn.sequences` borrows a batch in sample, step, channel
+order. `nn.images` uses sample, height, width, channel order. Each returns
+a checked `Batch` whose type records the input geometry and sample count.
+For example, compose `nn.LastStepSpec[2, 1] {}` with a dense specification,
+train with `trainer.fit_batch(batch, labels, updates: n)` and score with
+`trainer.evaluate_batch[2, 2](batch, labels)` for two samples and two classes.
+Use `&predictor.forward_batch[2](batch)` for the corresponding raw scores.
+The optimizer counts samples, even when the input uses several physical
+rows per sample. For continuous targets, `fit_regression_batch` and
+`fit_objective_batch` accept a second batch with the model's output shape.
 For changing batches, use `trainer.fit_regression_batches(&sample, updates: n)`
 or `trainer.fit_objective_batches(&sample, &loss, updates: n, identity: name)`.
 The sampler receives the update index and mutable input and target matrices.

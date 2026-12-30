@@ -186,6 +186,18 @@ impl[S: FeatureShape] ModuleSpec for ReluSpec[S] {
     }
 }
 
+@derive(Release)
+pub struct LastStepSpec[phantom let steps: UInt64, phantom let channels: UInt64] {}
+
+impl[let steps: UInt64, let channels: UInt64] ModuleSpec for LastStepSpec[steps, channels] {
+    type Built = LastStep[steps, channels]
+
+    fn build(self: Self, inout _parameters: ParameterScope, _group: tensor.ParameterGroup, _key: tensor.RandomKey, inout _stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        let _ = borrow self
+        .Ok(LastStep[steps, channels] {})
+    }
+}
+
 /// An automatically initialized dense layer specification. An omitted name
 /// uses the structural field/child path, or "0" for a standalone root layer.
 /// Explicit names are canonical. The trainer supplies the optimizer policy.
@@ -359,11 +371,23 @@ impl[M: Module] ModuleTrainer[M] {
         var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             &graph.cross_entropy(prediction, classes.as_slice())
         }
+        self.for_objective(.Classification, updates)?.fit_fixed(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, .Some(copy(labels)), .None, &objective, updates)
+    }
+
+    pub fn fit_batch[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
+        let classes = copy(labels)
+        var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            &graph.cross_entropy(prediction, classes.as_slice())
+        }
         self.for_objective(.Classification, updates)?.fit_fixed(inputs, .Some(copy(labels)), .None, &objective, updates)
     }
 
     /// Train against continuous targets with a mean over all rows and outputs.
     pub fn fit_regression[let rows: UInt64, let columns: UInt64, let outputs: UInt64](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs] {
+        self.fit_regression_batch(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, Batch[M.Output, rows] { values = targets.as_slice().flatten() }, updates)
+    }
+
+    pub fn fit_regression_batch[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
         var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             let error = &graph.subtract(prediction, target)?
             let squared = &graph.multiply(error, error)?
@@ -415,19 +439,20 @@ impl[M: Module] ModuleTrainer[M] {
             .Ok(graph.wrap(graph.node_id(result)?))
         }
         let (trained, _) = trainer.with_objective(
-            inputs,
+            Batch[M.Input, rows] { values = inputs.as_slice().flatten() },
             .None,
             .Some(targets.as_slice().flatten()),
             &objective,
             inout [inout sample, updates] |inout training| -> Result[(), E] {
+                var next_inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
                 var next_targets: [[Float32; outputs]; rows] = mem.filled(mem.filled[Float32, outputs](0.0))
                 let _ = &training.step().map_err(|sink err| E.from(err))?
                 for index in UInt64(1)..updates {
-                    &sample(index, &training.inputs, &next_targets)?
+                    &sample(index, &next_inputs, &next_targets)?
                     if !state_dict_finite(next_targets.as_slice().flatten()) {
                         return .Err(E.from(TrainingError.Nonfinite))
                     }
-                    let _ = &training.step_impl(changed: true, continuous: .Some(next_targets.as_slice().flatten())).map_err(|sink err| E.from(err))?
+                    let _ = &training.step_impl(.Some(next_inputs.as_slice().flatten()), continuous: .Some(next_targets.as_slice().flatten())).map_err(|sink err| E.from(err))?
                 }
                 .Ok(())
             },
@@ -439,6 +464,10 @@ impl[M: Module] ModuleTrainer[M] {
     /// The target shape must match the module's output. Both values belong
     /// to the same recording and are valid only within the callback.
     pub fn fit_objective[let rows: UInt64, let columns: UInt64, let outputs: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], inout loss: F, updates: UInt64, identity: Str = "") -> Result[Self, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
+        self.fit_objective_batch(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, Batch[M.Output, rows] { values = targets.as_slice().flatten() }, &loss, updates, identity)
+    }
+
+    pub fn fit_objective_batch[let rows: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], inout loss: F, updates: UInt64, identity: Str = "") -> Result[Self, TrainingError] where carries(.Ok: self) {
         defer let trainer = self
         let requested: TrainingObjective = if identity.length() == 0 {
             .Anonymous
@@ -451,12 +480,12 @@ impl[M: Module] ModuleTrainer[M] {
         trainer.for_objective(requested, updates)?.fit_continuous(inputs, targets, &loss, updates)
     }
 
-    fn fit_continuous[let rows: UInt64, let columns: UInt64, let outputs: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], inout loss: F, updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
+    fn fit_continuous[let rows: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], inout loss: F, updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
         defer let trainer = self
-        if outputs == 0 || rows == 0 {
+        if rows == 0 || targets.values.length() == 0 {
             return .Err(.InvalidState)
         }
-        if !state_dict_finite(targets.as_slice().flatten()) {
+        if !state_dict_finite(targets.values) {
             return .Err(.Nonfinite)
         }
         var objective = inout [inout loss] |inout graph: Graph, prediction: Value, bound: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
@@ -464,12 +493,12 @@ impl[M: Module] ModuleTrainer[M] {
             let result = &loss(&graph, prediction, target)?
             .Ok(graph.wrap(graph.node_id(result)?))
         }
-        trainer.fit_fixed(inputs, .None, .Some(targets.as_slice().flatten()), &objective, updates)
+        trainer.fit_fixed(inputs, .None, .Some(copy(targets.values)), &objective, updates)
     }
 
-    fn fit_fixed[let rows: UInt64, let columns: UInt64, F: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: F, updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
+    fn fit_fixed[let rows: UInt64, F: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: Batch[M.Input, rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: F, updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
         defer let trainer = self
-        if rows == 0 || columns == 0 || !trainer.session.optimizer.matches_model(trainer.session.model) || trainer.session.model.length() == 0 || updates > UInt64.max - trainer.session.optimizer.states()[0].steps() {
+        if rows == 0 || inputs.values.length() == 0 || !trainer.session.optimizer.matches_model(trainer.session.model) || trainer.session.model.length() == 0 || updates > UInt64.max - trainer.session.optimizer.states()[0].steps() {
             return .Err(.InvalidState)
         }
         if updates == 0 {
@@ -495,6 +524,15 @@ impl[M: Module] ModuleTrainer[M] {
 
     pub fn evaluate[let rows: UInt64, let columns: UInt64, let classes: UInt64](self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], ties: ClassificationTie = .First) -> Result[ClassificationReport[rows, classes], TrainingError] where M.Input == Features[columns], M.Output == Features[classes] {
         evaluate_module(*self.session.parameters(), self.model, inputs, labels, device: self.device, ties: ties, numerics: self.numerics, workers: self.workers)
+    }
+
+    pub fn evaluate_batch[let rows: UInt64, let classes: UInt64](self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], ties: ClassificationTie = .First) -> Result[ClassificationReport[rows, classes], TrainingError] where M.Output == Features[classes] {
+        let held = borrow self.model
+        var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            held.forward(&graph, bindings, input)
+        }
+        let shape = batch_shape[M.Input](rows)?
+        evaluate_classifier_values(*self.session.parameters(), inputs.values, shape, labels, &forward, device: self.device, ties: ties, numerics: self.numerics, workers: self.workers)
     }
 
     /// Score a fixed batch of continuous targets using the model's selected
