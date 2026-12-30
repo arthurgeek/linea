@@ -88,6 +88,7 @@ struct Speaker {
 
 @derive(Release)
 struct Reference {
+    training: Str,
     labels: collections.Map[String, UInt64],
     speakers: mem.Vec[Speaker],
     sequence: mem.Vec[UInt64],
@@ -99,7 +100,7 @@ struct Reference {
 
 impl Reference {
     fn new() -> Self {
-        .{ labels = collections.Map.new(), speakers = mem.Vec.new(), sequence = mem.Vec.new(), positions = mem.Vec.new(), play_ids = mem.Vec.new(), graph = Graph.new(), edges = collections.Map.new() }
+        .{ training = "", labels = collections.Map.new(), speakers = mem.Vec.new(), sequence = mem.Vec.new(), positions = mem.Vec.new(), play_ids = mem.Vec.new(), graph = Graph.new(), edges = collections.Map.new() }
     }
 
     fn cast(self: Self, name: Str) -> Cast {
@@ -126,13 +127,15 @@ impl Reference {
     fn include(inout self: Self, data: mem.Slice[UInt8], play: UInt64, base: UInt64) -> Result[(), mem.Oom] where retains(self: data) {
         var previous = UInt64.max
         defer var pair = String.new()
-        for at in UInt64(0)..data.length() {
-            if !heading_start(data, at, true) {
+        let text = Str.from_bytes(data).unwrap()
+        defer let parsed = headings(text, self)?
+        for item in parsed.as_slice() {
+            let name = text.slice(item.offset, item.offset + item.name.length()).unwrap()
+            if name.length() == 0 {
+                previous = UInt64.max
                 continue
             }
-            let name = heading(data, at) else {
-                continue
-            }
+            let at = item.offset
             let id = &self.speaker(name, play)?
             self.speakers[id].count += 1
             &self.speakers[id].starts.push(self.sequence.length()).settled()?
@@ -155,6 +158,21 @@ impl Reference {
 
     fn build(data: mem.Slice[UInt8]) -> Result[Self, mem.Oom] where carries(.Ok: data) {
         defer var result = Reference.new()
+        result.training = Str.from_bytes(data).unwrap()
+        // Establish the vocabulary before classifying adjacent multiword
+        // labels. This preliminary pass never contributes counts or edges.
+        for i in UInt64(0)..plays.length() {
+            let start = bounds[i]
+            let slice = data.subspan(start, bounds[i + 1] - start).unwrap()
+            let text = Str.from_bytes(slice).unwrap()
+            defer let parsed = headings(text, result)?
+            for item in parsed.as_slice() {
+                if item.name.length() != 0 {
+                    let name = text.slice(item.offset, item.offset + item.name.length()).unwrap()
+                    let _ = &result.speaker(name, i + 1)?
+                }
+            }
+        }
         for i in UInt64(0)..plays.length() {
             let start = bounds[i]
             let slice = data.subspan(start, bounds[i + 1] - start).unwrap()

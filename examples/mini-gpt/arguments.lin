@@ -160,6 +160,9 @@ struct GenerationArguments {
     /// write the continuation only after generation succeeds
     @cli.option("--buffered")
     buffered: Bool,
+    /// write the resolved generation identity and sampling settings to stderr
+    @cli.option("--execution-receipt")
+    execution_receipt: Bool,
     /// measure cached or sustained rolling generation for this protocol SHA-256
     @cli.option("--timings")
     timings: Option[String],
@@ -171,49 +174,16 @@ struct DescriptionArguments {
     checkpoint: String,
 }
 
-@derive(Release, cli.Arguments)
-struct AnalysisArguments {
-    /// checkpoint that produced the samples
-    @cli.positional("checkpoint")
-    checkpoint: String,
-    /// original training corpus
-    @cli.positional("corpus")
-    corpus: String,
-    /// JSON manifest of raw continuations and their SHA-256 digests
-    @cli.option("--manifest")
-    manifest: Option[String],
-    /// speaker prompt including its trailing colon, for one continuation
-    @cli.option("--prompt")
-    prompt: Option[String],
-    /// one raw continuation without the prompt
-    @cli.option("--generation")
-    generation: Option[String],
-    /// existing directory with empty metrics and events subdirectories
-    @cli.option("--output")
-    output: String,
-    /// three increasing inclusive token cutoffs
-    @cli.option("--buckets")
-    buckets: String = "256,512,1024",
-    /// consecutive unambiguous headings confirming a setting change
-    @cli.option("--drift-threshold")
-    threshold: String = "2",
-    /// deterministic draws per control and continuation
-    @cli.option("--trials")
-    trials: String = "512",
-}
-
 @derive(Release, cli.Commands)
 enum DecoderCommands {
     /// Train or continue a model and save its checkpoint.
     Train(TrainArguments),
-    /// Evaluate an archive against its corpus.
+    /// Evaluate a model on a compatible corpus.
     Evaluate(EvaluationArguments),
     /// Generate a continuation from a checkpoint.
     Generate(GenerationArguments),
     /// Inspect archived architecture and execution identity.
     Describe(DescriptionArguments),
-    /// Analyze saved dialogue without generating or updating a model.
-    Analyze(AnalysisArguments),
 }
 
 @derive(Release, cli.Arguments)

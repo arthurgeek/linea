@@ -3,7 +3,6 @@ import std.fs
 import std.fmt
 import std.hash
 import std.json
-import std.num
 import std.text
 import std.testing
 
@@ -35,7 +34,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(context: UInt64, threshold: UInt64, cuts: [UInt64; 3], trials: UInt64) -> Option[Self] {
-        if context == 0 || threshold == 0 || threshold > 32 || trials == 0 || trials > 10000 || cuts[0] == 0 || cuts[0] >= cuts[1] || cuts[1] >= cuts[2] {
+        if context == 0 || context == UInt64.max || cuts[2] == UInt64.max || threshold == 0 || threshold > 32 || trials == 0 || trials > 10000 || cuts[0] == 0 || cuts[0] >= cuts[1] || cuts[1] >= cuts[2] {
             return .None
         }
         .Some(.{ context, threshold, cuts = copy(cuts), trials })
@@ -62,16 +61,14 @@ fn checked_file(sample: Sample) -> Result[mem.Vec[UInt8], AnalysisError] {
 }
 
 fn label(prompt: Str) -> Option[Str] where carries(.Some: prompt) {
-    if prompt.length() < 2 || prompt.length() > 41 || !prompt.ends_with(":") || !letter(prompt.byte(0).unwrap()) {
+    if !prompt.ends_with(":") {
         return .None
     }
-    for i in UInt64(0)..prompt.length() - 1 {
-        let b = prompt.byte(i).unwrap()
-        if !letter(b) && b != 32 && b != 39 && b != 45 && b != 46 && b != 38 {
-            return .None
-        }
+    let name = prompt.slice(0, prompt.length() - 1).unwrap()
+    if !speaker_label(name) {
+        return .None
     }
-    prompt.slice(0, prompt.length() - 1)
+    .Some(name)
 }
 
 fn validate(manifest: Manifest, checkpoint: Str, context: UInt64) -> Bool {
@@ -148,7 +145,6 @@ fn analyze(manifest: Manifest, corpus: mem.Slice[UInt8], raw: mem.Slice[UInt8], 
     defer var tables = Tables.new()?
     training_stats(&tables, reference, training)?
     defer var results: mem.Vec[ResultRow] = mem.Vec.new()
-    var random = num.XorShift64.new(551039).unwrap()
     var start = UInt64(0)
     for i in UInt64(0)..manifest.samples.length() {
         let sample = manifest.samples.as_slice().get(i).unwrap()
@@ -162,7 +158,7 @@ fn analyze(manifest: Manifest, corpus: mem.Slice[UInt8], raw: mem.Slice[UInt8], 
         let data = Str.from_bytes(bytes).map_err(|sink _error| AnalysisError.InvalidGeneration)?
         defer let sequence = headings(data, reference)?
         let measured = observe(reference, prompt, sequence.as_slice(), data.length(), settings.context, settings.cuts, settings.threshold)?
-        let (baseline, passage_count) = controls(reference, prompt, sequence.as_slice(), data.length(), settings.context, settings.cuts, settings.threshold, settings.trials, &random)?
+        let (baseline, passage_count) = controls(reference, prompt, sequence.as_slice(), data.length(), settings.context, settings.cuts, settings.threshold, settings.trials, sample.seed)?
         let result: ResultRow = .{ prompt = copy(prompt), seed = sample.seed, origin = reference.cast(prompt).unique(), row = measured, baseline, passage_count }
         generated_dialogue(&tables, reference, result, sequence.as_slice())?
         write_cast(&tables, result, sequence.as_slice(), settings.context, settings.cuts)?
@@ -191,6 +187,9 @@ fn analyze(manifest: Manifest, corpus: mem.Slice[UInt8], raw: mem.Slice[UInt8], 
 test "manifest identity and analysis options are explicit" {
     testing.assert(Settings.new(256, 0, [UInt64(256), 512, 1024], 10).is_none(), "zero confirmation")?
     testing.assert(Settings.new(256, 2, [UInt64(256), 256, 1024], 10).is_none(), "duplicate cut")?
+    testing.assert(Settings.new(256, 2, [UInt64(1), 2, UInt64.max], 10).is_none(), "unsafe bucket")?
+    testing.assert(Settings.new(UInt64.max, 2, [UInt64(1), 2, 3], 10).is_none(), "unsafe context")?
+    testing.assert(label("Senators, &C:").is_some(), "corpus punctuation")?
     testing.assert(label("JULIET:").is_some() && label("JULIET").is_none(), "colon")?
     testing.assert(label("A\nB:").is_none(), "malformed label")?
     defer let manifest = json.decode[Manifest]("\u{7b}\"schema\":1,\"checkpoint_sha256\":\"wrong\",\"corpus_sha256\":\"wrong\",\"context\":256,\"samples\":[]}").unwrap()

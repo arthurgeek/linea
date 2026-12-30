@@ -4,10 +4,9 @@ Train, evaluate and generate with one configurable causal decoder.
 
 commands:
   train <corpus> <checkpoint>       Train or continue a model and save its checkpoint.
-  evaluate <checkpoint> <corpus>    Evaluate an archive against its corpus.
+  evaluate <checkpoint> <corpus>    Evaluate a model on a compatible corpus.
   generate <checkpoint> <prompt>    Generate a continuation from a checkpoint.
   describe <checkpoint>             Inspect archived architecture and execution identity.
-  analyze <checkpoint> <corpus>     Analyze saved dialogue without generating or updating a model.
   help                              display this help message
 
 options:

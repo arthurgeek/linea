@@ -284,5 +284,8 @@ fn generated_dialogue(inout tables: Tables, reference: Reference, result: Result
     &lengths.sort()
     speaker_rows(&tables.speakers, "generated", prompt, seed, labels, outgoing, same)?
     write_repetition(&tables.repetition, prompt, seed, "generated", repeats, row.cast.headings - row.cast.malformed, row.tokens, lengths)?
-    write_repetition(&tables.repetition, prompt, seed, "prompt_inclusive", prompted, row.cast.headings - row.cast.malformed + 1, row.tokens, lengths)
+    // The prompt contributes a run but has no generated length. Only
+    // generated-only rows report lengths and their quantiles.
+    defer let omitted: mem.Vec[UInt64] = mem.Vec.new()
+    write_repetition(&tables.repetition, prompt, seed, "prompt_inclusive", prompted, row.cast.headings - row.cast.malformed + 1, row.tokens, omitted)
 }

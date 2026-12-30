@@ -23,12 +23,11 @@ fn interval(values: mem.Vec[Float64], inout random: num.XorShift64) -> Result[(O
     .Ok((.Some(trials[24]), .Some(trials[974])))
 }
 
-fn group(inout output: String, rows: mem.Slice[ResultRow], label: Str, inout random: num.XorShift64) -> Result[(), mem.Oom] {
+fn group(inout output: String, rows: mem.Slice[ResultRow], label: Str, mode: UInt64) -> Result[(), mem.Oom] {
     for i in UInt64(0)..names.length() {
         var pooled = Control.empty()
         defer var values: mem.Vec[Float64] = mem.Vec.new()
         var baselines: [Control; 3] = mem.filled(Control.empty())
-        var paired: [Control; 3] = mem.filled(Control.empty())
         for sample in copy(rows) {
             let value = rates(sample.row)[i]
             &pooled.add(value)
@@ -42,10 +41,6 @@ fn group(inout output: String, rows: mem.Slice[ResultRow], label: Str, inout ran
                     baselines[k].defined += 1
                     baselines[k].numerator += baseline.numerator
                     baselines[k].denominator += baseline.denominator
-                    if value.total > 0 {
-                        paired[k].sum += value.value().unwrap() - baseline.average().unwrap()
-                        paired[k].defined += 1
-                    }
                 }
             }
         }
@@ -55,6 +50,7 @@ fn group(inout output: String, rows: mem.Slice[ResultRow], label: Str, inout ran
             &output.append(",,,,,,,")?
         } else {
             let stats = summary(&values)
+            var random = stream(917731, label, mode, i)
             let (low, high) = interval(values, &random)?
             ",{stats.mean:.8},{stats.median:.8},{stats.low:.8},{stats.high:.8}".fmt(&output)?
             field(
@@ -71,19 +67,47 @@ fn group(inout output: String, rows: mem.Slice[ResultRow], label: Str, inout ran
         for k in UInt64(0)..3 {
             field(&output, baselines[k].average())?
             field(&output, Fraction { count = baselines[k].numerator, total = baselines[k].denominator }.value())?
-            field(&output, paired[k].average())?
-            ",{paired[k].defined}".fmt(&output)?
+            defer var deltas: mem.Vec[Float64] = mem.Vec.new()
+            for sample in copy(rows) {
+                let actual = rates(sample.row)[i].value()
+                let control = sample.baseline[k][i].average()
+                if actual.is_some() && control.is_some() {
+                    &deltas.push(actual.unwrap() - control.unwrap()).settled()?
+                }
+            }
+            var random = stream(917731, label, mode, i + (k + 1) * names.length())
+            paired_fields(&output, &deltas, &random)?
         }
         &output.append("\n")?
     }
     .Ok(())
 }
 
+fn paired_fields(inout output: String, inout values: mem.Vec[Float64], inout random: num.XorShift64) -> Result[(), mem.Oom] {
+    if values.length() == 0 {
+        return &output.append(",,0,,,,0,0,0")
+    }
+    let stats = summary(&values)
+    let (low, high) = interval(values, &random)?
+    var positive = UInt64(0)
+    var negative = UInt64(0)
+    for delta in values.as_slice() {
+        if *delta > 0.0 {
+            positive += 1
+        } else if *delta < 0.0 {
+            negative += 1
+        }
+    }
+    ",{stats.mean:.8},{values.length()},{stats.median:.8}".fmt(&output)?
+    field(&output, low)?
+    field(&output, high)?
+    ",{positive},{negative},{values.length() - positive - negative}".fmt(&output)
+}
+
 fn grouped(directory: Str, rows: mem.Slice[ResultRow]) -> Result[(), AnalysisError] {
-    var random = num.XorShift64.new(917731).unwrap()
     for mode in UInt64(0)..4 {
         defer var output = String.new()
-        &output.append("group,metric,generations,defined,numerator,denominator,micro,macro,median,min,max,sd,bootstrap_low,bootstrap_high,independent_mean,independent_micro,independent_delta,independent_paired,first_order_mean,first_order_micro,first_order_delta,first_order_paired,passage_mean,passage_micro,passage_delta,passage_paired\n")?
+        &output.append("group,metric,generations,defined,numerator,denominator,micro,macro,median,min,max,sd,bootstrap_low,bootstrap_high,independent_mean,independent_micro,independent_delta,independent_paired,independent_median_delta,independent_delta_low,independent_delta_high,independent_positive,independent_negative,independent_tied,first_order_mean,first_order_micro,first_order_delta,first_order_paired,first_order_median_delta,first_order_delta_low,first_order_delta_high,first_order_positive,first_order_negative,first_order_tied,passage_mean,passage_micro,passage_delta,passage_paired,passage_median_delta,passage_delta_low,passage_delta_high,passage_positive,passage_negative,passage_tied\n")?
         for i in UInt64(0)..rows.length() {
             let sample = copy(rows[i])
             var seen = false
@@ -103,7 +127,7 @@ fn grouped(directory: Str, rows: mem.Slice[ResultRow]) -> Result[(), AnalysisErr
             }
             if mode == 2 {
                 defer let seed = fmt.render_owned("{sample.seed}")?
-                group(&output, selected.as_slice(), seed.view(), &random)?
+                group(&output, selected.as_slice(), seed.view(), mode)?
             } else {
                 let label = if mode == 1 {
                     copy(sample.prompt)
@@ -112,7 +136,7 @@ fn grouped(directory: Str, rows: mem.Slice[ResultRow]) -> Result[(), AnalysisErr
                 } else {
                     "all"
                 }
-                group(&output, selected.as_slice(), label, &random)?
+                group(&output, selected.as_slice(), label, mode)?
             }
             if mode == 0 {
                 break
@@ -137,4 +161,15 @@ test "macro and micro disagree when denominators differ and missing stays missin
     var rng = num.XorShift64.new(42).unwrap()
     let (low, high) = interval(values, &rng).unwrap()
     testing.assert(low.is_none() && high.is_none(), "one generation has no interval")
+}
+
+test "paired bootstrap uses complete generation deltas" {
+    defer var values: mem.Vec[Float64] = mem.Vec.new()
+    &values.push(0.25).unwrap()
+    &values.push(0.25).unwrap()
+    &values.push(0.25).unwrap()
+    var random = stream(917731, "all", 0, 1)
+    let (low, high) = interval(values, &random).unwrap()
+    testing.assert_eq(low.unwrap(), Float64(0.25), "lower bound")?
+    testing.assert_eq(high.unwrap(), Float64(0.25), "upper bound")
 }

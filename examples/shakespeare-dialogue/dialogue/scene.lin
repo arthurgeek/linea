@@ -84,6 +84,10 @@ struct Scene {
     departed: UInt64,
     recovery_tokens: UInt64,
     assigned: UInt64,
+    // Only the most recent unambiguous generated heading supports its span.
+    evidence: UInt64,
+    supported_tokens: UInt64,
+    unresolved_tokens: UInt64,
     original_tokens: UInt64,
     original_headings: UInt64,
     longest_original: UInt64,
@@ -96,10 +100,15 @@ struct Scene {
 
 impl Scene {
     fn new(origin: UInt64, threshold: UInt64) -> Self {
-        .{ origin, current = origin, threshold, pending = 0, streak = 0, visited = play_bit(origin), drifts = 0, recoveries = 0, first_other = 0, first_drift = 0, first_recovery = 0, departed = 0, recovery_tokens = 0, assigned = 0, original_tokens = 0, original_headings = 0, longest_original = 0, segment = 0, alternative = 0, alternative_matches = 0, destination = 0, destinations = mem.filled(0) }
+        .{ origin, current = origin, threshold, pending = 0, streak = 0, visited = play_bit(origin), drifts = 0, recoveries = 0, first_other = 0, first_drift = 0, first_recovery = 0, departed = 0, recovery_tokens = 0, assigned = 0, evidence = 0, supported_tokens = 0, unresolved_tokens = 0, original_tokens = 0, original_headings = 0, longest_original = 0, segment = 0, alternative = 0, alternative_matches = 0, destination = 0, destinations = mem.filled(0) }
     }
 
     fn advance(inout self: Self, end: UInt64) {
+        if self.origin == 0 || self.evidence == 0 {
+            self.unresolved_tokens += end - self.assigned
+        } else if self.evidence == self.origin {
+            self.supported_tokens += end - self.assigned
+        }
         if self.origin != 0 && self.current == self.origin {
             self.original_tokens += end - self.assigned
             let span = end - self.segment
@@ -114,6 +123,7 @@ impl Scene {
         let next = item.cast.unique()
         let position = item.offset + 1
         &self.advance(item.offset)
+        self.evidence = next
         if self.origin == 0 {
             return "unresolved_prompt"
         }
@@ -241,4 +251,29 @@ test "isolated changes and threshold sensitivity preserve unresolved settings" {
     testing.assert_eq(&cautious.observe(three), "candidate", "different play")?
     testing.assert_eq(&cautious.observe(shared), "unresolved", "no decision")?
     testing.assert_eq(cautious.first_drift, UInt64(0), "no confirmed switch")
+}
+
+test "assigned continuity needs generated evidence for supported spans" {
+    var missing = Scene.new(1, 2)
+    &missing.advance(2048)
+    testing.assert_eq(missing.original_tokens, UInt64(2048), "historical assignment")?
+    testing.assert_eq(missing.supported_tokens, UInt64(0), "no headings")?
+    testing.assert_eq(missing.unresolved_tokens, UInt64(2048), "no evidence")?
+    let generic = Heading { name = "First Lord", offset = 0, cast = .{ mask = 1, role = true } }
+    let unknown = Heading { name = "Unknown", offset = 0, cast = .{ mask = 0, role = false } }
+    for item in [generic, unknown] {
+        var unresolved = Scene.new(1, 2)
+        let _ = &unresolved.observe(item)
+        &unresolved.advance(40)
+        testing.assert_eq(unresolved.unresolved_tokens, UInt64(40), "unresolved heading")?
+        testing.assert_eq(unresolved.supported_tokens, UInt64(0), "no strict support")?
+    }
+    var mixed = Scene.new(1, 2)
+    let _ = &mixed.observe(.{ name = "A", offset = 5, cast = .{ mask = 1, role = false } })
+    let _ = &mixed.observe(.{ name = "B", offset = 15, cast = .{ mask = 2, role = false } })
+    let _ = &mixed.observe(.{ name = "X", offset = 25, cast = .{ mask = 0, role = false } })
+    &mixed.advance(40)
+    testing.assert_eq(mixed.original_tokens, UInt64(40), "isolated alternative")?
+    testing.assert_eq(mixed.supported_tokens, UInt64(10), "one compatible span")?
+    testing.assert_eq(mixed.unresolved_tokens, UInt64(20), "leading and unknown spans")
 }

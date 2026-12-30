@@ -1,5 +1,6 @@
 import std.mem
 import std.num
+import std.hash
 import std.testing
 
 // A missing denominator remains undefined all the way through aggregation.
@@ -150,16 +151,9 @@ fn simulate(reference: Reference, prompt: Str, original: mem.Slice[Heading], tok
     if kind == 2 {
         let start = starts[(&random.index(starts.length())).unwrap()]
         let first = reference.positions[start] + prompt.length() + 1
-        var next = start + 1
-        while next < reference.positions.length() && reference.positions[next] < first + tokens {
-            let item = reference.entry(next)
-            if item.offset + item.name.length() + 1 >= first + tokens {
-                break
-            }
-            let _ = &row.add(reference, prompt, previous, .{ name = copy(item.name), offset = item.offset - first, cast = copy(item.cast) }, context, cuts)?
-            previous = copy(item.name)
-            next += 1
-        }
+        let data = reference.training.slice(first, first + tokens).unwrap()
+        defer let sequence = headings(data, reference)?
+        return observe(reference, prompt, sequence.as_slice(), tokens, context, cuts, threshold)
     } else {
         var prior = if reference.labels.get(prompt).is_some() {
             *reference.labels.get(prompt).unwrap()
@@ -167,6 +161,12 @@ fn simulate(reference: Reference, prompt: Str, original: mem.Slice[Heading], tok
             UInt64.max
         }
         for item in copy(original) {
+            if item.name.length() == 0 {
+                let _ = &row.add(reference, prompt, previous, *item, context, cuts)?
+                previous = ""
+                prior = UInt64.max
+                continue
+            }
             let id = if kind == 1 && prior != UInt64.max && reference.speakers[prior].following.length() > 0 {
                 let options = reference.speakers[prior].following.as_slice()
                 options[(&random.index(options.length())).unwrap()]
@@ -183,7 +183,23 @@ fn simulate(reference: Reference, prompt: Str, original: mem.Slice[Heading], tok
     .Ok(row)
 }
 
-fn controls(reference: Reference, prompt: Str, original: mem.Slice[Heading], tokens: UInt64, context: UInt64, cuts: [UInt64; 3], threshold: UInt64, trials: UInt64, inout random: num.XorShift64) -> Result[([Controls; 3], UInt64), mem.Oom] {
+// A stable domain and length-delimited key keep each generation and
+// control independent of manifest order and other controls' trial counts.
+fn stream(base: UInt64, label: Str, seed: UInt64, kind: UInt64) -> num.XorShift64 {
+    var digest = hash.Hasher.new()
+    &digest.write_u64(2)
+    &digest.write_u64(base)
+    &digest.write_u64(label.length())
+    for byte in label.as_bytes() {
+        &digest.write_byte(*byte)
+    }
+    &digest.write_u64(seed)
+    &digest.write_u64(kind)
+    let key = digest.finish()
+    num.XorShift64.new(key).unwrap_or(num.XorShift64.new(1).unwrap())
+}
+
+fn controls(reference: Reference, prompt: Str, original: mem.Slice[Heading], tokens: UInt64, context: UInt64, cuts: [UInt64; 3], threshold: UInt64, trials: UInt64, seed: UInt64) -> Result[([Controls; 3], UInt64), mem.Oom] {
     defer let starts = eligible_starts(reference, prompt, tokens)?
     let empty: Controls = mem.filled(Control.empty())
     var values: [Controls; 3] = mem.filled(empty)
@@ -191,6 +207,7 @@ fn controls(reference: Reference, prompt: Str, original: mem.Slice[Heading], tok
         if kind == 2 && starts.length() == 0 {
             continue
         }
+        var random = stream(551039, prompt, seed, kind)
         for _ in UInt64(0)..trials {
             let row = simulate(reference, prompt, original, tokens, context, cuts, threshold, kind, starts.as_slice(), &random)?
             let measured = rates(row)
@@ -212,5 +229,13 @@ test "first order honors deterministic successors and zero denominators" {
     testing.assert_eq(row.raw.pairs, UInt64(1), "synthetic count")?
     testing.assert_eq(rates(row)[0].value().unwrap(), Float64(1.0), "same cast")?
     testing.assert(rates(row)[14].value().is_none(), "no drift means no recovery denominator")?
-    testing.assert(Control.empty().average().is_none(), "undefined mean")
+    testing.assert(Control.empty().average().is_none(), "undefined mean")?
+    let sample = "A:\n\nX2:\n\nB:\n"
+    defer let broken = headings(sample, reference).unwrap()
+    for kind in UInt64(0)..2 {
+        let control = simulate(reference, "A", broken.as_slice(), sample.length(), 4, [UInt64(4), 8, 12], 2, kind, [UInt64(0)].as_slice(), &random).unwrap()
+        testing.assert_eq(control.cast.malformed, UInt64(1), "synthetic barrier")?
+        testing.assert_eq(control.raw.pairs, UInt64(0), "no bridged pair")?
+        testing.assert_eq(control.prompted.pairs, UInt64(1), "only prompt edge")?
+    }
 }

@@ -13,7 +13,6 @@ import std.safetensors
 import std.tensor
 import std.text
 import decoder_archive
-import dialogue
 
 use decoder_archive.ArchiveKind
 use decoder_archive.Dataset
@@ -42,9 +41,8 @@ use decoder_archive.parameter_names
 use decoder_archive.shakespeare_alphabet
 use decoder_archive.weights_schema
 
-@derive(Display, Release, From[TrainError], From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[safetensors.ArchiveError], From[fs.ReadFileReason], From[fs.FsFailure], From[fs.PathError], From[gpu.GpuError], From[nn.ExecutionIdentityError], From[mem.Oom], From[io.IoError], From[dialogue.AnalysisError])
+@derive(Display, Release, From[TrainError], From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[safetensors.ArchiveError], From[fs.ReadFileReason], From[fs.FsFailure], From[fs.PathError], From[gpu.GpuError], From[nn.ExecutionIdentityError], From[mem.Oom], From[io.IoError])
 enum AppError {
-    Analysis(dialogue.AnalysisError),
     Train(TrainError),
     Dataset(DatasetError),
     Training(nn.TrainingError),
@@ -236,6 +234,7 @@ struct EvaluationProvenance {
     split: Str,
     sampled: Bool,
     checkpoint_sha256: Str,
+    training_corpus_sha256: Str,
     corpus_sha256: Str,
     backend: Str,
     device_identity: Str,
@@ -277,9 +276,6 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     defer let dataset = load_dataset(corpus, config)?
     defer let device = request.device.open()?
     defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
-    if dataset.digest != info.digest {
-        return .Err(.Configuration)
-    }
     defer let model = restore_model(config, archive, info.kind)?
     defer let windows = nn.EvaluationWindows.new(dataset.validation(), span.unwrap_or(config.geometry.context), samples: samples, seed: seed)?
     if profile && (profile_windows > windows.length() || profile_windows > config.batch.physical()) {
@@ -326,10 +322,11 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     }
     defer let checkpoint = fmt.render_owned("{text.hex_encoded(checkpoint_hash.as_slice())}")?
     defer let data = fmt.render_owned("{text.hex_encoded(dataset.digest.as_slice())}")?
+    defer let training_data = fmt.render_owned("{text.hex_encoded(info.digest.as_slice())}")?
     let indexed = info.kind == .Indexed
     let backend = backend_name(device)?
     defer let receipt = EvaluationProvenance {
-        schema_version = 4,
+        schema_version = 5,
         application_schema = if indexed {
             application_schema
         } else {
@@ -353,6 +350,7 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         split = config.split.name(),
         sampled = samples != 0,
         checkpoint_sha256 = checkpoint.view(),
+        training_corpus_sha256 = training_data.view(),
         corpus_sha256 = data.view(),
         backend,
         device_identity = identity.view(),
@@ -436,7 +434,17 @@ impl nn.GenerationSink for TokenOutput {
     }
 }
 
-fn generate_command(sink invocation: GenerationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, archive_bytes: mem.Slice[UInt8], protocol: Option[Str]) -> Result[CommandOutcome, AppError] where carries() {
+@derive(Release, json.Encode)
+struct GenerationReceipt {
+    execution: Str,
+    backend: Str,
+    numerics: Str,
+    matrix_arithmetic: Str,
+    context: UInt64,
+    inputs: GenerationInputs,
+}
+
+fn generate_command(sink invocation: GenerationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, archive_bytes: mem.Slice[UInt8], protocol: Option[Str], execution_receipt: Bool) -> Result[CommandOutcome, AppError] where carries() {
     let config = copy(info.config)
     let vocabulary = config.geometry.vocabulary
     let { prompt, count, seed, sampling, buffered } = invocation
@@ -448,6 +456,19 @@ fn generate_command(sink invocation: GenerationInvocation, request: PolicyReques
     defer let device = request.device.open()?
     defer let model = restore_model(config, archive, info.kind)?
     let key = tensor.RandomKey.from_seed(seed)
+    if execution_receipt {
+        defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
+        defer let encoded = report_json(GenerationReceipt {
+            execution = identity.view(),
+            backend = backend_name(device)?,
+            numerics = selected.numerics.name(),
+            matrix_arithmetic = selected.arithmetic.name(),
+            context = config.geometry.context,
+            inputs = .{ prompt = copy(prompt), count, seed, top_k = sampling.top_k, top_p = Float64(sampling.top_p), temperature = Float64(sampling.temperature) },
+        })?
+        var diagnostics = io.stderr()
+        io.line(encoded.view(), &diagnostics)?
+    }
     if !buffered && protocol.is_none() {
         defer var receiver = TokenOutput { vocabulary, output = io.stdout(), failure = .None }
         let accepted = nn.generate_tokens_into(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, &receiver, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
@@ -563,7 +584,6 @@ fn main() -> Result[UInt8, AppError] {
         return .Ok(schema.report(args, error))
     }
     match read *selected {
-        Analyze(values) => .Ok(report_command(schema, args, analyze_command(values)?)),
         Train(values) => {
             let invocation = TrainingInvocation.decode(values) else |error| {
                 return .Ok(schema.report(args, error))
@@ -595,7 +615,7 @@ fn main() -> Result[UInt8, AppError] {
             let protocol = timing_protocol(option_view(values.timings)) else |error| {
                 return .Ok(schema.report(args, error))
             }
-            .Ok(report_command(schema, args, generate_command(invocation, policy, archive, info, bytes.as_slice(), protocol)?))
+            .Ok(report_command(schema, args, generate_command(invocation, policy, archive, info, bytes.as_slice(), protocol, values.execution_receipt)?))
         },
         Describe(values) => {
             defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?

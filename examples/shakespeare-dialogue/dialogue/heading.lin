@@ -4,6 +4,22 @@ pub fn letter(b: UInt8) -> Bool {
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
 }
 
+fn speaker_byte(b: UInt8) -> Bool {
+    letter(b) || b == 32 || b == 46 || b == 39 || b == 44 || b == 38 || b == 45
+}
+
+fn speaker_label(name: Str) -> Bool {
+    if name.length() == 0 || name.length() > 40 || !letter(name.byte(0).unwrap()) {
+        return false
+    }
+    for byte in name.as_bytes() {
+        if !speaker_byte(*byte) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn heading(data: mem.Slice[UInt8], at: UInt64) -> Option[Str] where carries(.Some: data) {
     if at >= data.length() {
         return .None
@@ -17,7 +33,7 @@ pub fn heading(data: mem.Slice[UInt8], at: UInt64) -> Option[Str] where carries(
         if b == 58 && data[end + 1] == 10 {
             return .Some(Str.from_bytes(data.subspan(at, end - at).unwrap()).unwrap())
         }
-        if !letter(b) && b != 32 && b != 46 && b != 39 && b != 44 && b != 38 && b != 45 {
+        if !speaker_byte(b) {
             break
         }
         end += 1

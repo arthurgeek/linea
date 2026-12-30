@@ -26,13 +26,7 @@ fn headings(data: Str, reference: Reference) -> Result[mem.Vec[Heading], mem.Oom
         adjacent = false
         if candidate {
             let name = data.slice(start, last - 1).unwrap()
-            var valid = end < data.length() && name.length() > 0 && name.length() <= 40 && letter(name.byte(0).unwrap())
-            for j in UInt64(0)..name.length() {
-                let b = name.byte(j).unwrap()
-                if !letter(b) && b != 32 && b != 46 && b != 39 && b != 44 && b != 38 && b != 45 {
-                    valid = false
-                }
-            }
+            let valid = end < data.length() && speaker_label(name)
             // A verse line ending in a colon can immediately follow a
             // heading. Only accept adjacent names with positive evidence.
             let cast = reference.cast(name)

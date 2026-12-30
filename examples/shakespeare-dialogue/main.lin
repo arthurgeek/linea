@@ -1,0 +1,148 @@
+import std.cli
+import std.env
+import std.nn
+import std.mem
+import std.testing
+import std.fmt
+import std.fs
+import std.hash
+import std.io
+import std.safetensors
+import std.text
+import decoder_archive
+import dialogue
+
+@derive(Display, Release)
+enum AppError {
+    Analysis(@from dialogue.AnalysisError),
+    Checkpoint(@from nn.CheckpointError),
+    Archive(@from safetensors.ArchiveError),
+    File(@from fs.ReadFileReason),
+    Path(@from fs.PathError),
+    Allocation(@from mem.Oom),
+    Output(@from io.IoError),
+    Configuration,
+    Identity,
+}
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "shakespeare-dialogue", about: "Analyze saved Shakespeare continuations and compare speaker controls.")
+struct AnalysisArguments {
+    /// checkpoint that produced the samples
+    @cli.positional("checkpoint")
+    checkpoint: String,
+    /// original training corpus
+    @cli.positional("corpus")
+    corpus: String,
+    /// JSON manifest of raw continuations and their SHA-256 digests
+    @cli.option("--manifest")
+    manifest: Option[String],
+    /// speaker prompt including its trailing colon, for one continuation
+    @cli.option("--prompt")
+    prompt: Option[String],
+    /// one raw continuation without the prompt
+    @cli.option("--generation")
+    generation: Option[String],
+    /// existing directory with empty metrics and events subdirectories
+    @cli.option("--output")
+    output: String,
+    /// three increasing inclusive token cutoffs
+    @cli.option("--buckets")
+    buckets: String = "256,512,1024",
+    /// consecutive unambiguous headings confirming a setting change
+    @cli.option("--drift-threshold")
+    threshold: String = "2",
+    /// deterministic draws per control and continuation
+    @cli.option("--trials")
+    trials: String = "512",
+}
+
+fn option_view(value: Option[String]) -> Option[Str] where borrows(value), carries(.Some: value) {
+    match read value {
+        Some(text) => .Some(text.view()),
+        None => .None,
+    }
+}
+
+fn value_of[T: text.Parse](value: Str, flag: Str) -> Result[T, cli.CliError] where carries(.Err: value, flag) {
+    let parsed = value.parse[T]() else |_| {
+        return .Err(.InvalidOptionValue(copy(flag), copy(value)))
+    }
+    .Ok(parsed)
+}
+
+fn analysis_settings(values: AnalysisArguments, context: UInt64) -> Result[dialogue.Settings, cli.CliError] where borrows(values), carries(.Err: values) {
+    let flag = "--buckets"
+    let (first, rest) = values.buckets.view().split_once(",") else {
+        return .Err(.InvalidValue(flag))
+    }
+    let (second, third) = rest.split_once(",") else {
+        return .Err(.InvalidValue(flag))
+    }
+    let cuts = [value_of[UInt64](first, flag)?, value_of[UInt64](second, flag)?, value_of[UInt64](third, flag)?]
+    let threshold = value_of[UInt64](values.threshold.view(), "--drift-threshold")?
+    let trials = value_of[UInt64](values.trials.view(), "--trials")?
+    let settings = dialogue.Settings.new(context, threshold, cuts, trials) else {
+        return .Err(.InvalidValue("use three increasing positive cutoffs, a drift threshold of 1–32 and 1–10000 trials"))
+    }
+    .Ok(settings)
+}
+
+fn main() -> Result[UInt8, AppError] {
+    let args = env.args()
+    defer let schema = cli.argument_schema[AnalysisArguments]() else |error| {
+        io.eprintln("error: {error}")
+        return .Ok(1)
+    }
+    defer let values = schema.parse_process(args) else |status| {
+        return .Ok(status)
+    }
+    let manifest = option_view(values.manifest)
+    let prompt = option_view(values.prompt)
+    let generation = option_view(values.generation)
+    if prompt.is_some() != generation.is_some() || manifest.is_some() == prompt.is_some() {
+        return .Ok(schema.report(args, .InvalidValue("supply --manifest or both --prompt and --generation")))
+    }
+    defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: decoder_archive.archive_limit).settled()?
+    defer let archive = safetensors.Archive.open(bytes.as_slice())?
+    defer let info = decoder_archive.inspect_model(archive, verify_values: false)?
+    let config = copy(info.config)
+    if config.geometry.vocabulary != .Characters || config.split != .Upstream {
+        return .Err(.Configuration)
+    }
+    let settings = analysis_settings(values, config.geometry.context) else |error| {
+        return .Ok(schema.report(args, error))
+    }
+    defer let corpus = fs.read_file(fs.Path.from_str(values.corpus.view())?, max_bytes: decoder_archive.corpus_limit).settled()?
+    if hash.sha256(corpus.as_slice()) != .Some(copy(info.digest)) || config.split.boundary(corpus.length()) != dialogue.training_length {
+        return .Err(.Identity)
+    }
+    let digest = hash.sha256(bytes.as_slice()) else {
+        return .Err(.Identity)
+    }
+    defer let checkpoint = fmt.render_owned(text.hex_encoded(digest.as_slice()))?
+    let output = values.output.view()
+    if manifest.is_some() {
+        dialogue.analyze_manifest(manifest.unwrap(), corpus.as_slice(), checkpoint.view(), settings, output)?
+    } else {
+        dialogue.analyze_one(prompt.unwrap(), generation.unwrap(), corpus.as_slice(), checkpoint.view(), settings, output)?
+    }
+    io.println("dialogue metrics in {output}/metrics, event trace in {output}/events/trace.csv")?
+    .Ok(0)
+}
+
+test "dialogue analysis uses the saved checkpoint context and validates cutoffs" {
+    defer let schema = cli.argument_schema[AnalysisArguments]().unwrap()
+    let words = ["model", "corpus", "--manifest", "manifest.json", "--output", "results", "--drift-threshold", "3", "--buckets", "32,64,128", "--trials", "20"]
+    var cursor = cli.ArgCursor.from_slice(words.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    let args = match read parsed {
+        Parsed(value) => borrow value,
+        _ => panic("expected arguments"),
+    }
+    let settings = analysis_settings(*args, 256).unwrap()
+    testing.assert_eq(settings.context, UInt64(256), "context from the archive")?
+    testing.assert_eq(settings.threshold, UInt64(3), "threshold")?
+    testing.assert_eq(settings.cuts, [UInt64(32), 64, 128], "bucket order")?
+    testing.assert_eq(settings.trials, UInt64(20), "trial count")
+}

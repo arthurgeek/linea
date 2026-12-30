@@ -1,6 +1,6 @@
 # MiniGPT dialogue analysis
 
-The `analyze` command reads an archive, the original corpus and saved
+The standalone `shakespeare-dialogue` example reads an archive, the original corpus and saved
 continuations. It verifies the archive identity, corpus hash, upstream
 split and character vocabulary before indexing the training prefix.
 It does not build a model or open a device.
@@ -9,7 +9,7 @@ It does not build a model or open a device.
 set corpus ~/Downloads/linea-mini-gpt/tiny-shakespeare.txt
 set result (mktemp -d)
 mkdir "$result/metrics" "$result/events"
-./mini-gpt analyze step2000.safetensors "$corpus" --output "$result" \
+./shakespeare-dialogue step2000.safetensors "$corpus" --output "$result" \
     --prompt 'MENENIUS:' --generation generation.txt
 ```
 
@@ -79,8 +79,9 @@ only if it is a recognized label or a single valid word. Unknown labels
 remain distinct. Turns start at changed headings and end at the next
 change, barrier or sample end. Prompt-inclusive edges are separate.
 
-Strict consistency divides compatible unique non-generic labels by
-all unique non-generic labels. Inclusive adds compatible ambiguous
+Strict consistency counts heading occurrences, restricted to non-generic
+speakers assigned to one play. Distinct consistency counts canonical
+speakers once within that same population. Inclusive adds compatible ambiguous
 labels to the numerator and all ambiguous non-generic labels to the
 denominator. Effective uses all heading candidates as its denominator.
 An ambiguous prompt retains its play set and leaves the setting
@@ -94,7 +95,14 @@ prediction with no prompt token is context plus one.
 Only consecutive unambiguous labels in a single alternative setting
 confirm drift. Generic, unknown, ambiguous and malformed evidence
 resets the pending streak. Changes take effect at the confirming
-heading. A sample that never switches is right-censored at its budget.
+heading. Assigned continuity starts at the prompt and carries the confirmed state
+forward. Supported continuity starts at the first compatible unambiguous
+generated heading and stops at the next heading. Leading text and spans
+after unresolved headings are unresolved. An incompatible heading stops
+support even before drift is confirmed. These spans describe speaker
+evidence, not the semantic content of a speech.
+
+A sample that never switches is right-censored at its budget.
 Mean observed drift time is conditional on drift. Recovery probability
 uses drifting generations as its denominator.
 

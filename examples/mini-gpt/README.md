@@ -21,10 +21,6 @@ to select a different device. An explicit device request requires that
 backend. Fresh training uses Accelerated numerics and matrix products.
 For an ordered reference, select `--numerics strict --matrix-arithmetic strict`.
 
-Use `analyze` to evaluate saved Tiny Shakespeare continuations without
-running inference. The [dialogue guide](dialogue/README.md) explains the
-corpus reference, manifest, speaker and scene measures, controls and traces.
-
 Generation writes each sampled token to stdout as soon as it is ready.
 The prompt is excluded. Character mode emits one character per token;
 byte mode preserves the original bytes, including split UTF-8 sequences.
@@ -60,6 +56,12 @@ For a short CPU trial, use a smaller geometry and a fresh destination.
 ```
 
 ## Evaluation and checkpoints
+
+Evaluate any corpus that the checkpoint tokenizer can encode. The receipt
+records the original training digest and the digest of the supplied corpus.
+The validation region and optional training probe both come from the supplied
+corpus. Exact resume needs the original text to reproduce sampling. To start
+training on a different corpus with existing weights, use `--init-from`.
 
 The default upstream split takes the first floor(90%) of the corpus for
 training. The matched split reserves the final floor(10%) for validation.

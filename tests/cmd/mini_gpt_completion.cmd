@@ -62,12 +62,21 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   1
   $ grep -c 'gap_bits_per_token' eval.json
   1
+  $ printf 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' > other
+  $ ./demo evaluate resumed other --device cpu --provenance other.json > other.log
+  $ grep -c '^validation targets ' other.log
+  1
+  $ grep -c '"training_corpus_sha256":"[0-9a-f]*","corpus_sha256":"[0-9a-f]*"' other.json
+  1
+  $ ./demo train other wrong-corpus --device cpu --steps 1 --resume first > refusal 2>&1
+  [1]
+  $ test ! -e wrong-corpus
   $ ./demo generate resumed ABC --device cpu --tokens 8 --seed 42 > generated
   $ ./demo generate direct ABC --device cpu --tokens 8 --seed 42 > again
   $ cmp generated again
   $ wc -c < generated | tr -d ' '
   8
-  $ ./demo train corpus imported --device cpu --steps 1 --init-from weights --batch 1 --effective-batch 2 > imported.log
+  $ ./demo train other imported --device cpu --steps 1 --init-from weights --batch 1 --effective-batch 2 > imported.log
   $ grep '^saved ' imported.log
   saved 1 updates to imported
   $ ./demo train corpus control --device cpu --steps 1 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --vocabulary bytes > control.log
