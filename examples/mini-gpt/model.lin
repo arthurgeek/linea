@@ -252,10 +252,17 @@ fn check_profile(device: Option[gpu.Device]) -> Result[(), testing.Failure] {
     defer let cpu: Option[gpu.Device] = .None
     defer let expected = model.layers.profile(model.parameters, ids.as_slice(), 2, 3, cpu, numerics: .Strict).unwrap()
     defer let actual = model.layers.profile(model.parameters, ids.as_slice(), 2, 3, device, numerics: .Strict).unwrap()
+    defer let details = model.layers.profile_details(model.parameters, ids.as_slice(), 2, 3, device, numerics: .Strict).unwrap()
     testing.assert_eq(actual.length(), UInt64(2), "layer count")?
+    testing.assert_eq(details.length(), actual.length(), "detailed layer count")?
     for layer in UInt64(0)..actual.length() {
         let wanted = expected.as_slice().get(layer).unwrap()
         let observed = actual.as_slice().get(layer).unwrap()
+        let detail = details.as_slice().get(layer).unwrap()
+        testing.assert_eq(detail.heads.length(), geometry.heads, "head count")?
+        testing.assert_eq(detail.summary.activation_rms, observed.activation_rms, "detailed activation energy")?
+        testing.assert_eq(detail.summary.attention.covariance, observed.attention.covariance, "detailed attention covariance")?
+        testing.assert_eq(detail.summary.feed_forward.covariance, observed.feed_forward.covariance, "detailed feed covariance")?
         testing.assert_eq(observed.activation_count, UInt64(48), "activation coordinates")?
         testing.assert_eq(observed.activation_zeros, UInt64(0), "unexpected zero GELU output")?
         testing.assert_close(observed.activation_rms, wanted.activation_rms, .Absolute(0.00001), "activation energy")?

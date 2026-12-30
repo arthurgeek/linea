@@ -54,46 +54,6 @@ fn summarize_decoder_layer(values: mem.Slice[tensor.HostMatrix]) -> Result[Decod
     .Ok(.{ attention, feed_forward, activation_rms = rms, activation_count = energy.count(), activation_zeros = zeros })
 }
 
-// The observation plan owns the output slots. Only the requested profile
-// downloads intermediate values, and no allocation or transfer is added
-// to ordinary training, scoring or generation.
-fn observe_decoder(model: Parameters, graph: Graph, bindings: ParameterBindings, root: Value, selected: mem.Slice[Value], ids: mem.Slice[UInt32], device: Option[gpu.Device], workers: task.Policy) -> Result[mem.Vec[tensor.HostMatrix], TrainingError] {
-    let labels: [UInt32; 0] = []
-    defer var values: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
-    &values.reserve(selected.length())?
-    match read device {
-        None => {
-            let (prepared, retained) = CpuIndexedForwardPlan.prepare_recorded(model, graph, bindings, root, selected, ids, labels.as_slice(), workers: workers)?
-            defer var plan = prepared
-            defer let slots = retained
-            &plan.run_selected(ids, labels.as_slice())?
-            for slot in UInt64(1)..slots.length() {
-                let matrix = plan.output_at(slots[slot]) else {
-                    return .Err(.InvalidState)
-                }
-                &values.push(tensor.from_slice(matrix.values(), matrix.dimensions())?).unwrap()
-            }
-        },
-        Some(accelerator) => {
-            let (prepared, retained) = IndexedForwardPlan.prepare_recorded(accelerator, model, graph, bindings, root, selected, ids, labels.as_slice())?
-            defer var plan = prepared
-            defer let slots = retained
-            defer var replay = &plan.queue_selected(accelerator, ids, labels.as_slice())?
-            for slot in UInt64(0)..slots.length() {
-                let pending = &replay.take(slots[slot]) else {
-                    return .Err(.InvalidState)
-                }
-                defer let matrix = pending.wait()?
-                if slot != 0 {
-                    &values.push(tensor.cpu_matrix_from_vec(gpu.download(matrix)?, matrix.dimensions())?).unwrap()
-                }
-            }
-            &plan.finish_selected(replay)?
-        },
-    }
-    .Ok(values)
-}
-
 /// Nearest-rank percentiles of the population variance across features in
 /// each token row, pooled over all windows in the observation.
 @(copyable, derive(Release))
@@ -199,37 +159,35 @@ impl CausalDecoder {
     /// Evaluate one batch with dropout suppressed. Each observation is
     /// selected from the same packed graph used by the ordinary scorer.
     pub fn profile(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[mem.Vec[DecoderLayerProfile, mem.SystemAllocator], TrainingError] {
-        defer let values = self.profile_values(model, ids, windows, span, device, numerics, matrix_arithmetic, workers, .Residuals)?
-        defer var result: mem.Vec[DecoderLayerProfile] = mem.Vec.new()
-        &result.reserve(self.geometry.layers)?
-        for layer in UInt64(0)..self.geometry.layers {
-            let branches = values.as_slice().subspan(5 * layer, 5) else {
-                return .Err(.InvalidState)
-            }
-            &result.push(summarize_decoder_layer(branches)?).unwrap()
-        }
-        .Ok(result)
+        self.profile_layers(model, ids, windows, span, device, numerics, matrix_arithmetic, workers, .Residuals, summarize_decoder_layer)
     }
 
-    /// Retain the actual attention probabilities for this batch only.
+    /// Summarize one layer of attention probabilities at a time.
     pub fn profile_details(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[mem.Vec[DecoderLayerDetail, mem.SystemAllocator], TrainingError] {
-        defer let values = self.profile_values(model, ids, windows, span, device, numerics, matrix_arithmetic, workers, .Detailed)?
-        defer var result: mem.Vec[DecoderLayerDetail] = mem.Vec.new()
-        &result.reserve(self.geometry.layers)?
-        for layer in UInt64(0)..self.geometry.layers {
-            let branches = values.as_slice().subspan(6 * layer, 6) else {
-                return .Err(.InvalidState)
-            }
-            let summary = summarize_decoder_layer(branches.subspan(0, 5).unwrap())?
-            let input_variance = residual_percentiles(branches[0])?
-            let after_attention_variance = residual_percentiles(branches[2])?
-            let heads = head_profiles(branches[5], windows, self.geometry.heads, span)?
-            &result.push(.{ summary, input_variance, after_attention_variance, heads }).unwrap()
-        }
-        .Ok(result)
+        let heads = self.geometry.heads
+        self.profile_layers(
+            model,
+            ids,
+            windows,
+            span,
+            device,
+            numerics,
+            matrix_arithmetic,
+            workers,
+            .Detailed,
+            [windows, heads, span] |branches: mem.Slice[tensor.HostMatrix]| -> Result[DecoderLayerDetail, TrainingError] {
+                let summary = summarize_decoder_layer(branches.subspan(0, 5).unwrap())?
+                let input_variance = residual_percentiles(branches[0])?
+                let after_attention_variance = residual_percentiles(branches[2])?
+                let observations = head_profiles(branches[5], windows, heads, span)?
+                .Ok(.{ summary, input_variance, after_attention_variance, heads = observations })
+            },
+        )
     }
 
-    fn profile_values(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture) -> Result[mem.Vec[tensor.HostMatrix], TrainingError] {
+    // The forward plan retains the observed outputs. The host staging
+    // buffer owns only the current layer, including its attention matrix.
+    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[tensor.HostMatrix]) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
         var scope = GraphScope.new()
         defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers)
         defer let bindings = model.bind(&graph, shapes_only: true)?
@@ -240,7 +198,57 @@ impl CausalDecoder {
         for node in trace.nodes.as_slice() {
             &selected.push(graph.value_at(*node)?).unwrap()
         }
-        observe_decoder(model, graph, bindings, output, selected.as_slice(), ids, device, workers)
+        let layers = self.geometry.layers
+        let count = mode.observations_per_layer()
+        if count == 0 || tensor.element_count([layers, count]) != .Some(selected.length()) {
+            return .Err(.InvalidState)
+        }
+        defer var result: mem.Vec[T] = mem.Vec.new()
+        &result.reserve(layers)?
+        defer var values: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
+        &values.reserve(count)?
+        let labels: [UInt32; 0] = []
+        match read device {
+            None => {
+                let (prepared, retained) = CpuIndexedForwardPlan.prepare_recorded(model, graph, bindings, output, selected.as_slice(), ids, labels.as_slice(), workers: workers)?
+                defer var plan = prepared
+                defer let slots = retained
+                &plan.run_selected(ids, labels.as_slice())?
+                for layer in UInt64(0)..layers {
+                    for slot in UInt64(0)..count {
+                        let matrix = plan.output_at(slots[1 + layer * count + slot]) else {
+                            return .Err(.InvalidState)
+                        }
+                        &values.push(tensor.from_slice(matrix.values(), matrix.dimensions())?).unwrap()
+                    }
+                    &result.push(summarize(values.as_slice())?).unwrap()
+                    &values.clear()
+                }
+            },
+            Some(accelerator) => {
+                let (prepared, retained) = IndexedForwardPlan.prepare_recorded(accelerator, model, graph, bindings, output, selected.as_slice(), ids, labels.as_slice())?
+                defer var plan = prepared
+                defer let slots = retained
+                defer var replay = &plan.queue_selected(accelerator, ids, labels.as_slice())?
+                let primary = &replay.take(slots[0]) else {
+                    return .Err(.InvalidState)
+                }
+                primary.wait()?.release()
+                for layer in UInt64(0)..layers {
+                    for slot in UInt64(0)..count {
+                        let pending = &replay.take(slots[1 + layer * count + slot]) else {
+                            return .Err(.InvalidState)
+                        }
+                        defer let matrix = pending.wait()?
+                        &values.push(tensor.cpu_matrix_from_vec(gpu.download(matrix)?, matrix.dimensions())?).unwrap()
+                    }
+                    &result.push(summarize(values.as_slice())?).unwrap()
+                    &values.clear()
+                }
+                &plan.finish_selected(replay)?
+            },
+        }
+        .Ok(result)
     }
 }
 

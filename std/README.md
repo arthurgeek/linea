@@ -1394,8 +1394,10 @@ policy as the decoder scorer. It returns an observation for each layer
 in model order. Each observation reports RMS, within-row variance and
 covariance for the residual and update at both additions, and the RMS,
 element count and zero count after activation. Profiling selects
-intermediates of the original packed forward computation and materializes
-them on the host. Use bounded batches when observing deep or wide models.
+intermediates of the original packed forward computation. The plan retains
+the selected outputs. The host staging buffer holds one layer at a time,
+including the attention probabilities for `profile_details`. Use bounded
+batches when observing deep or wide models.
 
 `nn.FeedForward[width, expanded]` stores the two affine projections using
 output-major weights. Resident feed-forward uses the same logical layout

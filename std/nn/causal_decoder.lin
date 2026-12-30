@@ -120,6 +120,17 @@ enum DecoderCapture {
     Detailed,
 }
 
+impl DecoderCapture {
+    fn observations_per_layer(self: Self) -> UInt64 {
+        match self {
+            Cache => 2,
+            Residuals => 5,
+            Detailed => 6,
+            Ordinary => 0,
+        }
+    }
+}
+
 @derive(Release)
 struct DecoderObservations {
     mode: DecoderCapture,
@@ -135,12 +146,7 @@ fn decoder_logits(inout graph: Graph, model: CausalDecoder, bindings: ParameterB
     var hidden = decoder_embedding(&graph, model, bindings, ids, windows, span, dropout: dropout)?
     let scale = &graph.input([Float32(1.0 / Float64(model.geometry.width / model.geometry.heads).sqrt())].as_slice(), [])?
     defer var staged: mem.Vec[UInt64] = mem.Vec.new()
-    let per_layer = match projections.mode {
-        Cache => UInt64(2),
-        Residuals => UInt64(5),
-        Detailed => UInt64(6),
-        Ordinary => UInt64(0),
-    }
+    let per_layer = projections.mode.observations_per_layer()
     if per_layer != 0 {
         let count = tensor.element_count([model.geometry.layers, per_layer]) else {
             return .Err(.Shape)

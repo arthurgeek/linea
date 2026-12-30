@@ -83,6 +83,10 @@ residual row. Each head reports mean peak probability, mean distance in
 tokens, entropy divided by the log of the visible key count, and the
 mean probability and peak frequency of the immediately preceding token.
 Entropy and previous-token statistics exclude the first query of each window.
+The forward plan retains the selected matrices and the host summarizes
+one layer at a time. For eight windows at the default geometry, the six
+staged matrices occupy 36 MiB per layer. The plan and model need additional
+storage.
 
 ```fish
 ./mini-gpt describe step100.safetensors
