@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include "clock.h"
 #include "profile.h"
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 /* A saved fiber stays alive until every producer has joined. These tests
@@ -601,6 +602,30 @@ static void check_profile_lanes(void) {
     assert(pthread_setspecific(carrier_key, NULL) == 0);
 }
 
+static void check_runtime_profile_failure(const char *mode, int status) {
+    char path[] = "/tmp/linea-runtime-profile-fail.XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(setenv(mode, path, 1) == 0);
+        assert(profile_runtime_gpu_open() == 0);
+        assert(access(path, F_OK) == -1 && errno == ENOENT);
+        assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
+        const struct rlimit limit = {0, 0};
+        assert(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+        const int result = linea_profile_finish_runtime(status);
+        assert(result == (status ? status : 1));
+        assert(access(path, F_OK) == -1 && errno == ENOENT);
+        exit(0);
+    }
+    int child_status;
+    assert(waitpid(child, &child_status, 0) == child);
+    assert(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+    assert(access(path, F_OK) == -1 && errno == ENOENT);
+}
+
 static void check_runtime_gpu_profile(void) {
     char path[] = "/tmp/linea-runtime-profile.XXXXXX";
     const int fd = mkstemp(path);
@@ -649,6 +674,9 @@ static void check_runtime_gpu_profile(void) {
 
 int main(void) {
     check_runtime_gpu_profile();
+    check_runtime_profile_failure("LINEA_PROFILE_RUNTIME_TRACE", 0);
+    check_runtime_profile_failure("LINEA_PROFILE_RUNTIME_SUMMARY", 0);
+    check_runtime_profile_failure("LINEA_PROFILE_RUNTIME_TRACE", 73);
     /* The GPU-only trace runs in a child and omits host scopes. Enable
      * authored scopes here for the stack, lane and continuation checks. */
     char path[] = "/tmp/linea-fiber-profile.XXXXXX";

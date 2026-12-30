@@ -26,7 +26,10 @@ env LINEA_PROFILE_RUNTIME_TRACE=provider.json LINEA_PROFILE_TIMESTAMPS=0 ./appli
 ```
 
 The runtime records actual submission, shader and provider identities with
-the same bounded trace buffer. The output path must be new. Use a separate
+the same bounded trace buffer. The output path must be new. The runtime
+publishes the trace only after the stream closes successfully. A failed
+publication turns a successful program exit into status 1 and preserves
+an existing application error. Use a separate
 execution for this diagnostic and hash the executable before and after both
 runs. The trace footer marks `runtime_gpu_only: true`. It carries no
 compiler-instrumented source scopes or compiler shader manifest, so full

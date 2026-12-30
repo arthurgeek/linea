@@ -445,6 +445,7 @@ pub const task_start_migratable_signature: Signature = blk: {
 pub const profile_open_signature: Signature = .{ .symbol = "linea_profile_open", .declared_by = .compiler, .parameters = &.{ p(.ptr), p(.i32), p(.ptr) }, .result = .i32 };
 pub const profile_begin_signature: Signature = .{ .symbol = "linea_profile_begin", .declared_by = .compiler, .parameters = &.{ p(.ptr), p(.ptr), p(.ptr), p(.u64), p(.u64), p(.u64) }, .result = .u64 };
 pub const profile_end_signature: Signature = .{ .symbol = "linea_profile_end", .declared_by = .compiler, .parameters = &.{ p(.u64), p(.ptr), p(.ptr), p(.ptr), p(.u64), p(.u64), p(.u64) }, .result = .unit };
+pub const profile_finish_runtime_signature: Signature = .{ .symbol = "linea_profile_finish_runtime", .declared_by = .compiler, .parameters = &.{p(.i32)}, .result = .i32 };
 pub const profile_close_signature: Signature = .{ .symbol = "linea_profile_close", .declared_by = .compiler, .parameters = &.{}, .result = .i32 };
 
 pub const internal_functions = [_]Signature{
@@ -453,6 +454,7 @@ pub const internal_functions = [_]Signature{
     profile_begin_signature,
     profile_end_signature,
     profile_close_signature,
+    profile_finish_runtime_signature,
     task_start_migratable_signature,
     .{ .symbol = "linea_alloc_for_overwrite", .declared_by = .compiler, .parameters = &.{p(.u64)}, .result = .u64 },
     .{ .symbol = "linea_gpu_submit", .declared_by = .compiler, .parameters = &.{ p(.u64), p(.u64), p(.ptr), p(.u64), p(.u64) }, .result = .i64 },

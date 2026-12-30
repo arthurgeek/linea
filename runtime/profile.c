@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,6 +25,7 @@ struct profile_host_event {
 };
 static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *trace_file;
+static char *trace_path, *trace_staging;
 static const char *trace_shaders;
 static struct profile_host_event *trace_events;
 static struct profile_gpu_event *trace_gpu_events;
@@ -111,10 +113,35 @@ unsigned long profile_clock(void) {
 }
 
 static int profile_open(const char *path, int gpu, const char *shader_manifest, int summary, int runtime_only) {
-    const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) { perror("linea profile: cannot create trace"); return 1; }
-    FILE *file = fdopen(fd, "w");
-    if (!file) { close(fd); unlink(path); fputs("linea profile: cannot open trace stream\n", stderr); return 1; }
+    struct stat existing;
+    if (lstat(path, &existing) == 0 || errno != ENOENT) {
+        fputs("linea profile: cannot create trace\n", stderr);
+        return 1;
+    }
+    const char suffix[] = ".tmp.XXXXXX";
+    const size_t length = strlen(path);
+    if (length > SIZE_MAX - sizeof(suffix)) return 1;
+    char *staging = malloc(length + sizeof(suffix));
+    char *destination = strdup(path);
+    if (!staging || !destination) {
+        free(staging); free(destination);
+        return 1;
+    }
+    memcpy(staging, path, length);
+    memcpy(staging + length, suffix, sizeof(suffix));
+    const int fd = mkstemp(staging);
+    if (fd < 0) {
+        perror("linea profile: cannot create trace");
+        free(staging); free(destination);
+        return 1;
+    }
+    FILE *file = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 ? fdopen(fd, "w") : NULL;
+    if (!file) {
+        close(fd); unlink(staging);
+        free(staging); free(destination);
+        fputs("linea profile: cannot open trace stream\n", stderr);
+        return 1;
+    }
     trace_capacity = profile_default_capacity;
     const char *capacity = getenv("LINEA_PROFILE_CAPACITY");
     if (capacity) {
@@ -123,14 +150,14 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
         if (end != capacity && *end == 0 && requested > 0 && requested <= profile_max_capacity)
             trace_capacity = requested;
         else {
-            fclose(file); unlink(path);
+            fclose(file); unlink(staging); free(staging); free(destination);
             fputs("linea profile: invalid LINEA_PROFILE_CAPACITY\n", stderr);
             return 1;
         }
     }
     const char *timestamps = gpu ? getenv("LINEA_PROFILE_TIMESTAMPS") : NULL;
     if (timestamps && strcmp(timestamps, "0") != 0 && strcmp(timestamps, "1") != 0) {
-        fclose(file); unlink(path);
+        fclose(file); unlink(staging); free(staging); free(destination);
         fputs("linea profile: invalid LINEA_PROFILE_TIMESTAMPS (0 or 1)\n", stderr);
         return 1;
     }
@@ -140,7 +167,7 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
         char *end = NULL;
         credits = strtoul(credit_limit, &end, 10);
         if (end == credit_limit || *end || credits < 16 || credits > 128) {
-            fclose(file); unlink(path);
+            fclose(file); unlink(staging); free(staging); free(destination);
             fputs("linea profile: invalid LINEA_PROFILE_SUBMISSION_CREDITS (16 through 128)\n", stderr);
             return 1;
         }
@@ -159,7 +186,7 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
         free(trace_gpu_events); trace_gpu_events = NULL;
         free(trace_clocks); trace_clocks = NULL;
         free(trace_devices); trace_devices = NULL;
-        fclose(file); unlink(path); return 1;
+        fclose(file); unlink(staging); free(staging); free(destination); return 1;
     }
     trace_count = trace_dropped = trace_gpu_count = trace_gpu_dropped = 0;
     trace_clock_count = trace_clock_valid = trace_clock_dropped = 0;
@@ -174,6 +201,8 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
     trace_runtime_gpu_only = runtime_only;
     trace_summary_only = summary;
     trace_shaders = shader_manifest;
+    trace_path = destination;
+    trace_staging = staging;
     trace_file = file;
     atomic_store(&trace_host_scopes, !runtime_only);
     return 0;
@@ -186,8 +215,16 @@ int linea_profile_open(const char *path, int gpu, const char *shader_manifest) {
     return profile_open(path, gpu, shader_manifest, 0, 0);
 }
 
+int linea_profile_finish_runtime(int status) {
+    if (trace_file && trace_runtime_gpu_only && linea_profile_close() != 0)
+        runtime_profile_error = 1;
+    return status != 0 ? status : runtime_profile_error;
+}
+
+/* Native clients without a generated entry wrapper still get best-effort
+ * finalization. Linea programs finish explicitly while status is available. */
 static void close_runtime_gpu_profile(void) {
-    (void)linea_profile_close();
+    (void)linea_profile_finish_runtime(0);
 }
 
 static void open_runtime_gpu_profile(void) {
@@ -204,9 +241,8 @@ static void open_runtime_gpu_profile(void) {
         return;
     }
     if (atexit(close_runtime_gpu_profile) != 0) {
-        (void)linea_profile_close();
-        unlink(path);
         runtime_profile_error = 1;
+        (void)linea_profile_close();
     }
 }
 
@@ -587,6 +623,12 @@ int linea_profile_close(void) {
     fputs("]}}\n", file);
     int failed = ferror(file);
     if (fclose(file) != 0) failed = 1;
+    // Publish a complete file once. A competing writer keeps its destination.
+    if (!failed && !(trace_runtime_gpu_only && runtime_profile_error) &&
+            link(trace_staging, trace_path) != 0) failed = 1;
+    if (unlink(trace_staging) != 0) failed = 1;
+    free(trace_path); trace_path = NULL;
+    free(trace_staging); trace_staging = NULL;
     free(trace_events); trace_events = NULL;
     free(trace_gpu_events); trace_gpu_events = NULL;
     free(trace_clocks); trace_clocks = NULL;

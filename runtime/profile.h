@@ -12,6 +12,7 @@ unsigned long linea_profile_begin(const char *file, const char *caller, const ch
 void linea_profile_end(unsigned long identity, const char *file, const char *caller,
     const char *callee, unsigned long line, unsigned long column, unsigned long instruction);
 int linea_profile_close(void);
+int linea_profile_finish_runtime(int status);
 unsigned long linea_profile_enabled(void);
 unsigned long linea_profile_capture_origin(void);
 unsigned long linea_profile_link_origin(unsigned long origin);

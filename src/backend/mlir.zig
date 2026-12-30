@@ -497,7 +497,11 @@ pub fn emit(
     // Only where something is to be entered. A library holds no entry point, so
     // there is nothing for the runtime to call and no wrapper that could call
     // it -- and an object without one is exactly what a library is.
-    if (module.entry != .none and (references == null or references.?.set_args)) try emitEntryWrapperDisplayed(w, module, options.sanitize, options.display_names, options.profile);
+    if (module.entry != .none and (references == null or references.?.set_args)) {
+        const runtime_profile = options.profile == null and canOpenGpu(module);
+        if (runtime_profile) try declareOwned(w, runtime_symbols.profile_finish_runtime_signature);
+        try emitEntryWrapperDisplayed(w, module, options.sanitize, options.display_names, options.profile, runtime_profile);
+    }
 
     // What a library is entered through instead: one thunk per export, after
     // every body, so a reader meets a symbol only once its callee is defined,
@@ -721,6 +725,18 @@ test "owned runtime symbols are declared and called with their table's widths" {
     try testing.expectEqualStrings(runtime_int, mlirType(panic[3].scalar));
 }
 
+// Only a GPU open can enable the environment-driven runtime profile.
+fn canOpenGpu(module: *const Module) bool {
+    if (!@import("build_options").gpu) return false;
+    for (module.functions, 0..) |_, i| {
+        const id = FunctionId.at(@intCast(i));
+        if (!module.isExternal(id)) continue;
+        const signature = runtime_symbols.signatureOf(module.nameOf(id)) orelse continue;
+        if (signature.opens_gpu) return true;
+    }
+    return false;
+}
+
 /// The symbol the C runtime calls, which is not the entry point the program
 /// wrote.
 ///
@@ -729,7 +745,7 @@ test "owned runtime symbols are declared and called with their table's widths" {
 /// where a program reads its arguments: a second shape for how a program starts
 /// would be a second answer to one question. A module with no entry point has
 /// nothing to wrap, and a library never has one.
-fn emitEntryWrapperDisplayed(w: *std.Io.Writer, module: *const Module, sanitize: ?Sanitizer, display_names: ?[]const ?[]const u8, profile: ?ProfileOptions) std.Io.Writer.Error!void {
+fn emitEntryWrapperDisplayed(w: *std.Io.Writer, module: *const Module, sanitize: ?Sanitizer, display_names: ?[]const ?[]const u8, profile: ?ProfileOptions, runtime_profile: bool) std.Io.Writer.Error!void {
     const entry = runtime_symbols.entry_signature;
     try w.print("  func.func @{s}(%argc: {s}, %argv: {s}) -> {s}", .{
         entry.symbol, mlirType(entry.parameters[0].scalar), mlirType(entry.parameters[1].scalar), mlirType(entry.result),
@@ -761,6 +777,10 @@ fn emitEntryWrapperDisplayed(w: *std.Io.Writer, module: *const Module, sanitize:
         try w.writeAll("    %profile_status = func.call @linea_profile_close()");
         try writeOwnedCallType(w, runtime_symbols.profile_close_signature);
         try w.writeAll("\n    %program_ok = arith.cmpi eq, %status32, %profile_zero : i32\n    %profile_result = arith.select %program_ok, %profile_status, %status32 : i32\n    func.return %profile_result : i32\n");
+    } else if (runtime_profile) {
+        try w.writeAll("    %runtime_status = func.call @linea_profile_finish_runtime(%status32)");
+        try writeOwnedCallType(w, runtime_symbols.profile_finish_runtime_signature);
+        try w.writeAll("\n    func.return %runtime_status : i32\n");
     } else {
         try w.print("    func.return %status32 : {s}\n", .{mlirType(entry.result)});
     }
