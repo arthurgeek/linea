@@ -18673,7 +18673,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         timing.report(tests_dir_path, options.properties);
     }
     const released_libraries = libraries.release();
-    std.debug.print("conformance: corpus joined: released {d} imported-library snapshot(s), {d} bytes of arena capacity\n", .{
+    std.debug.print("conformance: corpus joined: retired {d} imported-library snapshot(s) across the walk, {d} bytes of arena capacity\n", .{
         released_libraries.snapshots, released_libraries.arena_bytes,
     });
     outcome_stats.report(tests_dir_path, "corpus joined");
@@ -23228,29 +23228,42 @@ fn writeFile(io: std.Io, path: []const u8, data: []const u8) !void {
 /// The checked libraries cases resume from: one per set of library modules
 /// the cases' imports reach, as the command line keys its entries, each read
 /// from or written to the cache the runner's environment names. Shared by
-/// every walker; a library is built once, under the lock.
+/// every walker. Keep the last idle snapshot warm, and pin each active one
+/// until the case has copied any diagnostics borrowed from it.
 const Libraries = struct {
     backing: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
     /// The prelude's closure, for a case importing nothing else.
     prelude: *const loader.CheckedLibrary,
-    /// Guards `by_modules` alone; a set's library is built under its own
-    /// slot's lock, so walkers needing other sets do not wait on it.
+    /// Guards the index, reader counts and idle slot. A snapshot is built
+    /// under its own slot's lock, so independent loads can proceed together.
     mutex: std.Io.Mutex = .init,
     by_modules: std.StringHashMapUnmanaged(*Slot) = .empty,
+    idle: ?*Slot = null,
+    retired: Released = .{},
 
     const Slot = struct {
         mutex: std.Io.Mutex = .init,
         library: ?*loader.CheckedLibrary = null,
+        readers: usize = 0,
     };
 
-    /// The library `case` resumes from, as `linea check` would choose it,
-    /// and whether it holds modules beyond the prelude's closure.
-    fn forCase(self: *Libraries, gpa: std.mem.Allocator, case: Case) !struct { library: *const loader.CheckedLibrary, imported: bool } {
+    const Lease = struct {
+        library: *const loader.CheckedLibrary,
+        owner: *Libraries,
+        slot: ?*Slot = null,
+
+        fn done(self: Lease) void {
+            if (self.slot) |slot| self.owner.unpin(slot);
+        }
+    };
+
+    /// The library `case` resumes from, as `linea check` would choose it.
+    fn forCase(self: *Libraries, gpa: std.mem.Allocator, case: Case) !Lease {
         const modules = (try loader.resumableLibraryOfMemory(gpa, case.entry, try inputsOf(gpa, case), .program)) orelse
-            return .{ .library = self.prelude, .imported = false };
-        if (modules.len == 0) return .{ .library = self.prelude, .imported = false };
+            return .{ .library = self.prelude, .owner = self };
+        if (modules.len == 0) return .{ .library = self.prelude, .owner = self };
         const key = try std.mem.join(gpa, "\x00", modules);
         const slot = slot: {
             self.mutex.lockUncancelable(self.io);
@@ -23267,29 +23280,54 @@ const Libraries = struct {
                 entry.key_ptr.* = owned_key;
                 entry.value_ptr.* = created;
             }
-            break :slot entry.value_ptr.*;
+            const held = entry.value_ptr.*;
+            if (self.idle == held) self.idle = null;
+            held.readers += 1;
+            break :slot held;
         };
+        errdefer self.unpin(slot);
         slot.mutex.lockUncancelable(self.io);
         defer slot.mutex.unlock(self.io);
         // The library copies the module names it keeps, so `modules` may be
         // the case's own.
         if (slot.library == null) slot.library = try library_cache_mod.checkedFor(self.backing, self.io, self.environ, modules);
-        return .{ .library = slot.library.?, .imported = true };
+        return .{ .library = slot.library.?, .owner = self, .slot = slot };
     }
 
-    const Released = struct { snapshots: usize = 0, arena_bytes: usize = 0 };
+    const Released = struct {
+        snapshots: usize = 0,
+        arena_bytes: usize = 0,
+
+        fn retire(self: *Released, slot: *Slot) void {
+            const held = slot.library orelse return;
+            self.snapshots += 1;
+            self.arena_bytes += held.arena.queryCapacity() + held.sources.arena.queryCapacity() + held.resolved.arena.queryCapacity() + held.checked.arena.queryCapacity();
+            held.deinit();
+            slot.library = null;
+        }
+    };
+
+    // An idle slot has no loader or reader. Its key survives so another
+    // case can reopen the same on-disk entry without racing a live snapshot.
+    fn unpin(self: *Libraries, slot: *Slot) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        slot.readers -= 1;
+        if (slot.readers != 0 or slot.library == null) return;
+        if (self.idle) |old| self.retired.retire(old);
+        self.idle = slot;
+    }
 
     /// All continuations have finished when the corpus workers join. Later
     /// phases use the invocation's prelude and the records copied by `retain`.
     fn release(self: *Libraries) Released {
-        var released: Released = .{};
+        var released = self.retired;
+        self.retired = .{};
+        self.idle = null;
         var it = self.by_modules.iterator();
         while (it.next()) |entry| {
-            if (entry.value_ptr.*.library) |held| {
-                released.snapshots += 1;
-                released.arena_bytes += held.arena.queryCapacity() + held.sources.arena.queryCapacity() + held.resolved.arena.queryCapacity() + held.checked.arena.queryCapacity();
-                held.deinit();
-            }
+            std.debug.assert(entry.value_ptr.*.readers == 0);
+            released.retire(entry.value_ptr.*);
             self.backing.destroy(entry.value_ptr.*);
             self.backing.free(entry.key_ptr.*);
         }
@@ -23356,7 +23394,8 @@ test "completed corpus releases imported libraries before command compilation" {
     try testing.expectEqual(test_library.get(), libraries.prelude);
 }
 
-test "the libraries cases resume from are released with the walk" {
+test "slow: the libraries cases resume from are released with the walk" {
+    try slow_tests.skipUnlessRun();
     var libraries: Libraries = .{ .backing = testing.allocator, .io = testing.io, .environ = .empty, .prelude = test_library.get() };
     defer libraries.deinit();
     const case: Case = .{
@@ -23370,7 +23409,9 @@ test "the libraries cases resume from are released with the walk" {
     var first_case = std.heap.ArenaAllocator.init(testing.allocator);
     const first = try libraries.forCase(first_case.allocator(), case);
     first_case.deinit();
-    try testing.expect(first.imported);
+    var first_active = true;
+    defer if (first_active) first.done();
+    try testing.expect(first.slot != null);
     const holds_uuid = for (first.library.sources.program.modules) |module| {
         if (std.mem.eql(u8, module.dir, "std/uuid")) break true;
     } else false;
@@ -23379,7 +23420,31 @@ test "the libraries cases resume from are released with the walk" {
     var second_case = std.heap.ArenaAllocator.init(testing.allocator);
     defer second_case.deinit();
     const second = try libraries.forCase(second_case.allocator(), case);
+    var second_active = true;
+    defer if (second_active) second.done();
     try testing.expectEqual(first.library, second.library);
+
+    // A second import set may finish while the first library is still
+    // borrowed. Only the last reader may return it to the idle slot.
+    const other = try libraries.forCase(second_case.allocator(), .{
+        .display_path = "uses_io.lin",
+        .stem = "uses_io",
+        .entry = "uses_io.lin",
+        .files = &.{.{ .path = "uses_io.lin", .text = "import std.io\n\nfn main() { io.print(\"hi\\n\"); }\n" }},
+    });
+    const other_slot = other.slot orelse return error.TestUnexpectedResult;
+    other.done();
+    first.done();
+    first_active = false;
+    try testing.expectEqual(second.library, second.slot.?.library.?);
+    try testing.expect(other_slot.library != null);
+    second.done();
+    second_active = false;
+    try testing.expect(other_slot.library == null);
+    try testing.expectEqual(@as(usize, 1), libraries.retired.snapshots);
+    const again = try libraries.forCase(second_case.allocator(), case);
+    defer again.done();
+    try testing.expectEqual(first.library, again.library);
 }
 
 /// What every case's check reads and none of them changes.
@@ -23514,6 +23579,8 @@ fn recordsOverflowReport(recorded: []const u8) bool {
 const layout_floor: u32 = 200;
 
 const Work = struct {
+    /// A failure may borrow a path or diagnostic from this snapshot.
+    lease: ?Libraries.Lease = null,
     /// What the case in hand recorded. Allocated from that case's own arena,
     /// so it is read and emptied before the arena is reset.
     failures: std.ArrayList(Failure) = .empty,
@@ -23583,6 +23650,7 @@ const Work = struct {
     /// new ones, because a `Failure` carries no mark saying which arena it came
     /// from and a wrong guess is a read of freed memory.
     fn retain(self: *Work, keep: std.mem.Allocator, ordinal: usize) !void {
+        defer self.finishCase();
         for (self.failures.items, 0..) |f, i| {
             try self.kept.append(keep, .{
                 .path = try keep.dupe(u8, f.path),
@@ -23609,6 +23677,11 @@ const Work = struct {
             });
         }
         self.layout_jobs = .empty;
+    }
+
+    fn finishCase(self: *Work) void {
+        if (self.lease) |lease| lease.done();
+        self.lease = null;
     }
 
     fn releaseLayoutJobs(self: *Work) void {
@@ -23867,6 +23940,9 @@ fn checkCase(
     // The library `linea check` would resume this case from: the prelude's
     // closure, or one holding the library modules its imports reach.
     const chosen = try env.libraries.forCase(gpa, case);
+    std.debug.assert(w.lease == null);
+    w.lease = chosen;
+    errdefer w.finishCase();
     const resumed_from = chosen.library;
 
     // Loading, parsing and following imports, which for a case that is one
@@ -24070,7 +24146,7 @@ fn checkCase(
     // difference only a fresh check makes. Only those: a fresh check costs a
     // check of the library per case, and a case resuming from the prelude's
     // closure loads exactly what a fresh load does.
-    if (rejected and chosen.imported) _ = try freshCheck(gpa, scratch_parent, case, &table, &sink, display_path, &w.failures);
+    if (rejected and chosen.slot != null) _ = try freshCheck(gpa, scratch_parent, case, &table, &sink, display_path, &w.failures);
 
     // The command line holds every `extern` to its C prototype once the
     // semantic passes accept the program, and so does the corpus, over the
@@ -24521,7 +24597,7 @@ fn checkCase(
                 // every case whose dump goldens already took a fresh check,
                 // where the comparison costs one emission.
                 const sampled = fresh != null or env.narrowed or comparesResumedEmission(display_path);
-                if (chosen.imported and settled.reused_library and env.sanitize == null and sampled) {
+                if (chosen.slot != null and settled.reused_library and env.sanitize == null and sampled) {
                     try checkResumedEmission(gpa, scratch_parent, case, fresh, &table, &sink, ir.written(), foreign_symbols, display_path, &w.failures);
                     resumed_emission_compared = true;
                 }
