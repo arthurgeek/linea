@@ -406,8 +406,21 @@ fn indexed_loss(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]) -> Res
     &graph.cross_entropy(rows, [UInt32(1), 0, 1].as_slice())
 }
 
+fn foreign_objective(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+    let marker = [UInt8(0)]
+    defer var other = ObjectiveGraph { tape = tensor.GradientTape.new(), identity = marker.as_slice() }
+    // Node zero exists in both recordings. A numeric bounds check alone
+    // would accept the foreign value.
+    defer let local = tensor.matrix([[Float32(1.0), 2.0]]).unwrap()
+    let _ = &other.tape.input(local)?
+    let _ = &other.square(inputs[0])?
+    &graph.mean(inputs[0])
+}
+
 fn verify_objective_values(context: Context) -> Result[(), testing.Failure] {
     defer let prediction = context.input([Float32(2.0), -1.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let foreign = context.differentiate([borrow prediction], 0, foreign_objective)
+    testing.assert(match read foreign { Err(Gradient(UnknownNode)) => true, _ => false }, "accepted a value from another recording")?
     defer let target = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
     let (value, derivative) = context.differentiate([borrow prediction, borrow target], 0, squared_error).unwrap()
     defer value.release()
