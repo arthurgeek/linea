@@ -379,6 +379,32 @@ impl EpochSampler {
         self.random.state_word()
     }
 
+    /// Advance only after the consumer accepts the batch. A refusal leaves
+    /// the cursor, permutation and random stream intact, including at an
+    /// epoch boundary. Only a batch crossing an epoch needs a scratch order.
+    pub fn with_next[let rows: UInt64, E: Owned + Release + From[EpochError], F: inout fn(indices: [UInt64; rows]) -> Result[(), E]](inout self: Self, inout consume: F) -> Result[(), E] {
+        if rows == 0 || rows > self.order.length() {
+            return .Err(E.from(EpochError.InvalidState))
+        }
+        let remaining = self.order.length() - self.cursor
+        if rows <= remaining {
+            var batch: [UInt64; rows] = mem.filled(0)
+            for row in UInt64(0)..rows {
+                batch[row] = self.order[self.cursor + row]
+            }
+            &consume(batch)?
+            self.cursor += rows
+            return .Ok(())
+        }
+        let order = self.order.as_slice()
+        let permutation = mem.Vec.from_fn(order.length(), [order] |index| order[index]).map_err(|sink error| E.from(EpochError.Allocation(error)))?
+        defer var proposed = EpochSampler { order = permutation, cursor = self.cursor, random = copy(self.random) }
+        let batch = (&proposed.next[rows]()).map_err(|sink error| E.from(error))?
+        &consume(batch)?
+        mem.replace(&self, proposed).release()
+        .Ok(())
+    }
+
     /// Fill a fixed-size batch without allocating. An invalid batch size
     /// leaves the permutation, cursor and random stream untouched.
     pub fn next[let rows: UInt64](inout self: Self) -> Result[[UInt64; rows], EpochError] {
@@ -398,6 +424,12 @@ impl EpochSampler {
     }
 }
 
+@derive(Release, From[EpochError])
+enum EpochConsumerError {
+    Sampling(EpochError),
+    Refused,
+}
+
 test "epoch sampler covers every index once and restores across boundaries" {
     defer var sampler = EpochSampler.new(5, 42).unwrap()
     let first = (&sampler.next[3]()).unwrap()
@@ -406,6 +438,13 @@ test "epoch sampler covers every index once and restores across boundaries" {
     let order = sampler.permutation()
     let saved = mem.Vec.from_fn(order.length(), [order] |index| order[index]).unwrap()
     defer var restored = EpochSampler.restore(saved, sampler.position(), sampler.random_state()).unwrap()
+    var refuse = inout [] |_indices: [UInt64; 3]| -> Result[(), EpochConsumerError] {
+        .Err(.Refused)
+    }
+    testing.assert((&sampler.with_next(&refuse)).is_err(), "failed input was accepted")?
+    testing.assert_eq(sampler.position(), restored.position(), "refusal advanced cursor")?
+    testing.assert_eq(sampler.random_state(), restored.random_state(), "refusal advanced random stream")?
+    testing.assert_eq(sampler.permutation(), restored.permutation(), "refusal shuffled order")?
     let next = (&sampler.next[3]()).unwrap()
     testing.assert_eq(next, (&restored.next[3]()).unwrap(), "cross-epoch continuation")?
     testing.assert_eq((&sampler.next[5]()).unwrap(), (&restored.next[5]()).unwrap(), "subsequent epoch continuation")?

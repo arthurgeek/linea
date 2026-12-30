@@ -77,7 +77,8 @@ impl SupervisedTrainer {
             return .Err(E.from(TrainingError.InvalidState))
         }
         let previous = states.states()[0].steps()
-        if updates > UInt64.max - previous || (updates > 0 && previous + updates - 1 > UInt64.max / rows) {
+        let start = states.samples_seen()
+        if updates > UInt64.max - previous || updates > (UInt64.max - start) / rows {
             return .Err(E.from(TrainingError.InvalidState))
         }
         if updates == 0 {
@@ -122,11 +123,12 @@ impl SupervisedTrainer {
                         &cpu.refresh_features(slot, inputs.as_slice().flatten()).map_err(|sink error| E.from(error))?
                     }
                     &cpu.refresh_weights(parameters).map_err(|sink error| E.from(error))?
-                    &cpu.collect_batch(parameters, empty.as_slice(), labels.as_slice(), rows, (previous + index) * rows, rows, &observer).map_err(|sink error| E.from(error))?
+                    &cpu.collect_batch(parameters, empty.as_slice(), labels.as_slice(), rows, start + index * rows, rows, &observer).map_err(|sink error| E.from(error))?
                     let _ = &cpu.publish_batch(&parameters, &states, &observer).map_err(|sink error| E.from(error))?
                 }
             },
         }
+        states.supervised_samples = start + updates * rows
         .Ok(.{ model = parameters, optimizer = states })
     }
 }
@@ -197,14 +199,17 @@ fn fit_two_changing_batches(device: Option[gpu.Device]) -> Result[(Parameters, M
         .Ok(())
     }
     let session = SupervisedTrainer.new(parameters)?
-    defer let result = session.fit_batches(&sample, &forward, updates: 2, device: device)
-    if recordings != 1 {
+    let result = session.fit_batches(&sample, &forward, updates: 2, device: device)
+    let trained = match result {
+        Ok(value) => value,
+        Err(Training(error)) => return .Err(error),
+    }
+    // A smaller last batch must start at row four, not at update two.
+    defer let last = trained.fit([[Float32(3.0)]], [UInt32(1)], &forward, updates: 1, device: device)?
+    if recordings != 2 {
         return .Err(.InvalidState)
     }
-    match result {
-        Ok(trained) => .Ok(trained.into_parts()),
-        Err(Training(error)) => .Err(error),
-    }
+    .Ok(last.into_parts())
 }
 
 test "supervised minibatches refresh features and labels without changing the compiled model" {
@@ -221,7 +226,9 @@ test "supervised minibatches refresh features and labels without changing the co
     let (gpu_model, gpu_optimizer) = fit_two_changing_batches(gpu_device).unwrap()
     defer let actual = gpu_model
     defer let actual_state = gpu_optimizer
-    testing.assert_eq(actual_state.states()[0].steps(), UInt64(2), "two device updates")?
+    testing.assert_eq(actual_state.states()[0].steps(), UInt64(3), "three device updates")?
+    testing.assert_eq(expected_state.samples_seen(), UInt64(5), "CPU logical samples")?
+    testing.assert_eq(actual_state.samples_seen(), UInt64(5), "GPU logical samples")?
     let cpu_values = expected.values(0).unwrap()
     let gpu_values = actual.values(0).unwrap()
     let cpu_state = borrow expected_state.states()[0]

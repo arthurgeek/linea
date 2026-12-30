@@ -18,16 +18,19 @@ pub struct GradientSummary {
 @(opaque, derive(Release))
 struct GradientProfile {
     expected: UInt64,
+    remaining_skip: UInt64,
     norms: mem.Vec[Float64, mem.SystemAllocator],
     clipped: UInt64,
     overrun: Bool,
 }
 
 impl GradientProfile {
-    pub fn new(updates: UInt64) -> Result[Self, mem.Oom] {
+    /// Collect exactly updates norms after skipping the initial observations.
+    /// Storage depends only on the requested interval, not the warmup length.
+    pub fn new(updates: UInt64, skip: UInt64 = 0) -> Result[Self, mem.Oom] {
         defer var norms: mem.Vec[Float64] = mem.Vec.new()
         &norms.reserve(updates)?
-        .Ok(.{ expected = updates, norms, clipped = 0, overrun = false })
+        .Ok(.{ expected = updates, remaining_skip = skip, norms, clipped = 0, overrun = false })
     }
 
     pub fn summary(inout self: Self) -> Option[GradientSummary] {
@@ -61,6 +64,10 @@ impl GradientObservation for GradientProfile {
     }
 
     fn gradient_norm(inout self: Self, norm: Float64, multiplier: Float64) {
+        if self.remaining_skip != 0 {
+            self.remaining_skip -= 1
+            return
+        }
         if self.norms.length() == self.expected {
             self.overrun = true
             return
@@ -75,6 +82,14 @@ impl GradientObservation for GradientProfile {
 test "gradient profile distinguishes incomplete intervals and actual clipping" {
     defer var disabled = GradientProfile.new(0).unwrap()
     testing.assert(!disabled.wants_gradient_norm() && (&disabled.summary()).is_none(), "disabled profile")?
+    defer var window = GradientProfile.new(2, skip: 1).unwrap()
+    &window.gradient_norm(100.0, 0.25)
+    &window.gradient_norm(2.0, 1.0)
+    testing.assert((&window.summary()).is_none(), "incomplete window")?
+    &window.gradient_norm(4.0, 0.5)
+    let selected = (&window.summary()).unwrap()
+    testing.assert_eq(selected.maximum, Float64(4.0), "excluded warmup")?
+    testing.assert_eq(selected.clipped, UInt64(1), "window clipping")?
     defer var profile = GradientProfile.new(100).unwrap()
     for index in UInt64(0)..100 {
         testing.assert((&profile.summary()).is_none(), "partial interval")?

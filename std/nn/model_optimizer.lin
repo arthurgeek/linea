@@ -78,6 +78,7 @@ impl NamedOptimizerState {
 struct ModelOptimizer {
     names: mem.Vec[String],
     states: mem.Vec[tensor.OptimizerState[2]],
+    supervised_samples: UInt64,
 }
 
 impl ModelOptimizer {
@@ -91,13 +92,13 @@ impl ModelOptimizer {
             &names.push(parameter.name().to_owned()?).unwrap()
             &states.push(parameter.group().state_in(mem.system(), parameter.shape())?).unwrap()
         }
-        .Ok(.{ names, states })
+        .Ok(.{ names, states, supervised_samples = 0 })
     }
 
     /// Restore a complete ordered named state group, refusing a missing,
     /// swapped identity, incompatible group or inconsistent update clock
     /// before publishing the synchronized optimizer group.
-    pub fn restore(model: Parameters, sink entries: mem.Vec[NamedOptimizerState, mem.SystemAllocator]) -> Result[Self, TrainingError] {
+    pub fn restore(model: Parameters, sink entries: mem.Vec[NamedOptimizerState, mem.SystemAllocator], supervised_samples: UInt64 = 0) -> Result[Self, TrainingError] {
         defer let saved = entries
         if saved.length() != model.length() {
             return .Err(.InvalidState)
@@ -121,7 +122,12 @@ impl ModelOptimizer {
             &states.push(state).unwrap()
         }
         pending.finish().unwrap()
-        .Ok(.{ names, states })
+        .Ok(.{ names, states, supervised_samples })
+    }
+
+    /// Number of logical rows consumed by completed supervised updates.
+    pub fn samples_seen(self: Self) -> UInt64 {
+        self.supervised_samples
     }
 
     pub fn states(self: Self) -> mem.Slice[tensor.OptimizerState[2, mem.SystemAllocator]] where borrows(self) {

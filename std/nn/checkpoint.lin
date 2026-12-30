@@ -333,19 +333,19 @@ impl SupervisedTrainer {
         if architecture.length() == 0 || !clipping.valid() || self.model.length() == 0 || !self.optimizer.matches_model(self.model) || batch_size == 0 || batch_size > count {
             return .Err(.Contract)
         }
-        if count > (UInt64.max - 88) / 8 {
+        if count > (UInt64.max - 96) / 8 {
             return .Err(.Contract)
         }
-        let payload = self.checkpoint_payload(count * 8 + 88)?
+        let payload = self.checkpoint_payload(count * 8 + 96)?
         defer var archive = safetensors.Builder.new()
         &archive.reserve_payload(payload)?
-        &archive.set_metadata("nn.training_checkpoint.version", "2")?
+        &archive.set_metadata("nn.training_checkpoint.version", "3")?
         &archive.set_metadata("nn.training_checkpoint.architecture", architecture)?
         &archive.set_metadata("nn.training_checkpoint.numerics", numerical_contract(numerics))?
         self.write_checkpoint_parameters(&archive)?
         let (mode, limit) = clipping.checkpoint_words()
-        let state = [count, sampler.position(), sampler.random_state(), self.optimizer.states()[0].steps(), batch_size, mode, limit]
-        &archive.add("sampling.state", [UInt64(7)], state.as_slice())?
+        let state = [count, sampler.position(), sampler.random_state(), self.optimizer.states()[0].steps(), batch_size, mode, limit, self.optimizer.samples_seen()]
+        &archive.add("sampling.state", [UInt64(8)], state.as_slice())?
         &archive.add("sampling.order", [count], sampler.permutation())?
         &archive.add("sampling.data_sha256", [UInt64(32)], data_identity.as_slice())?
         .Ok(archive.finish_parts()?)
@@ -354,15 +354,15 @@ impl SupervisedTrainer {
     /// Restore against a declared model, expected data digest and geometry.
     /// Every weight, optimizer group and shuffled index must validate before
     /// the owned session is returned. A refused archive settles the model.
-    pub fn restore_checkpoint(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics = .Accelerated, clipping: GradientClipping = .Disabled) -> Result[(Self, num.EpochSampler), CheckpointError] {
-        let (session, sampler, _) = SupervisedTrainer.restore_training_state(model, archive, data_identity, sample_count, batch_size, numerics, .Some(copy(clipping)), false, "manual-v1")?
+    pub fn restore_checkpoint(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics = .Accelerated, clipping: GradientClipping = .Disabled, architecture: Str = "manual-v1") -> Result[(Self, num.EpochSampler), CheckpointError] {
+        let (session, sampler, _) = SupervisedTrainer.restore_training_state(model, archive, data_identity, sample_count, batch_size, numerics, .Some(copy(clipping)), false, architecture)?
         .Ok((session, sampler))
     }
 
     fn restore_training_state(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics, clipping: Option[GradientClipping], numerical_continuation: Bool, architecture: Str) -> Result[(Self, num.EpochSampler, GradientClipping), CheckpointError] {
         defer let parameters = model
         let count = parameters.length()
-        if parameters.constructing || count == 0 || count > (UInt64.max - 3) / 4 || archive.tensor_count() != count * 4 + 3 || archive.metadata("nn.training_checkpoint.version") != .Some("2") || archive.metadata("nn.training_checkpoint.numerics") != .Some(numerical_contract(numerics)) || batch_size == 0 || batch_size > sample_count {
+        if parameters.constructing || count == 0 || count > (UInt64.max - 3) / 4 || archive.tensor_count() != count * 4 + 3 || archive.metadata("nn.training_checkpoint.version") != .Some("3") || archive.metadata("nn.training_checkpoint.numerics") != .Some(numerical_contract(numerics)) || batch_size == 0 || batch_size > sample_count {
             return .Err(.Contract)
         }
         if archive.metadata("nn.training_checkpoint.architecture") != .Some(copy(architecture)) {
@@ -372,7 +372,7 @@ impl SupervisedTrainer {
         if identity.as_slice() != data_identity.as_slice() {
             return .Err(.Contract)
         }
-        defer let saved = archive.values[UInt64, 1]("sampling.state", [UInt64(7)])?
+        defer let saved = archive.values[UInt64, 1]("sampling.state", [UInt64(8)])?
         if saved[0] != sample_count || saved[4] != batch_size {
             return .Err(.Contract)
         }
@@ -383,7 +383,11 @@ impl SupervisedTrainer {
         }
         let permutation = archive.values[UInt64, 1]("sampling.order", [sample_count])?
         defer let sampler = num.EpochSampler.restore(permutation, saved[1], saved[2])?
-        let session = SupervisedTrainer.restore_checkpoint_parameters(parameters, archive, saved[3])?
+        defer var session = SupervisedTrainer.restore_checkpoint_parameters(parameters, archive, saved[3])?
+        if saved[7] < saved[3] {
+            return .Err(.Contract)
+        }
+        session.optimizer.supervised_samples = saved[7]
         .Ok((session, sampler, policy))
     }
 
@@ -640,12 +644,19 @@ test "supervised checkpoint restores moments, sampling cursor and exact CPU cont
     defer var next = sampling
     testing.assert_eq((&next.next[2]()).unwrap(), (&sampler.next[2]()).unwrap(), "sampling continuity")?
     testing.assert_eq(continued.optimizer.states()[0].steps(), UInt64(1), "optimizer clock")?
+    testing.assert_eq(continued.optimizer.samples_seen(), UInt64(2), "logical sample cursor")?
     testing.assert_eq(continued.optimizer.states()[0].first_moment(), first.optimizer.states()[0].first_moment(), "first moment")?
     testing.assert_eq(continued.optimizer.states()[0].second_moment(), first.optimizer.states()[0].second_moment(), "second moment")?
     testing.assert_eq(continued.parameters().values(0).unwrap(), first.parameters().values(0).unwrap(), "weight values")?
     let wrong_digest: [UInt8; 32] = mem.filled(13)
     defer let mismatch = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), archive, wrong_digest, sample_count: 5, batch_size: 2)
     testing.assert(mismatch.is_err(), "different data identity")?
+    defer let custom_bytes = first.checkpoint(sampler, digest, batch_size: 2, architecture: "forecast-v2").unwrap().into_bytes().unwrap()
+    defer let custom = safetensors.Archive.open(custom_bytes.as_slice()).unwrap()
+    defer let matching = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), custom, digest, sample_count: 5, batch_size: 2, architecture: "forecast-v2")
+    testing.assert(matching.is_ok(), "custom architecture rejected")?
+    defer let different = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), custom, digest, sample_count: 5, batch_size: 2, architecture: "forecast-v3")
+    testing.assert(different.is_err(), "wrong architecture accepted")?
     defer let wrong_geometry = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), archive, digest, sample_count: 5, batch_size: 1)
     testing.assert(wrong_geometry.is_err(), "different batch geometry")?
     defer let wrong_policy = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), archive, digest, sample_count: 5, batch_size: 2, numerics: .Strict)

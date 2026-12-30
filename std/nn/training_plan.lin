@@ -26,6 +26,7 @@ struct ResidentTrainingPlan {
     labels: mem.Vec[UInt32, mem.SystemAllocator],
     fixed_targets: mem.Vec[gpu.ClassTargets[mem.GpuBuffer]],
     capacity: UInt64,
+    supervised_samples: UInt64,
     failed: Bool,
 }
 
@@ -115,9 +116,10 @@ impl ResidentPlan {
                 mem.replace(&resident[mapping[index]], replacement).release()
             }
         }
+        let supervised_samples = optimizer.samples_seen()
         defer let optimizer = Trainer.from_model(device, model, optimizer, clip, microbatch_capacity, binding_slots: .Some(mapping.as_slice()))?
         let seed = device.matrix([[Float32(1.0)]])?
-        .Ok(.{ execution, bindings = resident, retained = kept, parameter_bindings = mapping, parameter_mask = mask, names = schema, aliases = tied, device_instance = device.instance(), trainer = optimizer, seed, indices = ids, labels = targets, fixed_targets = mem.Vec.new(), capacity = microbatch_capacity, failed = false })
+        .Ok(.{ execution, bindings = resident, retained = kept, parameter_bindings = mapping, parameter_mask = mask, names = schema, aliases = tied, device_instance = device.instance(), trainer = optimizer, seed, indices = ids, labels = targets, fixed_targets = mem.Vec.new(), capacity = microbatch_capacity, supervised_samples, failed = false })
     }
 }
 
@@ -176,14 +178,10 @@ impl ResidentTrainingPlan {
         if targets == 0 || self.failed {
             return .Err(.InvalidState)
         }
-        let completed = match read self.trainer.slots[0] {
-            Some(state) => state.steps(),
-            None => return .Err(.InvalidState),
-        }
-        if completed > UInt64.max / targets {
+        let offset = self.supervised_samples
+        if offset > UInt64.max - targets {
             return .Err(.InvalidState)
         }
-        let offset = completed * targets
         var observer = IgnoreTrainingPhases {}
         let result = &self.step_impl(
             device,
@@ -196,7 +194,10 @@ impl ResidentTrainingPlan {
             fixed: true,
         )
         match result {
-            Ok(loss) => .Ok(loss),
+            Ok(loss) => {
+                self.supervised_samples += targets
+                .Ok(loss)
+            },
             Err(Training(error)) => .Err(error),
         }
     }
@@ -347,7 +348,7 @@ impl ResidentTrainingPlan {
             return .Err(.InvalidState)
         }
         defer let weights = current.stage_weights(model)?
-        let ResidentTrainingPlan { execution, bindings, retained, parameter_bindings, parameter_mask, names, aliases, device_instance: _, trainer, seed, indices, labels, fixed_targets, capacity: _, failed: _ } = current
+        let ResidentTrainingPlan { execution, bindings, retained, parameter_bindings, parameter_mask, names, aliases, device_instance: _, trainer, seed, indices, labels, fixed_targets, capacity: _, supervised_samples, failed: _ } = current
         execution.release()
         bindings.release()
         retained.release()
@@ -360,6 +361,7 @@ impl ResidentTrainingPlan {
         labels.release()
         fixed_targets.release()
         trainer.download_model(model, &optimizer, completed)?
+        optimizer.supervised_samples = supervised_samples
         mem.replace(&model.weights, weights).release()
         .Ok(())
     }

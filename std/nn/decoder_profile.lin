@@ -189,7 +189,7 @@ impl CausalDecoder {
     // buffer owns only the current layer, including its attention matrix.
     fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[tensor.HostMatrix]) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
         var scope = GraphScope.new()
-        defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers)
+        defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, training: false)
         defer let bindings = model.bind(&graph, shapes_only: true)?
         defer var trace: DecoderObservations = .{ mode, nodes = mem.Vec.new() }
         let output = decoder_logits(&graph, self, bindings, ids, windows, span, &trace)?

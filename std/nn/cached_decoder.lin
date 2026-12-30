@@ -231,7 +231,7 @@ fn prepare_decoder_stages[S: Owned + Release, C: Owned + Release, F: DecoderFact
     defer let zeros = mem.Vec.filled(width, Float32(0.0))?
     defer let prefix = {
         var scope = GraphScope.new()
-        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics, training: false)
         defer let bindings = model.bind(&graph, shapes_only: true)?
         defer var projections: mem.Vec[UInt64] = mem.Vec.new()
         let root = definition.record_prefill(&graph, bindings, prompt, &projections)?
@@ -251,7 +251,7 @@ fn prepare_decoder_stages[S: Owned + Release, C: Owned + Release, F: DecoderFact
     }
     defer let embedding = {
         var scope = GraphScope.new()
-        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics, training: false)
         defer let bindings = model.bind(&graph, shapes_only: true)?
         let sample = [prompt[0], UInt32(0)]
         let root = definition.record_embedding(&graph, bindings, sample[0], sample[1])?
@@ -265,7 +265,7 @@ fn prepare_decoder_stages[S: Owned + Release, C: Owned + Release, F: DecoderFact
     for layer in UInt64(0)..settings.dimensions.layers {
         defer let projections = {
             var scope = GraphScope.new()
-            defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+            defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics, training: false)
             defer let bindings = model.bind(&graph, shapes_only: true)?
             let hidden = &graph.input(zeros.as_slice(), [UInt64(1), width])?
             let (q, k, v) = definition.record_projections(&graph, bindings, layer, hidden)?
@@ -277,7 +277,7 @@ fn prepare_decoder_stages[S: Owned + Release, C: Owned + Release, F: DecoderFact
         }
         defer let finish = {
             var scope = GraphScope.new()
-            defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+            defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics, training: false)
             defer let bindings = model.bind(&graph, shapes_only: true)?
             let hidden = &graph.input(zeros.as_slice(), [UInt64(1), width])?
             let attended = &graph.input(zeros.as_slice(), [UInt64(1), width])?
@@ -292,7 +292,7 @@ fn prepare_decoder_stages[S: Owned + Release, C: Owned + Release, F: DecoderFact
     }
     let output = {
         var scope = GraphScope.new()
-        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics)
+        defer var graph = &scope.record(planning: true, workers: settings.workers, matrix_arithmetic: settings.arithmetic, numerics: settings.numerics, training: false)
         defer let bindings = model.bind(&graph, shapes_only: true)?
         let hidden = &graph.input(zeros.as_slice(), [UInt64(1), width])?
         let root = definition.record_output(&graph, bindings, hidden)?
@@ -704,7 +704,7 @@ fn check_test_cached_decoder(device: Option[gpu.Device], packed: Bool = false) -
             &decoder.append(device, ids[live - 1]).unwrap()
         }
         var scope = GraphScope.new()
-        defer var graph = &scope.record(numerics: .Strict)
+        defer var graph = &scope.record(numerics: .Strict, training: false)
         defer let bindings = model.bind(&graph).unwrap()
         defer var projections: mem.Vec[UInt64] = mem.Vec.new()
         let output = definition.record_prefill(&graph, bindings, ids.as_slice().subspan(0, live).unwrap(), &projections).unwrap()
@@ -737,7 +737,7 @@ fn check_test_cached_decoder(device: Option[gpu.Device], packed: Bool = false) -
         defer let actual = &rolled.append(device, 1).unwrap()
         let shifted = [UInt32(0), 2, 1]
         var scope = GraphScope.new()
-        defer var graph = &scope.record(numerics: .Strict)
+        defer var graph = &scope.record(numerics: .Strict, training: false)
         defer let bindings = model.bind(&graph).unwrap()
         defer var projections: mem.Vec[UInt64] = mem.Vec.new()
         let output = definition.record_prefill(&graph, bindings, shifted.as_slice(), &projections).unwrap()
