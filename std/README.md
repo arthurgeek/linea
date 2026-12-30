@@ -1121,6 +1121,10 @@ of squared residuals across all rows and output columns. For a custom loss,
 callback once with the graph, prediction and target. Return a scalar graph
 value, for example by reducing the elementwise loss with `&graph.mean(values)`.
 Both methods use the same prepared execution and optimizer as classification.
+Use `trainer.evaluate_regression(inputs, targets)` to compute mean absolute
+error, mean squared error and root mean squared error, exposed as `mae`,
+`mse` and `rmse`. The model runs on the selected device. The metrics use
+Float64 residuals over all target entries and reject nonfinite values.
 Use `model.forward(inputs)` for the finite output matrix before classification.
 The input and output widths must match the module. For repeated batches of
 the same shape, prepare `model.batch_predictor[rows]()` once and call

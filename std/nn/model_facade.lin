@@ -290,6 +290,14 @@ fn module_identity[M: Module](model: M) -> Result[String, CheckpointError] {
     .Ok(fmt.render_owned("{text.hex_encoded(bytes.as_slice())}")?)
 }
 
+/// Error over every scalar target, with equal weight per row and column.
+@(copyable, derive(Release))
+pub struct RegressionMetrics {
+    mae: Float64,
+    mse: Float64,
+    rmse: Float64,
+}
+
 impl[M: Module] ModuleTrainer[M] {
     fn open(sink parameters: Parameters, sink model: M, device: gpu.DeviceRequest = .Cpu, numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, TrainingError] {
         defer let network = model
@@ -363,6 +371,29 @@ impl[M: Module] ModuleTrainer[M] {
 
     pub fn evaluate[let rows: UInt64, let columns: UInt64, let classes: UInt64](self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], ties: ClassificationTie = .First) -> Result[ClassificationReport[rows, classes], TrainingError] where M.Input == Features[columns], M.Output == Features[classes] {
         evaluate_module(*self.session.parameters(), self.model, inputs, labels, device: self.device, ties: ties, numerics: self.numerics, workers: self.workers)
+    }
+
+    /// Score a fixed batch of continuous targets using the model's selected
+    /// device. Accumulate residuals in Float64 before squaring them.
+    pub fn evaluate_regression[let rows: UInt64, let columns: UInt64, let outputs: UInt64](self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows]) -> Result[RegressionMetrics, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs] {
+        if rows == 0 || outputs == 0 {
+            return .Err(.InvalidState)
+        }
+        let expected = targets.as_slice().flatten()
+        if !state_dict_finite(expected) {
+            return .Err(.Nonfinite)
+        }
+        let predictions: [[Float32; outputs]; rows] = self.forward(inputs)?
+        let actual = predictions.as_slice().flatten()
+        var absolute = num.Moments.new()
+        var squared = num.Moments.new()
+        for i in UInt64(0)..expected.length() {
+            let residual = Float64(actual[i]) - Float64(expected[i])
+            &absolute.add(residual.abs())
+            &squared.add(residual * residual)
+        }
+        let mse = squared.mean()
+        .Ok(.{ mae = absolute.mean(), mse, rmse = mse.sqrt() })
     }
 
     /// Return the finite model outputs without applying a classification
@@ -463,15 +494,19 @@ pub fn restore_model_file[S: ModuleSpec](sink specification: S, optimizer: tenso
 fn regression_moments(device: gpu.DeviceRequest) -> Result[Bool, TrainingError] {
     let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.01, beta1: 0.5, weight_decay: 0.0).unwrap()
     let model = dense_rows("output", [[Float32(0.0)], [0.0]], [Float32(0.0), 0.0])
-    let trainer = train_model(model, optimizer, device: device)?
-    let trained = trainer.fit_regression([[Float32(1.0)], [2.0]], [[Float32(1.0), 2.0], [3.0, 4.0]], updates: 1)?
+    defer let trainer = train_model(model, optimizer, device: device)?
+    let inputs = [[Float32(1.0)], [2.0]]
+    let targets = [[Float32(1.0), 2.0], [3.0, 4.0]]
+    let metrics = trainer.evaluate_regression(inputs, targets)?
+    let trained = trainer.fit_regression(inputs, targets, updates: 1)?
     let (network, session, execution) = trained.into_parts()
     network.release()
     execution.release()
     defer let held = session
     let states = held.optimizer_state().states()
     // Four residuals give dL/dW = [-3.5, -5] and dL/db = [-2, -3].
-    .Ok(states[0].steps() == 1 && states[0].first_moment() == [Float32(-1.75), -2.5].as_slice() && states[1].first_moment() == [Float32(-1.0), -1.5].as_slice())
+    let correct_metrics = metrics.mae == 2.5 && metrics.mse == 7.5 && metrics.rmse == Float64(7.5).sqrt()
+    .Ok(correct_metrics && states[0].steps() == 1 && states[0].first_moment() == [Float32(-1.75), -2.5].as_slice() && states[1].first_moment() == [Float32(-1.0), -1.5].as_slice())
 }
 
 test "regression CPU averages over rows and outputs and rejects nonscalar objectives" {
