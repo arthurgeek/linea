@@ -1096,6 +1096,14 @@ explicit unavailable GPU requests fail, and only Auto allows CPU fallback.
 returns the typed classification report and `evaluate_batches` returns
 aggregate metrics using the existing inference paths. The report's row count
 and class count are inferred from its inputs and the module's output shape.
+For a fixed batch of continuous targets, use
+`trainer.fit_regression(inputs, targets, updates: n)`. Targets have the same
+row count as the inputs and the module's output width. The loss is the mean
+of squared residuals across all rows and output columns. For a custom loss,
+`trainer.fit_objective(inputs, targets, &loss, updates: n)` records the
+callback once with the graph, prediction and target. Return a scalar graph
+value, for example by reducing the elementwise loss with `&graph.mean(values)`.
+Both methods use the same prepared execution and optimizer as classification.
 Use `model.forward(inputs)` for the finite output matrix before classification.
 The input and output widths must match the module. For repeated batches of
 the same shape, prepare `model.batch_predictor[rows]()` once and call
@@ -1123,6 +1131,9 @@ the first sample returns the original trainer. Preparation, execution and
 publication errors use the outer `TrainingError` result. The callback index
 starts at zero for each segment. Callers that maintain an external sampling
 cursor should commit its advance only after filling a complete batch.
+For an epoch sampler, use `&sampler.with_next(&fill)` inside the
+sampling callback. The consumer receives the proposed indices. A failed
+fill preserves the order, cursor and random stream even across a shuffle.
 `with_training(inputs, labels, inout body)` exposes a scoped
 `ModuleTrainingSession`: call `&training.step()` for the bound batch or
 `&training.step_batch(inputs, labels)` to refresh features and labels.
@@ -1153,8 +1164,11 @@ the architecture, verifies the complete checkpoint contract and restores
 weights, optimizer and sampler before selecting the device.
 Omit `clipping` to resume with the archived policy. An explicit override
 such as `clipping: .Some(.Disabled)` requires `numerical_continuation: true`
-when it changes that policy. Supervised checkpoint version 2 requires the
-clipping record. Version 1 lacks that information.
+when it changes that policy. Supervised checkpoint version 3 stores the
+clipping record and cumulative logical row count. Dropout advances from this
+count when a later segment uses a different batch size. Earlier versions
+lack the row count. Manual save and restore accept the same `architecture:`
+identifier and require an exact match.
 The typed trainer checks a versioned architecture digest at restore. It
 covers composition, ordered parameter bindings, bias and activations.
 Custom modules with runtime choices must implement `write_architecture`
@@ -1299,9 +1313,9 @@ on ties; nonfinite scores or loss are refused. `evaluate_classifier_batches`
 accepts changing fixed-geometry samples, compiles one forward plan on GPU,
 refreshes resident features and labels in place, and downloads only losses
 and checked class coordinates for aggregate classification metrics.
-CPU evaluation defaults to the original eager callback per batch so
-stateful or dynamically recorded forward functions retain their behavior.
-Choose `prepared: true` on CPU for a stable, replay-compatible graph:
+CPU and GPU evaluation record a replay-compatible forward graph once.
+Use `prepared: false` for an eager CPU callback that changes the graph
+per batch. With the default prepared evaluation,
 parameters are copied once, only features and labels change, the callback
 runs once, and the plan reuses its selected score and loss outputs.
 Unsupported forward recording operations and missing feature bindings are
@@ -1344,6 +1358,8 @@ Both trainers accept a static `TrainingObserver` for phase measurements.
 The optional gradient observation runs once per published update. Pass an
 `nn.GradientProfile.new(updates)` observer to `fit_decoder_observed` to
 collect the global norm before clipping and count multipliers below one.
+Use `skip: n` to ignore the first n observations and reserve space only
+for the measured interval.
 `summary()` returns nearest-rank percentiles for a complete interval only.
 Use a zero-length profile to disable measurement. Device profiling adds
 reductions and scalar readbacks. Ordinary phase observers opt out by default.

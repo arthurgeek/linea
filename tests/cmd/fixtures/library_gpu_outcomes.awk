@@ -2,6 +2,7 @@
 BEGIN {
     gpu["gpu.resident classification preserves ties and rejects nonfinite scores anywhere in a row"] = 1
     gpu["nn.resident predictors remain reusable after rejected inputs"] = 1
+    gpu["nn.regression GPU averages over rows and outputs"] = 1
     gpu["nn.autoregressive resident generation agrees with repeated full-prefix inference"] = 1
     gpu["gpu.resident matrix program replays exact mean division and empty group adjoints"] = 1
     gpu["gpu.resident matrix program replays planned axis sums and seeded adjoints"] = 1

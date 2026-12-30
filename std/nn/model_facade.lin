@@ -303,6 +303,40 @@ impl[M: Module] ModuleTrainer[M] {
     }
 
     pub fn fit[let rows: UInt64, let columns: UInt64](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns] {
+        let classes = copy(labels)
+        var objective = inout [classes] |inout graph: Graph, prediction: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            &graph.cross_entropy(prediction, classes.as_slice())
+        }
+        self.fit_fixed(inputs, .Some(copy(labels)), &objective, updates)
+    }
+
+    /// Train against continuous targets with a mean over all rows and outputs.
+    pub fn fit_regression[let rows: UInt64, let columns: UInt64, let outputs: UInt64](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs] {
+        var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            let error = &graph.subtract(prediction, target)?
+            let squared = &graph.multiply(error, error)?
+            &graph.mean(squared)
+        }
+        self.fit_objective(inputs, targets, &loss, updates)
+    }
+
+    /// Record a scalar objective once for a fixed batch on either device.
+    /// The target shape must match the module's output. Both values belong
+    /// to the same recording and are valid only within the callback.
+    pub fn fit_objective[let rows: UInt64, let columns: UInt64, let outputs: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], inout loss: F, updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
+        defer let trainer = self
+        if outputs == 0 || !state_dict_finite(targets.as_slice().flatten()) {
+            return .Err(.InvalidState)
+        }
+        var objective = inout [targets, inout loss] |inout graph: Graph, prediction: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            let target = &graph.input(targets.as_slice().flatten(), [rows, outputs])?
+            let result = &loss(&graph, prediction, target)?
+            .Ok(graph.wrap(graph.node_id(result)?))
+        }
+        trainer.fit_fixed(inputs, .None, &objective, updates)
+    }
+
+    fn fit_fixed[let rows: UInt64, let columns: UInt64, F: inout fn(inout graph: Graph, prediction: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], labels: Option[[UInt32; rows]], inout objective: F, updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
         defer let trainer = self
         if rows == 0 || columns == 0 || !trainer.session.optimizer.matches_model(trainer.session.model) || trainer.session.model.length() == 0 || updates > UInt64.max - trainer.session.optimizer.states()[0].steps() {
             return .Err(.InvalidState)
@@ -310,9 +344,10 @@ impl[M: Module] ModuleTrainer[M] {
         if updates == 0 {
             return .Ok(trainer)
         }
-        let result = trainer.with_training(
+        let result = trainer.with_objective(
             inputs,
             labels,
+            &objective,
             inout [updates] |inout training| -> Result[(), FixedStepError] {
                 for _ in UInt64(0)..updates {
                     let _ = &training.step()?
@@ -367,7 +402,7 @@ impl[M: Module] ModuleTrainer[M] {
         .Ok(.{ model = network, session = trained, device = execution, numerics, workers, clipping })
     }
 
-    pub fn evaluate_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](self: Self, batches: UInt64, inout sample: B, prepared: Bool = false, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
+    pub fn evaluate_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](self: Self, batches: UInt64, inout sample: B, prepared: Bool = true, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
         evaluate_module_batches(*self.session.parameters(), self.model, batches, &sample, device: self.device, numerics: self.numerics, workers: self.workers, prepared: prepared, ties: ties)
     }
 
@@ -423,6 +458,41 @@ pub fn restore_model_file[S: ModuleSpec](sink specification: S, optimizer: tenso
     defer let bytes = fs.read_file(path, max_bytes: max_bytes).settled()?
     defer let archive = safetensors.Archive.open(bytes.as_slice())?
     restore_model(architecture, optimizer, archive, data_identity, sample_count: sample_count, batch_size: batch_size, device: device, numerics: numerics, workers: workers, clipping: clipping, numerical_continuation: numerical_continuation)
+}
+
+fn regression_moments(device: gpu.DeviceRequest) -> Result[Bool, TrainingError] {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.01, beta1: 0.5, weight_decay: 0.0).unwrap()
+    let model = dense_rows("output", [[Float32(0.0)], [0.0]], [Float32(0.0), 0.0])
+    let trainer = train_model(model, optimizer, device: device)?
+    let trained = trainer.fit_regression([[Float32(1.0)], [2.0]], [[Float32(1.0), 2.0], [3.0, 4.0]], updates: 1)?
+    let (network, session, execution) = trained.into_parts()
+    network.release()
+    execution.release()
+    defer let held = session
+    let states = held.optimizer_state().states()
+    // Four residuals give dL/dW = [-3.5, -5] and dL/db = [-2, -3].
+    .Ok(states[0].steps() == 1 && states[0].first_moment() == [Float32(-1.75), -2.5].as_slice() && states[1].first_moment() == [Float32(-1.0), -1.5].as_slice())
+}
+
+test "regression CPU averages over rows and outputs and rejects nonscalar objectives" {
+    testing.assert(regression_moments(.Cpu).unwrap(), "mean squared error gradient")?
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    let model = dense_rows("output", [[Float32(0.0)]], [Float32(0.0)])
+    let trainer = train_model(model, optimizer).unwrap()
+    let inputs = [[Float32(1.0)], [2.0]]
+    var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        &graph.subtract(prediction, target)
+    }
+    defer let refused = trainer.fit_objective(inputs, inputs, &loss, updates: 1)
+    testing.assert(refused.is_err(), "a vector objective must be reduced")
+}
+
+test "regression GPU averages over rows and outputs" {
+    match regression_moments(.Gpu) {
+        Ok(matches) => testing.assert(matches, "resident mean squared error gradient"),
+        Err(Device(Unavailable)) => .Err(testing.skip("GPU device unavailable")),
+        Err(_) => testing.assert(false, "resident regression refused"),
+    }
 }
 
 test "owned typed module trainer declares layers and retains optimizer clock" {

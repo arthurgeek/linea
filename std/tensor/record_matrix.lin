@@ -1033,10 +1033,10 @@ impl MatrixProgram {
     // Binary broadcasting belongs to its consumer. Only an independently
     // observed broadcast requires an expanded result slot.
     fn emit_binary(inout self: Self, operation: GradientBinary, sink pair: [UInt64; 2], shape: [UInt64; 2]) -> Result[UInt64, GradientError] {
-        if operation != .Add && operation != .Multiply {
+        if operation != .Add && operation != .Multiply && operation != .Subtract {
             return .Err(.UnsupportedDerivative)
         }
-        if self.code[pair[0]].shape != shape || self.code[pair[1]].shape != shape {
+        if operation == .Subtract || self.code[pair[0]].shape != shape || self.code[pair[1]].shape != shape {
             return &self.emit(.BroadcastBinary((operation, pair)), shape)
         }
         match operation {
@@ -1724,6 +1724,8 @@ impl GradientTape[Float32, 2] {
                         .Some(
                             if op == .Multiply {
                                 &program.emit_binary(.Multiply, [dy, operands[0]], node.shape)?
+                            } else if op == .Subtract {
+                                &program.emit(.DivideUniform((dy, -1.0)), node.shape)?
                             } else {
                                 dy
                             },

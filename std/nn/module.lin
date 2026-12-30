@@ -228,7 +228,7 @@ pub fn evaluate_module[let rows: UInt64, let columns: UInt64, let classes: UInt6
 }
 
 /// Evaluate many batches through the module's inferred class dimension.
-pub fn evaluate_module_batches[let rows: UInt64, let columns: UInt64, M: Module, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](parameters: Parameters, module: M, batches: UInt64, inout sample: B, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = false, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
+pub fn evaluate_module_batches[let rows: UInt64, let columns: UInt64, M: Module, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](parameters: Parameters, module: M, batches: UInt64, inout sample: B, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = true, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
     let held = borrow module
     var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
         held.forward(&graph, bindings, input)

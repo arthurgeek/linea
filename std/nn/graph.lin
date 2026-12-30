@@ -121,6 +121,19 @@ impl Graph {
         .Ok(self.wrap(node))
     }
 
+    pub fn subtract(inout self: Self, left: Value, right: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let a = self.node_id(left)?
+        let b = self.node_id(right)?
+        let node = &self.tape.binary_broadcast(a, b, .Subtract)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn mean(inout self: Self, input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let node = &self.tape.mean_axes_keep_dims(source, [UInt64(0), 1])?
+        .Ok(self.wrap(node))
+    }
+
     pub fn multiply(inout self: Self, left: Value, right: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
         let a = self.node_id(left)?
         let b = self.node_id(right)?

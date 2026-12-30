@@ -6,7 +6,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   $ for part in 1 2 3 4; do
   >     linea test "$LINEA_ROOT"/std --shard "$part/4" >> out || exit 1
   > done
-  $ awk -v parts=4 -v expected=2935 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=4 -v expected=2937 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1975,6 +1975,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   nn.queued feed forward computes every adjoint
   ok    nn.recoverable supervised sampling preserves the last completed update
   ok    nn.reference loss finite differences agree with known logit gradients
+  ok    nn.regression CPU averages over rows and outputs and rejects nonscalar objectives
+  GPU   nn.regression GPU averages over rows and outputs
   GPU   nn.resident indexed forward takes two selected outputs and recycles one replay
   GPU   nn.resident indexed later-root refusal preserves the next selected replay
   GPU   nn.resident indexed window scoring excludes nonfinite padding but refuses scored rows
@@ -2943,4 +2945,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2717 passed, 0 failed
+  non-GPU: 2718 passed, 0 failed

@@ -297,13 +297,11 @@ fn host_classification_metrics(scores: mem.Slice[Float32], labels: mem.Slice[UIn
     .Ok(correct)
 }
 
-/// Evaluate changing fixed-geometry batches. GPU evaluation records once
-/// and reads back only loss and argmax coordinates. CPU defaults to eager
-/// recording per batch so arbitrary stateful callbacks retain their contract.
-/// `prepared: true` records once on CPU as well: choose it for a stable,
-/// replay-compatible forward graph whose callback need only run once.
+/// Record the forward graph once for changing fixed-geometry batches.
+/// GPU evaluation reads back only loss and checked class coordinates.
+/// Use `prepared: false` for eager CPU callbacks that change the graph.
 /// Ties select the first maximum by default. Every score must be finite.
-pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, classes: UInt64, batches: UInt64, inout sample: B, inout forward: F, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = false, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] {
+pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, classes: UInt64, batches: UInt64, inout sample: B, inout forward: F, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = true, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] {
     if rows == 0 || columns == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) || batches == 0 || batches > UInt64.max / rows {
         return .Err(E.from(TrainingError.InvalidState))
     }
@@ -507,14 +505,14 @@ test "prepared CPU classification records once and exactly matches repeated eage
         .Ok(())
     }
     defer let device: Option[gpu.Device] = .None
-    let planned = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: device, prepared: true, workers: .Sequential).unwrap()
+    let planned = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: device, workers: .Sequential).unwrap()
     testing.assert_eq(prepared_calls, UInt64(1), "prepared callback was re-recorded")?
     var eager_calls = UInt64(0)
     var eager_forward = inout [held, inout eager_calls] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
         eager_calls += 1
         held.forward(&graph, bindings, input)
     }
-    let eager = evaluate_classifier_batches(parameters, 2, 2, &sample, &eager_forward, device: device, workers: .Sequential).unwrap()
+    let eager = evaluate_classifier_batches(parameters, 2, 2, &sample, &eager_forward, device: device, prepared: false, workers: .Sequential).unwrap()
     testing.assert_eq(eager_calls, UInt64(2), "legacy eager callback count changed")?
     testing.assert_eq(planned.correct, UInt64(3), "changed features, labels or first tie")?
     testing.assert_eq(planned.correct, eager.correct, "exact eager correctness")?
@@ -557,7 +555,7 @@ test "prepared CPU evaluation refuses nonfinite logits and eager-only callback w
         labels = [UInt32(0)]
         .Ok(())
     }
-    let eager = evaluate_classifier_batches(parameters, 2, 2, &sample, &independent, device: device).unwrap()
+    let eager = evaluate_classifier_batches(parameters, 2, 2, &sample, &independent, device: device, prepared: false).unwrap()
     testing.assert_eq(eager.correct, UInt64(2), "eager-only callback stopped working")?
     match evaluate_classifier_batches(parameters, 2, 2, &sample, &independent, device: device, prepared: true) {
         Err(Training(InvalidState)) => (),

@@ -1381,6 +1381,7 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
                         }
                     },
                     Multiply => replay_broadcast_binary(left, right, shape, norm_multiply)?,
+                    Subtract => replay_broadcast_binary(left, right, shape, norm_subtract)?,
                     _ => return .Err(.Shape),
                 }
             },
