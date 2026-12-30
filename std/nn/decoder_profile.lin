@@ -5,6 +5,8 @@ import std.task
 import std.tensor
 import std.testing
 
+alias ProfileMatrix = tensor.TensorView[Float32, 2]
+
 /// Per-layer observations from the actual forward computation. The two
 /// residual summaries center each feature row separately before pooling.
 @(copyable, derive(Release))
@@ -16,7 +18,7 @@ pub struct DecoderLayerProfile {
     activation_zeros: UInt64,
 }
 
-fn residual_statistics(residual: tensor.HostMatrix, branch: tensor.HostMatrix) -> Result[num.PairedRowSummary, TrainingError] {
+fn residual_statistics(residual: ProfileMatrix, branch: ProfileMatrix) -> Result[num.PairedRowSummary, TrainingError] {
     let shape = residual.dimensions()
     let rows = shape[0]
     let width = shape[1]
@@ -41,7 +43,7 @@ struct ActivationStatistics {
     rms: Float64,
 }
 
-fn host_activation(matrix: tensor.HostMatrix) -> Result[ActivationStatistics, TrainingError] {
+fn host_activation(matrix: ProfileMatrix) -> Result[ActivationStatistics, TrainingError] {
     let activated = matrix.values()
     var energy = tensor.ActivationRms.new()
     &energy.include(activated).map_err(|sink _error| TrainingError.Nonfinite)?
@@ -111,7 +113,7 @@ fn resident_activation(sink input: gpu.Pending[mem.GpuBuffer, Float32, 2]) -> Re
     .Ok(.{ rows = shape[0], count, zeros, rms = norm.value() / Float64(count).sqrt() })
 }
 
-fn summarize_decoder_layer(values: mem.Slice[tensor.HostMatrix], activation: ActivationStatistics) -> Result[DecoderLayerProfile, TrainingError] {
+fn summarize_decoder_layer(values: mem.Slice[ProfileMatrix], activation: ActivationStatistics) -> Result[DecoderLayerProfile, TrainingError] {
     if values.length() != 4 || activation.rows != values[0].dimensions()[0] {
         return .Err(.InvalidState)
     }
@@ -146,7 +148,7 @@ pub struct DecoderLayerDetail {
     heads: mem.Vec[DecoderHeadProfile, mem.SystemAllocator],
 }
 
-fn residual_percentiles(matrix: tensor.HostMatrix) -> Result[ResidualPercentiles, TrainingError] {
+fn residual_percentiles(matrix: ProfileMatrix) -> Result[ResidualPercentiles, TrainingError] {
     let shape = matrix.dimensions()
     let rows = shape[0]
     let width = shape[1]
@@ -180,7 +182,7 @@ pub struct AttentionQueryRange {
 
 // Each plane is one window and one head. Single-key queries contribute to
 // peak and distance, but have neither normalized entropy nor a previous key.
-fn head_profiles(matrix: tensor.HostMatrix, windows: UInt64, heads: UInt64, span: UInt64, queries: Option[mem.Slice[AttentionQueryRange]] = .None) -> Result[mem.Vec[DecoderHeadProfile], TrainingError] {
+fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UInt64, queries: Option[mem.Slice[AttentionQueryRange]] = .None) -> Result[mem.Vec[DecoderHeadProfile], TrainingError] {
     let rows = tensor.element_count([windows, heads, span]) else {
         return .Err(.InvalidState)
     }
@@ -269,7 +271,7 @@ impl CausalDecoder {
             matrix_arithmetic,
             workers,
             .Detailed,
-            [windows, heads, span, attention_queries] |branches: mem.Slice[tensor.HostMatrix], activation: ActivationStatistics| -> Result[DecoderLayerDetail, TrainingError] {
+            [windows, heads, span, attention_queries] |branches: mem.Slice[ProfileMatrix], activation: ActivationStatistics| -> Result[DecoderLayerDetail, TrainingError] {
                 let summary = summarize_decoder_layer(branches.subspan(0, 4).unwrap(), activation)?
                 let input_variance = residual_percentiles(branches[0])?
                 let after_attention_variance = residual_percentiles(branches[2])?
@@ -282,7 +284,7 @@ impl CausalDecoder {
     // The forward plan retains the observed outputs. On a device the
     // activation matrix stays resident. Only residuals and, for detailed
     // profiles, the current layer's attention probabilities reach the host.
-    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[tensor.HostMatrix], activation: ActivationStatistics) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
+    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[ProfileMatrix], activation: ActivationStatistics) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
         var scope = GraphScope.new()
         defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, training: false)
         defer let bindings = model.bind(&graph, shapes_only: true)?
@@ -300,8 +302,6 @@ impl CausalDecoder {
         }
         defer var result: mem.Vec[T] = mem.Vec.new()
         &result.reserve(layers)?
-        defer var values: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
-        &values.reserve(count)?
         let labels: [UInt32; 0] = []
         match read device {
             None => {
@@ -311,18 +311,22 @@ impl CausalDecoder {
                 &plan.run_selected(ids, labels.as_slice())?
                 for layer in UInt64(0)..layers {
                     var activation: Option[ActivationStatistics] = .None
+                    // The CPU plan owns every observation until the next replay.
+                    let empty: [Float32; 0] = []
+                    var views: [ProfileMatrix; 5] = mem.filled(ProfileMatrix.from_slice(empty.as_slice(), [UInt64(0), 0]).unwrap())
+                    var next = UInt64(0)
                     for slot in UInt64(0)..count {
                         let matrix = plan.output_at(slots[1 + layer * count + slot]) else {
                             return .Err(.InvalidState)
                         }
                         if slot == 4 {
-                            activation = .Some(host_activation(*matrix)?)
+                            activation = .Some(host_activation(matrix.view())?)
                             continue
                         }
-                        &values.push(tensor.from_slice(matrix.values(), matrix.dimensions())?).unwrap()
+                        views[next] = matrix.view()
+                        next += 1
                     }
-                    &result.push(summarize(values.as_slice(), activation.unwrap())?).unwrap()
-                    &values.clear()
+                    &result.push(summarize(views.as_slice().subspan(0, next).unwrap(), activation.unwrap())?).unwrap()
                 }
             },
             Some(accelerator) => {
@@ -334,6 +338,8 @@ impl CausalDecoder {
                     return .Err(.InvalidState)
                 }
                 primary.wait()?.release()
+                defer var values: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
+                &values.reserve(count - 1)?
                 for layer in UInt64(0)..layers {
                     var activation: Option[ActivationStatistics] = .None
                     for slot in UInt64(0)..count {
@@ -347,7 +353,12 @@ impl CausalDecoder {
                         defer let matrix = pending.wait()?
                         &values.push(tensor.cpu_matrix_from_vec(gpu.download(matrix)?, matrix.dimensions())?).unwrap()
                     }
-                    &result.push(summarize(values.as_slice(), activation.unwrap())?).unwrap()
+                    let empty: [Float32; 0] = []
+                    var views: [ProfileMatrix; 5] = mem.filled(ProfileMatrix.from_slice(empty.as_slice(), [UInt64(0), 0]).unwrap())
+                    for slot in UInt64(0)..values.length() {
+                        views[slot] = values[slot].view()
+                    }
+                    &result.push(summarize(views.as_slice().subspan(0, values.length()).unwrap(), activation.unwrap())?).unwrap()
                     &values.clear()
                 }
                 &plan.finish_selected(replay)?
@@ -365,14 +376,15 @@ test "decoder layer profile pools centered residuals and counts activation zeros
     &observations.push(tensor.matrix([[Float32(5.0), 11.0], [7.0, 13.0]]).unwrap()).unwrap()
     &observations.push(tensor.matrix([[Float32(3.0), 1.0], [8.0, 6.0]]).unwrap()).unwrap()
     &observations.push(tensor.matrix([[Float32(0.0), 2.0, 0.0], [-2.0, 0.0, 0.0]]).unwrap()).unwrap()
-    let activation = host_activation(observations[4]).unwrap()
-    let measured = summarize_decoder_layer(observations.as_slice().subspan(0, 4).unwrap(), activation).unwrap()
+    let activation = host_activation(observations[4].view()).unwrap()
+    let views = [observations[0].view(), observations[1].view(), observations[2].view(), observations[3].view()]
+    let measured = summarize_decoder_layer(views.as_slice().subspan(0, 4).unwrap(), activation).unwrap()
     testing.assert_eq(measured.attention.covariance, Float64(2.0), "attention covariance")?
     testing.assert_eq(measured.feed_forward.covariance, Float64(-3.0), "feed covariance")?
     testing.assert_eq(measured.activation_count, UInt64(6), "activation count")?
     testing.assert_eq(measured.activation_zeros, UInt64(4), "zero count")?
     testing.assert_close(measured.activation_rms, (Float64(8.0) / 6.0).sqrt(), .Absolute(0.000000000001), "activation RMS")?
-    testing.assert(summarize_decoder_layer(observations.as_slice().subspan(0, 3).unwrap(), activation).is_err(), "incomplete observation accepted")
+    testing.assert(summarize_decoder_layer(views.as_slice().subspan(0, 3).unwrap(), activation).is_err(), "incomplete observation accepted")
 }
 
 test "decoder profile resident activation reductions count signed zeros and reject nonfinite input" {
@@ -394,27 +406,27 @@ test "decoder profile resident activation reductions count signed zeros and reje
 
 test "decoder profile separates heads across windows and excludes the first query" {
     defer let matrix = tensor.matrix([[Float32(1.0), 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [1.0, 0.0], [0.0, 1.0]]).unwrap()
-    defer let heads = head_profiles(matrix, 2, 2, 2).unwrap()
+    defer let heads = head_profiles(matrix.view(), 2, 2, 2).unwrap()
     testing.assert_eq(copy(heads[0].previous_mass).unwrap(), Float64(0.75), "head zero")?
     testing.assert_eq(copy(heads[0].previous_peak_rate).unwrap(), Float64(1.0), "ties choose first")?
     testing.assert_eq(copy(heads[1].previous_mass).unwrap(), Float64(0.0), "head one")?
     testing.assert_eq(heads[0].mean_distance, Float64(0.375), "all queries")?
     let selected = [AttentionQueryRange { first = 0, end = 1 }, .{ first = 1, end = 2 }]
-    defer let scoped = head_profiles(matrix, 2, 2, 2, queries: .Some(selected.as_slice())).unwrap()
+    defer let scoped = head_profiles(matrix.view(), 2, 2, 2, queries: .Some(selected.as_slice())).unwrap()
     testing.assert_eq(scoped[0].mean_distance, Float64(0.25), "selected queries")?
     testing.assert_eq(copy(scoped[0].previous_mass).unwrap(), Float64(0.5), "one eligible query")?
     let first_only = [AttentionQueryRange { first = 0, end = 1 }, .{ first = 0, end = 1 }]
-    defer let initial = head_profiles(matrix, 2, 2, 2, queries: .Some(first_only.as_slice())).unwrap()
+    defer let initial = head_profiles(matrix.view(), 2, 2, 2, queries: .Some(first_only.as_slice())).unwrap()
     testing.assert(initial[0].previous_mass.is_none() && initial[0].normalized_entropy.is_none(), "only first queries")?
     for invalid in [[AttentionQueryRange { first = 0, end = 0 }, .{ first = 0, end = 2 }], [AttentionQueryRange { first = 0, end = 3 }, .{ first = 0, end = 2 }]] {
-        defer let refused = head_profiles(matrix, 2, 2, 2, queries: .Some(invalid.as_slice()))
+        defer let refused = head_profiles(matrix.view(), 2, 2, 2, queries: .Some(invalid.as_slice()))
         testing.assert(refused.is_err(), "invalid query interval accepted")?
     }
     defer let single = tensor.matrix([[Float32(1.0)]]).unwrap()
-    defer let one = head_profiles(single, 1, 1, 1).unwrap()
+    defer let one = head_profiles(single.view(), 1, 1, 1).unwrap()
     testing.assert(one[0].previous_mass.is_none() && one[0].normalized_entropy.is_none(), "single query")?
     defer let rows = tensor.matrix([[Float32(0.0), 6.0], [0.0, 2.0], [0.0, 4.0]]).unwrap()
-    let stats = residual_percentiles(rows).unwrap()
+    let stats = residual_percentiles(rows.view()).unwrap()
     testing.assert_eq(stats.p50, Float64(4.0), "median")?
     testing.assert_eq(stats.p90, Float64(9.0), "upper tail")
 }
