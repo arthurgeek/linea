@@ -1195,10 +1195,10 @@ the architecture, verifies the complete checkpoint contract and restores
 weights, optimizer and sampler before selecting the device.
 Omit `clipping` to resume with the archived policy. An explicit override
 such as `clipping: .Some(.Disabled)` requires `numerical_continuation: true`
-when it changes that policy. Supervised checkpoint version 3 stores the
-clipping record and cumulative logical row count. Dropout advances from this
-count when a later segment uses a different batch size. Earlier versions
-lack the row count. Manual save and restore accept the same `architecture:`
+when it changes that policy. Supervised checkpoint version 4 stores the objective contract,
+clipping record and cumulative logical row count. Version 3 lacks the
+objective identity and cannot establish an exact training continuation. Dropout advances from this
+count when a later segment uses a different batch size. Versions before 3 lack the row count. Manual save and restore accept the same `architecture:`
 identifier and require an exact match.
 The typed trainer checks a versioned architecture digest at restore. It
 covers composition, ordered parameter bindings, bias and activations.

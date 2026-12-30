@@ -339,7 +339,7 @@ impl SupervisedTrainer {
         let payload = self.checkpoint_payload(count * 8 + 96)?
         defer var archive = safetensors.Builder.new()
         &archive.reserve_payload(payload)?
-        &archive.set_metadata("nn.training_checkpoint.version", "3")?
+        &archive.set_metadata("nn.training_checkpoint.version", "4")?
         &archive.set_metadata("nn.training_checkpoint.architecture", architecture)?
         &archive.set_metadata("nn.training_checkpoint.objective", objective)?
         &archive.set_metadata("nn.training_checkpoint.numerics", numerical_contract(numerics))?
@@ -363,7 +363,7 @@ impl SupervisedTrainer {
     fn restore_training_state(sink model: Parameters, archive: safetensors.Archive, data_identity: [UInt8; 32], sample_count: UInt64, batch_size: UInt64, numerics: Numerics, clipping: Option[GradientClipping], numerical_continuation: Bool, architecture: Str, objective: Str) -> Result[(Self, num.EpochSampler, GradientClipping), CheckpointError] {
         defer let parameters = model
         let count = parameters.length()
-        if parameters.constructing || count == 0 || count > (UInt64.max - 3) / 4 || archive.tensor_count() != count * 4 + 3 || archive.metadata("nn.training_checkpoint.version") != .Some("3") || archive.metadata("nn.training_checkpoint.numerics") != .Some(numerical_contract(numerics)) || batch_size == 0 || batch_size > sample_count {
+        if parameters.constructing || count == 0 || count > (UInt64.max - 3) / 4 || archive.tensor_count() != count * 4 + 3 || archive.metadata("nn.training_checkpoint.version") != .Some("4") || archive.metadata("nn.training_checkpoint.numerics") != .Some(numerical_contract(numerics)) || batch_size == 0 || batch_size > sample_count {
             return .Err(.Contract)
         }
         if archive.metadata("nn.training_checkpoint.architecture") != .Some(copy(architecture)) {
@@ -377,7 +377,7 @@ impl SupervisedTrainer {
             return .Err(.Contract)
         }
         defer let saved = archive.values[UInt64, 1]("sampling.state", [UInt64(8)])?
-        if saved[0] != sample_count || saved[4] != batch_size {
+        if saved[0] != sample_count || saved[4] != batch_size || (objective == "untrained-v1" && saved[3] != 0) {
             return .Err(.Contract)
         }
         let archived = GradientClipping.from_checkpoint_words(saved[5], saved[6])?

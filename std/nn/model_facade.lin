@@ -342,8 +342,11 @@ impl[M: Module] ModuleTrainer[M] {
         self.session.parameters()
     }
 
-    fn for_objective(sink self: Self, requested: TrainingObjective) -> Result[Self, TrainingError] {
+    fn for_objective(sink self: Self, requested: TrainingObjective, updates: UInt64 = 1) -> Result[Self, TrainingError] {
         defer var trainer = self
+        if updates == 0 {
+            return .Ok(trainer)
+        }
         if trainer.objective.is_some() && (trainer.objective != .Some(copy(requested)) || requested == .Anonymous) {
             return .Err(.InvalidState)
         }
@@ -356,7 +359,7 @@ impl[M: Module] ModuleTrainer[M] {
         var objective = inout [classes] |inout graph: Graph, prediction: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             &graph.cross_entropy(prediction, classes.as_slice())
         }
-        self.for_objective(.Classification)?.fit_fixed(inputs, .Some(copy(labels)), &objective, updates)
+        self.for_objective(.Classification, updates)?.fit_fixed(inputs, .Some(copy(labels)), &objective, updates)
     }
 
     /// Train against continuous targets with a mean over all rows and outputs.
@@ -366,7 +369,7 @@ impl[M: Module] ModuleTrainer[M] {
             let squared = &graph.multiply(error, error)?
             &graph.mean(squared)
         }
-        self.for_objective(.MeanSquaredError)?.fit_continuous(inputs, targets, &loss, updates)
+        self.for_objective(.MeanSquaredError, updates)?.fit_continuous(inputs, targets, &loss, updates)
     }
 
     /// Record a scalar objective once for a fixed batch on either device.
@@ -382,7 +385,7 @@ impl[M: Module] ModuleTrainer[M] {
             }
             kind
         }
-        trainer.for_objective(requested)?.fit_continuous(inputs, targets, &loss, updates)
+        trainer.for_objective(requested, updates)?.fit_continuous(inputs, targets, &loss, updates)
     }
 
     fn fit_continuous[let rows: UInt64, let columns: UInt64, let outputs: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], inout loss: F, updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
@@ -484,7 +487,7 @@ impl[M: Module] ModuleTrainer[M] {
     }
 
     pub fn fit_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[Self, E] where M.Input == Features[columns], carries(.Ok: self) {
-        let trainer = self.for_objective(.Classification).map_err(|sink err| E.from(err))?
+        let trainer = self.for_objective(.Classification, updates).map_err(|sink err| E.from(err))?
         let ModuleTrainer { model, session, device, numerics, workers, clipping, objective } = trainer
         defer let network = model
         defer let execution = device
@@ -498,10 +501,10 @@ impl[M: Module] ModuleTrainer[M] {
 
     pub fn checkpoint(self: Self, sampler: num.EpochSampler, data_identity: [UInt8; 32], batch_size: UInt64) -> Result[safetensors.Encoded, CheckpointError] {
         defer let identity = module_identity(self.model)?
-        let kind = copy(self.objective) else {
-            return .Err(.Contract)
+        defer let contract = match read self.objective {
+            Some(kind) => kind.contract()?,
+            None => "untrained-v1".to_owned()?,
         }
-        defer let contract = kind.contract()?
         self.session.checkpoint(sampler, data_identity, batch_size, numerics: self.numerics, clipping: self.clipping, architecture: identity.view(), objective: contract.view())
     }
 
@@ -539,16 +542,25 @@ pub fn restore_model[S: ModuleSpec](sink specification: S, optimizer: tensor.Par
     var stream = UInt64(0)
     defer let model = build_module(architecture, &parameters, optimizer, tensor.RandomKey.from_seed(0), &stream)?
     defer let identity = module_identity(model)?
-    defer let contract = objective.contract()?
-    let next = copy(objective_continuation).unwrap_or(copy(objective))
-    if next == .Anonymous {
+    let fresh = archive.metadata("nn.training_checkpoint.objective") == .Some("untrained-v1")
+    defer let contract = if fresh {
+        "untrained-v1".to_owned()?
+    } else {
+        objective.contract()?
+    }
+    let next = if fresh {
+        copy(objective_continuation)
+    } else {
+        Option.Some(copy(objective_continuation).unwrap_or(copy(objective)))
+    }
+    if next == .Some(.Anonymous) {
         return .Err(.Contract)
     }
     let (restored, saved_sampler, policy) = SupervisedTrainer.restore_training_state(parameters, archive, data_identity, sample_count, batch_size, numerics, clipping, numerical_continuation, identity.view(), contract.view())?
     defer let session = restored
     defer let sampler = saved_sampler
     let selected = device.open().map_err(|sink error| CheckpointError.Training(.Device(error)))?
-    .Ok((.{ model, session, device = selected, numerics, workers = copy(workers), clipping = policy, objective = .Some(next) }, sampler))
+    .Ok((.{ model, session, device = selected, numerics, workers = copy(workers), clipping = policy, objective = next }, sampler))
 }
 
 /// Read a bounded checkpoint and restore the same declared architecture.
@@ -722,6 +734,13 @@ test "typed trainer file checkpoint restores moments and sampling after bounded 
     let _ = (&sampler.next[2]()).unwrap()
     let digest: [UInt8; 32] = mem.filled(12)
     let targets = [[Float32(1.0), 0.0], [0.0, 1.0]]
+    defer let fresh = train_model(seeded_dense[1, 2]("output"), group).unwrap().fit(inputs, labels, updates: 0).unwrap()
+    defer let initial_bytes = fresh.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    defer let initial_archive = safetensors.Archive.open(initial_bytes.as_slice()).unwrap()
+    let (new_model, initial_cursor) = restore_model(seeded_dense[1, 2]("output"), group, initial_archive, digest, sample_count: 5, batch_size: 2).unwrap()
+    defer let _initial_cursor = initial_cursor
+    defer let first_regression = new_model.fit_regression(inputs, targets, updates: 1).unwrap()
+    testing.assert_eq(first_regression.session.optimizer_state().states()[0].steps(), UInt64(1), "zero updates bound an objective")?
     defer let regression = train_model(seeded_dense[1, 2]("output"), group).unwrap().fit_regression(inputs, targets, updates: 1).unwrap()
     defer let bytes = regression.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
     defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
