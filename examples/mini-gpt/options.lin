@@ -1,4 +1,3 @@
-import std.text
 import std.cli
 import std.gpu
 import std.nn
@@ -12,12 +11,12 @@ struct PolicyRequest {
     matrix: Option[tensor.MatrixArithmetic],
 }
 
-fn policy_request(values: GlobalArguments) -> Result[PolicyRequest, cli.CliError] where borrows(values), carries(.Err: values) {
-    .Ok(.{
-        device = supplied[gpu.DeviceRequest](values.device, "--device")?.unwrap_or(.Auto),
-        numerics = supplied[nn.Numerics](values.numerics, "--numerics")?,
-        matrix = supplied[tensor.MatrixArithmetic](values.matrix, "--matrix-arithmetic")?,
-    })
+fn policy_request(values: GlobalArguments) -> PolicyRequest {
+    .{
+        device = copy(values.device).unwrap_or(.Auto),
+        numerics = copy(values.numerics),
+        matrix = copy(values.matrix),
+    }
 }
 
 fn resolve_policy(config: TrainingConfig, request: PolicyRequest, archived: Bool) -> TrainingConfig {
@@ -72,27 +71,35 @@ impl TrainingOverrides {
         let vocabulary: Option[DecoderVocabulary] = if discover_vocabulary {
             .None
         } else {
-            supplied[DecoderVocabulary](values.vocabulary, "--vocabulary")?
+            match read values.vocabulary {
+                Some(text) => {
+                    let alphabet = text.view().parse[DecoderVocabulary]() else |_| {
+                        return .Err(.InvalidOptionValue("--vocabulary", text.view()))
+                    }
+                    .Some(alphabet)
+                },
+                None => .None,
+            }
         }
         .Ok(.{
             vocabulary,
             discover_vocabulary,
-            split = supplied[UInt64](values.split, "--split")?,
-            context = supplied[UInt64](values.context, "--context")?,
-            depth = supplied[UInt64](values.depth, "--depth")?,
-            width = supplied[UInt64](values.width, "--width")?,
-            heads = supplied[UInt64](values.heads, "--heads")?,
-            feed = supplied[UInt64](values.feed, "--feed")?,
+            split = copy(values.split),
+            context = copy(values.context),
+            depth = copy(values.depth),
+            width = copy(values.width),
+            heads = copy(values.heads),
+            feed = copy(values.feed),
             tied,
-            physical = supplied[UInt64](values.physical, "--batch")?,
-            effective = supplied[UInt64](values.effective, "--effective-batch")?,
-            initialization_seed = supplied[UInt64](values.initialization_seed, "--initialization-seed")?,
-            sampling_seed = supplied[UInt64](values.sampling_seed, "--sampling-seed")?,
-            dropout_seed = supplied[UInt64](values.dropout_seed, "--dropout-seed")?,
-            dropout = supplied[Float32](values.dropout, "--dropout")?,
-            clip = supplied[Float32](values.clip, "--clip-norm")?,
-            workers = supplied[task.Policy](values.workers, "--workers")?,
-            replay_depth = supplied[UInt64](values.replay, "--replay-depth")?,
+            physical = copy(values.physical),
+            effective = copy(values.effective),
+            initialization_seed = copy(values.initialization_seed),
+            sampling_seed = copy(values.sampling_seed),
+            dropout_seed = copy(values.dropout_seed),
+            dropout = copy(values.dropout),
+            clip = copy(values.clip),
+            workers = copy(values.workers),
+            replay_depth = copy(values.replay),
         })
     }
 
@@ -170,10 +177,10 @@ impl TrainingInvocation {
     fn decode(values: TrainArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
         let corpus = values.corpus.view()
         let destination = values.checkpoint.view()
-        let steps = value_of[UInt64](values.steps.view(), "--steps")?
-        let report_every = value_of[UInt64](values.report.view(), "--report-every")?
-        let checkpoint_every = value_of[UInt64](values.checkpoint_every.view(), "--checkpoint-every")?
-        let evaluate_every = value_of[UInt64](values.evaluate_every.view(), "--evaluate-every")?
+        let steps = values.steps
+        let report_every = values.report
+        let checkpoint_every = values.checkpoint_every
+        let evaluate_every = values.evaluate_every
         if values.keep_best && evaluate_every == 0 {
             return .Err(.InvalidValue("--keep-best requires a positive --evaluate-every"))
         }
@@ -226,16 +233,16 @@ struct EvaluationInvocation {
 impl EvaluationInvocation {
     fn decode(values: EvaluationArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
         let corpus = values.corpus.view()
-        let span = supplied[UInt64](values.context, "--context")?
-        let samples = value_of[UInt64](values.samples.view(), "--samples")?
-        let seed = value_of[UInt64](values.seed.view(), "--seed")?
-        let probe_seed = supplied[UInt64](values.training_seed, "--training-seed")?
+        let span = copy(values.context)
+        let samples = values.samples
+        let seed = values.seed
+        let probe_seed = copy(values.training_seed)
         let probe = option_view(values.probe)
-        let split = supplied[UInt64](values.split, "--split")?.unwrap_or(100)
+        let split = copy(values.split).unwrap_or(100)
         if split == 0 || split > 100 {
             return .Err(.InvalidValue("--split must be an evaluation percentage from 1 to 100"))
         }
-        let count = supplied[UInt64](values.profile_windows, "--profile-windows")?
+        let count = copy(values.profile_windows)
         if count.is_some() && !values.profile {
             return .Err(.InvalidValue("--profile-windows requires --profile"))
         }
@@ -273,11 +280,11 @@ struct GenerationInvocation {
 impl GenerationInvocation {
     fn decode(values: GenerationArguments, vocabulary: DecoderVocabulary) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
         let prompt = values.prompt.view()
-        let count = value_of[UInt64](values.tokens.view(), "--tokens")?
-        let seed = value_of[UInt64](values.seed.view(), "--seed")?
-        let requested_k = value_of[UInt64](values.top_k.view(), "--top-k")?
-        let top_p = value_of[Float32](values.top_p.view(), "--top-p")?
-        let temperature = value_of[Float32](values.temperature.view(), "--temperature")?
+        let count = values.tokens
+        let seed = values.seed
+        let requested_k = values.top_k
+        let top_p = values.top_p
+        let temperature = values.temperature
         GenerationInvocation.new(prompt, count, seed, requested_k, top_p, temperature, vocabulary, values.buffered)
     }
 
@@ -299,19 +306,5 @@ fn option_view(value: Option[String]) -> Option[Str] where borrows(value), carri
     match read value {
         Some(text) => .Some(text.view()),
         None => .None,
-    }
-}
-
-fn value_of[T: text.Parse](value: Str, flag: Str) -> Result[T, cli.CliError] where carries(.Err: value, flag) {
-    let parsed = value.parse[T]() else |_| {
-        return .Err(.InvalidOptionValue(copy(flag), copy(value)))
-    }
-    .Ok(parsed)
-}
-
-fn supplied[T: text.Parse](value: Option[String], flag: Str) -> Result[Option[T], cli.CliError] where borrows(value), carries(.Err: value, flag) {
-    match read value {
-        Some(text) => .Ok(.Some(value_of[T](text.view(), flag)?)),
-        None => .Ok(.None),
     }
 }

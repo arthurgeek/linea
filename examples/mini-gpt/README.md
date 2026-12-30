@@ -132,10 +132,10 @@ storage.
 ```
 
 The application declares its commands and options with `std.cli` in
-`arguments.lin`. The derived parser owns paths, flags and option spellings.
-`options.lin` converts the spellings into typed requests in command order.
-This preserves the diagnostic order when several settings are invalid and
-lets evaluation and generation inspect the archive before checking its options.
+`arguments.lin`. The derived parser decodes device requests, numerical policies,
+counts, seeds and floating-point settings before opening files. `options.lin`
+checks relationships between settings and resolves the vocabulary against the
+selected corpus or checkpoint. A malformed option can fail before inspection.
 
 Training reads explicit options into a typed set of overrides. On resume,
 omitted settings retain their checkpoint values. An explicit value applies

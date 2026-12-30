@@ -72,7 +72,7 @@ test "canonical CLI shares custom and full byte geometry and explicit training s
     let words = ["train", "corpus", "checkpoint", "--device", "cpu", "--vocabulary", "bytes", "--split", "20", "--context", "8", "--depth", "2", "--width", "8", "--heads", "2", "--feed", "16", "--batch", "2", "--effective-batch", "4", "--dropout", "0", "--clip-norm", "0", "--workers", "2", "--steps", "2", "--report-every", "0"]
     defer let matches = parse_cli_test(words.as_slice())
     let child = derived_train(matches)
-    let options = policy_request(matches.globals).unwrap()
+    let options = policy_request(matches.globals)
     let invocation = TrainingInvocation.decode(*child).unwrap()
     let config = invocation.overrides.resolve(fresh_config(), options, archived: false).unwrap()
     testing.assert(options.device == .Cpu && config.geometry.vocabulary == byte_vocabulary && config.split == 20, "canonical device, encoding or split changed")?
@@ -96,7 +96,7 @@ test "canonical CLI reports invalid model and training options at the option bou
         let words = ["train", "corpus", "checkpoint", field, value]
         defer let matches = parse_cli_test(words.as_slice())
         let child = derived_train(matches)
-        let options = policy_request(matches.globals).unwrap()
+        let options = policy_request(matches.globals)
         let result = TrainingOverrides.decode(*child).unwrap().resolve(fresh_config(), options, archived: false)
         testing.assert(match result { Err(InvalidValue(text)) => text == message, _ => false }, "missing contextual training diagnostic")?
     }
@@ -116,14 +116,14 @@ test "canonical CLI preserves inherited values and explicit default overrides" {
     let omitted = ["train", "corpus", "checkpoint"]
     defer let inherited = parse_cli_test(omitted.as_slice())
     let first = TrainingOverrides.decode(*derived_train(inherited)).unwrap()
-    let retained = first.resolve(base, policy_request(inherited.globals).unwrap(), archived: true).unwrap()
+    let retained = first.resolve(base, policy_request(inherited.globals), archived: true).unwrap()
     testing.assert(retained.geometry == base.geometry && retained.split == base.split, "omitted geometry changed")?
     testing.assert(retained.batch == base.batch && retained.dropout == 0.0, "omitted training setting changed")?
     testing.assert(retained.numerics == .Strict && retained.arithmetic == .Strict, "omitted policy changed")?
     let explicit = ["train", "corpus", "checkpoint", "--tied", "--vocabulary", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .\n", "--split", "10", "--numerics", "accelerated", "--batch", "8", "--effective-batch", "64", "--dropout", "0.2", "--clip-norm", "1", "--workers", "sequential"]
     defer let supplied = parse_cli_test(explicit.as_slice())
     let second = TrainingOverrides.decode(*derived_train(supplied)).unwrap()
-    let updated = second.resolve(base, policy_request(supplied.globals).unwrap(), archived: true).unwrap()
+    let updated = second.resolve(base, policy_request(supplied.globals), archived: true).unwrap()
     testing.assert(updated.geometry.tied && updated.geometry.vocabulary == test_vocabulary() && updated.split == 10, "explicit geometry lost")?
     testing.assert(updated.numerics == .Accelerated && updated.arithmetic == .Strict, "independent numerical overrides lost")?
     testing.assert(updated.batch.physical() == 8 && updated.batch.effective() == 64 && updated.dropout == fresh_config().dropout, "explicit defaults lost")?
@@ -132,29 +132,30 @@ test "canonical CLI preserves inherited values and explicit default overrides" {
 }
 
 test "canonical CLI identifies malformed typed overrides by their public flag" {
-    for (field, value) in [("--vocabulary", "aa"), ("--split", "half"), ("--workers", "0"), ("--workers", "parallel")] {
+    defer let schema = cli.argument_schema[DecoderArguments]().unwrap()
+    for (field, value) in [("--split", "half"), ("--workers", "0"), ("--workers", "parallel"), ("--steps", "bad"), ("--batch", "many"), ("--device", "unknown"), ("--numerics", "fast"), ("--matrix-arithmetic", "fast")] {
         let words = ["train", "corpus", "checkpoint", copy(field), copy(value)]
-        defer let matches = parse_cli_test(words.as_slice())
-        let child = derived_train(matches)
-        let result = TrainingOverrides.decode(*child)
-        testing.assert(match result { Err(InvalidOptionValue(name, bad)) => name == field && bad == value, _ => false }, "malformed option did not identify the public spelling")?
+        var cursor = cli.ArgCursor.from_slice(words.as_slice())
+        defer let result = schema.parse(&cursor)
+        testing.assert(match read result { Err(InvalidOptionValue(name, bad)) => name == field && bad == value, _ => false }, "malformed option did not identify the public spelling")?
     }
-    for field in ["--numerics", "--matrix-arithmetic"] {
-        let words = ["train", "corpus", "checkpoint", copy(field), "fast"]
-        defer let matches = parse_cli_test(words.as_slice())
-        let result = policy_request(matches.globals)
-        testing.assert(match result { Err(InvalidOptionValue(name, bad)) => name == field && bad == "fast", _ => false }, "malformed numerical policy accepted")?
-    }
+    let words = ["train", "corpus", "checkpoint", "--vocabulary", "aa"]
+    defer let matches = parse_cli_test(words.as_slice())
+    let result = TrainingOverrides.decode(*derived_train(matches))
+    testing.assert(match result { Err(InvalidOptionValue(name, bad)) => name == "--vocabulary" && bad == "aa", _ => false }, "invalid alphabet")?
     .Ok(())
 }
 
 test "canonical CLI reports policy and step errors before later training settings" {
+    defer let schema = cli.argument_schema[DecoderArguments]().unwrap()
     let words = ["train", "corpus", "checkpoint", "--batch", "many", "--steps", "bad", "--device", "unknown"]
-    defer let matches = parse_cli_test(words.as_slice())
-    let policy = policy_request(matches.globals)
-    testing.assert(match policy { Err(InvalidOptionValue(name, spelling)) => name == "--device" && spelling == "unknown", _ => false }, "device error lost precedence")?
-    let invocation = TrainingInvocation.decode(*derived_train(matches))
-    testing.assert(match invocation { Err(InvalidOptionValue(name, spelling)) => name == "--steps" && spelling == "bad", _ => false }, "invalid step count lost its public flag or precedence")
+    var cursor = cli.ArgCursor.from_slice(words.as_slice())
+    defer let policy = schema.parse(&cursor)
+    testing.assert(match read policy { Err(InvalidOptionValue(name, spelling)) => name == "--device" && spelling == "unknown", _ => false }, "device error lost precedence")?
+    let counts = ["train", "corpus", "checkpoint", "--batch", "many", "--steps", "bad"]
+    var next = cli.ArgCursor.from_slice(counts.as_slice())
+    defer let invocation = schema.parse(&next)
+    testing.assert(match read invocation { Err(InvalidOptionValue(name, spelling)) => name == "--steps" && spelling == "bad", _ => false }, "invalid step count lost its public flag or precedence")
 }
 
 test "canonical CLI resolves evaluation and generation requests" {

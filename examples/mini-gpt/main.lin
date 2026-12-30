@@ -661,9 +661,7 @@ fn main() -> Result[UInt8, AppError] {
             return .Ok(0)
         },
     }
-    let policy = policy_request(parsed.globals) else |error| {
-        return .Ok(schema.report(args, error))
-    }
+    let policy = policy_request(parsed.globals)
     match read *selected {
         Train(values) => {
             let invocation = TrainingInvocation.decode(values) else |error| {

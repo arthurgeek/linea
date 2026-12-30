@@ -15,3 +15,8 @@ options:
   --matrix-arithmetic <value>       accelerated or strict
   -h, --help                        show help
   --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+
+choices:
+  --device: cpu, gpu, metal, vulkan, auto
+  --numerics: strict, accelerated
+  --matrix-arithmetic: strict, accelerated
