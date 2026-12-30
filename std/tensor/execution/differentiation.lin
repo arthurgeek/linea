@@ -278,6 +278,7 @@ test "execution context recorded differentiation uses CPU tape" {
     verify_function_derivatives(context)?
     verify_sum_edges(context)?
     verify_indexed_derivative(context)?
+    verify_paired_gathers(context)?
     verify_objective_values(context)?
     verify_binding_edges(context)
 }
@@ -291,6 +292,7 @@ test "execution context recorded differentiation retains GPU inputs and results"
     verify_function_derivatives(context)?
     verify_sum_edges(context)?
     verify_indexed_derivative(context)?
+    verify_paired_gathers(context)?
     verify_objective_values(context)?
     verify_binding_edges(context)?
     defer let host_context = Context.open(.Cpu).unwrap()
@@ -415,6 +417,65 @@ fn foreign_objective(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]) -
     let _ = &other.tape.input(local)?
     let _ = &other.square(inputs[0])?
     &graph.mean(inputs[0])
+}
+
+// The live gathers have the same length but different coordinates. Reversing
+// their construction order must not change how replay binds the derivatives.
+fn paired_gathers(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1], reverse: Bool) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+    let source = copy(inputs[0])
+    let _ = &graph.gather_rows(source, [UInt32(0), 0, 1].as_slice())?
+    let left = [UInt32(2), 0, 2]
+    let right = [UInt32(1), 1, 0]
+    let first = if reverse {
+        &graph.gather_rows(source, right.as_slice())?
+    } else {
+        &graph.gather_rows(source, left.as_slice())?
+    }
+    let _ = &graph.gather_rows(source, [UInt32(2), 2, 0].as_slice())?
+    let second = if reverse {
+        &graph.gather_rows(source, left.as_slice())?
+    } else {
+        &graph.gather_rows(source, right.as_slice())?
+    }
+    let difference = if reverse {
+        &graph.subtract(second, first)?
+    } else {
+        &graph.subtract(first, second)?
+    }
+    let squared = &graph.square(difference)?
+    &graph.sum(squared)
+}
+
+fn verify_paired_gathers(context: Context) -> Result[(), testing.Failure] {
+    defer let input = context.input([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 7.0].as_slice(), [UInt64(3), 2]).unwrap()
+    for reverse in [false, true] {
+        let (value, derivative) = if reverse {
+            context.differentiate(
+                [borrow input],
+                0,
+                |inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]| -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+                    paired_gathers(&graph, inputs, true)
+                },
+            ).unwrap()
+        } else {
+            context.differentiate(
+                [borrow input],
+                0,
+                |inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]| -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+                    paired_gathers(&graph, inputs, false)
+                },
+            ).unwrap()
+        }
+        defer value.release()
+        defer derivative.release()
+        defer let loss = value.snapshot().unwrap()
+        defer let gradient = derivative.snapshot().unwrap()
+        // The row differences are [2, 3], [-2, -2] and [4, 5].
+        testing.assert_eq(loss.as_slice(), [Float32(62.0)].as_slice(), "paired gather loss")?
+        let expected = [Float32(-12.0), -14.0, 0.0, -2.0, 12.0, 16.0]
+        testing.assert_eq(gradient.as_slice(), expected.as_slice(), "paired gather adjoints")?
+    }
+    .Ok(())
 }
 
 fn verify_objective_values(context: Context) -> Result[(), testing.Failure] {
