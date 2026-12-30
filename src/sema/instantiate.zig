@@ -6794,7 +6794,7 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
             .schema_sources = flow.schema_source_edges,
             .schema_steps = flow.schema_steps,
             .projection_events = flow.values.shape_work.projection_events,
-            .unique_projections = flow.values.projection_progress.count(),
+            .unique_projections = flow.values.projection_progress.len,
             .incident_visits = flow.values.shape_work.incident_visits,
             .max_degree = flow.values.shape_work.max_degree,
             .transport_edges = flow.values.edges.count(),
@@ -9873,9 +9873,9 @@ const RequestValues = struct {
             fn next(self: *@This()) ?Entry {
                 if (self.next_child == .none) return null;
                 const index = self.next_child.index();
-                const row = self.values.projection_progress.values()[index];
+                const row = self.values.projection_progress.items(.progress)[index];
                 self.next_child = row.next_child;
-                return .{ .key_ptr = &self.values.projection_progress.keys()[index].key, .value_ptr = &self.values.projection_progress.values()[index].child };
+                return .{ .key_ptr = &self.values.projection_progress.items(.projection)[index].key, .value_ptr = &self.values.projection_progress.items(.progress)[index].child };
             }
         };
         const ValueIterator = struct {
@@ -9885,8 +9885,35 @@ const RequestValues = struct {
             }
         };
         fn get(self: @This(), key: Key) ?ValueId {
-            const row = self.values.projection_progress.get(.{ .value = self.value, .key = key }) orelse return null;
-            return row.child;
+            const result = self.lookup(key);
+            return switch (result) {
+                .found => |id| self.values.projection_progress.items(.progress)[id.index()].child,
+                .missing => null,
+            };
+        }
+
+        const Lookup = union(enum) { found: ChildId, missing: ChildId };
+
+        // The newest four children already form a local index. Only children
+        // displaced from that prefix need a hash entry. A probe has a fixed
+        // bound independent of the actual number of fields or type arguments.
+        fn lookup(self: @This(), key: Key) Lookup {
+            var id = self.iterator().next_child;
+            const rows = self.values.projection_progress;
+            const projections = rows.items(.projection);
+            const progress = rows.items(.progress);
+            var displaced: ChildId = .none;
+            for (0..4) |_| {
+                if (id == .none) return .{ .missing = .none };
+                if (std.meta.eql(projections[id.index()].key, key)) return .{ .found = id };
+                displaced = id;
+                id = progress[id.index()].next_child;
+            }
+            if (id != .none) {
+                if (self.values.older_children.get(.{ .value = self.value, .key = key })) |found|
+                    return .{ .found = found };
+            }
+            return .{ .missing = displaced };
         }
         fn iterator(self: @This()) Iterator {
             const topology = self.values.nodes.items(.topology)[self.value.index()];
@@ -10017,7 +10044,8 @@ const RequestValues = struct {
     // A source projection observes a referent owned by its exact recipe,
     // logical context and seed kind. Observers keep separate value facts.
     projection_inputs: std.AutoHashMapUnmanaged(Seed, ValueId) = .empty,
-    projection_progress: std.array_hash_map.Custom(Projection, ProjectionProgress, ProjectionContext, true) = .empty,
+    projection_progress: std.MultiArrayList(struct { projection: Projection, progress: ProjectionProgress }) = .empty,
+    older_children: std.array_hash_map.Custom(Projection, ChildId, ProjectionContext, true) = .empty,
     by_fact: FactIndex = .{},
     nodes: std.MultiArrayList(Node) = .empty,
     topologies: std.MultiArrayList(Topology) = .empty,
@@ -10048,6 +10076,7 @@ const RequestValues = struct {
         self.edges.deinit(gpa);
         self.pending.deinit(gpa);
         self.projection_inputs.deinit(gpa);
+        self.older_children.deinit(gpa);
         self.projection_progress.deinit(gpa);
     }
 
@@ -10062,21 +10091,31 @@ const RequestValues = struct {
     fn childMap(self: *const RequestValues, value: ValueId) ChildMap {
         return .{ .values = self, .value = value };
     }
-    fn linkChild(self: *RequestValues, gpa: std.mem.Allocator, id: ChildId, child: ValueId) !void {
-        const parent = self.projection_progress.keys()[id.index()].value;
+    fn linkChild(self: *RequestValues, gpa: std.mem.Allocator, id: ChildId, child: ValueId, displaced: ChildId) !void {
+        const parent = self.projection_progress.items(.projection)[id.index()].value;
         const topology = try self.ensureTopology(gpa, parent);
+        // Publish the new head only once the outgoing fourth child has a
+        // durable lookup entry. On allocation failure the old prefix stands.
+        if (displaced != .none) {
+            const older = self.projection_progress.items(.projection)[displaced.index()];
+            try self.older_children.putNoClobber(gpa, older, displaced);
+        }
         const first = &self.topologies.items(.first_child)[topology.index()];
-        self.projection_progress.values()[id.index()] = .{ .child = child, .next_child = first.* };
+        self.projection_progress.items(.progress)[id.index()] = .{ .child = child, .next_child = first.* };
         first.* = id;
     }
     fn putChild(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId, key: Key, child: ValueId) !void {
-        const entry = try self.projection_progress.getOrPut(gpa, .{ .value = value, .key = key });
-        if (entry.found_existing) {
-            std.debug.assert(entry.value_ptr.child == child);
-            return;
-        }
+        const displaced = switch (self.childMap(value).lookup(key)) {
+            .found => |id| {
+                std.debug.assert(self.projection_progress.items(.progress)[id.index()].child == child);
+                return;
+            },
+            .missing => |id| id,
+        };
+        const id: ChildId = @enumFromInt(self.projection_progress.len);
+        try self.projection_progress.append(gpa, .{ .projection = .{ .value = value, .key = key }, .progress = undefined });
         errdefer _ = self.projection_progress.pop();
-        try self.linkChild(gpa, @enumFromInt(entry.index), child);
+        try self.linkChild(gpa, id, child, displaced);
     }
     fn firstSeed(self: *const RequestValues, value: ValueId) SeedId {
         const id = self.nodes.items(.topology)[value.index()];
@@ -10312,14 +10351,14 @@ const RequestValues = struct {
     }
 
     fn seedChild(self: *RequestValues, flow: *RequestFlow, id: ChildId) !void {
-        const projection = self.projection_progress.keys()[id.index()];
+        const projection = self.projection_progress.items(.projection)[id.index()];
         const value = projection.value;
-        const progress = self.projection_progress.values()[id.index()];
+        const progress = self.projection_progress.items(.progress)[id.index()];
         const last = self.topologies.items(.last_seed)[self.nodes.items(.topology)[value.index()].index()];
         if (progress.last_seed == last) return;
         // Reserve this prefix before recursion grows the store. A later seed
         // schedules another turn, so each parent seed visits this child once.
-        self.projection_progress.values()[id.index()].last_seed = last;
+        self.projection_progress.items(.progress)[id.index()].last_seed = last;
         var cursor = if (progress.last_seed == .none) self.firstSeed(value) else self.seeds.items[progress.last_seed.index()].next;
         while (cursor != .none) {
             if (@import("builtin").is_test) self.shape_work.seed_visits += 1;
@@ -10376,16 +10415,19 @@ const RequestValues = struct {
 
     fn project(self: *RequestValues, flow: *RequestFlow, value: ValueId, key: Key) !ValueId {
         const id = try self.projectRow(flow, value, key);
-        return self.projection_progress.values()[id.index()].child;
+        return self.projection_progress.items(.progress)[id.index()].child;
     }
 
     fn projectRow(self: *RequestValues, flow: *RequestFlow, value: ValueId, key: Key) !ChildId {
         // Reserve the row once. Constructing its value only appends facts,
         // values and ancestry. Publish the child before seeding can project
         // other rows and invalidate the map's pointers.
-        const entry = try self.projection_progress.getOrPut(flow.gpa, .{ .value = value, .key = key });
-        const id: ChildId = @enumFromInt(entry.index);
-        if (entry.found_existing) return id;
+        const displaced = switch (self.childMap(value).lookup(key)) {
+            .found => |id| return id,
+            .missing => |id| id,
+        };
+        const id: ChildId = @enumFromInt(self.projection_progress.len);
+        try self.projection_progress.append(flow.gpa, .{ .projection = .{ .value = value, .key = key }, .progress = undefined });
         var linked = false;
         errdefer if (!linked) {
             _ = self.projection_progress.pop();
@@ -10415,7 +10457,7 @@ const RequestValues = struct {
             try self.setAncestry(flow.gpa, made, try ancestry.extend(root, state, made));
             break :regular made;
         };
-        try self.linkChild(flow.gpa, id, child);
+        try self.linkChild(flow.gpa, id, child, displaced);
         linked = true;
         try self.seedChild(flow, id);
         // Seeding may intern more types. Query the builder by ID after it
@@ -10538,12 +10580,12 @@ const RequestValues = struct {
         var id = self.childMap(value).iterator().next_child;
         while (id != .none) {
             try self.schedule(flow, id);
-            id = self.projection_progress.values()[id.index()].next_child;
+            id = self.projection_progress.items(.progress)[id.index()].next_child;
         }
     }
 
     fn schedule(self: *RequestValues, flow: *RequestFlow, id: ChildId) !void {
-        const progress = &self.projection_progress.values()[id.index()];
+        const progress = &self.projection_progress.items(.progress)[id.index()];
         if (progress.queued) return;
         try self.pending.append(flow.gpa, id);
         if (@import("builtin").is_test) self.shape_work.projection_events += 1;
@@ -10554,18 +10596,18 @@ const RequestValues = struct {
         while (self.cursor < self.pending.items.len) {
             const row = self.pending.items[self.cursor].index();
             self.cursor += 1;
-            const projection = self.projection_progress.keys()[row];
-            self.projection_progress.values()[row].queued = false;
-            const child = self.projection_progress.values()[row].child;
+            const projection = self.projection_progress.items(.projection)[row];
+            self.projection_progress.items(.progress)[row].queued = false;
+            const child = self.projection_progress.items(.progress)[row].child;
             try self.seedChild(flow, @enumFromInt(row));
             const tail = self.incidentTail(projection.value);
             if (@import("builtin").is_test) self.shape_work.max_degree = @max(self.shape_work.max_degree, self.incidentCount(projection.value));
-            const previous = self.projection_progress.values()[row].last_edge;
+            const previous = self.projection_progress.items(.progress)[row].last_edge;
             var incident = if (previous == .none) self.incidentHead(projection.value) else self.nextIncident(previous, projection.value);
             // Reserve the captured prefix before projection can append more
             // endpoints. Those additions queue another turn; never follow a
             // changed tail through a reallocatable record pointer.
-            self.projection_progress.values()[row].last_edge = tail;
+            self.projection_progress.items(.progress)[row].last_edge = tail;
             while (incident != .none) {
                 const index = incident;
                 incident = if (index == tail) .none else self.nextIncident(index, projection.value);
@@ -10586,7 +10628,7 @@ const RequestValues = struct {
                 if (forward and backward) continue;
                 const peer = if (forward) edge.destination else edge.source;
                 const peer_id = try self.projectRow(flow, peer, projection.key);
-                const other = self.projection_progress.values()[peer_id.index()];
+                const other = self.projection_progress.items(.progress)[peer_id.index()];
                 // Each endpoint's incident list is in edge insertion order.
                 // The first endpoint to visit this edge creates the same
                 // directed child link either way. Both endpoints still advance
@@ -14573,7 +14615,7 @@ fn projectionDeltaOwnership(gpa: std.mem.Allocator) !void {
     try testing.expectEqual(settled, flow.values.shape_work.incident_visits);
     try testing.expectEqual(@as(usize, 0), flow.values.pending.items.len);
     try testing.expectEqual(@as(usize, 0), flow.values.cursor);
-    for (flow.values.projection_progress.values()) |entry| try testing.expect(!entry.queued);
+    for (flow.values.projection_progress.items(.progress)) |entry| try testing.expect(!entry.queued);
 }
 
 fn unavailableProfileOverlayOwnership(gpa: std.mem.Allocator) !void {
@@ -14621,6 +14663,37 @@ test "request profile unavailable annotation releases every failed allocation" {
 
 test "request projection deltas preserve late edges descendants and written seeds" {
     try projectionDeltaOwnership(std.testing.allocator);
+}
+
+fn projectionLookupOwnership(gpa: std.mem.Allocator) !void {
+    var values: RequestValues = .{};
+    defer values.deinit(gpa);
+    const parent: RequestValueId = @enumFromInt(0);
+    try values.nodes.append(gpa, .{ .ty = .u8, .fact = @enumFromInt(0) });
+    // Exercise the lookup itself without creating a particular nominal type.
+    // Repeated probes of each prefix must preserve both identities and order.
+    for (0..24) |i| {
+        const key: ComponentProjection = .{ .type_argument = @intCast(i) };
+        const child: RequestValueId = @enumFromInt(i + 1);
+        try values.putChild(gpa, parent, key, child);
+        try values.putChild(gpa, parent, key, child);
+        var children = values.childMap(parent).iterator();
+        for (0..i + 1) |offset| {
+            const ordinal = i - offset;
+            const expected: RequestValueId = @enumFromInt(ordinal + 1);
+            const entry = children.next().?;
+            try testing.expectEqual(expected, entry.value_ptr.*);
+            try testing.expectEqual(expected, values.childMap(parent).get(.{ .type_argument = @intCast(ordinal) }).?);
+        }
+        try testing.expect(children.next() == null);
+        try testing.expect(values.childMap(parent).get(.element) == null);
+    }
+    try testing.expectEqual(@as(usize, 24), values.projection_progress.len);
+    try testing.expectEqual(@as(usize, 20), values.older_children.count());
+}
+
+test "request projection lookup preserves displaced children across growth and allocation failures" {
+    try testing.checkAllAllocationFailures(testing.allocator, projectionLookupOwnership, .{});
 }
 
 test "request projection delta allocation failures preserve one pass owner" {
