@@ -5749,6 +5749,16 @@ const RequestSummaries = struct {
     const Range = struct { start: usize, end: usize };
     const Output = struct { source: FactId, destination: FactId };
     const Call = struct { inputs: []const FactId = &.{}, outputs: std.ArrayList(Output) = .empty };
+    const WatchId = enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const Watch = struct { call: u32, next: WatchId = .none };
+    const WatchList = struct { first: WatchId, last: WatchId };
 
     gpa: std.mem.Allocator,
     flow: *RequestFlow,
@@ -5761,7 +5771,10 @@ const RequestSummaries = struct {
     by_body: []Range = &.{},
     calls: []Call = &.{},
     body_calls: []std.ArrayList(usize) = &.{},
-    users: std.AutoHashMapUnmanaged(FactId, std.ArrayList(usize)) = .empty,
+    // Registration is in call order. Store only distinct fact/call pairs
+    // and share one append-only allocation across all watched facts.
+    users: std.AutoHashMapUnmanaged(FactId, WatchList) = .empty,
+    watches: std.ArrayList(Watch) = .empty,
     nodes: std.ArrayList(FactId) = .empty,
     node_queued: []bool = &.{},
     node_cursor: usize = 0,
@@ -5800,9 +5813,8 @@ const RequestSummaries = struct {
         self.gpa.free(self.calls);
         for (self.body_calls) |*calls| calls.deinit(self.gpa);
         self.gpa.free(self.body_calls);
-        var users = self.users.valueIterator();
-        while (users.next()) |list| list.deinit(self.gpa);
         self.users.deinit(self.gpa);
+        self.watches.deinit(self.gpa);
         self.nodes.deinit(self.gpa);
         self.gpa.free(self.node_queued);
         self.pending.deinit(self.gpa);
@@ -5811,8 +5823,16 @@ const RequestSummaries = struct {
 
     fn watch(self: *RequestSummaries, fact: FactId, call: usize) !void {
         const slot = try self.users.getOrPut(self.gpa, fact);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        try slot.value_ptr.append(self.gpa, call);
+        if (slot.found_existing and self.watches.items[slot.value_ptr.last.index()].call == call) return;
+        const id: WatchId = @enumFromInt(std.math.cast(u32, self.watches.items.len) orelse return error.OutOfMemory);
+        if (id == .none) return error.OutOfMemory;
+        try self.watches.append(self.gpa, .{ .call = std.math.cast(u32, call) orelse return error.OutOfMemory });
+        if (slot.found_existing) {
+            self.watches.items[slot.value_ptr.last.index()].next = id;
+            slot.value_ptr.last = id;
+        } else {
+            slot.value_ptr.* = .{ .first = id, .last = id };
+        }
     }
 
     fn request(self: *RequestSummaries, call: usize) !void {
@@ -6035,7 +6055,14 @@ const RequestSummaries = struct {
                     self.edge_visits += 1;
                     try self.merge(destination, root);
                 }
-                if (self.users.get(fact)) |users| for (users.items) |call| try self.request(call);
+                if (self.users.get(fact)) |users| {
+                    var id = users.first;
+                    while (id != .none) {
+                        const watcher = self.watches.items[id.index()];
+                        try self.request(watcher.call);
+                        id = watcher.next;
+                    }
+                }
             }
             if (self.call_cursor == self.pending.items.len) break;
             const ordinal = self.pending.items[self.call_cursor];
@@ -6051,6 +6078,11 @@ const RequestSummaries = struct {
             defer substitution.deinit();
             for (self.calls[ordinal].outputs.items) |output| try self.merge(output.destination, try substitution.apply(self.roots[output.source.index()]));
         }
+        // Materialization needs the solved roots, not the work lists.
+        self.users.clearAndFree(self.gpa);
+        self.watches.clearAndFree(self.gpa);
+        self.nodes.clearAndFree(self.gpa);
+        self.pending.clearAndFree(self.gpa);
     }
     fn samePath(first: []const ComponentProjection, second: []const ComponentProjection) bool {
         if (first.len != second.len) return false;
