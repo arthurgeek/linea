@@ -12235,6 +12235,7 @@ const RequestProfileBuilder = struct {
     metadata: std.ArrayList(Meta) = .empty,
     results: std.AutoHashMapUnmanaged(Query, Id) = .empty,
     active: std.AutoHashMapUnmanaged(Query, void) = .empty,
+    spare_frames: std.ArrayList(Frame) = .empty,
     leaves: std.AutoHashMapUnmanaged(Leaf, Id) = .empty,
     boundaries: std.AutoHashMapUnmanaged(Opaque, Id) = .empty,
     overlays: std.AutoHashMapUnmanaged(Overlay, Id) = .empty,
@@ -12293,6 +12294,7 @@ const RequestProfileBuilder = struct {
         self.metadata.deinit(self.gpa);
         self.results.deinit(self.gpa);
         self.active.deinit(self.gpa);
+        self.releaseFrames(&self.spare_frames);
         self.leaves.deinit(self.gpa);
         self.boundaries.deinit(self.gpa);
         self.overlays.deinit(self.gpa);
@@ -12865,19 +12867,38 @@ const RequestProfileBuilder = struct {
             },
         }
     }
+    fn releaseFrames(self: *@This(), frames: *std.ArrayList(Frame)) void {
+        for (frames.items) |*frame| {
+            frame.dependencies.deinit(self.gpa);
+            frame.answers.deinit(self.gpa);
+        }
+        frames.deinit(self.gpa);
+    }
+
+    fn pushFrame(self: *@This(), frames: *std.ArrayList(Frame), depth: usize, query: Query) !void {
+        if (depth == frames.items.len) return frames.append(self.gpa, .{ .query = query });
+        const slot = &frames.items[depth];
+        var dependencies = slot.dependencies;
+        var answers = slot.answers;
+        dependencies.clearRetainingCapacity();
+        answers.clearRetainingCapacity();
+        slot.* = .{ .query = query, .dependencies = dependencies, .answers = answers };
+    }
+
     fn resolve(self: *@This(), root: Query) std.mem.Allocator.Error!Id {
         if (self.results.get(root)) |known| return known;
-        var frames: std.ArrayList(Frame) = .empty;
+        // A nested query owns a separate stack. Reuse the largest completed
+        // stack across roots, with one pair of work buffers per live depth.
+        var frames = self.spare_frames;
+        self.spare_frames = .empty;
         defer {
-            for (frames.items) |*frame| {
-                frame.dependencies.deinit(self.gpa);
-                frame.answers.deinit(self.gpa);
-            }
-            frames.deinit(self.gpa);
+            if (frames.items.len > self.spare_frames.items.len) std.mem.swap(std.ArrayList(Frame), &frames, &self.spare_frames);
+            self.releaseFrames(&frames);
         }
-        try frames.append(self.gpa, .{ .query = root });
-        while (frames.items.len != 0) {
-            const top = frames.items.len - 1;
+        try self.pushFrame(&frames, 0, root);
+        var depth: usize = 1;
+        while (depth != 0) {
+            const top = depth - 1;
             if (!frames.items[top].entered) {
                 frames.items[top].entered = true;
                 const query = frames.items[top].query;
@@ -12894,7 +12915,10 @@ const RequestProfileBuilder = struct {
                 if (self.results.get(dependency)) |known| {
                     try frames.items[top].answers.append(self.gpa, known);
                     frames.items[top].cursor += 1;
-                } else try frames.append(self.gpa, .{ .query = dependency });
+                } else {
+                    try self.pushFrame(&frames, depth, dependency);
+                    depth += 1;
+                }
                 continue;
             }
             if (frames.items[top].direct == null and frames.items[top].project_after) {
@@ -12909,11 +12933,8 @@ const RequestProfileBuilder = struct {
                     continue;
                 }
             }
-            var leaving = frames.pop().?;
-            defer {
-                leaving.dependencies.deinit(self.gpa);
-                leaving.answers.deinit(self.gpa);
-            }
+            const leaving = frames.items[top];
+            depth -= 1;
             const result = leaving.direct orelse try self.finish(leaving.query, leaving.answers.items);
             if (leaving.active) {
                 const removed = self.active.remove(leaving.query);
