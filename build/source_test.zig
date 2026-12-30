@@ -274,7 +274,9 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     try testing.expectEqualStrings(
         \\      - name: The library's own tests pass
         \\        run: |
-        \\          nix develop --command sh -ec 'for part in 1 2 3 4; do zig build run -- test std --shard "$part/4"; done'
+        \\          .github/scripts/resource-log.sh follow & follower=$!
+        \\          trap 'kill "$follower" 2>/dev/null || true' EXIT
+        \\          nix develop --command bash -ec 'for part in {1..16}; do echo "Library shard $part/16"; zig build run --release=safe -- test std --shard "$part/16"; done'
     , try stepText(unit, "The library's own tests pass"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, "zig build example-tests "));
     try testing.expectEqualStrings(
