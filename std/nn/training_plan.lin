@@ -311,6 +311,27 @@ impl ResidentTrainingPlan {
         .Ok(loss)
     }
 
+    fn checked_weight_slot(self: Self, model: Parameters, index: UInt64) -> Result[UInt64, TrainingError] {
+        if index >= self.names.length() {
+            return .Err(.InvalidState)
+        }
+        let parameter = model.at(index).unwrap()
+        let weight = borrow self.bindings[self.parameter_bindings[index]]
+        if parameter.name() != self.names[index].view() || parameter.shape() != weight.dimensions() {
+            return .Err(.InvalidState)
+        }
+        .Ok(self.parameter_bindings[index])
+    }
+
+    // The forward plan owns a device-local copy, independent of the next update.
+    fn parameter_snapshot(self: Self, device: gpu.Device, model: Parameters, index: UInt64) -> Result[tensor.Matrix[Float32, gpu.Storage], TrainingError] {
+        if self.device_instance != device.instance() || self.failed || model.length() != self.names.length() || !matches_parameter_aliases(model, self.aliases.as_slice()) {
+            return .Err(.InvalidState)
+        }
+        let slot = self.checked_weight_slot(model, index)?
+        .Ok(self.bindings[slot].slice([0, 0], self.bindings[slot].dimensions())?)
+    }
+
     fn stage_weights(self: Self, model: Parameters) -> Result[mem.Vec[mem.Vec[Float32, mem.SystemAllocator], mem.SystemAllocator], TrainingError] {
         if self.failed || model.length() != self.names.length() || !matches_parameter_aliases(model, self.aliases.as_slice()) {
             return .Err(.InvalidState)
@@ -318,11 +339,7 @@ impl ResidentTrainingPlan {
         defer var weights: mem.Vec[mem.Vec[Float32]] = mem.Vec.new()
         &weights.reserve(model.length())?
         for index in UInt64(0)..model.length() {
-            let parameter = model.at(index).unwrap()
-            let slot = self.parameter_bindings[index]
-            if parameter.name() != self.names[index].view() || parameter.shape() != self.bindings[slot].dimensions() {
-                return .Err(.InvalidState)
-            }
+            let slot = self.checked_weight_slot(model, index)?
             &weights.push(gpu.download(self.bindings[slot])?).unwrap()
         }
         .Ok(weights)

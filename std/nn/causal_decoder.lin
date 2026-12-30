@@ -210,6 +210,10 @@ impl CausalDecoder {
     /// Prepare a reusable indexed scorer for native or shorter contexts.
     /// Only packed input indices and scored ranges change across batches.
     pub fn scorer(self: Self, model: Parameters, span: UInt64, batch: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[IndexedWindowScorer, TrainingError] {
+        self.scorer_source(model, span, batch, device, numerics, matrix_arithmetic, workers, .None)
+    }
+
+    fn scorer_source(self: Self, model: Parameters, span: UInt64, batch: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, resident: Option[borrow ResidentTrainingPlan]) -> Result[IndexedWindowScorer, TrainingError] {
         if span == 0 || span > self.geometry.context || batch == 0 {
             return .Err(.InvalidState)
         }
@@ -222,7 +226,7 @@ impl CausalDecoder {
         var forward = inout [held, span, batch] |inout graph: Graph, bindings: ParameterBindings, ids: mem.Slice[UInt32], _labels: mem.Slice[UInt32]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             held.logits(&graph, bindings, ids, batch, span)
         }
-        let plan = IndexedInference.prepare(device, model, indices.as_slice(), no_labels.as_slice(), &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, shapes_only: true)?
+        let plan = IndexedInference.prepare_source(device, model, indices.as_slice(), no_labels.as_slice(), &forward, numerics, matrix_arithmetic, workers, resident.is_some(), resident)?
         IndexedWindowScorer.new(plan, span, batch, indices)
     }
 
@@ -308,4 +312,16 @@ test "decoder dropout rejects impossible geometry before allocating streams" {
     invalid = shape
     invalid.context = UInt64(UInt32.max)
     testing.assert(DecoderDropout.new(invalid, rule, seed: 17, effective: 8, update: 3, first: 0, physical: 1).is_none(), "overflowing score plane accepted")
+}
+
+impl IndexedTrainingSession {
+    /// Score the completed update without synchronizing optimizer state or
+    /// copying device parameters through the host.
+    pub fn evaluate_decoder(self: Self, decoder: CausalDecoder, windows: EvaluationWindows, regions: EvaluationRegions, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[Evaluation, TrainingError] {
+        if self.training.backend.is_none() || self.training.device.is_some() != device.is_some() {
+            return .Err(.InvalidState)
+        }
+        defer var scorer = decoder.scorer_source(self.training.session.model, windows.span(), self.batch.physical(), device, numerics, matrix_arithmetic, workers, self.resident_plan())?
+        &scorer.evaluate_regions(windows, regions, device)
+    }
 }

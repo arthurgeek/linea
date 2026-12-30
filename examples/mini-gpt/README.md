@@ -178,8 +178,9 @@ segment completes. Publication creates the file atomically and refuses an
 existing destination, including one created during training. Periodic
 checkpoints are published at their scheduled updates. The final checkpoint still
 goes to the requested destination. The training plan stays prepared across
-these events. GPU validation reads the parameters. Optimizer moments are
-downloaded for resumable checkpoints, including a new best checkpoint.
+these events. GPU validation copies the updated weights on the device for an
+independent inference plan. Resumable checkpoints, including a new best
+checkpoint, also download the optimizer moments.
 
 Use `--export` to write model weights and `--init-from` to start a fresh
 optimizer and sampling stream from a checkpoint or a weights file. The weights metadata uses

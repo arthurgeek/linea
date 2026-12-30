@@ -11,6 +11,7 @@ pub fn bind_recorded(device: gpu.Device, tape: tensor.GradientTape[Float32, 2], 
 }
 
 struct AuthoritativeBindings {
+    resident: Option[borrow ResidentTrainingPlan],
     model: borrow Parameters,
     slots: mem.Slice[Option[UInt64]],
 }
@@ -26,14 +27,17 @@ fn bind_recorded_values(device: gpu.Device, tape: tensor.GradientTape[Float32, 2
         let shape = copy(steps[index].shape)
         match copy(steps[index].operation) {
             Input(node) => {
-                let values = match read source {
-                    None => tape.value_slice(node, shape)?,
+                let value = match read source {
+                    None => device.upload(tape.value_slice(node, shape)?, shape)?,
                     Some(authoritative) => match copy(authoritative.slots[index]) {
-                        None => tape.value_slice(node, shape)?,
-                        Some(slot) => authoritative.model.values(slot).unwrap(),
+                        None => device.upload(tape.value_slice(node, shape)?, shape)?,
+                        Some(slot) => match read authoritative.resident {
+                            None => device.upload(authoritative.model.values(slot).unwrap(), shape)?,
+                            Some(plan) => plan.parameter_snapshot(device, *authoritative.model, slot)?,
+                        },
                     },
                 }
-                &staged.push(device.upload(values, shape)?).unwrap()
+                &staged.push(value).unwrap()
             },
             Mask(_) => {
                 let mask = program.mask(index) else {
@@ -127,7 +131,7 @@ impl ResidentPlan {
                     }
                     slots[slot] = .Some(index)
                 }
-                bind_recorded_values(device, *graph.recording(), *program, &bindings, .Some(.{ model = copy(authoritative), slots = slots.as_slice() }))?
+                bind_recorded_values(device, *graph.recording(), *program, &bindings, .Some(.{ resident = .None, model = copy(authoritative), slots = slots.as_slice() }))?
             },
         }
         let selection = gpu.MatrixSelection.compile(compiled.into_program(), retained.as_slice(), policy: policy, sum_block: sum_block)?

@@ -40,6 +40,10 @@ impl IndexedForwardPlan {
     /// The example index and label slices identify the packed bindings in
     /// recording order; every subsequent call must provide the same geometry.
     pub fn prepare[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: gpu.Device, model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, shapes_only: Bool = false) -> Result[Self, TrainingError] {
+        IndexedForwardPlan.prepare_source(device, model, indices, labels, &forward, numerics, matrix_arithmetic, shapes_only, .None)
+    }
+
+    fn prepare_source[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: gpu.Device, model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], shapes_only: Bool, resident: Option[borrow ResidentTrainingPlan]) -> Result[Self, TrainingError] {
         var scope = GraphScope.new()
         defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics, training: false)
         defer let parameters = model.bind(&graph, shapes_only: shapes_only)?
@@ -47,7 +51,7 @@ impl IndexedForwardPlan {
         let root = graph.node_id(output)?
         let program = graph.recording().matrix_indexed_forward(root, indices, labels)?
         let output_slot = program.output()
-        IndexedForwardPlan.prepare_matrix(device, model, graph, parameters, program, [output_slot].as_slice(), mem.Vec.new(), indices, labels)
+        IndexedForwardPlan.prepare_matrix(device, model, graph, parameters, program, [output_slot].as_slice(), mem.Vec.new(), indices, labels, resident)
     }
 
     /// Compile an already recorded forward graph retaining its root followed
@@ -65,11 +69,11 @@ impl IndexedForwardPlan {
     pub fn prepare_rebound_recorded(device: gpu.Device, model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], output: Value, observed: mem.Slice[Value], mutable_inputs: mem.Slice[Value], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[(Self, mem.Vec[UInt64, mem.SystemAllocator]), TrainingError] {
         let (program, selected, changing) = indexed_forward_selection(graph, output, observed, mutable_inputs, indices, labels)?
         defer let retained = selected
-        let plan = IndexedForwardPlan.prepare_matrix(device, model, graph, parameters, program, retained.as_slice(), changing, indices, labels)?
+        let plan = IndexedForwardPlan.prepare_matrix(device, model, graph, parameters, program, retained.as_slice(), changing, indices, labels, .None)?
         .Ok((plan, retained))
     }
 
-    fn prepare_matrix(device: gpu.Device, model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], sink program: tensor.MatrixProgram, retained: mem.Slice[UInt64], sink mutable_inputs: mem.Vec[UInt64], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Self, TrainingError] {
+    fn prepare_matrix(device: gpu.Device, model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], sink program: tensor.MatrixProgram, retained: mem.Slice[UInt64], sink mutable_inputs: mem.Vec[UInt64], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], resident: Option[borrow ResidentTrainingPlan]) -> Result[Self, TrainingError] {
         defer let program = program
         defer let changing = mutable_inputs
         defer let bindings_map = indexed_forward_slots(model, graph, parameters, program, indices)?
@@ -79,7 +83,7 @@ impl IndexedForwardPlan {
             }
         }
         defer var bindings: ResidentWeights = mem.Vec.new()
-        bind_recorded_values(device, *graph.recording(), program, &bindings, .Some(.{ model = borrow model, slots = bindings_map.slots.as_slice() }))?
+        bind_recorded_values(device, *graph.recording(), program, &bindings, .Some(.{ resident = copy(resident), model = borrow model, slots = bindings_map.slots.as_slice() }))?
         defer let targets = gpu.bind_class_targets(device, program, labels)?
         let selection = gpu.MatrixSelection.compile(program, retained)?
         defer let execution: gpu.MatrixExecutionPlan[mem.GpuBuffer] = gpu.MatrixExecutionPlan.new_in(selection, mem.system(), 1)?
@@ -382,9 +386,13 @@ enum IndexedInferenceBackend {
 
 impl IndexedInference {
     pub fn prepare[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: Option[gpu.Device], model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, shapes_only: Bool = false) -> Result[Self, TrainingError] {
+        IndexedInference.prepare_source(device, model, indices, labels, &forward, numerics, matrix_arithmetic, workers, shapes_only, .None)
+    }
+
+    fn prepare_source[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: Option[gpu.Device], model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, shapes_only: Bool, resident: Option[borrow ResidentTrainingPlan]) -> Result[Self, TrainingError] {
         let backend: IndexedInferenceBackend = match read device {
             None => .Cpu(CpuIndexedForwardPlan.prepare(model, indices, labels, &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, shapes_only: shapes_only)?),
-            Some(gpu_device) => .Gpu(IndexedForwardPlan.prepare(gpu_device, model, indices, labels, &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, shapes_only: shapes_only)?),
+            Some(gpu_device) => .Gpu(IndexedForwardPlan.prepare_source(gpu_device, model, indices, labels, &forward, numerics, matrix_arithmetic, shapes_only, resident)?),
         }
         let shape = match read backend {
             Cpu(plan) => plan.output_shape(),

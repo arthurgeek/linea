@@ -287,8 +287,7 @@ impl DecoderSession {
                 let validation = source.validation()
                 defer let selection = nn.EvaluationWindows.new(validation, config.geometry.context)?
                 let regions = nn.EvaluationRegions.new(validation)?
-                let parameters = &active.snapshot_parameters()?
-                let metrics = evaluate_decoder(config, *parameters, definition, regions, selection, device)?
+                let metrics = active.evaluate_decoder(definition, selection, regions, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
                 io.println("update {update} validation loss {metrics.loss:.6}")?
                 if schedule.keep_best && improves_best(best, metrics.loss) {
                     improved = .Some(metrics.loss)
@@ -423,6 +422,26 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     } else {
         "fixture-gpu"
     }
+    // Compare live validation with a separately trained, published model.
+    // On GPU the host parameters have not been refreshed before scoring.
+    let DecoderSession { trainer, layers, cursor, config: _, completed: _, digest: _ } = DecoderSession.fresh(config, dataset).unwrap()
+    defer let layers = layers
+    var scope = nn.TrainingScope.new()
+    let rule = tensor.Dropout.new(config.dropout).unwrap()
+    defer var active = trainer.prepare_decoder(&scope, layers, config.batch, rule, config.dropout_seed, 1, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, clipping: config.clipping, replay_depth: config.replay_depth).unwrap()
+    let source = borrow dataset
+    let span = config.geometry.context
+    var proposed = cursor
+    var sample = inout [source, span, inout proposed] |_offset: UInt64, _microbatch: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), TrainError] {
+        proposed = source.sample(proposed, span, &ids, &targets)?
+        .Ok(())
+    }
+    let _ = (&active.step_accumulated(&sample, &profile)).unwrap()
+    defer let held_out = nn.EvaluationWindows.new(dataset.validation(), span).unwrap()
+    let validation = nn.EvaluationRegions.new(dataset.validation()).unwrap()
+    let live = active.evaluate_decoder(layers, held_out, validation, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers).unwrap()
+    let published = first.evaluate(validation, held_out, device).unwrap()
+    testing.assert_eq(live.loss, published.loss, "live validation must use the completed update")?
     defer let state = first.checkpoint_state()
     let contract = config.contract(dataset.digest, identity)
     defer let bytes = first.trainer.indexed_checkpoint(contract, state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock)).unwrap().into_bytes().unwrap()
