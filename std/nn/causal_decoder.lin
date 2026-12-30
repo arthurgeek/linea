@@ -175,6 +175,18 @@ fn decoder_logits(inout graph: Graph, model: CausalDecoder, bindings: ParameterB
         }
         let attention = block.attention().attend_nodes(&graph, input, scale, span, windows, dropout: rules.probabilities)?
         let attended = graph.wrap(attention.output)
+        // The final block's attention reads the whole prefix. Its output
+        // projection, residuals, normalization and feed-forward layers
+        // operate independently on each row. Only the last row reaches the
+        // requested logits, including when prefill retains the full K/V.
+        if last_only && layer + 1 == model.blocks.length() {
+            let origin = [span - 1, UInt64(0)]
+            let extent = [UInt64(1), model.geometry.width]
+            let residual = &graph.slice(hidden, origin, extent)?
+            let features = &graph.slice(attended, origin, extent)?
+            hidden = block.finish(&graph, bindings, residual, features)?
+            continue
+        }
         let branches = block.finish_branches(&graph, bindings, hidden, attended, attention_dropout: rules.attention, feed_forward_dropout: rules.feed_forward)?
         if projections.mode == .Residuals || projections.mode == .Detailed {
             &staged.push(graph.node_id(hidden)?).unwrap()
@@ -189,12 +201,7 @@ fn decoder_logits(inout graph: Graph, model: CausalDecoder, bindings: ParameterB
         hidden = copy(branches.output)
     }
     let normalized = model.norm.forward(&graph, bindings, hidden)?
-    let rows = if last_only {
-        &graph.slice(normalized, [span - 1, UInt64(0)], [UInt64(1), model.geometry.width])?
-    } else {
-        normalized
-    }
-    let output = model.output.forward(&graph, bindings, rows)?
+    let output = model.output.forward(&graph, bindings, normalized)?
     mem.replace(&projections.nodes, staged).release()
     .Ok(output)
 }
