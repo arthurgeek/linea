@@ -79,7 +79,7 @@
             export LINEA_DEV_ROOT="$_linea_root"
             export LINEA_DEV_GPU=${if gpu then "true" else "false"}
             export LINEA_RELEASE_PREFIX="$_linea_root/zig-out/${if gpu then "release" else "release-cpu"}"
-            export PATH="$LINEA_RELEASE_PREFIX/bin:$_linea_root/build/bin:$PATH"
+            export PATH="$_linea_root/build/bin:$LINEA_RELEASE_PREFIX/bin:$PATH"
             if [ ! -x "$LINEA_RELEASE_PREFIX/bin/linea" ] && [[ $- == *i* ]]; then
               echo "Run linea-update to build the release compiler for this checkout." >&2
             fi

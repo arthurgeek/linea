@@ -215,8 +215,9 @@ linea test examples/numerical_gpu.lin
 linea bench examples/benchmark_suite
 ```
 
-The shell puts the checkout's release compiler in `zig-out/release/bin` first
-on `PATH`. Run `nix develop -c linea-update` from the checkout to refresh it
+The shell puts the checkout's `build/bin/linea` launcher first on `PATH`.
+It checks the checkout and device configuration before executing the release
+compiler in `zig-out/release/bin`. Run `nix develop -c linea-update` from the checkout to refresh it
 after changing the compiler, runtime or bundled standard library. Zig reuses
 unchanged build steps. Editing a Linea application only requires rebuilding
 that application. Shell startup never triggers a compiler build.

@@ -1,10 +1,17 @@
 #!/bin/sh
 set -eu
 
-# The release bin directory precedes this fallback on PATH. A shell that
-# cached this path before linea-update can still use the freshly built tool.
-if [ -n "${LINEA_RELEASE_PREFIX:-}" ] && [ -x "$LINEA_RELEASE_PREFIX/bin/linea" ]; then
-    exec "$LINEA_RELEASE_PREFIX/bin/linea" "$@"
+# Resolve the checkout from the launcher, even when invoked outside it.
+root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd -P)
+case "${LINEA_DEV_GPU:-}" in
+    true) variant=release ;;
+    false) variant=release-cpu ;;
+    *) variant= ;;
+esac
+prefix="$root/zig-out/$variant"
+if [ -n "$variant" ] && [ "${LINEA_DEV_ROOT:-}" = "$root" ] &&
+    [ "${LINEA_RELEASE_PREFIX:-}" = "$prefix" ] && [ -x "$prefix/bin/linea" ]; then
+    exec "$prefix/bin/linea" "$@"
 fi
 echo "linea: no release compiler for this checkout. Run linea-update in this development shell." >&2
 exit 127
