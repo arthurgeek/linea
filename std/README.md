@@ -1096,6 +1096,11 @@ explicit unavailable GPU requests fail, and only Auto allows CPU fallback.
 returns the typed classification report and `evaluate_batches` returns
 aggregate metrics using the existing inference paths. The report's row count
 and class count are inferred from its inputs and the module's output shape.
+Use `model.forward(inputs)` for the finite output matrix before classification.
+The input and output widths must match the module. For repeated batches of
+the same shape, prepare `model.batch_predictor[rows]()` once and call
+`&predictor.forward[outputs](inputs)`. Both operations return independent
+row-major arrays of scores, embeddings or continuous values.
 For repeated classification, prepare `model.predictor()` once and call
 `&predictor.predict(input)` with a new feature row. Use
 `model.batch_predictor[rows]()` and `&predictor.predict_batch(inputs)` for

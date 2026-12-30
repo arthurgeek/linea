@@ -330,6 +330,13 @@ impl[M: Module] ModuleTrainer[M] {
         evaluate_module(*self.session.parameters(), self.model, inputs, labels, device: self.device, ties: ties, numerics: self.numerics, workers: self.workers)
     }
 
+    /// Return the finite model outputs without applying a classification
+    /// rule. Use a batch predictor to reuse the plan for repeated inputs.
+    pub fn forward[let rows: UInt64, let columns: UInt64, let outputs: UInt64](self: Self, inputs: [[Float32; columns]; rows]) -> Result[[[Float32; outputs]; rows], TrainingError] where M.Input == Features[columns], M.Output == Features[outputs] {
+        defer var predictor = self.batch_predictor[rows]()?
+        &predictor.forward[outputs](inputs)
+    }
+
     /// Forward one input through the trained model and select its finite
     /// class score. The output width is inferred from the module itself.
     pub fn predict[let columns: UInt64](self: Self, input: [Float32; columns], ties: ClassificationTie = .First) -> Result[UInt32, TrainingError] where M.Input == Features[columns] {

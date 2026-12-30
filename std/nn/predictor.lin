@@ -50,8 +50,8 @@ impl[M: Module] ModuleTrainer[M] {
 
     pub fn batch_predictor[let rows: UInt64](self: Self) -> Result[Predictor[M.Input, rows], TrainingError] where borrows(self), carries(.Ok: self) {
         let width = feature_width[M.Input]()
-        let classes = feature_width[M.Output]()
-        if rows == 0 || width == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) {
+        let outputs = feature_width[M.Output]()
+        if rows == 0 || width == 0 || outputs == 0 {
             return .Err(.InvalidState)
         }
         let shape = [rows, width]
@@ -65,7 +65,7 @@ impl[M: Module] ModuleTrainer[M] {
         defer let bindings = parameters.bind(&graph, shapes_only: true)?
         let input = &graph.input(sample.as_slice(), shape)?
         let output = self.model.forward(&graph, bindings, input)?
-        if graph.shape(output)? != [rows, classes] {
+        if graph.shape(output)? != [rows, outputs] {
             return .Err(.Graph(.Shape))
         }
         let none: [UInt32; 0] = []
@@ -83,7 +83,7 @@ impl[M: Module] ModuleTrainer[M] {
                 .Gpu(plan)
             },
         }
-        let inference = IndexedInference { backend = .Some(backend), shape = [rows, classes], numerics = self.numerics, workers = copy(self.workers) }
+        let inference = IndexedInference { backend = .Some(backend), shape = [rows, outputs], numerics = self.numerics, workers = copy(self.workers) }
         .Ok(.{ inference, device = borrow self.device, download = mem.Vec.new() })
     }
 }
@@ -109,12 +109,32 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
         .Ok(())
     }
 
+    /// Read the unclassified model output using the same prepared snapshot.
+    /// Refuse a mismatched output width before running the plan.
+    pub fn forward[let outputs: UInt64](inout self: Self, inputs: [[Float32; columns]; rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
+        if self.inference.output_shape() != [rows, outputs] {
+            return .Err(.Graph(.Shape))
+        }
+        &self.observe(inputs.as_slice().flatten(), [] |values: mem.Slice[Float32]| -> Result[[[Float32; outputs]; rows], TrainingError] {
+            for value in copy(values) {
+                if !(*value).is_finite() {
+                    return .Err(.Nonfinite)
+                }
+            }
+            let output = tensor.fixed_matrix[rows, outputs, Float32](values) else {
+                return .Err(.Graph(.Shape))
+            }
+            .Ok(output)
+        })
+    }
+
     /// Return classes to the host. A checked, reusable download of the logits
     /// avoids another device dispatch on small and unified-memory workloads.
     pub fn predict_batch(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[[UInt32; rows], TrainingError] {
-        let features = inputs.as_slice().flatten()
-        self.validate_features(features)?
-        &self.classify(features, ties)
+        let classes = self.inference.output_shape()[1]
+        &self.observe(inputs.as_slice().flatten(), [classes, ties] |values: mem.Slice[Float32]| -> Result[[UInt32; rows], TrainingError] {
+            predict_rows[rows](values, classes, ties)
+        })
     }
 
     /// Keep the class indices on the GPU for another resident operation.
@@ -157,21 +177,22 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
     }
 
     // Capture each fallible result before settling the backend loan.
-    fn classify(inout self: Self, features: mem.Slice[Float32], ties: ClassificationTie) -> Result[[UInt32; rows], TrainingError] {
+    fn observe[T: Owned, F: fn(values: mem.Slice[Float32]) -> Result[T, TrainingError] where carries()](inout self: Self, features: mem.Slice[Float32], read_output: F) -> Result[T, TrainingError] {
+        self.validate_features(features)?
         let active = mem.exchange(&self.inference.backend, .None) else {
             return .Err(.PredictorInvalidated)
         }
         match active {
             Cpu(cpu) => {
                 var plan = cpu
-                let result = classify_cpu[rows](&plan, features, ties)
+                let result = observe_cpu(&plan, features, read_output)
                 mem.exchange(&self.inference.backend, .Some(.Cpu(plan))).release()
                 result
             },
             Gpu(resident) => {
                 var plan = resident
                 let result = match read *self.device {
-                    Some(device) => classify_resident[rows, mem.SystemAllocator](&plan, device, features, &self.download, ties),
+                    Some(device) => observe_resident(&plan, device, features, &self.download, read_output),
                     None => .Err(.InvalidState),
                 }
                 &self.restore_resident(plan, result)
@@ -180,11 +201,11 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
     }
 }
 
-fn classify_cpu[let rows: UInt64](inout plan: CpuIndexedForwardPlan, features: mem.Slice[Float32], ties: ClassificationTie) -> Result[[UInt32; rows], TrainingError] {
+fn observe_cpu[T: Owned, F: fn(values: mem.Slice[Float32]) -> Result[T, TrainingError] where carries()](inout plan: CpuIndexedForwardPlan, features: mem.Slice[Float32], read_output: F) -> Result[T, TrainingError] {
     &plan.refresh_input(0, features)?
     let empty: [UInt32; 0] = []
-    defer let logits = &plan.run(empty.as_slice(), empty.as_slice())?
-    predict_rows[rows](logits.values(), plan.output_shape()[1], ties)
+    defer let output = &plan.run(empty.as_slice(), empty.as_slice())?
+    read_output(output.values())
 }
 
 fn resident_logits(inout plan: IndexedForwardPlan, device: gpu.Device, features: mem.Slice[Float32]) -> Result[tensor.Matrix[Float32, gpu.Storage], TrainingError] {
@@ -198,10 +219,10 @@ fn resident_classes[let rows: UInt64](inout plan: IndexedForwardPlan, device: gp
     .Ok(.{ indices = gpu.classify_rows(output, ties == .Last)? })
 }
 
-fn classify_resident[let rows: UInt64, A: Allocator](inout plan: IndexedForwardPlan, device: gpu.Device, features: mem.Slice[Float32], inout download: mem.Vec[Float32, A], ties: ClassificationTie) -> Result[[UInt32; rows], TrainingError] {
+fn observe_resident[T: Owned, A: Allocator, F: fn(values: mem.Slice[Float32]) -> Result[T, TrainingError] where carries()](inout plan: IndexedForwardPlan, device: gpu.Device, features: mem.Slice[Float32], inout download: mem.Vec[Float32, A], read_output: F) -> Result[T, TrainingError] {
     defer let output = resident_logits(&plan, device, features)?
     gpu.download_into_in(output, &download)?
-    predict_rows[rows](download.as_slice(), plan.output_shape()[1], ties)
+    read_output(download.as_slice())
 }
 
 impl[let columns: UInt64] Predictor[Features[columns], 1] {
@@ -273,7 +294,9 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
                 copy(b)
             }
             let classes = match read *one.device {
-                Some(selected) => classify_resident[1, testing.TestHandle[mem.SystemAllocator]](&resident, selected, features.as_slice(), &scratch, .First).unwrap(),
+                Some(selected) => observe_resident(&resident, selected, features.as_slice(), &scratch, [] |scores: mem.Slice[Float32]| -> Result[[UInt32; 1], TrainingError] {
+                    predict_rows[1](scores, 2, .First)
+                }).unwrap(),
                 None => panic("expected a resident device"),
             }
             testing.assert_eq(classes[0], UInt32(index % 2), "resident classification changed")?
@@ -282,6 +305,10 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
         testing.assert_eq(log.attempts(), UInt64(1), "resident logits allocated after warmup")?
         testing.assert_eq(log.outstanding(), UInt64(1), "resident logits lost their backing")?
     }
+    let inputs = [[Float32(-3.0), 0.5], [2.0, -1.0]]
+    testing.assert((&batch.forward[1](inputs)).is_err(), "wrong output width accepted")?
+    testing.assert_eq((&batch.forward[2](inputs)).unwrap(), inputs, "prepared raw outputs")?
+    testing.assert_eq(model.forward[2, 2, 2](inputs).unwrap(), inputs, "unclassified model output")?
     testing.assert_eq((&batch.predict_batch([copy(a), copy(b)])).unwrap(), [UInt32(0), 1], "batched predictions")?
     testing.assert_eq((&batch.predict_batch([copy(b), copy(a)])).unwrap(), [UInt32(1), 0], "replayed batch")?
     let tied = [Float32(1.0), 1.0]
@@ -300,7 +327,9 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
     testing.assert(match read invalid { Err(Nonfinite) => true, _ => false }, "nonfinite features accepted")?
     testing.assert_eq((&one.predict(b)).unwrap(), UInt32(1), "invalid input retired the predictor")?
     // Exercise a refusal after the backend has been taken, inside refresh_input.
-    let refused = &one.classify([Float32(1.0)].as_slice(), .First)
+    let refused = &one.observe([Float32(1.0)].as_slice(), [] |values: mem.Slice[Float32]| -> Result[[UInt32; 1], TrainingError] {
+        predict_rows[1](values, 2, .First)
+    })
     testing.assert(refused.is_err(), "wrong input length accepted")?
     testing.assert(one.is_available(), "input refresh retired the plan")?
     testing.assert_eq((&one.predict(a)).unwrap(), UInt32(0), "refused refresh prevented reuse")?
