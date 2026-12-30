@@ -219,17 +219,32 @@ fn retainImage(gpa: std.mem.Allocator, source: backend.Image) !backend.Image {
 }
 
 fn prepareImage(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, prefix: []const u8, native_metal: bool, sources: []const backend.Source, files: *toolchain.GpuFiles, image: *backend.Image) !?toolchain.Failure {
-    for (sources) |source| {
+    const max_profiles = std.enums.values(backend.Profile).len;
+    var paths: [max_profiles]Intermediates = undefined;
+    var profiles: [max_profiles]toolchain.GpuProfile = undefined;
+    var initialized: usize = 0;
+    defer for (paths[0..initialized]) |path| path.deinit(gpa);
+    const batch_profiles = sources.len > 1 and sources[0].format == .staging;
+    for (sources, 0..) |source, index| {
         var suffix: [32]u8 = undefined;
         const input: backend.ImageIdentity = .{ .function = source.function, .kind = source.kind, .other = source.other };
         const path = try Intermediates.init(gpa, prefix, source.function, input.suffix(&suffix), source.profile);
-        defer path.deinit(gpa);
+        paths[index] = path;
+        initialized += 1;
         try files.write(gpa, io, path.source, source.mlir);
-        const failure = switch (source.format) {
-            .spirv => try toolchain.gpuImage(gpa, io, path.source, path.checked, path.image, files),
-            .staging => try toolchain.gpuStructuredImage(gpa, io, path.source, path.checked, path.image, files),
-        };
-        if (failure) |refusal| return refusal;
+        profiles[index] = .{ .text = source.mlir, .checked = path.checked, .image = path.image };
+    }
+    if (batch_profiles) {
+        if (try toolchain.gpuStructuredProfiles(gpa, io, profiles[0..sources.len], files)) |refusal| return refusal;
+    }
+    for (sources, paths[0..sources.len]) |source, path| {
+        if (!batch_profiles) {
+            const failure = switch (source.format) {
+                .spirv => try toolchain.gpuImage(gpa, io, path.source, path.checked, path.image, files),
+                .staging => try toolchain.gpuStructuredImage(gpa, io, path.source, path.checked, path.image, files),
+            };
+            if (failure) |refusal| return refusal;
+        }
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path.image, gpa, .unlimited);
         switch (source.profile) {
             .software => {

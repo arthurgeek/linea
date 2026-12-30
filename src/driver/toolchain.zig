@@ -688,15 +688,78 @@ pub fn gpuStructuredImage(
 }
 
 /// Shared by inspection and production; never serializes or validates bytes.
+const structured_pipeline = "--pass-pipeline=builtin.module(gpu.module(func.func(lift-cf-to-scf),canonicalize,convert-func-to-spirv,convert-scf-to-spirv,convert-memref-to-spirv,convert-arith-to-spirv,reconcile-unrealized-casts,convert-ub-to-spirv),convert-gpu-to-spirv,spirv.module(spirv-lower-abi-attrs,spirv-update-vce,symbol-dce,snapshot-op-locations{filename=-}),symbol-dce)";
+
 pub fn lowerStructuredGpuSource(gpa: std.mem.Allocator, io: std.Io, source_path: []const u8, checked_path: []const u8) !?Failure {
-    const pipeline = "--pass-pipeline=builtin.module(gpu.module(func.func(lift-cf-to-scf),canonicalize,convert-func-to-spirv,convert-scf-to-spirv,convert-memref-to-spirv,convert-arith-to-spirv,reconcile-unrealized-casts,convert-ub-to-spirv),convert-gpu-to-spirv,spirv.module(spirv-lower-abi-attrs,spirv-update-vce,symbol-dce,snapshot-op-locations{filename=-}),symbol-dce)";
-    switch (try captureTool(gpa, io, .mlir_opt, &.{ Tool.mlir_opt.command(), "--no-implicit-module", source_path, pipeline, "-o", "/dev/null" })) {
+    switch (try captureTool(gpa, io, .mlir_opt, &.{ Tool.mlir_opt.command(), "--no-implicit-module", source_path, structured_pipeline, "-o", "/dev/null" })) {
         .failure => |failure| return failure,
         .output => |module| {
             defer gpa.free(module);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = checked_path, .data = module });
         },
     }
+    return null;
+}
+
+pub const GpuProfile = struct {
+    text: []const u8,
+    checked: []const u8,
+    image: []const u8,
+};
+
+const profile_separator = "\n// -----\n";
+const binary_marker = "LINEA-SPIRV-PROFILE";
+
+/// Each input remains a separate MLIR module. Run each tool once for the
+/// profiles of one image and retain the same individual checked artifacts.
+pub fn gpuStructuredProfiles(gpa: std.mem.Allocator, io: std.Io, profiles: []const GpuProfile, files: *GpuFiles) !?Failure {
+    std.debug.assert(profiles.len > 1);
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(gpa);
+    for (profiles, 0..) |profile, index| {
+        if (index != 0) try joined.appendSlice(gpa, profile_separator);
+        try joined.appendSlice(gpa, profile.text);
+    }
+    const original = try ToolInput.init(io, profiles[0].checked, joined.items);
+    defer original.deinit(io);
+    const lowered = switch (try captureToolInput(gpa, io, .mlir_opt, &.{
+        Tool.mlir_opt.command(), "--no-implicit-module", "--split-input-file", "-", structured_pipeline, "-o", "/dev/null",
+    }, original.file)) {
+        .failure => |failure| return failure,
+        .output => |text| text,
+    };
+    defer gpa.free(lowered);
+
+    // The snapshot pass writes each module directly to stdout. Its final
+    // closing brace is followed immediately by the next top-level module.
+    joined.clearRetainingCapacity();
+    var start: usize = 0;
+    for (profiles, 0..) |profile, index| {
+        const end = if (index + 1 == profiles.len) lowered.len else (std.mem.indexOfPos(u8, lowered, start, "\n}spirv.module ") orelse return error.IncompleteGpuProfiles) + 2;
+        const text = lowered[start..end];
+        if (!std.mem.startsWith(u8, text, "spirv.module ") or !std.mem.endsWith(u8, text, "\n}")) return error.IncompleteGpuProfiles;
+        try files.write(gpa, io, profile.checked, text);
+        if (index != 0) try joined.appendSlice(gpa, profile_separator);
+        try joined.appendSlice(gpa, text);
+        start = end;
+    }
+    const input = try ToolInput.init(io, profiles[0].image, joined.items);
+    defer input.deinit(io);
+    const serialized = switch (try captureToolInput(gpa, io, .mlir_translate, &.{
+        Tool.mlir_translate.command(), "--no-implicit-module", "--serialize-spirv", "--split-input-file", "--output-split-marker=" ++ binary_marker, "-",
+    }, input.file)) {
+        .failure => |failure| return failure,
+        .output => |bytes| bytes,
+    };
+    defer gpa.free(serialized);
+    var images = std.mem.splitSequence(u8, serialized, binary_marker ++ "\n");
+    for (profiles) |profile| {
+        const image = images.next() orelse return error.IncompleteGpuProfiles;
+        if (image.len < 20 or image.len % 4 != 0) return error.IncompleteGpuProfiles;
+        try files.write(gpa, io, profile.image, image);
+        if (try validateGpuImage(gpa, io, profile.image)) |failure| return failure;
+    }
+    if (images.next() != null) return error.IncompleteGpuProfiles;
     return null;
 }
 
@@ -723,10 +786,21 @@ pub fn selectGpuEntry(
     image_path: []const u8,
     files: ?*GpuFiles,
 ) !?Failure {
+    try writeGpuEntry(gpa, io, bytes, entry, image_path, files);
+    return validateGpuImage(gpa, io, image_path);
+}
+
+fn writeGpuEntry(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bytes: []const u8,
+    entry: []const u8,
+    image_path: []const u8,
+    files: ?*GpuFiles,
+) !void {
     const selected = try @import("../backend/gpu/spirv_binary.zig").selectComputeEntry(gpa, bytes, entry);
     defer gpa.free(selected);
     if (files) |owned| try owned.write(gpa, io, image_path, selected) else try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = image_path, .data = selected });
-    return validateGpuImage(gpa, io, image_path);
 }
 
 /// Batch only entries selected and validated for this image. The converter
@@ -754,11 +828,10 @@ pub fn metalShaderSet(
     for (entries, outputs) |entry, *output| {
         const selected = try std.fmt.allocPrint(gpa, "{s}.{s}.spv", .{ path, entry });
         defer gpa.free(selected);
-        const failure = selectGpuEntry(gpa, io, bytes, entry, selected, files) catch |err| switch (err) {
+        writeGpuEntry(gpa, io, bytes, entry, selected, files) catch |err| switch (err) {
             error.EntryNotFound => continue,
             else => return err,
         };
-        if (failure) |refusal| return refusal;
         const input = try std.fmt.allocPrint(gpa, "{s}/{s}.spv", .{ directory, entry });
         defer gpa.free(input);
         try cwd.copyFile(selected, cwd, input, io, .{});
@@ -766,6 +839,9 @@ pub fn metalShaderSet(
         count += 1;
     }
     if (count == 0) return null;
+    // The validator recursively checks each .spv in the private directory.
+    // No converter runs until the entire set has passed Vulkan admission.
+    if (try validateGpuImage(gpa, io, directory)) |failure| return failure;
     const args = @import("../backend/gpu/metal_image.zig").directoryArgs(directory);
     if (try runTool(gpa, io, .metal_shader_converter, &args)) |failure| return failure;
     for (entries, outputs) |entry, *output| {
@@ -852,6 +928,27 @@ test "GPU images are serialized and checked against Vulkan" {
         defer gpa.free(bytes);
         try testing.expect(bytes.len >= 20);
         try testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, bytes[0..4], .little));
+        if (index == 2) {
+            var files: GpuFiles = .{};
+            defer files.deinit(gpa);
+            const profiles = [_]GpuProfile{
+                .{ .text = staged, .checked = checked, .image = image },
+                .{ .text = aggregate, .checked = try std.fs.path.join(gpa, &.{ source, "second.mlir" }), .image = try std.fs.path.join(gpa, &.{ source, "second.spv" }) },
+            };
+            defer gpa.free(profiles[1].checked);
+            defer gpa.free(profiles[1].image);
+            if (try gpuStructuredProfiles(gpa, io, &profiles, &files)) |failed| {
+                defer gpa.free(failed.output);
+                return error.UnexpectedGpuToolFailure;
+            }
+            const actual = try tmp.dir.readFileAlloc(io, "second.spv", gpa, .unlimited);
+            defer gpa.free(actual);
+            try testing.expectEqualSlices(u8, bytes, actual);
+            const actual_checked = try tmp.dir.readFileAlloc(io, "second.mlir", gpa, .unlimited);
+            defer gpa.free(actual_checked);
+            try testing.expectEqualSlices(u8, prepared, actual_checked);
+            try testing.expectEqual(@as(usize, 4), files.paths.items.len);
+        }
         if (index == 0) {
             const selection = try selectGpuEntry(gpa, io, bytes, "linea_map_other", image, null);
             if (selection) |failed| {
