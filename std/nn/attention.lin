@@ -6,6 +6,10 @@ import std.testing
 /// The dropout key addresses the first plane, then all time-by-time cells.
 /// Recording uses the existing differentiable matrix operations and replay.
 pub fn scaled_dot_product_attention(inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, planes: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    .Ok((scaled_attention_nodes(&graph, query, key, value, scale, planes, dropout: dropout, softmax: softmax)?).output)
+}
+
+fn scaled_attention_nodes(inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, planes: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[tensor.AttentionNodes, tensor.GradientError] {
     let q_shape = graph.node_shape(query)?
     let k_shape = graph.node_shape(key)?
     let v_shape = graph.node_shape(value)?
@@ -14,7 +18,7 @@ pub fn scaled_dot_product_attention(inout graph: tensor.GradientTape[Float32, 2]
     }
     let selected = copy(softmax).unwrap_or(graph.numerics().softmax())
     if planes == 1 && selected == .Strict {
-        return .Ok((&graph.causal_attention(query, key, value, scale, dropout: dropout, softmax: .Some(selected))?).output)
+        return &graph.causal_attention(query, key, value, scale, dropout: dropout, softmax: .Some(selected))
     }
     let columns = &graph.stacked_transpose(key, planes)?
     let scores = &graph.stacked_matmul(query, columns, planes)?
@@ -24,7 +28,8 @@ pub fn scaled_dot_product_attention(inout graph: tensor.GradientTape[Float32, 2]
         Some(pair) => &graph.dropout(probabilities, pair.0, pair.1)?,
         None => probabilities,
     }
-    &graph.stacked_matmul(effective, value, planes)
+    let output = &graph.stacked_matmul(effective, value, planes)?
+    .Ok(.{ scores = scaled, probabilities, output })
 }
 
 fn attention_shape(heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64) -> Result[[UInt64; 2], tensor.GradientError] {
@@ -53,6 +58,10 @@ pub fn causal_projected_attention[let heads: UInt64](inout graph: tensor.Gradien
 
 /// Runtime head count with the same checked recording and adjoints.
 pub fn causal_projected_attention_dynamic(inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    .Ok((projected_attention_nodes(&graph, query, key, value, scale, heads, time, windows, head_width, dropout: dropout, softmax: softmax)?).output)
+}
+
+fn projected_attention_nodes(inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[tensor.AttentionNodes, tensor.GradientError] {
     let shape = attention_shape(heads, time, windows, head_width)?
     if graph.node_shape(query)? != shape || graph.node_shape(key)? != shape || graph.node_shape(value)? != shape || graph.node_shape(scale)? != [UInt64(1), 1] {
         return .Err(.Shape)
@@ -63,10 +72,11 @@ pub fn causal_projected_attention_dynamic(inout graph: tensor.GradientTape[Float
     attend_head_planes(&graph, q, k, v, scale, heads, time, windows, shape, dropout, softmax)
 }
 
-fn attend_head_planes(inout graph: tensor.GradientTape[Float32, 2], q: UInt64, k: UInt64, v: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, shape: [UInt64; 2], dropout: Option[(tensor.Dropout, tensor.RandomKey)], softmax: Option[tensor.SoftmaxArithmetic]) -> Result[UInt64, tensor.GradientError] {
-    let attended = scaled_dot_product_attention(&graph, q, k, v, scale, windows * heads, dropout: dropout, softmax: softmax)?
-    let ordered = &graph.swap_row_groups(attended, heads, time)?
-    &graph.reshape(ordered, shape)
+fn attend_head_planes(inout graph: tensor.GradientTape[Float32, 2], q: UInt64, k: UInt64, v: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, shape: [UInt64; 2], dropout: Option[(tensor.Dropout, tensor.RandomKey)], softmax: Option[tensor.SoftmaxArithmetic]) -> Result[tensor.AttentionNodes, tensor.GradientError] {
+    let nodes = scaled_attention_nodes(&graph, q, k, v, scale, windows * heads, dropout: dropout, softmax: softmax)?
+    let ordered = &graph.swap_row_groups(nodes.output, heads, time)?
+    let output = &graph.reshape(ordered, shape)?
+    .Ok(.{ scores = nodes.scores, probabilities = nodes.probabilities, output })
 }
 
 // Extract one of the three token-major Q/K/V column ranges. The packed
@@ -84,6 +94,10 @@ pub fn causal_self_attention[let heads: UInt64](inout graph: tensor.GradientTape
 
 /// Runtime head count with the same checked recording and adjoints.
 pub fn causal_self_attention_dynamic(inout graph: tensor.GradientTape[Float32, 2], joined: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    .Ok((packed_attention_nodes(&graph, joined, scale, heads, time, windows, head_width, dropout: dropout, softmax: softmax)?).output)
+}
+
+fn packed_attention_nodes(inout graph: tensor.GradientTape[Float32, 2], joined: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[tensor.AttentionNodes, tensor.GradientError] {
     let shape = attention_shape(heads, time, windows, head_width)?
     let width = shape[1]
     if width > UInt64.max / 3 || shape[0] > UInt64.max / (width * 3) || graph.node_shape(joined)? != [shape[0], width * 3] {

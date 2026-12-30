@@ -94,21 +94,102 @@ fn observe_decoder(model: Parameters, graph: Graph, bindings: ParameterBindings,
     .Ok(values)
 }
 
+/// Nearest-rank percentiles of the population variance across features in
+/// each token row, pooled over all windows in the observation.
+@(copyable, derive(Release))
+pub struct ResidualPercentiles {
+    p50: Float64,
+    p90: Float64,
+    p99: Float64,
+}
+
+@(copyable, derive(Release))
+pub struct DecoderHeadProfile {
+    mean_peak: Float64,
+    mean_distance: Float64,
+    normalized_entropy: Option[Float64],
+    previous_mass: Option[Float64],
+    previous_peak_rate: Option[Float64],
+}
+
+@derive(Release)
+pub struct DecoderLayerDetail {
+    summary: DecoderLayerProfile,
+    input_variance: ResidualPercentiles,
+    after_attention_variance: ResidualPercentiles,
+    heads: mem.Vec[DecoderHeadProfile, mem.SystemAllocator],
+}
+
+fn residual_percentiles(matrix: tensor.HostMatrix) -> Result[ResidualPercentiles, TrainingError] {
+    let shape = matrix.dimensions()
+    let rows = shape[0]
+    let width = shape[1]
+    if rows == 0 || width == 0 {
+        return .Err(.InvalidState)
+    }
+    defer var values: mem.Vec[Float64] = mem.Vec.new()
+    &values.reserve(rows)?
+    for row in UInt64(0)..rows {
+        var moments = num.Moments.new()
+        for value in matrix.values().subspan(row * width, width).unwrap() {
+            &moments.add(Float64(*value))
+        }
+        let variance = moments.population_variance().unwrap()
+        if !variance.is_finite() {
+            return .Err(.Nonfinite)
+        }
+        &values.push(variance).unwrap()
+    }
+    &values.sort_by(Float64.total_less)
+    .Ok(.{ p50 = values[rows - rows / 2 - 1], p90 = values[rows - rows / 10 - 1], p99 = values[rows - rows / 100 - 1] })
+}
+
+// Each plane is one window and one head. Single-key queries contribute to
+// peak and distance, but have neither normalized entropy nor a previous key.
+fn head_profiles(matrix: tensor.HostMatrix, windows: UInt64, heads: UInt64, span: UInt64) -> Result[mem.Vec[DecoderHeadProfile], TrainingError] {
+    let rows = tensor.element_count([windows, heads, span]) else {
+        return .Err(.InvalidState)
+    }
+    if rows == 0 || matrix.dimensions() != [rows, span] {
+        return .Err(.InvalidState)
+    }
+    defer var result: mem.Vec[DecoderHeadProfile] = mem.Vec.new()
+    &result.reserve(heads)?
+    for head in UInt64(0)..heads {
+        var pool = tensor.AttentionDistribution.new()
+        var previous = Float64(0.0)
+        var peaks = UInt64(0)
+        for window in UInt64(0)..windows {
+            let first = (window * heads + head) * span
+            for query in UInt64(0)..span {
+                let values = matrix.values().subspan((first + query) * span, span).unwrap()
+                let row = tensor.CausalAttentionRow.new(values, query, 0.00001).map_err(|sink _error| TrainingError.InvalidState)?
+                &pool.include(row).map_err(|sink _error| TrainingError.InvalidState)?
+                if query > 0 {
+                    previous += row.lag_mass(1, 1).unwrap()
+                    if row.summary().peak_lag == 1 {
+                        peaks += 1
+                    }
+                }
+            }
+        }
+        let eligible = Float64(windows * (span - 1))
+        &result.push(.{
+            mean_peak = pool.mean_peak().unwrap(),
+            mean_distance = pool.mean_distance().unwrap(),
+            normalized_entropy = pool.normalized_entropy(),
+            previous_mass = if span > 1 { .Some(previous / eligible) } else { .None },
+            previous_peak_rate = if span > 1 { .Some(Float64(peaks) / eligible) } else { .None },
+        }).unwrap()
+    }
+    .Ok(result)
+}
+
 impl CausalDecoder {
     /// Evaluate one batch with dropout suppressed. Each observation is
     /// selected from the same packed graph used by the ordinary scorer.
     pub fn profile(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[mem.Vec[DecoderLayerProfile, mem.SystemAllocator], TrainingError] {
-        var scope = GraphScope.new()
-        defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers)
-        defer let bindings = model.bind(&graph, shapes_only: true)?
-        defer var trace: DecoderObservations = .{ mode = .Residuals, nodes = mem.Vec.new() }
-        let output = decoder_logits(&graph, self, bindings, ids, windows, span, &trace)?
-        defer var selected: mem.Vec[Value] = mem.Vec.new()
-        &selected.reserve(trace.nodes.length())?
-        for node in trace.nodes.as_slice() {
-            &selected.push(graph.value_at(*node)?).unwrap()
-        }
-        defer let values = observe_decoder(model, graph, bindings, output, selected.as_slice(), ids, device, workers)?
+        defer let values = self.profile_values(model, ids, windows, span, device, numerics, matrix_arithmetic, workers, .Residuals)?
         defer var result: mem.Vec[DecoderLayerProfile] = mem.Vec.new()
         &result.reserve(self.geometry.layers)?
         for layer in UInt64(0)..self.geometry.layers {
@@ -118,6 +199,38 @@ impl CausalDecoder {
             &result.push(summarize_decoder_layer(branches)?).unwrap()
         }
         .Ok(result)
+    }
+
+    /// Retain the actual attention probabilities for this batch only.
+    pub fn profile_details(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[mem.Vec[DecoderLayerDetail, mem.SystemAllocator], TrainingError] {
+        defer let values = self.profile_values(model, ids, windows, span, device, numerics, matrix_arithmetic, workers, .Detailed)?
+        defer var result: mem.Vec[DecoderLayerDetail] = mem.Vec.new()
+        &result.reserve(self.geometry.layers)?
+        for layer in UInt64(0)..self.geometry.layers {
+            let branches = values.as_slice().subspan(6 * layer, 6) else {
+                return .Err(.InvalidState)
+            }
+            let summary = summarize_decoder_layer(branches.subspan(0, 5).unwrap())?
+            let input_variance = residual_percentiles(branches[0])?
+            let after_attention_variance = residual_percentiles(branches[2])?
+            let heads = head_profiles(branches[5], windows, self.geometry.heads, span)?
+            &result.push(.{ summary, input_variance, after_attention_variance, heads }).unwrap()
+        }
+        .Ok(result)
+    }
+
+    fn profile_values(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture) -> Result[mem.Vec[tensor.HostMatrix], TrainingError] {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers)
+        defer let bindings = model.bind(&graph, shapes_only: true)?
+        defer var trace: DecoderObservations = .{ mode, nodes = mem.Vec.new() }
+        let output = decoder_logits(&graph, self, bindings, ids, windows, span, &trace)?
+        defer var selected: mem.Vec[Value] = mem.Vec.new()
+        &selected.reserve(trace.nodes.length())?
+        for node in trace.nodes.as_slice() {
+            &selected.push(graph.value_at(*node)?).unwrap()
+        }
+        observe_decoder(model, graph, bindings, output, selected.as_slice(), ids, device, workers)
     }
 }
 
@@ -136,4 +249,20 @@ test "decoder layer profile pools centered residuals and counts activation zeros
     testing.assert_eq(measured.activation_zeros, UInt64(4), "zero count")?
     testing.assert_close(measured.activation_rms, (Float64(8.0) / 6.0).sqrt(), .Absolute(0.000000000001), "activation RMS")?
     testing.assert(summarize_decoder_layer(observations.as_slice().subspan(0, 4).unwrap()).is_err(), "incomplete observation accepted")
+}
+
+test "decoder profile separates heads across windows and excludes the first query" {
+    defer let matrix = tensor.matrix([[Float32(1.0), 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [1.0, 0.0], [0.0, 1.0]]).unwrap()
+    defer let heads = head_profiles(matrix, 2, 2, 2).unwrap()
+    testing.assert_eq(copy(heads[0].previous_mass).unwrap(), Float64(0.75), "head zero")?
+    testing.assert_eq(copy(heads[0].previous_peak_rate).unwrap(), Float64(1.0), "ties choose first")?
+    testing.assert_eq(copy(heads[1].previous_mass).unwrap(), Float64(0.0), "head one")?
+    testing.assert_eq(heads[0].mean_distance, Float64(0.375), "all queries")?
+    defer let single = tensor.matrix([[Float32(1.0)]]).unwrap()
+    defer let one = head_profiles(single, 1, 1, 1).unwrap()
+    testing.assert(one[0].previous_mass.is_none() && one[0].normalized_entropy.is_none(), "single query")?
+    defer let rows = tensor.matrix([[Float32(0.0), 6.0], [0.0, 2.0], [0.0, 4.0]]).unwrap()
+    let stats = residual_percentiles(rows).unwrap()
+    testing.assert_eq(stats.p50, Float64(4.0), "median")?
+    testing.assert_eq(stats.p90, Float64(9.0), "upper tail")
 }

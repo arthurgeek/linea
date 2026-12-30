@@ -117,6 +117,7 @@ enum DecoderCapture {
     Ordinary,
     Cache,
     Residuals,
+    Detailed,
 }
 
 @derive(Release)
@@ -137,6 +138,7 @@ fn decoder_logits(inout graph: Graph, model: CausalDecoder, bindings: ParameterB
     let per_layer = match projections.mode {
         Cache => UInt64(2),
         Residuals => UInt64(5),
+        Detailed => UInt64(6),
         Ordinary => UInt64(0),
     }
     if per_layer != 0 {
@@ -165,14 +167,18 @@ fn decoder_logits(inout graph: Graph, model: CausalDecoder, bindings: ParameterB
         } else {
             projected
         }
-        let attended = block.attend(&graph, input, scale, span, windows, dropout: rules.probabilities)?
+        let attention = block.attention().attend_nodes(&graph, input, scale, span, windows, dropout: rules.probabilities)?
+        let attended = graph.wrap(attention.output)
         let branches = block.finish_branches(&graph, bindings, hidden, attended, attention_dropout: rules.attention, feed_forward_dropout: rules.feed_forward)?
-        if projections.mode == .Residuals {
+        if projections.mode == .Residuals || projections.mode == .Detailed {
             &staged.push(graph.node_id(hidden)?).unwrap()
             &staged.push(graph.node_id(branches.attention)?).unwrap()
             &staged.push(graph.node_id(branches.residual)?).unwrap()
             &staged.push(graph.node_id(branches.feed)?).unwrap()
             &staged.push(graph.node_id(branches.activated)?).unwrap()
+            if projections.mode == .Detailed {
+                &staged.push(attention.probabilities).unwrap()
+            }
         }
         hidden = copy(branches.output)
     }

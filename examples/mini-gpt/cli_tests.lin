@@ -150,10 +150,12 @@ test "canonical CLI resolves evaluation and generation requests" {
     testing.assert(evaluation.corpus == "corpus", "evaluation corpus changed")?
     testing.assert(evaluation.span.is_none() && evaluation.samples == 0 && evaluation.seed == 17, "evaluation defaults changed")?
     testing.assert(evaluation.training_seed == .Some(UInt64(23)) && !evaluation.profile, "probe defaults changed")?
-    let explicit = ["evaluate", "model", "data file", "--training-probe", "--training-seed", "0", "--provenance", "receipt file", "--profile"]
+    testing.assert_eq(evaluation.profile_windows, UInt64(1), "profile default")?
+    let explicit = ["evaluate", "model", "data file", "--training-probe", "--training-seed", "0", "--provenance", "receipt file", "--profile", "--profile-windows", "2"]
     defer let explicit_matches = parse_cli_test(explicit.as_slice())
     let probe = EvaluationInvocation.decode(*derived_evaluation(explicit_matches)).unwrap()
     testing.assert(probe.training_seed == .Some(UInt64(0)) && probe.profile, "explicit probe settings changed")?
+    testing.assert_eq(probe.profile_windows, UInt64(2), "explicit profile windows")?
     testing.assert(probe.corpus == "data file" && probe.provenance == .Some("receipt file"), "evaluation paths changed")?
     let generate = ["generate", "model", "prompt", "--top-k", "200"]
     defer let gen_matches = parse_cli_test(generate.as_slice())

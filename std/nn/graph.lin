@@ -482,14 +482,28 @@ impl[let heads: UInt64] CausalSelfAttention[heads] {
     /// Build the existing semantic attention operation over projections from
     /// this recording, preserving the packed or separate physical layout.
     pub fn attend(self: Self, inout graph: Graph, projected: AttentionProjectionValues, scale: Value, time: UInt64, windows: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let nodes = self.attend_nodes(&graph, projected, scale, time, windows, dropout: dropout, softmax: softmax)?
+        .Ok(graph.wrap(nodes.output))
+    }
+
+    fn attend_nodes(self: Self, inout graph: Graph, projected: AttentionProjectionValues, scale: Value, time: UInt64, windows: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[tensor.AttentionNodes, tensor.GradientError] where carries(graph) {
         let count = if heads == 0 {
             self.head_count
         } else {
             heads
         }
+        let factor = graph.node_id(scale)?
         match read projected {
-            Packed(joined) => &graph.causal_attention_dynamic(joined, scale, count, time, windows, self.head_width, dropout: dropout, softmax: softmax),
-            Separate(q, k, v) => &graph.causal_projected_attention_dynamic(q, k, v, scale, count, time, windows, self.head_width, dropout: dropout, softmax: softmax),
+            Packed(joined) => {
+                let source = graph.node_id(joined)?
+                packed_attention_nodes(&graph.tape, source, factor, count, time, windows, self.head_width, dropout: dropout, softmax: softmax)
+            },
+            Separate(query, key, value) => {
+                let q = graph.node_id(query)?
+                let k = graph.node_id(key)?
+                let v = graph.node_id(value)?
+                projected_attention_nodes(&graph.tape, q, k, v, factor, count, time, windows, self.head_width, dropout: dropout, softmax: softmax)
+            },
         }
     }
 

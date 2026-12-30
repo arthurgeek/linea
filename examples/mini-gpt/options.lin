@@ -196,6 +196,7 @@ struct EvaluationInvocation {
     seed: UInt64,
     training_seed: Option[UInt64],
     profile: Bool,
+    profile_windows: UInt64,
     provenance: Option[Str],
 }
 
@@ -207,10 +208,18 @@ impl EvaluationInvocation {
         let seed = value_of[UInt64](values.seed.view(), "--seed")?
         let probe_seed = supplied[UInt64](values.training_seed, "--training-seed")?
         let probe = values.probe
-        EvaluationInvocation.new(corpus, span, samples, seed, probe, probe_seed, values.profile, option_view(values.provenance))
+        let count = supplied[UInt64](values.profile_windows, "--profile-windows")?
+        if count.is_some() && !values.profile {
+            return .Err(.InvalidValue("--profile-windows requires --profile"))
+        }
+        let profile_windows = count.unwrap_or(1)
+        if profile_windows == 0 {
+            return .Err(.InvalidValue("--profile-windows must be positive"))
+        }
+        EvaluationInvocation.new(corpus, span, samples, seed, probe, probe_seed, values.profile, profile_windows, option_view(values.provenance))
     }
 
-    fn new(corpus: Str, span: Option[UInt64], samples: UInt64, seed: UInt64, probe: Bool, probe_seed: Option[UInt64], profile: Bool, provenance: Option[Str]) -> Result[Self, cli.CliError] where carries(.Ok: corpus, provenance) {
+    fn new(corpus: Str, span: Option[UInt64], samples: UInt64, seed: UInt64, probe: Bool, probe_seed: Option[UInt64], profile: Bool, profile_windows: UInt64, provenance: Option[Str]) -> Result[Self, cli.CliError] where carries(.Ok: corpus, provenance) {
         if probe_seed.is_some() && !probe {
             return .Err(.InvalidValue("--training-seed requires --training-probe"))
         }
@@ -219,7 +228,7 @@ impl EvaluationInvocation {
         } else {
             .None
         }
-        .Ok(.{ corpus = copy(corpus), span = copy(span), samples, seed, training_seed, profile, provenance = copy(provenance) })
+        .Ok(.{ corpus = copy(corpus), span = copy(span), samples, seed, training_seed, profile, profile_windows, provenance = copy(provenance) })
     }
 }
 

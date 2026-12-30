@@ -113,9 +113,12 @@ struct EvaluationArguments {
     /// validation sample seed
     @cli.option("--seed")
     seed: String = "17",
-    /// report the first validation window's layer statistics
+    /// report residual, activation and attention statistics
     @cli.option("--profile")
     profile: Bool,
+    /// number of validation windows to profile together (default 1)
+    @cli.option("--profile-windows")
+    profile_windows: Option[String],
     /// compare with training windows at matched query positions
     @cli.option("--training-probe")
     probe: Bool,

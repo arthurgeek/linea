@@ -257,7 +257,7 @@ fn backend_name(device: Option[gpu.Device]) -> Result[Str, AppError] {
 }
 
 fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, bytes: mem.Slice[UInt8], protocol: Option[Str]) -> Result[UInt8, AppError] {
-    let { corpus, span, samples, seed, training_seed, profile, provenance } = invocation
+    let { corpus, span, samples, seed, training_seed, profile, profile_windows, provenance } = invocation
     let config = resolve_policy(info.config, request, archived: true)
     defer let dataset = load_dataset(corpus, config)?
     defer let device = request.device.open()?
@@ -267,19 +267,42 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     }
     defer let model = restore_model(config, archive, info.kind)?
     defer let windows = nn.EvaluationWindows.new(dataset.validation(), span.unwrap_or(config.geometry.context), samples: samples, seed: seed)?
+    if profile && (profile_windows > windows.length() || profile_windows > config.batch.physical()) {
+        return .Err(.Configuration)
+    }
     let regions = config.evaluation_regions(dataset, include_training: training_seed.is_some())?
     let (result, elapsed) = evaluate_decoder(config, model.parameters, model.layers, regions, windows, device, training_seed: training_seed, timed: protocol.is_some())?
     let mean = result.loss
     if profile {
         let (start, skip) = windows.at(0).unwrap()
-        let ids = dataset.validation().subspan(start, windows.span()).unwrap()
-        defer let profiles = model.layers.profile(model.parameters, ids, 1, windows.span(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
-        io.println("profile validation start {start} context {windows.span()} first scored query {skip}")?
+        defer var ids: mem.Vec[UInt32] = mem.Vec.new()
+        &ids.reserve(profile_windows * windows.span())?
+        for index in UInt64(0)..profile_windows {
+            let (offset, _) = windows.at(index).unwrap()
+            &ids.append_slice(dataset.validation().subspan(offset, windows.span()).unwrap())?
+        }
+        defer let profiles = model.layers.profile_details(model.parameters, ids.as_slice(), profile_windows, windows.span(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
+        io.println("profile validation start {start} context {windows.span()} first scored query {skip} windows {profile_windows}")?
         for layer in UInt64(0)..profiles.length() {
-            let row = profiles.as_slice().get(layer).unwrap()
+            let detail = profiles.as_slice().get(layer).unwrap()
+            let row = copy(detail.summary)
             io.println("layer {layer} activation RMS {row.activation_rms:.6} zeros {row.activation_zeros} of {row.activation_count}")?
             for (name, branch) in [("attention", copy(row.attention)), ("feed", copy(row.feed_forward))] {
                 io.println("{name} residual RMS {branch.left_rms:.6} variance {branch.left_variance:.6} branch RMS {branch.right_rms:.6} variance {branch.right_variance:.6} covariance {branch.covariance:.6}")?
+            }
+            for (name, variance) in [("input", copy(detail.input_variance)), ("after attention", copy(detail.after_attention_variance))] {
+                io.println("{name} row variance p50 {variance.p50:.6} p90 {variance.p90:.6} p99 {variance.p99:.6}")?
+            }
+            for head in UInt64(0)..detail.heads.length() {
+                let stats = detail.heads.as_slice().get(head).unwrap()
+                if windows.span() == 1 {
+                    io.println("head {head} peak {stats.mean_peak:.6} distance {stats.mean_distance:.6} entropy and previous key unavailable")?
+                } else {
+                    let entropy = copy(stats.normalized_entropy).unwrap()
+                    let previous = copy(stats.previous_mass).unwrap()
+                    let rate = copy(stats.previous_peak_rate).unwrap()
+                    io.println("head {head} peak {stats.mean_peak:.6} distance {stats.mean_distance:.6} normalized entropy {entropy:.6} previous mass {previous:.6} previous peak rate {rate:.6}")?
+                }
             }
         }
     }

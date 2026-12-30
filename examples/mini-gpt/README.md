@@ -72,8 +72,16 @@ in bits per byte. Both accepted encodings map exactly one byte to each token.
 The receipt identifies the archive kind and schema, source and evaluation
 execution, physical and effective batches, validation geometry, token identity
 and probe seed. It also records the most recent numerical continuation.
-The optional profile reports the first validation window's
-residual and branch statistics for each layer.
+Use `--profile` to observe the first validation window, or add
+`--profile-windows N` to pool the first N selected windows, up to the
+physical batch size. Scoring still uses the entire requested selection.
+The profile includes all queries in those windows, including repeated
+prefixes. It reports per-layer activation and branch statistics and
+nearest-rank p50, p90 and p99 of the variance across features in each
+residual row. Each head reports mean peak probability, mean distance in
+tokens, entropy divided by the log of the visible key count, and the
+mean probability and peak frequency of the immediately preceding token.
+Entropy and previous-token statistics exclude the first query of each window.
 
 ```fish
 ./mini-gpt describe step100.safetensors
