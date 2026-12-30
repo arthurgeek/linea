@@ -1121,6 +1121,12 @@ of squared residuals across all rows and output columns. For a custom loss,
 callback once with the graph, prediction and target. Return a scalar graph
 value, for example by reducing the elementwise loss with `&graph.mean(values)`.
 Both methods use the same prepared execution and optimizer as classification.
+For changing batches, use `trainer.fit_regression_batches(&sample, updates: n)`
+or `trainer.fit_objective_batches(&sample, &loss, updates: n, identity: name)`.
+The sampler receives the update index and mutable input and target matrices.
+Fill both matrices on every call. The trainer records the objective once,
+validates each target batch and refreshes both bindings before the update.
+The batch geometry stays fixed for the duration of the call.
 An exact checkpoint binds the objective that produced its optimizer moments.
 Classification is the default when restoring. For regression, pass
 `objective: .MeanSquaredError` to `restore_model` or `restore_model_file`.

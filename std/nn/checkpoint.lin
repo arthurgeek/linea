@@ -24,6 +24,19 @@ pub enum CheckpointError {
     Contract,
 }
 
+fn valid_supervised_clock(objective: Str, updates: UInt64, samples: UInt64) -> Bool {
+    samples >= updates && (objective != "untrained-v1" || (updates == 0 && samples == 0))
+}
+
+fn initial_moments(values: mem.Slice[Float32]) -> Bool {
+    for index in UInt64(0)..values.length() {
+        if values[index] != 0.0 {
+            return false
+        }
+    }
+    true
+}
+
 fn numerical_contract(numerics: Numerics) -> Str {
     match numerics {
         Strict => "strict-v1",
@@ -333,6 +346,9 @@ impl SupervisedTrainer {
         if architecture.length() == 0 || objective.length() == 0 || !clipping.valid() || self.model.length() == 0 || !self.optimizer.matches_model(self.model) || batch_size == 0 || batch_size > count {
             return .Err(.Contract)
         }
+        if !valid_supervised_clock(objective, self.optimizer.states()[0].steps(), self.optimizer.samples_seen()) {
+            return .Err(.Contract)
+        }
         if count > (UInt64.max - 96) / 8 {
             return .Err(.Contract)
         }
@@ -377,7 +393,7 @@ impl SupervisedTrainer {
             return .Err(.Contract)
         }
         defer let saved = archive.values[UInt64, 1]("sampling.state", [UInt64(8)])?
-        if saved[0] != sample_count || saved[4] != batch_size || (objective == "untrained-v1" && saved[3] != 0) {
+        if saved[0] != sample_count || saved[4] != batch_size || !valid_supervised_clock(objective, saved[3], saved[7]) {
             return .Err(.Contract)
         }
         let archived = GradientClipping.from_checkpoint_words(saved[5], saved[6])?
@@ -387,10 +403,7 @@ impl SupervisedTrainer {
         }
         let permutation = archive.values[UInt64, 1]("sampling.order", [sample_count])?
         defer let sampler = num.EpochSampler.restore(permutation, saved[1], saved[2])?
-        defer var session = SupervisedTrainer.restore_checkpoint_parameters(parameters, archive, saved[3])?
-        if saved[7] < saved[3] {
-            return .Err(.Contract)
-        }
+        var session = SupervisedTrainer.restore_checkpoint_parameters(parameters, archive, saved[3])?
         session.optimizer.supervised_samples = saved[7]
         .Ok((session, sampler, policy))
     }
@@ -401,6 +414,9 @@ impl SupervisedTrainer {
         for slot in UInt64(0)..self.model.length() {
             let state = borrow self.optimizer.states()[slot]
             state.check_moments()?
+            if state.steps() == 0 && (!initial_moments(state.first_moment()) || !initial_moments(state.second_moment())) {
+                return .Err(.Contract)
+            }
             for length in [self.model.values(slot).unwrap().length(), state.first_moment().length(), state.second_moment().length()] {
                 if length > (UInt64.max - payload) / 4 {
                     return .Err(.Contract)
@@ -451,6 +467,9 @@ impl SupervisedTrainer {
             defer var state = group.state_in(mem.system(), parameter.shape())?
             defer let first = archive.values[Float32, 1](first_name.view(), [state.first_moment().length()])?
             defer let second = archive.values[Float32, 1](second_name.view(), [state.second_moment().length()])?
+            if updates == 0 && (!initial_moments(first.as_slice()) || !initial_moments(second.as_slice())) {
+                return .Err(.Contract)
+            }
             &state.restore(updates, first.as_slice(), second.as_slice())?
             &entries.push(NamedOptimizerState.new(parameter.duplicate()?, state)?).unwrap()
         }
@@ -642,6 +661,8 @@ test "supervised checkpoint restores moments, sampling cursor and exact CPU cont
     let _ = (&sampler.next[2]()).unwrap()
     let digest: [UInt8; 32] = mem.filled(12)
     defer let bytes = first.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    defer let untrained = first.checkpoint(sampler, digest, batch_size: 2, objective: "untrained-v1")
+    testing.assert(untrained.is_err(), "trained checkpoint claimed an untrained objective")?
     defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
     let (restored, sampling) = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), archive, digest, sample_count: 5, batch_size: 2).unwrap()
     defer let continued = restored

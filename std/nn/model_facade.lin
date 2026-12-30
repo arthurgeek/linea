@@ -356,10 +356,10 @@ impl[M: Module] ModuleTrainer[M] {
 
     pub fn fit[let rows: UInt64, let columns: UInt64](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns] {
         let classes = copy(labels)
-        var objective = inout [classes] |inout graph: Graph, prediction: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             &graph.cross_entropy(prediction, classes.as_slice())
         }
-        self.for_objective(.Classification, updates)?.fit_fixed(inputs, .Some(copy(labels)), &objective, updates)
+        self.for_objective(.Classification, updates)?.fit_fixed(inputs, .Some(copy(labels)), .None, &objective, updates)
     }
 
     /// Train against continuous targets with a mean over all rows and outputs.
@@ -370,6 +370,69 @@ impl[M: Module] ModuleTrainer[M] {
             &graph.mean(squared)
         }
         self.for_objective(.MeanSquaredError, updates)?.fit_continuous(inputs, targets, &loss, updates)
+    }
+
+    /// A single recording, with distinct mutable input and target bindings.
+    /// The sampler fills one complete batch per update. Validation precedes
+    /// either binding refresh, including on resident execution.
+    pub fn fit_regression_batches[let rows: UInt64, let columns: UInt64, let outputs: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout targets: [[Float32; outputs]; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[Self, E] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
+        var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            let error = &graph.subtract(prediction, target)?
+            let squared = &graph.multiply(error, error)?
+            &graph.mean(squared)
+        }
+        self.fit_continuous_batches(&sample, &loss, updates, .MeanSquaredError)
+    }
+
+    pub fn fit_objective_batches[let rows: UInt64, let columns: UInt64, let outputs: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout targets: [[Float32; outputs]; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sample: B, inout loss: F, updates: UInt64, identity: Str) -> Result[Self, E] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
+        defer let trainer = self
+        let contract = TrainingObjective.custom(identity) else {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        trainer.fit_continuous_batches(&sample, &loss, updates, contract)
+    }
+
+    fn fit_continuous_batches[let rows: UInt64, let columns: UInt64, let outputs: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout targets: [[Float32; outputs]; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sample: B, inout loss: F, updates: UInt64, contract: TrainingObjective) -> Result[Self, E] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
+        defer let trainer = self.for_objective(contract, updates).map_err(|sink err| E.from(err))?
+        if rows == 0 || outputs == 0 || columns == 0 {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        let optimizer = borrow trainer.session.optimizer
+        if optimizer.states().length() == 0 || updates > UInt64.max - optimizer.states()[0].steps() || updates > (UInt64.max - optimizer.samples_seen()) / rows {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        if updates == 0 {
+            return .Ok(trainer)
+        }
+        var inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
+        var targets: [[Float32; outputs]; rows] = mem.filled(mem.filled[Float32, outputs](0.0))
+        &sample(0, &inputs, &targets)?
+        if !state_dict_finite(targets.as_slice().flatten()) {
+            return .Err(E.from(TrainingError.Nonfinite))
+        }
+        var objective = inout [inout loss] |inout graph: Graph, prediction: Value, bound: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            let result = &loss(&graph, prediction, copy(bound).unwrap())?
+            .Ok(graph.wrap(graph.node_id(result)?))
+        }
+        let (trained, _) = trainer.with_objective(
+            inputs,
+            .None,
+            .Some(targets.as_slice().flatten()),
+            &objective,
+            inout [inout sample, updates] |inout training| -> Result[(), E] {
+                var next_targets: [[Float32; outputs]; rows] = mem.filled(mem.filled[Float32, outputs](0.0))
+                let _ = &training.step().map_err(|sink err| E.from(err))?
+                for index in UInt64(1)..updates {
+                    &sample(index, &training.inputs, &next_targets)?
+                    if !state_dict_finite(next_targets.as_slice().flatten()) {
+                        return .Err(E.from(TrainingError.Nonfinite))
+                    }
+                    let _ = &training.step_impl(changed: true, continuous: .Some(next_targets.as_slice().flatten())).map_err(|sink err| E.from(err))?
+                }
+                .Ok(())
+            },
+        )?
+        .Ok(trained)
     }
 
     /// Record a scalar objective once for a fixed batch on either device.
@@ -396,15 +459,15 @@ impl[M: Module] ModuleTrainer[M] {
         if !state_dict_finite(targets.as_slice().flatten()) {
             return .Err(.Nonfinite)
         }
-        var objective = inout [targets, inout loss] |inout graph: Graph, prediction: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            let target = &graph.input(targets.as_slice().flatten(), [rows, outputs])?
+        var objective = inout [inout loss] |inout graph: Graph, prediction: Value, bound: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            let target = copy(bound).unwrap()
             let result = &loss(&graph, prediction, target)?
             .Ok(graph.wrap(graph.node_id(result)?))
         }
-        trainer.fit_fixed(inputs, .None, &objective, updates)
+        trainer.fit_fixed(inputs, .None, .Some(targets.as_slice().flatten()), &objective, updates)
     }
 
-    fn fit_fixed[let rows: UInt64, let columns: UInt64, F: inout fn(inout graph: Graph, prediction: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], labels: Option[[UInt32; rows]], inout objective: F, updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
+    fn fit_fixed[let rows: UInt64, let columns: UInt64, F: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: F, updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
         defer let trainer = self
         if rows == 0 || columns == 0 || !trainer.session.optimizer.matches_model(trainer.session.model) || trainer.session.model.length() == 0 || updates > UInt64.max - trainer.session.optimizer.states()[0].steps() {
             return .Err(.InvalidState)
@@ -415,6 +478,7 @@ impl[M: Module] ModuleTrainer[M] {
         let result = trainer.with_objective(
             inputs,
             labels,
+            continuous,
             &objective,
             inout [updates] |inout training| -> Result[(), FixedStepError] {
                 for _ in UInt64(0)..updates {
@@ -589,7 +653,66 @@ fn regression_moments(device: gpu.DeviceRequest) -> Result[Bool, TrainingError] 
     .Ok(correct_metrics && states[0].steps() == 1 && states[0].first_moment() == [Float32(-1.75), -2.5].as_slice() && states[1].first_moment() == [Float32(-1.0), -1.5].as_slice())
 }
 
+fn changing_regression(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    let inputs = [[Float32(1.0)], [2.0]]
+    let targets = [[Float32(0.0)], [3.0]]
+    let next_inputs = [[Float32(-3.0)], [0.5]]
+    let next_targets = [[Float32(2.0)], [-1.0]]
+    let first = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap()
+    let second = first.fit_regression(inputs, targets, updates: 1).unwrap()
+    defer let expected = second.fit_regression(next_inputs, next_targets, updates: 1).unwrap()
+    var sample = inout [inputs, targets, next_inputs, next_targets] |index: UInt64, inout x: [[Float32; 1]; 2], inout y: [[Float32; 1]; 2]| -> Result[(), FixedStepError] {
+        if index == 0 {
+            x = copy(inputs)
+            y = copy(targets)
+        } else {
+            x = copy(next_inputs)
+            y = copy(next_targets)
+        }
+        .Ok(())
+    }
+    defer let actual = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_regression_batches(&sample, updates: 2).unwrap()
+    var recordings = UInt64(0)
+    var custom = inout [inout recordings] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        recordings += 1
+        let difference = &graph.subtract(prediction, target)?
+        let square = &graph.multiply(difference, difference)?
+        &graph.mean(square)
+    }
+    defer let streamed = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_objective_batches(&sample, &custom, updates: 2, identity: "squared-v1").unwrap()
+    testing.assert_eq(recordings, UInt64(1), "objective recorded on every update")?
+    testing.assert_eq(streamed.parameters().values(0).unwrap(), expected.parameters().values(0).unwrap(), "custom objective read stale values")?
+    var independent = inout [] |inout graph: Graph, prediction: Value, _target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        &graph.mean(prediction)
+    }
+    defer let fixed = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_objective(inputs, targets, &independent, updates: 1).unwrap()
+    defer let no_target = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_objective_batches(&sample, &independent, updates: 2, identity: "prediction-mean-v1").unwrap()
+    testing.assert_eq(no_target.session.optimizer_state().states()[0].steps(), UInt64(2), "pruned target lost updates")?
+    testing.assert_eq(fixed.session.optimizer_state().states()[0].steps(), UInt64(1), "pruned fixed target lost update")?
+    var calls = UInt64(0)
+    var malformed = inout [inout calls] |index: UInt64, inout _x: [[Float32; 1]; 2], inout y: [[Float32; 1]; 2]| -> Result[(), FixedStepError] {
+        calls += 1
+        if index == 1 {
+            y[0][0] = Float32.from_bits(2143289344)
+        }
+        .Ok(())
+    }
+    defer let overflow = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_regression_batches(&malformed, updates: UInt64.max)
+    testing.assert(overflow.is_err(), "overflow accepted")?
+    defer let refused = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_regression_batches(&malformed, updates: 3)
+    testing.assert(match read refused { Err(Training(Nonfinite)) => true, _ => false }, "late nonfinite target accepted")?
+    testing.assert_eq(calls, UInt64(2), "overflow consumed a sample or sampling continued after invalid data")?
+    testing.assert_eq(actual.parameters().values(0).unwrap(), expected.parameters().values(0).unwrap(), "stale continuous inputs")?
+    testing.assert_eq(actual.parameters().values(1).unwrap(), expected.parameters().values(1).unwrap(), "stale targets")?
+    let observed = actual.session.optimizer_state().states()
+    let reference = expected.session.optimizer_state().states()
+    testing.assert_eq(observed[0].first_moment(), reference[0].first_moment(), "continuous first moment")?
+    testing.assert_eq(observed[0].second_moment(), reference[0].second_moment(), "continuous second moment")
+}
+
 test "regression CPU averages over rows and outputs and rejects nonscalar objectives" {
+    changing_regression(.Cpu)?
     testing.assert(regression_moments(.Cpu).unwrap(), "mean squared error gradient")?
     let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
     let model = dense_rows("output", [[Float32(0.0)]], [Float32(0.0)])
@@ -630,6 +753,7 @@ test "regression GPU averages over rows and outputs" {
     match regression_moments(.Gpu) {
         Ok(matches) => {
             testing.assert(matches, "resident mean squared error gradient")?
+            changing_regression(.Gpu)?
             check_regression_targets(.Gpu)
         },
         Err(Device(Unavailable)) => .Err(testing.skip("GPU device unavailable")),
