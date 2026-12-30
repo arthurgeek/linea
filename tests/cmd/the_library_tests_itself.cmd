@@ -6,7 +6,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   $ for part in 1 2 3 4; do
   >     linea test "$LINEA_ROOT"/std --shard "$part/4" >> out || exit 1
   > done
-  $ awk -v parts=4 -v expected=2934 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=4 -v expected=2935 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1913,6 +1913,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.construction rolls back nested registrations aliases and streams
   ok    nn.decoder dropout rejects impossible geometry before allocating streams
   ok    nn.decoder layer profile pools centered residuals and counts activation zeros
+  ok    nn.decoder profile separates heads across windows and excludes the first query
   ok    nn.decoder window admission bounds the packed projection independently of activations
   ok    nn.derived nested models preserve explicit hierarchical parameter paths and tied slots
   ok    nn.direct canonical parameter aliases and values reject mismatched handles
@@ -2942,4 +2943,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2716 passed, 0 failed
+  non-GPU: 2717 passed, 0 failed
