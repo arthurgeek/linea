@@ -73,6 +73,10 @@ fn freeImage(gpa: std.mem.Allocator, image: backend.Image) void {
 /// Successful host builds and temporary test actions settle only the files
 /// explicitly recorded while preparing this invocation.
 pub fn removeRecordedInputs(io: std.Io, files: []const []const u8) void {
+    // The worker may have been cancelled between creating the file and
+    // handing it to the parent. Cleanup must still reach every owned path.
+    const previous = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(previous);
     for (files) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
 }
 
@@ -418,6 +422,27 @@ test "driver compilation GPU cleanup removes only recorded outputs" {
     try t.expectEqualStrings("unrelated", preserved);
 }
 
+// Inject failures only into the parent allocator. Workers keep their real
+// private arenas and tools, so a refusal can occur after every image exists.
+fn checkImageHandoff(gpa: std.mem.Allocator, module: *const mir.Module, prefix: []const u8, sources: []const backend.Source, keep: bool, paths: []const []const u8) !void {
+    const io = std.testing.io;
+    const result = prepareSources(gpa, io, module, prefix, keep, false, false, sources, 2) catch |err| {
+        for (paths) |path| try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+        return err;
+    };
+    var prepared = result.images;
+    defer prepared.deinit(gpa);
+    defer removeRecordedInputs(io, prepared.files.paths.items);
+    try std.testing.expectEqual(sources.len, prepared.images.len);
+    for (paths) |path| {
+        if (keep) {
+            try std.Io.Dir.cwd().access(io, path, .{});
+        } else {
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+        }
+    }
+}
+
 test "driver GPU parallel preparation preserves source order and cleans failed batches" {
     if (!@import("build_options").gpu) return error.SkipZigTest;
     const t = std.testing;
@@ -462,6 +487,9 @@ test "driver GPU parallel preparation preserves source order and cleans failed b
         try t.expectEqualSlices(u8, original.bytes, image.bytes);
     }
     removeRecordedInputs(io, parallel.files.paths.items);
+    for ([_]bool{ false, true }) |keep| {
+        try t.checkAllAllocationFailures(gpa, checkImageHandoff, .{ &module, prefix, sources[0..], keep, parallel.files.paths.items });
+    }
     sources[1].mlir = "invalid";
     const failure = (try prepareSources(gpa, io, &module, prefix, false, false, false, &sources, 2)).failure;
     defer gpa.free(failure.output);
