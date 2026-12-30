@@ -1431,8 +1431,11 @@ in model order. Each observation reports RMS, within-row variance and
 covariance for the residual and update at both additions, and the RMS,
 element count and zero count after activation. Profiling selects
 intermediates of the original packed forward computation. The plan retains
-the selected outputs. The host staging buffer holds one layer at a time,
-including the attention probabilities for `profile_details`. Use bounded
+the selected outputs. On a GPU, activation RMS uses the scaled gradient
+norm reduction and zero counts use exact sums of bounded row segments.
+Only the norm scalars and one count per segment are read back. The host
+staging buffer holds residuals for one layer at a time, including the
+attention probabilities for `profile_details`. Use bounded
 batches when observing deep or wide models. To compare attention over
 specific positions, pass one half-open `AttentionQueryRange` per window
 to `profile_details` through `attention_queries`. Each range selects

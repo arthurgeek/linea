@@ -33,13 +33,16 @@ fn residual_statistics(residual: tensor.HostMatrix, branch: tensor.HostMatrix) -
     .Ok(stats.summary().unwrap())
 }
 
-fn summarize_decoder_layer(values: mem.Slice[tensor.HostMatrix]) -> Result[DecoderLayerProfile, TrainingError] {
-    if values.length() != 5 || values[4].dimensions()[0] != values[0].dimensions()[0] {
-        return .Err(.InvalidState)
-    }
-    let attention = residual_statistics(values[0], values[1])?
-    let feed_forward = residual_statistics(values[2], values[3])?
-    let activated = values[4].values()
+@(copyable, derive(Release))
+struct ActivationStatistics {
+    rows: UInt64,
+    count: UInt64,
+    zeros: UInt64,
+    rms: Float64,
+}
+
+fn host_activation(matrix: tensor.HostMatrix) -> Result[ActivationStatistics, TrainingError] {
+    let activated = matrix.values()
     var energy = tensor.ActivationRms.new()
     &energy.include(activated).map_err(|sink _error| TrainingError.Nonfinite)?
     let rms = energy.value() else {
@@ -51,7 +54,70 @@ fn summarize_decoder_layer(values: mem.Slice[tensor.HostMatrix]) -> Result[Decod
             zeros += 1
         }
     }
-    .Ok(.{ attention, feed_forward, activation_rms = rms, activation_count = energy.count(), activation_zeros = zeros })
+    .Ok(.{ rows = matrix.dimensions()[0], count = energy.count(), zeros, rms })
+}
+
+fn activation_zero(value: Float32) -> Float32 where carries() {
+    if value == 0.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+// Reuse the scaled norm reduction used for clipping. Sum zero indicators
+// in pieces small enough that every partial count is exact in Float32.
+fn resident_activation(sink input: gpu.Pending[mem.GpuBuffer, Float32, 2]) -> Result[ActivationStatistics, TrainingError] {
+    defer let values = input
+    let shape = values.dimensions()
+    let count = tensor.element_count(shape) else {
+        return .Err(.InvalidState)
+    }
+    if count == 0 {
+        return .Err(.InvalidState)
+    }
+    defer let flags = values.retain_output()?.map(activation_zero)?
+    var zeros = UInt64(0)
+    var column = UInt64(0)
+    while column < shape[1] {
+        let remaining = shape[1] - column
+        let width = if remaining > 16777216 {
+            UInt64(16777216)
+        } else {
+            remaining
+        }
+        let part = if width == shape[1] {
+            flags.retain_output()?.sum_axis_blocked(1, 256)?
+        } else {
+            flags.retain_output()?.slice([UInt64(0), column], [shape[0], width])?.then_sum_axis_blocked(1, 256)?
+        }
+        defer let totals = part.wait()?
+        defer let rows = gpu.download(totals)?
+        if rows.length() != shape[0] {
+            return .Err(.InvalidState)
+        }
+        for n in rows.as_slice() {
+            if !(*n >= 0.0 && *n <= Float32(width)) {
+                return .Err(.InvalidState)
+            }
+            zeros += UInt64(*n)
+        }
+        column += width
+    }
+    defer var operands: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    &operands.reserve(1)?
+    &operands.push(values).unwrap()
+    let norm = gpu.wait_gradient_norm(operands.as_slice())?
+    .Ok(.{ rows = shape[0], count, zeros, rms = norm.value() / Float64(count).sqrt() })
+}
+
+fn summarize_decoder_layer(values: mem.Slice[tensor.HostMatrix], activation: ActivationStatistics) -> Result[DecoderLayerProfile, TrainingError] {
+    if values.length() != 4 || activation.rows != values[0].dimensions()[0] {
+        return .Err(.InvalidState)
+    }
+    let attention = residual_statistics(values[0], values[1])?
+    let feed_forward = residual_statistics(values[2], values[3])?
+    .Ok(.{ attention, feed_forward, activation_rms = activation.rms, activation_count = activation.count, activation_zeros = activation.zeros })
 }
 
 /// Nearest-rank percentiles of the population variance across features in
@@ -203,19 +269,20 @@ impl CausalDecoder {
             matrix_arithmetic,
             workers,
             .Detailed,
-            [windows, heads, span, attention_queries] |branches: mem.Slice[tensor.HostMatrix]| -> Result[DecoderLayerDetail, TrainingError] {
-                let summary = summarize_decoder_layer(branches.subspan(0, 5).unwrap())?
+            [windows, heads, span, attention_queries] |branches: mem.Slice[tensor.HostMatrix], activation: ActivationStatistics| -> Result[DecoderLayerDetail, TrainingError] {
+                let summary = summarize_decoder_layer(branches.subspan(0, 4).unwrap(), activation)?
                 let input_variance = residual_percentiles(branches[0])?
                 let after_attention_variance = residual_percentiles(branches[2])?
-                let observations = head_profiles(branches[5], windows, heads, span, queries: attention_queries)?
+                let observations = head_profiles(branches[4], windows, heads, span, queries: attention_queries)?
                 .Ok(.{ summary, input_variance, after_attention_variance, heads = observations })
             },
         )
     }
 
-    // The forward plan retains the observed outputs. The host staging
-    // buffer owns only the current layer, including its attention matrix.
-    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[tensor.HostMatrix]) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
+    // The forward plan retains the observed outputs. On a device the
+    // activation matrix stays resident. Only residuals and, for detailed
+    // profiles, the current layer's attention probabilities reach the host.
+    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[tensor.HostMatrix], activation: ActivationStatistics) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
         var scope = GraphScope.new()
         defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, training: false)
         defer let bindings = model.bind(&graph, shapes_only: true)?
@@ -243,13 +310,18 @@ impl CausalDecoder {
                 defer let slots = retained
                 &plan.run_selected(ids, labels.as_slice())?
                 for layer in UInt64(0)..layers {
+                    var activation: Option[ActivationStatistics] = .None
                     for slot in UInt64(0)..count {
                         let matrix = plan.output_at(slots[1 + layer * count + slot]) else {
                             return .Err(.InvalidState)
                         }
+                        if slot == 4 {
+                            activation = .Some(host_activation(*matrix)?)
+                            continue
+                        }
                         &values.push(tensor.from_slice(matrix.values(), matrix.dimensions())?).unwrap()
                     }
-                    &result.push(summarize(values.as_slice())?).unwrap()
+                    &result.push(summarize(values.as_slice(), activation.unwrap())?).unwrap()
                     &values.clear()
                 }
             },
@@ -263,14 +335,19 @@ impl CausalDecoder {
                 }
                 primary.wait()?.release()
                 for layer in UInt64(0)..layers {
+                    var activation: Option[ActivationStatistics] = .None
                     for slot in UInt64(0)..count {
                         let pending = &replay.take(slots[1 + layer * count + slot]) else {
                             return .Err(.InvalidState)
                         }
+                        if slot == 4 {
+                            activation = .Some(resident_activation(pending)?)
+                            continue
+                        }
                         defer let matrix = pending.wait()?
                         &values.push(tensor.cpu_matrix_from_vec(gpu.download(matrix)?, matrix.dimensions())?).unwrap()
                     }
-                    &result.push(summarize(values.as_slice())?).unwrap()
+                    &result.push(summarize(values.as_slice(), activation.unwrap())?).unwrap()
                     &values.clear()
                 }
                 &plan.finish_selected(replay)?
@@ -288,13 +365,31 @@ test "decoder layer profile pools centered residuals and counts activation zeros
     &observations.push(tensor.matrix([[Float32(5.0), 11.0], [7.0, 13.0]]).unwrap()).unwrap()
     &observations.push(tensor.matrix([[Float32(3.0), 1.0], [8.0, 6.0]]).unwrap()).unwrap()
     &observations.push(tensor.matrix([[Float32(0.0), 2.0, 0.0], [-2.0, 0.0, 0.0]]).unwrap()).unwrap()
-    let measured = summarize_decoder_layer(observations.as_slice()).unwrap()
+    let activation = host_activation(observations[4]).unwrap()
+    let measured = summarize_decoder_layer(observations.as_slice().subspan(0, 4).unwrap(), activation).unwrap()
     testing.assert_eq(measured.attention.covariance, Float64(2.0), "attention covariance")?
     testing.assert_eq(measured.feed_forward.covariance, Float64(-3.0), "feed covariance")?
     testing.assert_eq(measured.activation_count, UInt64(6), "activation count")?
     testing.assert_eq(measured.activation_zeros, UInt64(4), "zero count")?
     testing.assert_close(measured.activation_rms, (Float64(8.0) / 6.0).sqrt(), .Absolute(0.000000000001), "activation RMS")?
-    testing.assert(summarize_decoder_layer(observations.as_slice().subspan(0, 4).unwrap()).is_err(), "incomplete observation accepted")
+    testing.assert(summarize_decoder_layer(observations.as_slice().subspan(0, 3).unwrap(), activation).is_err(), "incomplete observation accepted")
+}
+
+test "decoder profile resident activation reductions count signed zeros and reject nonfinite input" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
+    }
+    let values = [Float32(0.0), -0.0, 2.0, -2.0, 0.0, 0.0]
+    defer let matrix = device.upload(values.as_slice(), [UInt64(2), 3]).unwrap()
+    let measured = resident_activation(gpu.ready(matrix).unwrap()).unwrap()
+    testing.assert_eq(measured.count, UInt64(6), "activation count")?
+    testing.assert_eq(measured.zeros, UInt64(4), "zero count")?
+    testing.assert_close(measured.rms, (Float64(8.0) / 6.0).sqrt(), .Absolute(0.00001), "resident RMS")?
+    let bad = [Float32.from_bits(2139095040), 1.0]
+    defer let invalid = device.upload(bad.as_slice(), [UInt64(1), 2]).unwrap()
+    testing.assert(resident_activation(gpu.ready(invalid).unwrap()).is_err(), "accepted infinite activation")
 }
 
 test "decoder profile separates heads across windows and excludes the first query" {
