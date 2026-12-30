@@ -898,6 +898,10 @@ refused`, and reports `1 passed, 0 failed`. Quote a filter that holds spaces,
 as any shell argument: `--filter "the port"`. A filter that matches no test
 says so, and the command succeeds.
 
+To inspect the same selection without running it, use
+`linea emit-mlir --tests --filter refused ports.lin`. The compiler checks
+the whole source before selecting the tests and the code they call.
+
 A filter is matched against the name as the report spells it, and the report
 writes a `.` inside a test's name as `\.`, so that it is not read as the dot
 before a module's directory. Save this as `rounding.lin`:

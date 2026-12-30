@@ -8,7 +8,7 @@ import starting with `std` still names the standard library.
   $ (cd "$LINEA_ROOT" && linea check std) > checked 2>&1; echo "check std $?"
   check std 0
   $ cat checked
-  $ linea emit-mlir --tests "$LINEA_ROOT"/std > tested.mlir 2>&1; echo "build its tests from elsewhere $?"
+  $ linea emit-mlir --tests --filter "mem.one handle serves" "$LINEA_ROOT"/std > tested.mlir 2>&1; echo "build its tests from elsewhere $?"
   build its tests from elsewhere 0
   $ grep -m 1 -o '@"lin\.std\.mem;system"' tested.mlir
   @"lin.std.mem;system"

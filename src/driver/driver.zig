@@ -475,7 +475,9 @@ pub const spec: cli.Spec = .{
             .name = "emit-mlir",
             .operand = "<path>",
             .help = "write MLIR to standard output",
-            .options = &inspection_entry_options,
+            .options = &(inspection_entry_options ++ [_]cli.Option{
+                .{ .name = "--filter", .arity = .value, .metavar = "<text>", .help = "with --tests, emit only tests whose names hold this text" },
+            }),
         },
         .{
             .tag = .build,
@@ -1036,6 +1038,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     defer trace_calls.deinit(gpa);
     var keep = false;
     var filter: []const u8 = "";
+    var has_filter = false;
     var shard: ?runner.Shard = null;
     var deny_skips = false;
     var storage: toolchain.Storage = if (cmd.tag == .@"test") .checked else .unchecked;
@@ -1113,6 +1116,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                 deny_skips = true;
             } else if (std.mem.eql(u8, o.name, "--filter")) {
                 filter = o.value;
+                has_filter = true;
             } else if (std.mem.eql(u8, o.name, "--shard")) {
                 shard = runner.Shard.parse(o.value) orelse {
                     try stderr_w.writeAll("error: --shard expects index/count with 1 <= index <= count\n");
@@ -1188,6 +1192,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     // Not a debugging aid: this is the compiler's output in another form,
     // and the shape a person reads when generated code misbehaves.
     const is_emit_mlir = cmd.tag == .emit_mlir;
+    if (is_emit_mlir and has_filter and explicit_purpose != .tests) {
+        try stderr_w.writeAll("error: emit-mlir --filter requires --tests\n");
+        return exit_usage;
+    }
     const is_dump_mlir = cmd.tag == .dump_mlir;
     const is_test = cmd.tag == .@"test" or cmd.tag == .bench;
     const is_build = cmd.tag == .build;
@@ -1712,7 +1720,11 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                     // here, so nothing at this point can report a failure that
                     // belongs to execution.
                     if (!sink.hasErrors()) {
-                        if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, purpose)) |lowered| {
+                        // Check the complete library, then select the same roots
+                        // as the test runner before discovering instances.
+                        const selected = if (filter.len != 0) try runner.selectCases(gpa, res.tests, filter) else null;
+                        defer if (selected) |cases| gpa.free(cases);
+                        if (try @import("../mir/lower.zig").lowerProgramCases(gpa, &settled.expanded, res, typing, disposals, &sink, purpose, selected orelse res.tests)) |lowered| {
                             const stdout_file = std.Io.File.stdout();
                             var stdout: Out = .{};
                             const stdout_w = stdout.open(io, stdout_file);
