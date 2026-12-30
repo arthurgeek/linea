@@ -333,8 +333,11 @@ impl[M: Module] ModuleTrainer[M] {
     /// to the same recording and are valid only within the callback.
     pub fn fit_objective[let rows: UInt64, let columns: UInt64, let outputs: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], inout loss: F, updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
         defer let trainer = self
-        if outputs == 0 || !state_dict_finite(targets.as_slice().flatten()) {
+        if outputs == 0 || rows == 0 {
             return .Err(.InvalidState)
+        }
+        if !state_dict_finite(targets.as_slice().flatten()) {
+            return .Err(.Nonfinite)
         }
         var objective = inout [targets, inout loss] |inout graph: Graph, prediction: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             let target = &graph.input(targets.as_slice().flatten(), [rows, outputs])?
@@ -520,6 +523,26 @@ test "regression CPU averages over rows and outputs and rejects nonscalar object
     }
     defer let refused = trainer.fit_objective(inputs, inputs, &loss, updates: 1)
     testing.assert(refused.is_err(), "a vector objective must be reduced")
+}
+
+test "regression training and evaluation reject nonfinite targets consistently" {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    let inputs = [[Float32(1.0)]]
+    for value in [Float32.from_bits(2143289344), Float32.from_bits(2139095040), Float32.from_bits(4286578688)] {
+        let model = dense_rows("output", [[Float32(0.0)]], [Float32(0.0)])
+        defer let trainer = train_model(model, optimizer).unwrap()
+        let targets = [[value]]
+        defer let evaluation = trainer.evaluate_regression(inputs, targets)
+        testing.assert(match read evaluation { Err(Nonfinite) => true, _ => false }, "evaluation target error")?
+        defer let training = trainer.fit_regression(inputs, targets, updates: 1)
+        testing.assert(match read training { Err(Nonfinite) => true, _ => false }, "training target error")?
+    }
+    let empty: [[Float32; 1]; 0] = []
+    defer let trainer = train_model(dense_rows("output", [[Float32(0.0)]], [Float32(0.0)]), optimizer).unwrap()
+    defer let evaluation = trainer.evaluate_regression(empty, empty)
+    testing.assert(match read evaluation { Err(InvalidState) => true, _ => false }, "empty evaluation geometry")?
+    defer let training = trainer.fit_regression(empty, empty, updates: 1)
+    testing.assert(match read training { Err(InvalidState) => true, _ => false }, "empty training geometry")
 }
 
 test "regression GPU averages over rows and outputs" {
