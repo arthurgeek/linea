@@ -115,26 +115,32 @@ impl[let columns: UInt64, let rows: UInt64] Predictor[Features[columns], rows] {
         if self.inference.output_shape() != [rows, outputs] {
             return .Err(.Graph(.Shape))
         }
-        &self.observe(inputs.as_slice().flatten(), [] |values: mem.Slice[Float32]| -> Result[[[Float32; outputs]; rows], TrainingError] {
-            for value in copy(values) {
-                if !(*value).is_finite() {
-                    return .Err(.Nonfinite)
+        &self.observe(
+            inputs.as_slice().flatten(),
+            [] |values: mem.Slice[Float32]| -> Result[[[Float32; outputs]; rows], TrainingError] {
+                for value in copy(values) {
+                    if !(*value).is_finite() {
+                        return .Err(.Nonfinite)
+                    }
                 }
-            }
-            let output = tensor.fixed_matrix[rows, outputs, Float32](values) else {
-                return .Err(.Graph(.Shape))
-            }
-            .Ok(output)
-        })
+                let output = tensor.fixed_matrix[rows, outputs, Float32](values) else {
+                    return .Err(.Graph(.Shape))
+                }
+                .Ok(output)
+            },
+        )
     }
 
     /// Return classes to the host. A checked, reusable download of the logits
     /// avoids another device dispatch on small and unified-memory workloads.
     pub fn predict_batch(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[[UInt32; rows], TrainingError] {
         let classes = self.inference.output_shape()[1]
-        &self.observe(inputs.as_slice().flatten(), [classes, ties] |values: mem.Slice[Float32]| -> Result[[UInt32; rows], TrainingError] {
-            predict_rows[rows](values, classes, ties)
-        })
+        &self.observe(
+            inputs.as_slice().flatten(),
+            [classes, ties] |values: mem.Slice[Float32]| -> Result[[UInt32; rows], TrainingError] {
+                predict_rows[rows](values, classes, ties)
+            },
+        )
     }
 
     /// Keep the class indices on the GPU for another resident operation.
@@ -294,9 +300,15 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
                 copy(b)
             }
             let classes = match read *one.device {
-                Some(selected) => observe_resident(&resident, selected, features.as_slice(), &scratch, [] |scores: mem.Slice[Float32]| -> Result[[UInt32; 1], TrainingError] {
-                    predict_rows[1](scores, 2, .First)
-                }).unwrap(),
+                Some(selected) => observe_resident(
+                    &resident,
+                    selected,
+                    features.as_slice(),
+                    &scratch,
+                    [] |scores: mem.Slice[Float32]| -> Result[[UInt32; 1], TrainingError] {
+                        predict_rows[1](scores, 2, .First)
+                    },
+                ).unwrap(),
                 None => panic("expected a resident device"),
             }
             testing.assert_eq(classes[0], UInt32(index % 2), "resident classification changed")?
@@ -327,9 +339,12 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
     testing.assert(match read invalid { Err(Nonfinite) => true, _ => false }, "nonfinite features accepted")?
     testing.assert_eq((&one.predict(b)).unwrap(), UInt32(1), "invalid input retired the predictor")?
     // Exercise a refusal after the backend has been taken, inside refresh_input.
-    let refused = &one.observe([Float32(1.0)].as_slice(), [] |values: mem.Slice[Float32]| -> Result[[UInt32; 1], TrainingError] {
-        predict_rows[1](values, 2, .First)
-    })
+    let refused = &one.observe(
+        [Float32(1.0)].as_slice(),
+        [] |values: mem.Slice[Float32]| -> Result[[UInt32; 1], TrainingError] {
+            predict_rows[1](values, 2, .First)
+        },
+    )
     testing.assert(refused.is_err(), "wrong input length accepted")?
     testing.assert(one.is_available(), "input refresh retired the plan")?
     testing.assert_eq((&one.predict(a)).unwrap(), UInt32(0), "refused refresh prevented reuse")?
