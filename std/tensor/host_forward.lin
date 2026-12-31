@@ -1467,7 +1467,19 @@ test "CPU training replay joins disjoint padded gradients and retains pinned int
 test "CPU training computes independent layer gradients in original row order" {
     let shape = [UInt64(129), 127]
     let count = shape[0] * shape[1]
-    defer let input = cpu_matrix_from_vec(mem.Vec.from_fn(count, |i| Float32(i % 197) / 100.0 - 0.5).unwrap(), shape).unwrap()
+    var features = mem.Vec.from_fn(count, |i| Float32(i % 197) / 100.0 - 0.5).unwrap()
+    let width = shape[1]
+    for i in UInt64(0)..width {
+        features[i] = Float32(i + 1)
+        features[width + i] = -Float32(i + 1)
+        features[2 * width + i] = 1e30
+        features[3 * width + i] = Float32.from_bits(UInt32(i % 3))
+        features[4 * width + i] = Float32(-0.0)
+    }
+    features[5 * width] = Float32.from_bits(2143289345)
+    features[6 * width] = Float32.from_bits(2139095040)
+    features[7 * width] = Float32.from_bits(4286578688)
+    defer let input = cpu_matrix_from_vec(features, shape).unwrap()
     defer let incoming = cpu_matrix_from_vec(mem.Vec.from_fn(count, |i| Float32(i % 53) / 8.0 - 2.0).unwrap(), shape).unwrap()
     let (normalized, saved) = host_layer_norm_state(input, 0.00001, save: true).unwrap()
     defer let reference = normalized
@@ -1475,13 +1487,27 @@ test "CPU training computes independent layer gradients in original row order" {
     let (parallel_output, parallel_saved) = host_layer_norm_state(input, 0.00001, save: true, workers: .Threads(3)).unwrap()
     defer let output = parallel_output
     defer let actual = parallel_saved.unwrap()
-    testing.assert_eq(output.values(), reference.values(), "normalization values changed")?
-    testing.assert_eq(actual.as_slice(), state.as_slice(), "saved deviation changed")?
+    defer let parallel = host_layer_norm_pullback(incoming, output, actual, .Threads(3)).unwrap()
+    for policy in [Numerics.Strict, .Accelerated] {
+        defer var tape: GradientTape[Float32, 2] = GradientTape.new(numerics: policy)
+        let leaf = (&tape.input(input)).unwrap()
+        let norm = (&tape.layer_norm(leaf, 0.00001)).unwrap()
+        defer let eager = tape.value(norm).unwrap()
+        defer let gradients = tape.backward_seeded(norm, incoming).unwrap()
+        defer let derivative = gradients.value(leaf).unwrap()
+        for i in UInt64(0)..count {
+            testing.assert_eq(output.values()[i].to_bits(), eager.values()[i].to_bits(), "normalization changed scalar bits")?
+            testing.assert_eq(parallel.values()[i].to_bits(), derivative.values()[i].to_bits(), "normalization changed scalar gradient bits")?
+            testing.assert_eq(output.values()[i].to_bits(), reference.values()[i].to_bits(), "normalization values changed")?
+        }
+    }
+    for row in UInt64(0)..shape[0] {
+        testing.assert_eq(actual[row].to_bits(), state[row].to_bits(), "saved deviation changed")?
+    }
     defer let other = from_slice(incoming.values(), [shape[1], shape[0]]).unwrap()
     defer let invalid = host_layer_norm_pullback(other, reference, state, .Threads(3))
     testing.assert(invalid.is_err(), "mismatched saved geometry")?
     defer let ordered = host_layer_norm_pullback(incoming, reference, state, .Sequential).unwrap()
-    defer let parallel = host_layer_norm_pullback(incoming, output, actual, .Threads(3)).unwrap()
     for i in UInt64(0)..count {
         testing.assert_eq(ordered.values()[i].to_bits(), parallel.values()[i].to_bits(), "normalization gradient changed")?
     }

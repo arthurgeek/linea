@@ -376,9 +376,26 @@ fn host_layer_norm(input: HostMatrix, epsilon: Float32, workers: task.Policy) ->
     .Ok(output)
 }
 
-// Keep every reduction within its original row and in its original order.
+// With unit scale, the frame offset is exactly one subtraction. Only the
+// independent output lanes use SIMD. The row statistics remain ordered.
+fn normalize_unit_frame(source: @simd mem.Slice[Float32], anchor: Float32, mean: Float32, inverse: Float32, inout result: @simd mem.View[Float32]) {
+    if result.length() != source.length() {
+        panic("internal invariant broken: layer normalization row lengths differ")
+    }
+    for column in UInt64(0)..source.length() {
+        result[column] = ((source[column] - anchor) - mean) * inverse
+    }
+}
+
 fn normalize_host_row(source: mem.Slice[Float32], epsilon: Float32, base: UInt64, inout output: mem.View[Float32]) -> Float32 {
     let (anchor, scale, mean, inverse, deviation) = layer_statistics(source, epsilon)
+    if scale == 1.0 {
+        var fill = inout [source, anchor, mean, inverse] |inout row: mem.View[Float32]| {
+            normalize_unit_frame(source, anchor, mean, inverse, &row)
+        }
+        &output.with_span(base, source.length(), &fill)
+        return deviation
+    }
     for column in UInt64(0)..source.length() {
         output[base + column] = normalized_layer_value(source[column], anchor, scale, mean, inverse)
     }
