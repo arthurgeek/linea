@@ -723,6 +723,15 @@ test "CPU trainer collects tied model adjoints and target-weighted losses" {
     defer var unrelated_optimizer = ModelOptimizer.new(unrelated).unwrap()
     testing.assert((&trainer.step_model(&model, &unrelated_optimizer, &observer)).is_err(), "foreign optimizer state accepted")?
     testing.assert_eq(unrelated_optimizer.states()[0].steps(), UInt64(0), "foreign optimizer clock advanced")?
+    // Matching names and dimensions must not hide a different learning schedule.
+    let scheduled = tensor.ParameterGroup { rule = copy(group.rule), schedule = tensor.LearningRate.constant(0.1, warmup: 2).unwrap() }
+    defer var different_schedule = Parameters.new()
+    let _ = &different_schedule.register("weight", shape, scheduled, mem.Vec.filled(1, Float32(1.0)).unwrap()).unwrap()
+    let _ = &different_schedule.tie("shared", "weight").unwrap()
+    defer var mismatched = ModelOptimizer.new(different_schedule).unwrap()
+    testing.assert((&trainer.step_model(&model, &mismatched, &observer)).is_err(), "different schedule accepted")?
+    testing.assert_eq(mismatched.states()[0].steps(), UInt64(0), "rejected schedule advanced the optimizer")?
+    testing.assert_eq(model.values(0).unwrap()[0], Float32(1.0), "rejected schedule changed the weight")?
     let loss = &trainer.step_model(&model, &optimizer, &observer).unwrap()
     testing.assert_eq(loss, Float32(2.5), "target-weighted loss")?
     testing.assert_eq(optimizer.states()[0].steps(), UInt64(1), "tied parameter updated once")?
