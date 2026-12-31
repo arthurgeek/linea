@@ -179,12 +179,17 @@ impl TrainingInvocation {
         let destination = values.checkpoint.view()
         let steps = values.steps
         let report_every = values.report
-        let checkpoint_every = values.checkpoint_every
         let evaluate_every = values.evaluate_every
         if values.keep_best && evaluate_every == 0 {
             return .Err(.InvalidValue("--keep-best requires a positive --evaluate-every"))
         }
-        let events = TrainingEvents { checkpoint_every, evaluate_every, keep_best = values.keep_best, destination = copy(destination), identity = "" }
+        let events = TrainingEvents {
+            checkpoints = nn.UpdateInterval.new(values.checkpoint_every),
+            validation = nn.UpdateInterval.new(evaluate_every),
+            keep_best = values.keep_best,
+            destination = copy(destination),
+            identity = "",
+        }
         if values.profile_gradients && steps == 0 {
             return .Err(.InvalidValue("--profile-gradients requires positive steps"))
         }

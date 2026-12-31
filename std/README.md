@@ -1200,6 +1200,13 @@ cursor should commit its advance only after filling a complete batch.
 For an epoch sampler, use `&sampler.with_next(&fill)` inside the
 sampling callback. The consumer receives the proposed indices. A failed
 fill preserves the order, cursor and random stream even across a shuffle.
+`nn.UpdateInterval.new(500)` schedules actions on the optimizer clock.
+Use `interval.due(update)` after a completed step and
+`interval.next(completed, last)` to inspect the next boundary in a segment,
+including its final update. A zero interval disables the event. Keep an
+`nn.BestLoss.new()` per validation population and call
+`&best.observe(loss)` to decide when to retain a checkpoint. Only a
+strictly lower finite loss wins, so ties retain the first model.
 `with_training(inputs, labels, inout body)` exposes a scoped
 `ModuleTrainingSession`: call `&training.step()` for the bound batch or
 `&training.step_batch(inputs, labels)` to refresh features and labels.

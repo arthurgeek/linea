@@ -164,8 +164,8 @@ struct DecoderSession {
 
 @(copyable, derive(Release))
 struct TrainingEvents {
-    checkpoint_every: UInt64,
-    evaluate_every: UInt64,
+    checkpoints: nn.UpdateInterval,
+    validation: nn.UpdateInterval,
     keep_best: Bool,
     destination: Str,
     identity: Str,
@@ -186,36 +186,22 @@ impl TrainingEvents {
         if updates > UInt64.max - completed {
             return .Err(.Configuration)
         }
-        if self.keep_best && self.evaluate_every != 0 && updates >= self.evaluate_every - completed % self.evaluate_every {
+        let end = completed + updates
+        if self.keep_best && self.validation.next(completed, end).is_some() {
             defer let name = self.best_name()?
             fs.check_new_files(fs.Path.from_str(name.view())?, second: export_file)?
         }
-        let interval = self.checkpoint_every
-        if interval != 0 {
-            var remaining = updates
-            var update = completed
-            var advance = interval - completed % interval
-            while advance <= remaining {
-                update += advance
-                remaining -= advance
-                defer let name = self.periodic_name(update)?
-                fs.check_new_files(fs.Path.from_str(name.view())?, second: export_file)?
-                advance = interval
+        var previous = completed
+        while previous < end {
+            let update = self.checkpoints.next(previous, end) else {
+                break
             }
+            defer let name = self.periodic_name(update)?
+            fs.check_new_files(fs.Path.from_str(name.view())?, second: export_file)?
+            previous = update
         }
         .Ok(())
     }
-}
-
-fn improves_best(best: Option[Float64], loss: Float64) -> Bool {
-    best.is_none() || loss < copy(best).unwrap()
-}
-
-test "best checkpoint keeps the first winner on ties and replaces only on improvement" {
-    testing.assert(improves_best(.None, 4.0), "initial score")?
-    testing.assert(!improves_best(.Some(4.0), 4.0), "equal loss displaced the first winner")?
-    testing.assert(!improves_best(.Some(4.0), 5.0), "higher loss displaced the best")?
-    testing.assert(improves_best(.Some(4.0), 3.0), "improvement ignored")
 }
 
 fn save_update(trainer: nn.SupervisedTrainer, config: TrainingConfig, digest: [UInt8; 32], cursor: nn.WindowSampler, update: UInt64, path: fs.Path, identity: Str, policy: fs.WritePolicy) -> Result[(), TrainError] {
@@ -261,7 +247,7 @@ impl DecoderSession {
         }
         var scope = nn.TrainingScope.new()
         defer var active = session.prepare_decoder(&scope, definition, config.batch, rule, config.dropout_seed, updates, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, clipping: config.clipping, replay_depth: config.replay_depth)?
-        var best: Option[Float64] = .None
+        var best = nn.BestLoss.new()
         // Keep the winning archive private until this segment completes.
         // The public path is created exactly once, even if another writer
         // claims it between two improvements.
@@ -277,23 +263,21 @@ impl DecoderSession {
             let schedule = copy(events) else {
                 continue
             }
-            let checkpoint = schedule.checkpoint_every != 0 && update % schedule.checkpoint_every == 0
-            let evaluate = schedule.evaluate_every != 0 && update % schedule.evaluate_every == 0
+            let checkpoint = schedule.checkpoints.due(update)
+            let evaluate = schedule.validation.due(update)
             if !checkpoint && !evaluate {
                 continue
             }
-            var improved: Option[Float64] = .None
+            var improved = false
             if evaluate {
                 let validation = source.validation()
                 defer let selection = nn.EvaluationWindows.new(validation, config.geometry.context)?
                 let regions = nn.EvaluationRegions.new(validation)?
                 let metrics = active.evaluate_decoder(definition, selection, regions, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers)?
                 io.println("update {update} validation loss {metrics.loss:.6}")?
-                if schedule.keep_best && improves_best(best, metrics.loss) {
-                    improved = .Some(metrics.loss)
-                }
+                improved = schedule.keep_best && &best.observe(metrics.loss)
             }
-            if !checkpoint && improved.is_none() {
+            if !checkpoint && !improved {
                 continue
             }
             let snapshot = &active.snapshot()?
@@ -303,9 +287,8 @@ impl DecoderSession {
                 defer let path = schedule.periodic_name(update)?
                 fs.save_atomic_parts(fs.Path.from_str(path.view())?, encoded.parts().as_slice(), policy: .CreateNew, permissions: .Exact(384))?
             }
-            if improved.is_some() {
+            if improved {
                 mem.replace(&winner, .Some(encoded)).release()
-                best = improved
             } else {
                 encoded.release()
             }

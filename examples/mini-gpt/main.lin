@@ -63,8 +63,9 @@ fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, 
         return .Err(.Configuration)
     }
     io.println("execution {identity} numerics {initial.config.numerics.name()} matrix {initial.config.arithmetic.name()}")?
-    var progress = inout [report_every] |update: UInt64, loss: Float32, multiplier: Float64| -> Result[(), TrainError] {
-        if report_every > 0 && (update == 1 || update % report_every == 0) {
+    let reports = nn.UpdateInterval.new(report_every)
+    var progress = inout [reports, report_every] |update: UInt64, loss: Float32, multiplier: Float64| -> Result[(), TrainError] {
+        if reports.due(update) || (update == 1 && report_every > 0) {
             io.println("update {update} loss {loss:.6} gradient multiplier {multiplier:.6}")?
         }
         .Ok(())

@@ -11,7 +11,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   >     }
   >     cat shard >> out || exit 1
   > done
-  $ awk -v parts=48 -v expected=2943 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=48 -v expected=2944 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -2021,6 +2021,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.supervised trainer retains optimizer clock and supports resumed CPU batches
   ok    nn.the feed-forward sublayer propagates active gradients and zeros inactive ones
   ok    nn.trainer reduces window losses in ordered Float64 with checked counts
+  ok    nn.training events follow the restored clock and keep the earliest finite minimum
   ok    nn.training loss and gradients match the independent Float64 fixture
   ok    nn.two block decoder agrees with independent Float64 logits and every finite difference
   ok    nn.typed dense layers reuse tied parameters and accumulate one adjoint
@@ -2956,4 +2957,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2723 passed, 0 failed
+  non-GPU: 2724 passed, 0 failed
