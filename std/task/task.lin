@@ -202,6 +202,30 @@ test "a task started in one call runs its body" {
     testing.assert_eq(answer, 40, "the body did not run")?
 }
 
+/// Run an owned computation on the selected executor and join it before
+/// returning its result. Nested tasks inherit that executor. A preparation
+/// failure is reported before the computation runs.
+pub fn run_on[T: Owned, F: Owned + Discardable + sink fn() -> T](on: core.Io, sink action: F) -> Result[T, PrepareError] {
+    let body = sink [sink action] |sink me: Chan[Send[T, End]]| {
+        me.send(action()).close()
+    }
+    let handle = start(body, on: on)?
+    .Ok(handle.join_result())
+}
+
+test "run_on joins the result and inherits the requested loop" {
+    let execution = core.Loop.open(carriers: 2).unwrap()
+    let result = run_on(
+        execution,
+        sink [] || {
+            let (first, second) = join(sink [] || core.current(), sink [] || core.current(), policy: .Threads(2))
+            (first, second)
+        },
+    ).unwrap()
+    testing.assert_eq(result, (copy(execution), execution), "nested work escaped the selected loop")?
+    testing.assert_eq(core.current(), core.system(), "the caller changed executor")?
+}
+
 // Prepare and start a task in one call, with a stack of `stack` bytes and the
 // bytes its body is kept in from `allocator`. A failure drops the body and
 // answers the reason, which is why the body must be Discardable: it owns

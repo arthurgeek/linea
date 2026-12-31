@@ -33,7 +33,8 @@ static int submit(struct linea_metal_device *provider, id<MTLSharedEvent> event,
 // A native-only queue, generated-kernel ABI, and two resident commands.
 // The fixture uses integer arithmetic with an independent exact oracle.
 static int native_queue_fixture(void) {
-    struct linea_metal_device *device = linea_metal_open_default();
+    int failure;
+    struct linea_metal_device *device = linea_metal_open_default(&failure);
     if (!device) return 0;
     id<MTLDevice> expected_device = MTLCreateSystemDefaultDevice();
     char actual_name[256];
@@ -53,7 +54,6 @@ static int native_queue_fixture(void) {
     void *a = linea_metal_buffer_new(device, bytes);
     void *b = linea_metal_buffer_new(device, bytes);
     void *c = linea_metal_buffer_new(device, bytes);
-    int failure;
     void *pipeline = linea_metal_pipeline_new(device, source, sizeof(source) - 1, "add_words", &failure);
     struct linea_metal_command *first = NULL, *second = NULL, *rejected = NULL;
     int ok = 0;
@@ -118,8 +118,10 @@ done:
 // The standalone queue can also encode reusable MPS matrix plans. These
 // odd, independent planes exercise physical strides and right transposes.
 static int native_mps_fixture(void) {
-    struct linea_metal_device *device = linea_metal_open_default();
+    int failure;
+    struct linea_metal_device *device = linea_metal_open_default(&failure);
     if (!device) return 0;
+    if (!linea_metal_enable_mps(device)) { linea_metal_close(device); return 0; }
     enum { planes = 2, m = 3, k = 4, n = 5 };
     float a[planes * m * k], b[planes * n * k], c[planes * m * n];
     for (unsigned i = 0; i < sizeof(a) / sizeof(*a); ++i) a[i] = (float)((int)(i % 7) - 3) * 0.25f;
@@ -127,7 +129,6 @@ static int native_mps_fixture(void) {
     void *left = linea_metal_buffer_new(device, sizeof(a) + 16);
     void *right = linea_metal_buffer_new(device, sizeof(b));
     void *output = linea_metal_buffer_new(device, sizeof(c) + 16);
-    int failure;
     struct linea_metal_mps_plan *plan = linea_metal_mps_plan_new(device, planes, m, k, n, 0, 1, &failure);
     struct linea_metal_command *first = NULL, *second = NULL, *rejected = NULL;
     int ok = 0;

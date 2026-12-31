@@ -1,6 +1,5 @@
 // A reusable two-layer classifier trained from one model declaration.
 import std.cli
-import std.env
 import std.gpu
 import std.fmt
 import std.io
@@ -63,15 +62,8 @@ fn classifier(device: gpu.DeviceRequest) -> Result[nn.ModuleTrainer[XorSpec.Buil
 @derive(Release, cli.Arguments)
 @cli.command(name: "nn_classifier", about: "Train a neural network to learn XOR.")
 struct Options {
-    /// Train on the CPU (default)
-    @cli.option("--cpu")
-    cpu: Bool,
-    /// Train on the GPU
-    @cli.option("--gpu")
-    gpu: Bool,
-    /// Select cpu, gpu, metal, vulkan or auto
-    @cli.option("--device")
-    device: Option[gpu.DeviceRequest],
+    @cli.flatten
+    device: nn.DeviceOptions,
     /// Number of training updates
     @cli.option("--steps", short: "-n")
     steps: Steps = Steps(150),
@@ -84,31 +76,18 @@ struct Options {
 }
 
 fn main() -> Result[UInt8, ClassifierError] {
-    defer let command = cli.argument_schema[Options]() else |error| {
+    defer let options = match cli.parse[Options]() {
+        Run(values) => values,
+        Exit(status) => return .Ok(status),
+    }
+    let request = options.device.request() else |error| {
         io.eprintln("error: {error}")
-        return .Ok(1)
+        return .Ok(64)
     }
-    let args = env.args()
-    defer let options = command.parse_process(args) else |status| {
-        return .Ok(status)
+    if options.a.is_some() != options.b.is_some() {
+        io.eprintln("error: Supply either zero or two binary inputs.")
+        return .Ok(64)
     }
-    if options.cpu && options.gpu {
-        return .Ok(command.report(args, .InvalidValue("Select either --cpu or --gpu.")))
-    }
-    if options.device.is_some() && (options.gpu || options.cpu) {
-        return .Ok(command.report(args, .InvalidValue("--device conflicts with --cpu and --gpu.")))
-    }
-    let selected: Option[(Bit, Bit)] = match (copy(options.a), copy(options.b)) {
-        (Some(left), Some(right)) => .Some((left, right)),
-        (None, None) => .None,
-        _ => return .Ok(command.report(args, .InvalidValue("Supply either zero or two binary inputs."))),
-    }
-    let fallback = if options.gpu {
-        gpu.DeviceRequest.Gpu
-    } else {
-        gpu.DeviceRequest.Cpu
-    }
-    let request = copy(options.device).unwrap_or(fallback)
     let Steps(steps) = copy(options.steps)
     defer let session = classifier(request)?
     let initial = session.evaluate(examples(), classes, ties: .Last)?
@@ -126,14 +105,11 @@ fn main() -> Result[UInt8, ClassifierError] {
         return .Err(.Incorrect)
     }
     io.println("All four XOR examples classified correctly.")?
-    match selected {
-        Some((a, b)) => {
-            let Bit(left) = a
-            let Bit(right) = b
-            let prediction = model.predict([Float32(left), Float32(right)], ties: .Last)?
-            io.println("XOR({left}, {right}) = {prediction}")?
-        },
-        None => (),
+    if options.a.is_some() {
+        let Bit(left) = copy(options.a).unwrap()
+        let Bit(right) = copy(options.b).unwrap()
+        let prediction = model.predict([Float32(left), Float32(right)], ties: .Last)?
+        io.println("XOR({left}, {right}) = {prediction}")?
     }
     .Ok(0)
 }

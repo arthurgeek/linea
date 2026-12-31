@@ -292,6 +292,25 @@ struct CpuIndexedForwardPlan {
 }
 
 impl CpuIndexedForwardPlan {
+    // A terminal prediction can adopt the model's owned buffers. Validate
+    // all bindings before taking storage, including tied parameters.
+    fn prepare_owned[D: DecoderRecording](sink model: Parameters, definition: D, indices: mem.Slice[UInt32], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy) -> Result[Self, TrainingError] {
+        defer var model = model
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics, training: false)
+        defer let parameters = model.bind(&graph, shapes_only: true)?
+        defer var projections: mem.Vec[UInt64] = mem.Vec.new()
+        let output = definition.record_prefill(&graph, parameters, indices, &projections)?
+        let labels: [UInt32; 0] = []
+        let program = graph.recording().matrix_indexed_forward(graph.node_id(output)?, indices, labels.as_slice())?
+        defer let program = program
+        let slot = program.output()
+        defer let bindings = indexed_forward_slots(model, graph, parameters, program, indices)?
+        let empty: mem.Vec[mem.Vec[Float32]] = mem.Vec.new()
+        let weights = mem.replace(&model.weights, empty)
+        CpuIndexedForwardPlan.bind_inputs(graph, program, bindings, [slot].as_slice(), mem.Vec.new(), workers, .None, weights)
+    }
+
     pub fn prepare[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, shapes_only: Bool = false) -> Result[Self, TrainingError] {
         var scope = GraphScope.new()
         defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics, training: false)
@@ -320,6 +339,13 @@ impl CpuIndexedForwardPlan {
         defer let program = program
         defer let changing = mutable_inputs
         defer let bindings_map = indexed_forward_slots(model, graph, parameters, program, indices)?
+        CpuIndexedForwardPlan.bind_inputs(graph, program, bindings_map, retained, changing, workers, .Some(borrow model), mem.Vec.new())
+    }
+
+    fn bind_inputs(graph: Graph, sink program: tensor.MatrixProgram, bindings_map: ForwardBindings, retained: mem.Slice[UInt64], sink mutable_inputs: mem.Vec[UInt64], workers: task.Policy, source: Option[borrow Parameters], sink owned: mem.Vec[mem.Vec[Float32]]) -> Result[Self, TrainingError] {
+        defer let program = program
+        defer let changing = mutable_inputs
+        defer var weights = owned
         for slot in changing.as_slice() {
             if bindings_map.slots[*slot].is_some() {
                 return .Err(.InvalidState)
@@ -333,11 +359,17 @@ impl CpuIndexedForwardPlan {
                 Input(node) => node,
                 _ => return .Err(.InvalidState),
             }
-            let values = match copy(bindings_map.slots[slot]) {
-                None => graph.recording().value_slice(node, step.shape)?,
-                Some(index) => model.values(index).unwrap(),
+            let matrix = match copy(bindings_map.slots[slot]) {
+                None => tensor.from_slice(graph.recording().value_slice(node, step.shape)?, step.shape)?,
+                Some(index) => match read source {
+                    Some(model) => tensor.from_slice((*model).values(index).unwrap(), step.shape)?,
+                    None => {
+                        let empty: mem.Vec[Float32] = mem.Vec.new()
+                        tensor.cpu_matrix_from_vec(mem.replace(&weights[index], empty), step.shape)?
+                    },
+                },
             }
-            &bindings.push(tensor.from_slice(values, step.shape)?).unwrap()
+            &bindings.push(matrix).unwrap()
         }
         let execution = tensor.CpuMatrixForwardPlan.new_selected(program, bindings, retained, mutable_inputs: changing.as_slice(), workers: workers)?
         .Ok(.{ execution, mutable_inputs = changing, snapshot = copy(bindings_map.snapshot) })

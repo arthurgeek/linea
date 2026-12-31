@@ -1,5 +1,6 @@
 // Host implementations of checked matrix replay operations.
 import std.mem
+import std.scalar
 import std.task
 
 // Each output accumulates in original source order. Partition only
@@ -747,17 +748,28 @@ fn host_gelu_values(input: @simd mem.Slice[Float32], inout output: @simd mem.Vie
 
 // Prepared execution has no eager tape to allocate both activation and
 // slope. Partition only the output, retaining the scalar GELU contract.
-fn host_gelu(input: HostMatrix, workers: task.Policy) -> Result[HostMatrix, GradientError] {
+fn host_gelu(input: HostMatrix, workers: task.Policy, accelerated: Bool = false) -> Result[HostMatrix, GradientError] {
     let source = input.values()
     let partition = cpu_gelu.resolve(source.length(), 1, workers)
     if !partition.parallel() {
         return input.map(gelu).map_err(gradient_error)
     }
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), source.length()).map_err(gradient_oom)?
-    var fill = inout [source, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
-        let work = [source] |inout part: mem.View[Float32], first: UInt64| {
+    var fill = inout [source, partition, accelerated] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let work = [source, accelerated] |inout part: mem.View[Float32], first: UInt64| {
             let input = source.subspan(first, part.length()).unwrap()
-            host_gelu_values(input, &part)
+            let used = if accelerated {
+                &part.gelu_prefix(input)
+            } else {
+                UInt64(0)
+            }
+            if used == 0 {
+                host_gelu_values(input, &part)
+            } else {
+                for i in used..part.length() {
+                    part[i] = gelu(input[i])
+                }
+            }
         }
         let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         .Ok(())
@@ -766,9 +778,15 @@ fn host_gelu(input: HostMatrix, workers: task.Policy) -> Result[HostMatrix, Grad
     cpu_matrix_from_vec(values, input.dimensions()).map_err(gradient_error)
 }
 
-fn host_softmax_weights(values: @simd mem.Slice[Float32], maximum: Float32, inout output: @simd mem.View[Float32]) {
+fn host_softmax_weights(values: @simd mem.Slice[Float32], maximum: Float32, bounded: Bool, inout output: @simd mem.View[Float32]) {
     if values.length() != output.length() {
         panic("internal invariant broken: softmax views have different lengths")
+    }
+    if bounded {
+        for i in UInt64(0)..output.length() {
+            output[i] = scalar.exp_nonpositive_normal(values[i] - maximum)
+        }
+        return
     }
     for i in UInt64(0)..output.length() {
         output[i] = (values[i] - maximum).exp()
@@ -801,14 +819,21 @@ fn host_softmax_prefix(values: mem.Slice[Float32], excluded: mem.Slice[Float32],
         return
     }
     var maximum = values[0]
+    var minimum = maximum
     for i in UInt64(1)..count {
         if values[i].is_nan() || maximum < values[i] {
             maximum = values[i]
         }
+        if values[i] < minimum {
+            minimum = values[i]
+        }
     }
+    // Subtracting the same maximum is monotone. A finite range no wider
+    // than 72 keeps every centered lane in the normal exponential domain.
+    let bounded = maximum - minimum <= 72.0
     let active = values.subspan(0, count).unwrap()
-    var weights = inout [active, maximum] |inout part: mem.View[Float32]| {
-        host_softmax_weights(active, maximum, &part)
+    var weights = inout [active, maximum, bounded] |inout part: mem.View[Float32]| {
+        host_softmax_weights(active, maximum, bounded, &part)
     }
     &output.with_span(0, count, &weights)
     var total = Float32(0.0)
@@ -824,18 +849,27 @@ fn host_softmax_prefix(values: mem.Slice[Float32], excluded: mem.Slice[Float32],
     &output.with_span(0, count, &normalize)
 }
 
-fn normalize_host_axis(line: AxisScanPlan, source: mem.Slice[Float32], mask: Option[mem.Slice[Float32]], start: UInt64, inout output: mem.View[Float32], prefix: Bool) {
+fn normalize_host_axis(line: AxisScanPlan, source: mem.Slice[Float32], mask: Option[mem.Slice[Float32]], start: UInt64, inout output: mem.View[Float32], prefix: Bool, factor: Float32) {
     let value_at = [source, start] |index: UInt64| source[start + index]
     match read mask {
         Some(excluded) => {
             if prefix {
                 let width = line.width()
-                for row in UInt64(0)..line.length() / width {
+                let scores = source.subspan(start, line.length()).unwrap()
+                let masks = excluded.subspan(start, line.length()).unwrap()
+                let completed = &output.softmax_rows(scores, masks, width, factor)
+                for row in completed..line.length() / width {
                     let first = row * width
-                    let values = source.subspan(start + first, width).unwrap()
-                    let mask_row = excluded.subspan(start + first, width).unwrap()
-                    var write = inout [values, mask_row] |inout part: mem.View[Float32]| {
-                        host_softmax_prefix(values, mask_row, &part)
+                    let values = scores.subspan(first, width).unwrap()
+                    let mask_row = masks.subspan(first, width).unwrap()
+                    var write = inout [values, mask_row, factor] |inout part: mem.View[Float32]| {
+                        if factor == 1.0 {
+                            host_softmax_prefix(values, mask_row, &part)
+                        } else {
+                            // A refused row still needs the original product.
+                            let axis = AxisScanPlan { count = part.length(), axis_width = part.length(), axis_stride = 1 }
+                            normalize_cpu_axis(axis, false, [values, factor] |i: UInt64| values[i] * factor, [mask_row] |i: UInt64| mask_row[i] != 0.0, &part)
+                        }
                     }
                     &output.with_span(first, width, &write)
                 }
@@ -848,21 +882,21 @@ fn normalize_host_axis(line: AxisScanPlan, source: mem.Slice[Float32], mask: Opt
     }
 }
 
-fn host_softmax(input: HostMatrix, axis: UInt64, mask: Option[mem.Slice[Float32]], workers: task.Policy, prefix: Bool = false) -> Result[HostMatrix, GradientError] {
+fn host_softmax(input: HostMatrix, axis: UInt64, mask: Option[mem.Slice[Float32]], workers: task.Policy, prefix: Bool = false, factor: Float32 = 1.0) -> Result[HostMatrix, GradientError] {
     let line = axis_line_plan(input.dimensions(), axis).unwrap()
     let input_values = input.values()
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), line.length()).map_err(gradient_oom)?
     let partition = cpu_softmax.resolve(line.length(), line.width(), workers)
     // Select the algorithm from the complete tensor, before dividing rows.
     let use_prefix = prefix && line.stride() == 1 && line.width() != 0 && cpu_softmax.bulk(line.length())
-    var fill = inout [line, input_values, mask, partition, use_prefix] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+    var fill = inout [line, input_values, mask, partition, use_prefix, factor] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
         if line.stride() != 1 || !partition.parallel() {
-            normalize_host_axis(line, input_values, mask, 0, &output, use_prefix)
+            normalize_host_axis(line, input_values, mask, 0, &output, use_prefix, factor)
         } else {
             let width = line.width()
-            let work = [input_values, mask, width, use_prefix] |inout part: mem.View[Float32], first: UInt64| {
+            let work = [input_values, mask, width, use_prefix, factor] |inout part: mem.View[Float32], first: UInt64| {
                 let rows = AxisScanPlan { count = part.length(), axis_width = width, axis_stride = 1 }
-                normalize_host_axis(rows, input_values, mask, first * width, &part, use_prefix)
+                normalize_host_axis(rows, input_values, mask, first * width, &part, use_prefix, factor)
             }
             let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         }

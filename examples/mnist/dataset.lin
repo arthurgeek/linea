@@ -2,7 +2,9 @@
 import std.fs
 import std.hash
 import std.mem
+import std.nn
 import std.num
+import std.safetensors
 import std.tensor
 import std.testing
 
@@ -219,5 +221,25 @@ test "MNIST checkpoint identity covers every image and label byte" {
     var changed = classes
     changed[9] = 7
     defer let relabeled = Dataset.decode(images, changed, expected_count: 2).unwrap()
-    testing.assert(relabeled.identity().unwrap() != identity, "changed label must change identity")
+    testing.assert(relabeled.identity().unwrap() != identity, "changed label must change identity")?
+
+    // Exercise the same checkpoint contract as the file-based application.
+    let optimizer = nn.adamw(learning_rate: 0.001).unwrap()
+    let trainer = nn.train_model(nn.seeded_dense[image_pixels, 10](), optimizer).unwrap()
+    defer var sampler = num.EpochSampler.new(2, 42).unwrap()
+    let (inputs, targets) = original.batch((&sampler.next[2]()).unwrap()).unwrap()
+    defer let trained = trainer.fit(inputs, targets, updates: 1).unwrap()
+    defer let bytes = trained.checkpoint(sampler, identity, batch_size: 2).unwrap().into_bytes().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    for digest in [other.identity().unwrap(), relabeled.identity().unwrap()] {
+        defer let refused = nn.restore_model(nn.seeded_dense[image_pixels, 10](), optimizer, archive, digest, sample_count: 2, batch_size: 2)
+        testing.assert(match read refused { Err(Contract) => true, _ => false }, "checkpoint accepted different training data")?
+    }
+    let (restored, cursor) = nn.restore_model(nn.seeded_dense[image_pixels, 10](), optimizer, archive, repeat.identity().unwrap(), sample_count: 2, batch_size: 2).unwrap()
+    defer let resumed = restored
+    defer var next = cursor
+    testing.assert_eq((&next.next[2]()).unwrap(), (&sampler.next[2]()).unwrap(), "rejected restore changed sampler order")?
+    let expected: [[Float32; 10]; 2] = trained.forward(inputs).unwrap()
+    let predicted: [[Float32; 10]; 2] = resumed.forward(inputs).unwrap()
+    testing.assert_eq(predicted, expected, "rejected restore changed checkpoint weights")
 }

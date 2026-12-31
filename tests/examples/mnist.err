@@ -7,9 +7,9 @@ arguments:
   <dataset>          Directory with the four uncompressed MNIST IDX files
 
 options:
-  --cpu                             Equivalent to --device cpu
-  --gpu                             Equivalent to --device gpu
-  --device <value>                  Select cpu (default), gpu, metal, vulkan or auto
+  --cpu                             Train on the CPU (default)
+  --gpu                             Train on the GPU
+  --device <value>                  Select cpu, gpu, metal, vulkan or auto
   --updates <value>                 Number of 100-image training updates (default: 1800)
   --seed <value>                    Nonzero initialization and sampling seed (default: 42)
   --eval-batches <value>            Number of held-out 100-image batches (default: 100)

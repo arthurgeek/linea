@@ -71,15 +71,7 @@ pub fn snapshot_optimizer_group[let rank: UInt64, A: mem.Allocator](
             return .Err(.Configuration)
         }
         state.check_destination(states[index])?
-        defer let first = match read state.first {
-            Some(chain) => Option.Some(chain.retain_binding()?),
-            None => .None,
-        }
-        let second = match read state.second {
-            Some(chain) => Option.Some(chain.retain_binding()?),
-            None => .None,
-        }
-        let snapshot: OptimizerState[rank] = .{ shape = copy(state.shape), rule = copy(state.rule), schedule = copy(state.schedule), completed, first, second }
+        let snapshot = state.retain_moments()?
         &retained.push(.Some(snapshot)).unwrap()
     }
     download_optimizer_group(&states, retained, completed)
@@ -134,6 +126,20 @@ fn restore_error(sink reason: tensor.OptimizerError) -> UpdateError {
 }
 
 impl[let rank: UInt64] OptimizerState[rank] {
+    /// Retain the immutable moment buffers and their completion dependencies.
+    /// The advancing update writes new buffers, leaving this state readable.
+    internal fn retain_moments(self: Self) -> Result[Self, UpdateError] {
+        defer let first = match read self.first {
+            Some(chain) => Option.Some(chain.retain_binding()?),
+            None => .None,
+        }
+        let second = match read self.second {
+            Some(chain) => Option.Some(chain.retain_binding()?),
+            None => .None,
+        }
+        .Ok(.{ shape = copy(self.shape), rule = copy(self.rule), schedule = copy(self.schedule), completed = self.completed, first, second })
+    }
+
     pub fn upload_from[A: mem.Allocator](device: Device, state: tensor.OptimizerState[rank, A]) -> Result[Self, UpdateError] {
         let shape = state.dimensions()
         let rule = state.settings()

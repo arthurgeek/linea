@@ -64,6 +64,40 @@ impl GenerationSink for TokenBuffer {
     }
 }
 
+/// Predict a single token from an owned model. CPU execution adopts its
+/// parameter buffers for the duration of the prediction. Use generate_tokens
+/// when the caller needs to keep the model or a continuation is required.
+pub fn generate_token[let candidate_capacity: UInt64, D: DecoderRecording](sink model: Parameters, definition: D, prompt: mem.Slice[UInt32], context: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[candidate_capacity], device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[UInt32, TrainingError] {
+    defer let model = model
+    let vocabulary = validate_generation(definition, prompt, context, 1, key, sampling)?
+    let live = if prompt.length() < context {
+        prompt.length()
+    } else {
+        context
+    }
+    let tokens = prompt.subspan(prompt.length() - live, live).unwrap()
+    defer let logits = if device.is_none() {
+        defer var plan = CpuIndexedForwardPlan.prepare_owned(model, definition, tokens, numerics, matrix_arithmetic, workers)?
+        let labels: [UInt32; 0] = []
+        &plan.run(tokens, labels.as_slice())?
+    } else {
+        defer let held = model
+        defer var prepared: Option[IndexedInference] = .None
+        generation_logits(&prepared, held, definition, device, tokens, numerics, matrix_arithmetic, workers)?
+    }
+    sample_prediction(logits, vocabulary, key.uniform_block(0)[0], sampling)
+}
+
+fn sample_prediction[let capacity: UInt64](logits: tensor.HostMatrix, vocabulary: UInt64, draw: Float32, sampling: GenerationSampling[capacity]) -> Result[UInt32, TrainingError] {
+    if logits.dimensions() != [UInt64(1), vocabulary] {
+        return .Err(.InvalidState)
+    }
+    let selected = tensor.sample_top_k_bounded[capacity](logits.values(), draw, sampling.temperature, sampling.top_p, k: sampling.top_k) else {
+        return .Err(.Nonfinite)
+    }
+    .Ok(UInt32(selected))
+}
+
 /// Generate count tokens, excluding the prompt. Validate the complete input
 /// and sampling policy before allocating or preparing either backend. Keep
 /// only the most recent context tokens; cache the growing prefix, then reuse
@@ -224,13 +258,7 @@ fn generate_continuation[let candidate_capacity: UInt64, D: DecoderRecording, S:
             },
             None => generation_logits(&rolling, model, definition, device, active, numerics, matrix_arithmetic, workers)?,
         }
-        if logits.dimensions() != [UInt64(1), vocabulary] {
-            return .Err(.InvalidState)
-        }
-        let selected = tensor.sample_top_k_bounded[candidate_capacity](logits.values(), draws[index % 4], sampling.temperature, sampling.top_p, k: sampling.top_k) else {
-            return .Err(.Nonfinite)
-        }
-        let token = UInt32(selected)
+        let token = sample_prediction(logits, vocabulary, draws[index % 4], sampling)?
         if !&output.accept(token) {
             return .Ok(index)
         }
@@ -302,6 +330,15 @@ fn check_autoregressive_generation(device: Option[gpu.Device]) -> Result[(), tes
     defer let definition = test_cached_definition(&model, packed: true).unwrap()
     let prefix = [UInt32(1), 0, 2, 1]
     let key = tensor.RandomKey.from_seed(931).with_stream(17).with_offset(5)
+    let policy: GenerationSampling[3] = .{ top_k = 3, temperature = 0.8, top_p = 0.9 }
+    for length in [UInt64(1), 2, 4] {
+        let prompt = prefix.as_slice().subspan(0, length).unwrap()
+        defer let expected = generate_tokens(model, definition, prompt, 2, 1, key, policy, device: device).unwrap()
+        var owned = Parameters.new()
+        defer let layers = test_cached_definition(&owned, packed: true).unwrap()
+        let token = generate_token(owned, layers, prompt, 2, key, policy, device: device).unwrap()
+        testing.assert_eq(token, expected[0], "owned prediction changed the seeded token")?
+    }
     for (context, length, count, top_k) in [
         (UInt64(1), UInt64(1), UInt64(0), UInt64(1)),
         (1, 1, 6, 3),
@@ -378,6 +415,9 @@ test "autoregressive generation refuses invalid prompt sampling and draw ranges"
     let key = tensor.RandomKey.from_seed(1)
     let good = [UInt32(0), 1]
     let bad = [UInt32(3), 0, 1]
+    var owned = Parameters.new()
+    defer let layers = test_cached_definition(&owned).unwrap()
+    testing.assert(generate_token(owned, layers, bad.as_slice(), 2, key, valid, device: cpu).is_err(), "owned prediction accepted an invalid discarded token")?
     let empty: [UInt32; 0] = []
     defer let no_prompt = generate_tokens(model, definition, empty.as_slice(), 2, 0, key, valid, device: cpu)
     testing.assert(no_prompt.is_err(), "empty prompt accepted for zero output")?

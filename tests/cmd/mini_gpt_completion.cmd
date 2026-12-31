@@ -11,6 +11,28 @@ and generation. The corpus is long enough for both regions at context 4.
   saved 1 updates to first
   $ grep '^exported ' first.log
   exported model weights to weights
+
+Change only the version byte in each archive header. Every reader must
+identify the unsupported schema before creating a new training output.
+
+  $ cp first old-training
+  $ offset=$(LC_ALL=C grep -abo 'linea-causal-decoder-6' old-training | head -1 | cut -d: -f1)
+  $ printf linea-causal-decoder-5 | dd of=old-training bs=1 seek="$offset" conv=notrunc 2>dd.log
+  $ cp weights old-weights
+  $ offset=$(LC_ALL=C grep -abo 'linea-causal-decoder-weights-4' old-weights | head -1 | cut -d: -f1)
+  $ printf linea-causal-decoder-weights-3 | dd of=old-weights bs=1 seek="$offset" conv=notrunc 2>dd.log
+  $ for archive in old-training old-weights; do for command in "describe $archive" "evaluate $archive corpus --device cpu" "generate $archive ABC --device cpu"; do ./demo $command 2>&1 || echo "rejected"; done; done > rejected
+  $ ./demo train corpus stale --device cpu --steps 1 --resume old-training >> rejected 2>&1
+  [1]
+  $ ./demo train corpus stale --device cpu --steps 1 --init-from old-weights >> rejected 2>&1
+  [1]
+  $ test ! -e stale
+  $ grep -c '^rejected$' rejected
+  6
+  $ grep '^error:' rejected | sort | uniq -c | awk '{$1=$1; print}'
+  4 error: UnsupportedSchema(checkpoint schema linea-causal-decoder-5, supported schemas linea-causal-decoder-6 and linea-causal-decoder-weights-4)
+  4 error: UnsupportedSchema(checkpoint schema linea-causal-decoder-weights-3, supported schemas linea-causal-decoder-6 and linea-causal-decoder-weights-4)
+
   $ ./demo describe first | sed -n '1,2p'
   vocabulary bytes (256 symbols)
   context 4 layers 2 width 4 heads 2 feed 8 tied true
@@ -56,6 +78,13 @@ and generation. The corpus is long enough for both regions at context 4.
   $ test ! -e clash.step2.safetensors
   $ grep -c '^sentinel$' clash.step3.safetensors
   1
+  $ ./demo train corpus large --device cpu --steps 10000000 --resume first --checkpoint-every 1 --export ./large.step10000001.safetensors > refusal 2>&1
+  [1]
+  $ test ! -e large
+  $ test ! -e large.step2.safetensors
+  $ ./demo train corpus window --device cpu --steps 3 --resume first --profile-gradients --profile-skip 1 --profile-updates 1 > window.log
+  $ grep -c '^clipped .* of 1 updates' window.log
+  1
   $ printf sentinel > clash.best.safetensors
   $ ./demo train corpus clash --device cpu --steps 1 --resume first --evaluate-every 2 --keep-best > refusal 2>&1
   [1]
@@ -65,16 +94,19 @@ and generation. The corpus is long enough for both regions at context 4.
   $ test ! -e clash
   $ grep -c '^sentinel$' clash.best.safetensors
   1
-  $ ./demo train corpus direct --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --checkpoint-every 1 --evaluate-every 1 --keep-best > direct.log
+  $ ./demo train corpus direct --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --checkpoint-every 1 --evaluate-every 1 --keep-best > direct.log 2> direct.stage
   $ cmp direct resumed
   $ cmp direct.step1.safetensors first
   $ cmp direct.step2.safetensors direct
   $ grep -c 'validation loss' direct.log
   2
+  $ grep -Ec '^best checkpoint staged beside direct[.]best[.]safetensors as [.]linea-save-[0-9a-f]{32}$' direct.stage
+  1
+  $ test ! -e "$(awk '{print $NF}' direct.stage)"
   $ cmp direct.best.safetensors first
-  $ ./demo train corpus improving --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --initialization-seed 2 --checkpoint-every 1 --evaluate-every 1 --keep-best > improving.log
+  $ ./demo train corpus improving --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --initialization-seed 2 --checkpoint-every 1 --evaluate-every 1 --keep-best > improving.log 2> improving.stage
   $ cmp improving.best.safetensors improving.step2.safetensors
-  $ ./demo train corpus repeated --device cpu --steps 4 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --initialization-seed 1 --checkpoint-every 1 --evaluate-every 1 --keep-best > repeated.log
+  $ ./demo train corpus repeated --device cpu --steps 4 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --initialization-seed 1 --checkpoint-every 1 --evaluate-every 1 --keep-best > repeated.log 2> repeated.stage
   $ cmp repeated.best.safetensors repeated.step4.safetensors
   $ for curve in direct improving repeated; do awk '/^update [0-9]+ validation loss / {if (!seen++ || $5 < best) {best = $5; winner = $2; changes++}} END {print winner, changes}' "$curve.log"; done
   1 1

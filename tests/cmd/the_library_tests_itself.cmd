@@ -11,7 +11,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   >     }
   >     cat shard >> out || exit 1
   > done
-  $ awk -v parts=48 -v expected=2944 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=48 -v expected=2947 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -433,6 +433,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.is_file holds of a regular file alone
   ok    fs.is_symlink holds of a link the walk does not follow
   ok    fs.new output preflight rejects same parent aliases and existing destinations
+  ok    fs.numbered preflight matches canonical names at the clock limit
   ok    fs.opening a file reads what was written
   ok    fs.opening a file takes its path scratch from an arena
   ok    fs.opening a path reports scratch allocation failure
@@ -457,6 +458,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.saving atomically publishes the new contents
   ok    fs.settling a failed file read keeps the read and close errors
   ok    fs.skipping a directory's children leaves them out
+  ok    fs.staged files preserve the last complete version on a publication conflict
   ok    fs.temporary names have a fixed ascii extent and a single terminator
   ok    fs.writing a file reports the bytes written
   ok    gpu.AdamW denominator separates invalid variance from finite bias correction overflow
@@ -2018,6 +2020,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.state dictionary failures leave every existing parameter unchanged
   ok    nn.supervised checkpoint restores moments, sampling cursor and exact CPU continuation
   GPU   nn.supervised minibatches refresh features and labels without changing the compiled model
+  ok    nn.supervised sample clocks admit variable batches but no samples before the first update
   ok    nn.supervised trainer retains optimizer clock and supports resumed CPU batches
   ok    nn.the feed-forward sublayer propagates active gradients and zeros inactive ones
   ok    nn.trainer reduces window losses in ordered Float64 with checked counts
@@ -2957,4 +2960,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2724 passed, 0 failed
+  non-GPU: 2727 passed, 0 failed

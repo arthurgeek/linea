@@ -1726,6 +1726,9 @@ pub fn build(b: *std.Build) void {
     const tracy_options = b.addOptions();
     tracy_options.addOption(bool, "tracy", profiling);
     tracy_options.addOption(bool, "gpu", gpu_enabled);
+    tracy_options.addOption([]const u8, "compiler_revision", b.option([]const u8, "compiler-revision", "Git revision supplied by linea-update") orelse "");
+    tracy_options.addOption([]const u8, "compiler_source", b.option([]const u8, "compiler-source", "Compiler input digest supplied by linea-update") orelse "");
+    tracy_options.addOption([]const u8, "compiler_checkout", b.option([]const u8, "compiler-checkout", "Checkout identity supplied by linea-update") orelse "");
 
     // How many walkers the corpus is divided between. Defaults to one per core.
     //

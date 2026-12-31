@@ -71,8 +71,63 @@ export LINEA_VULKAN_LOADER="$cpu_scratch/poison"
 # The decoder specializes a large numerical program. Use the release
 # compiler for the application and keep the unit cases below in Debug.
 echo 'Building and exercising the CPU-only compiler and runtimes'
-zig build -Dgpu=false -Drelease -j1 --cache-dir "$cpu_scratch/cache" \
-  --prefix "$cpu_scratch/install" test-cpu-only install
+python3 -B - "$cpu_scratch" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, "build/qualification")
+import compiler_identity as identity
+
+scratch = Path(sys.argv[1])
+compiler = scratch / "install/bin/linea"
+identity.install(compiler, "false", ["-j1", "--cache-dir", str(scratch / "cache"),
+                                     "test-cpu-only", "install"])
+command = [sys.executable, str(identity.__file__), "verify", str(compiler), "false"]
+subprocess.run(command, check=True)
+
+def reject(expected):
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode == 0 or expected not in result.stderr:
+        raise SystemExit(f"expected identity rejection for {expected}: {result.stderr}")
+
+receipt = compiler.with_name("linea.build.json")
+original = receipt.read_bytes()
+try:
+    receipt.write_text("{}")
+    reject("compiler digest differs")
+finally:
+    receipt.write_bytes(original)
+
+planner = scratch / "bin/linea-target-plan"
+with planner.open("x") as stream:
+    stream.write("#!/bin/sh\nexit 1\n")
+try:
+    planner.chmod(0o700)
+    reject("target planner on PATH differs")
+finally:
+    planner.unlink()
+
+runtime = compiler.parent.parent / "lib/liblinea_rt_checked.a"
+size = runtime.stat().st_size
+try:
+    with runtime.open("ab") as stream:
+        stream.write(b"stale")
+    reject("build information differs")
+finally:
+    with runtime.open("r+b") as stream:
+        stream.truncate(size)
+
+# A newly added untracked source must invalidate the installed compiler.
+probe = identity.ROOT / "src/ci-stale-compiler-probe.zig"
+with probe.open("x") as stream:
+    stream.write("// provenance fixture\n")
+try:
+    reject("source_sha256 differs")
+finally:
+    probe.unlink()
+subprocess.run(command, check=True)
+PY
 if test -n "$gpu_control_compiler"; then
   echo 'Checking provider selection across compiler and runtime variants'
   for variant in 0 1; do

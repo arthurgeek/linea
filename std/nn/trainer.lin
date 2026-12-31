@@ -111,6 +111,7 @@ alias GradientSlots = mem.Vec[Option[gpu.GradientBatch[2]]]
 @(opaque, linear, derive(Release))
 struct Trainer {
     slots: OptimizerSlots,
+    staged_slots: OptimizerSlots,
     sums: GradientSlots,
     means: gpu.GradientMeanGroup[2],
     losses: gpu.ScalarCollection,
@@ -150,9 +151,11 @@ impl Trainer {
             }
         }
         defer var slots: OptimizerSlots = mem.Vec.new()
+        defer var staged_slots: OptimizerSlots = mem.Vec.new()
         defer var sums: GradientSlots = mem.Vec.new()
         defer let means: gpu.GradientMeanGroup[2] = gpu.GradientMeanGroup.new()?
         &slots.reserve(states.length())?
+        &staged_slots.reserve(states.length())?
         &sums.reserve(states.length())?
         defer var staged: ResidentWeights = mem.Vec.new()
         &staged.reserve(states.length())?
@@ -168,7 +171,7 @@ impl Trainer {
             &slots.push(.Some(slot)).unwrap()
             &sums.push(.None).unwrap()
         }
-        .Ok(.{ slots, sums, means, losses, staged, gradients, updates, binding_slots = mapped, loss_targets, clip = copy(clip), clip_multiplier = 1.0, failed = false })
+        .Ok(.{ slots, staged_slots, sums, means, losses, staged, gradients, updates, binding_slots = mapped, loss_targets, clip = copy(clip), clip_multiplier = 1.0, failed = false })
     }
 
     pub fn from_model(device: gpu.Device, model: Parameters, optimizer: ModelOptimizer, clip: GradientClipping, microbatch_capacity: UInt64, binding_slots: Option[mem.Slice[UInt64]] = .None) -> Result[Self, TrainingError] {
@@ -271,7 +274,10 @@ impl Trainer {
             } else {
                 .None
             }
-            defer let start = mem.replace(&self.slots[i], .None).unwrap()
+            defer let start = match read self.slots[i] {
+                Some(state) => state.retain_moments()?,
+                None => return .Err(.InvalidState),
+            }
             let input = gpu.ready(bindings[self.binding_slots[i]])?
             let (pending, saved) = start.step_scheduled(input, gradient)?
             defer let moments = saved
@@ -289,7 +295,7 @@ impl Trainer {
             let next = moments.check_moments(weight_check)?
             mem.replace(&checks, next).release()
             &observer.observe(.Check)
-            mem.replace(&self.slots[i], .Some(moments)).release()
+            &self.staged_slots.push(.Some(moments)).unwrap()
             &updated.push(weights).unwrap()
         }
         defer let finite = checks.submit()?
@@ -309,6 +315,7 @@ impl Trainer {
         for i in UInt64(0)..count {
             let replacement = &self.staged.pop().unwrap()
             mem.replace(&bindings[self.binding_slots[count - 1 - i]], replacement).release()
+            mem.replace(&self.slots[i], (&self.staged_slots.pop()).unwrap()).release()
         }
         &self.loss_targets.clear()
         mem.replace(&self.gradients, gradients).release()
@@ -328,8 +335,8 @@ impl Trainer {
         .Ok(loss)
     }
 
-    fn snapshot_model(self: Self, model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64) -> Result[(), TrainingError] {
-        if self.failed || self.loss_targets.length() != 0 || !optimizer.matches_model(model) {
+    fn snapshot_model(self: Self, model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64, committed_only: Bool = false) -> Result[(), TrainingError] {
+        if (!committed_only && (self.failed || self.loss_targets.length() != 0)) || !optimizer.matches_model(model) {
             return .Err(.InvalidState)
         }
         gpu.snapshot_optimizer_group(&optimizer.states, self.slots.as_slice(), completed)?
@@ -351,7 +358,8 @@ impl Trainer {
         if trainer.failed || trainer.loss_targets.length() != 0 {
             return .Err(.InvalidState)
         }
-        let Trainer { slots, sums, means, losses, staged, gradients, updates, binding_slots, loss_targets, clip: _, clip_multiplier: _, failed: _ } = trainer
+        let Trainer { slots, staged_slots, sums, means, losses, staged, gradients, updates, binding_slots, loss_targets, clip: _, clip_multiplier: _, failed: _ } = trainer
+        staged_slots.release()
         sums.release()
         means.release()
         losses.release()
@@ -437,6 +445,11 @@ test "resident trainer refuses nonfinite loss before publishing any weight" {
     for index in UInt64(0)..2 {
         defer let observed = gpu.download(bindings[index]).unwrap()
         testing.assert_eq(observed[0].to_bits(), Float32(index + 1).to_bits(), "unobserved weight was published")?
+        let steps = match read trainer.slots[index] {
+            Some(slot) => slot.steps(),
+            None => UInt64.max,
+        }
+        testing.assert_eq(steps, UInt64(0), "unobserved moments were published")?
     }
     .Ok(())
 }

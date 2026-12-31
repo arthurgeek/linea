@@ -105,6 +105,20 @@ pub struct PairedRowSummary {
 }
 
 impl PairedRows {
+    /// Combine device-reduced rows using the same final normalization as
+    /// include. Centered products are sums within rows, never across rows.
+    internal fn from_totals(count: UInt64, energies: [Float64; 3], centered: [Float64; 3]) -> Self {
+        .{
+            count,
+            left_energy = energies[0],
+            right_energy = energies[1],
+            dot = energies[2],
+            left_centered = centered[0],
+            right_centered = centered[1],
+            cross = centered[2],
+        }
+    }
+
     pub fn new() -> Self {
         .{ count = 0, left_energy = 0.0, right_energy = 0.0, dot = 0.0, left_centered = 0.0, right_centered = 0.0, cross = 0.0 }
     }
@@ -157,6 +171,11 @@ impl PairedRows {
 
     pub fn count(self: Self) -> UInt64 {
         self.count
+    }
+
+    /// Unnormalized sums for combining exact and device-reduced rows.
+    internal fn totals(self: Self) -> ([Float64; 3], [Float64; 3]) {
+        ([self.left_energy, self.right_energy, self.dot], [self.left_centered, self.right_centered, self.cross])
     }
 
     /// No population answer before observations. A zero right energy has

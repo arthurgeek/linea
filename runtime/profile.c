@@ -543,6 +543,9 @@ static void trace_device(FILE *file, const struct profile_device_identity *devic
         (unsigned long long)storage->peak_allocated_bytes, (unsigned long long)storage->peak_live_bytes,
         (unsigned long long)storage->allocations, (unsigned long long)storage->reuses,
         (unsigned long long)storage->reused_bytes, (unsigned long long)storage->peak_active_submissions);
+    fprintf(file, ",\"host_access\":{\"reads\":\"%llu\",\"read_bytes\":\"%llu\",\"writes\":\"%llu\",\"write_bytes\":\"%llu\"}",
+        (unsigned long long)storage->host_reads, (unsigned long long)storage->host_read_bytes,
+        (unsigned long long)storage->host_writes, (unsigned long long)storage->host_write_bytes);
     if (trace_summary_only) {
         const struct profile_provider_summary *provider = &device->provider;
         fprintf(file, ",\"observed_events\":\"%llu\",\"provider_stages\":{", (unsigned long long)provider->observed_events);

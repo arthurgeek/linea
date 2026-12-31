@@ -131,9 +131,7 @@ impl[T: GradientFloat + Owned + Shareable] GradientTape[T, 2] {
         ).map_err(gradient_oom)?
         if !self.planning {
             &self.values.reserve(total).map_err(gradient_oom)?
-        }
-        &self.masks.reserve(cells).map_err(gradient_oom)?
-        if !self.planning {
+            &self.masks.reserve(cells).map_err(gradient_oom)?
             &self.slopes.reserve(extra).map_err(gradient_oom)?
         }
 

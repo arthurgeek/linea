@@ -612,9 +612,28 @@ impl MatrixProgram {
         .Ok(windows)
     }
 
+    // Only a scalar broadcast can be folded into the masked row kernel.
+    // Return the full score matrix first, regardless of operand order.
+    fn masked_scale_inputs(self: Self, slot: UInt64) -> Option[[UInt64; 2]] {
+        let pair = match copy(self.code[slot].operation) {
+            BroadcastBinary((Multiply, inputs)) => inputs,
+            _ => return .None,
+        }
+        let shape = copy(self.code[slot].shape)
+        if shape[1] < 16 || shape[1] % 4 != 0 || !cpu_softmax.bulk(element_count(shape).unwrap()) {
+            return .None
+        }
+        for side in UInt64(0)..2 {
+            if self.code[pair[side]].shape == shape && self.code[pair[1 - side]].shape == [UInt64(1), 1] {
+                return .Some([pair[side], pair[1 - side]])
+            }
+        }
+        .None
+    }
+
     // Host replay keeps result orientation and uses the original product
     // nodes. Strict execution admits only lifetime-based reclamation.
-    fn host_replay_layout(self: Self, retained: mem.Slice[UInt64]) -> Result[HostReplayLayout, GradientError] {
+    fn host_replay_layout(self: Self, retained: mem.Slice[UInt64], training: Bool) -> Result[HostReplayLayout, GradientError] {
         if self.arithmetic() == .Strict {
             defer var last = self.last_consumers(retained)?
             self.retain_normalizations(&last)?
@@ -636,6 +655,26 @@ impl MatrixProgram {
         self.retain_normalizations(&last)?
         defer let windows = self.plan_row_group_slices(counts.as_slice(), &last, &omitted)?
         let { joins, operands, gelu_pairs, gelu_pair_count: _ } = plan_replay_fusions(self.code.as_slice(), self.bindings, counts.as_slice(), &last, &omitted)?
+        if !training {
+            for i in (self.bindings + 1)..self.code.length() {
+                let source = match copy(self.code[i].operation) {
+                    AcceleratedMaskedRowSoftmax(args) => args[0],
+                    _ => continue,
+                }
+                if counts[source] != 1 || last[source] != i || omitted[source] {
+                    continue
+                }
+                let inputs = self.masked_scale_inputs(source) else {
+                    continue
+                }
+                omitted[source] = true
+                for operand in inputs {
+                    if last[operand] < i {
+                        last[operand] = i
+                    }
+                }
+            }
+        }
         .Ok(.{ last, omitted, row_group_slices = windows, joins, join_sources = operands, gelu_pairs })
     }
 
@@ -1393,7 +1432,7 @@ impl GradientTape[Float32, 2] {
             let node = copy(self.nodes[i])
             match copy(node.operation) {
                 NormalizeAxis(rule) => {
-                    let start = copy(rule.mask_start) else {
+                    if !rule.masked() {
                         continue
                     }
                     let extent = (node.shape[0], node.shape[1])
@@ -1412,6 +1451,26 @@ impl GradientTape[Float32, 2] {
                         &causal_masks.insert(extent, slots[i]).settled().map_err(gradient_oom)?.release()
                     }
                     &program.masks.reserve(node.count).map_err(gradient_oom)?
+                    if rule.mask_start.is_none() {
+                        let width = node.shape[1]
+                        var write = inout [width] |_: mem.Slice[Float32], inout tail: mem.View[Float32]| -> Result[(), mem.Oom] {
+                            for row in UInt64(0)..tail.length() / width {
+                                let query = row % width
+                                let start = row * width
+                                for column in UInt64(0)..width {
+                                    tail[start + column] = if column > query {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                            }
+                            .Ok(())
+                        }
+                        &program.masks.initialize_reserved_tail(node.count, &write).map_err(gradient_oom)?
+                        continue
+                    }
+                    let start = copy(rule.mask_start).unwrap()
                     for j in UInt64(0)..node.count {
                         let bit: Float32 = if self.masks[start + j] {
                             1.0
@@ -1538,7 +1597,7 @@ impl GradientTape[Float32, 2] {
                     &program.emit(.LayerNorm((pair[0], Float32(epsilon), i, arithmetic)), node.shape)?
                 },
                 NormalizeAxis(rule) => {
-                    let mask: Option[UInt64] = if rule.mask_start.is_some() {
+                    let mask: Option[UInt64] = if rule.masked() {
                         .Some(slots[i])
                     } else {
                         .None
@@ -2285,6 +2344,18 @@ test "matrix program resets causal rows per plane and caches masks by both exten
     let large = program.mask(program.input_count() + 1).unwrap()
     testing.assert_eq(small, [Float32(0.0), 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0].as_slice(), "cached mask must repeat per plane")?
     testing.assert_eq(large.length(), UInt64(16), "equal row counts do not imply equal masks")?
+
+    defer var planned = GradientTape.plan_only(numerics: .Strict)
+    let input = &planned.input_slice(logits.as_slice(), [UInt64(4), 2]).unwrap()
+    let first = &planned.stacked_causal_softmax(input).unwrap()
+    let second = &planned.stacked_causal_softmax(first).unwrap()
+    testing.assert_eq(planned.masks.length(), UInt64(0), "planning stored per-node causal masks")?
+    let output = &planned.masked_softmax(second, 1, [false, true, false, true, true, false, true, false].as_slice()).unwrap()
+    testing.assert_eq(planned.masks.length(), UInt64(8), "explicit mask was lost or duplicated")?
+    defer let compiled = planned.matrix_program(output).unwrap()
+    testing.assert_eq(compiled.binding_count(), UInt64(3), "equal causal masks were not shared")?
+    testing.assert_eq(compiled.mask(1).unwrap(), small, "planned causal rows changed")?
+    testing.assert_eq(compiled.mask(2).unwrap(), [Float32(0.0), 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0].as_slice(), "planned explicit mask changed")?
 }
 
 test "gradient tape matrix program sums repeated concatenation paths into a slice" {

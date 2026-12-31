@@ -46,10 +46,20 @@ fn derived_generation(values: DecoderArguments) -> borrow GenerationArguments wh
 test "gradient profiling is opt-in and requires an update" {
     let plain = ["train", "corpus", "model"]
     defer let ordinary = parse_cli_test(plain.as_slice())
-    testing.assert(!TrainingInvocation.decode(*derived_train(ordinary)).unwrap().profile_gradients, "profiling enabled by default")?
+    testing.assert(TrainingInvocation.decode(*derived_train(ordinary)).unwrap().profile_updates == 0, "profiling enabled by default")?
     let requested = ["train", "corpus", "model", "--profile-gradients"]
     defer let matches = parse_cli_test(requested.as_slice())
-    testing.assert(TrainingInvocation.decode(*derived_train(matches)).unwrap().profile_gradients, "profile request ignored")?
+    testing.assert(TrainingInvocation.decode(*derived_train(matches)).unwrap().profile_updates > 0, "profile request ignored")?
+    let long = ["train", "corpus", "model", "--profile-gradients", "--steps", "1000000000"]
+    defer let bounded = parse_cli_test(long.as_slice())
+    testing.assert_eq(TrainingInvocation.decode(*derived_train(bounded)).unwrap().profile_updates, UInt64(10000), "unbounded profile")?
+    let window = ["train", "corpus", "model", "--profile-gradients", "--steps", "1000000000", "--profile-skip", "999999900", "--profile-updates", "100"]
+    defer let selected = parse_cli_test(window.as_slice())
+    let interval = TrainingInvocation.decode(*derived_train(selected)).unwrap()
+    testing.assert(interval.profile_skip == 999999900 && interval.profile_updates == 100, "wrong profile interval")?
+    let past = ["train", "corpus", "model", "--profile-gradients", "--steps", "10", "--profile-skip", "9", "--profile-updates", "2"]
+    defer let invalid = parse_cli_test(past.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(invalid)).is_err(), "profile extends beyond the run")?
     let empty = ["train", "corpus", "model", "--profile-gradients", "--steps", "0"]
     defer let conflict = parse_cli_test(empty.as_slice())
     let result = TrainingInvocation.decode(*derived_train(conflict))

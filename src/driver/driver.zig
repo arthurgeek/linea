@@ -967,6 +967,32 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
 
     const args = try process.minimal.args.toSlice(durable);
 
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--build-info") and std.mem.eql(u8, args[2], "--json")) {
+        const options = @import("build_options");
+        const path = try std.process.executablePathAlloc(io, durable);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, durable, .unlimited);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        var stdout: Out = .{};
+        const writer = stdout.open(io, std.Io.File.stdout());
+        try std.json.Stringify.value(.{
+            .revision = options.compiler_revision,
+            .source_sha256 = options.compiler_source,
+            .checkout = options.compiler_checkout,
+            .optimize = @tagName(builtin.mode),
+            .gpu = options.gpu,
+            .tracy = options.tracy,
+            .arch = @tagName(builtin.cpu.arch),
+            .os = @tagName(builtin.os.tag),
+            .runtime_abi = mlir_backend.runtime_abi,
+            .numerics = "accelerated",
+            .executable_sha256 = &std.fmt.bytesToHex(digest, .lower),
+        }, .{}, writer);
+        try writer.writeByte('\n');
+        try stdout.flush();
+        return exit_ok;
+    }
+
     const stderr_file = std.Io.File.stderr();
     const stderr_w = stderr.open(io, stderr_file);
 

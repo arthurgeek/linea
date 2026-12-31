@@ -2,11 +2,14 @@
 import std.cli
 import std.env
 import std.gpu
+import std.hash
 import std.io
 import std.mem
 import std.nn
 import std.num
+import std.safetensors
 import std.tensor
+import std.testing
 
 @derive(Display, Release)
 enum Error {
@@ -18,9 +21,8 @@ enum Error {
 @derive(Release, cli.Arguments)
 @cli.command(name: "sensor_regression", about: "Fit two continuous targets and score independent sensor readings.")
 struct Options {
-    /// cpu, metal, vulkan, gpu or auto
-    @cli.option("--device")
-    device: Option[gpu.DeviceRequest],
+    @cli.flatten
+    device: nn.DeviceOptions,
     /// Number of training batches
     @cli.option("--steps", short: "-n", min: 1)
     steps: UInt64 = 200,
@@ -34,6 +36,28 @@ fn reading(inout random: num.XorShift64) -> ([Float32; 3], [Float32; 2]) {
     ([a, b, c], [1.0 + a - 0.5 * b + c + noise, -0.5 + b + 0.25 * c - a - noise])
 }
 
+fn readings[let rows: UInt64](inout random: num.XorShift64) -> ([[Float32; 3]; rows], [[Float32; 2]; rows]) {
+    var inputs: [[Float32; 3]; rows] = mem.filled([Float32(0.0), 0.0, 0.0])
+    var targets: [[Float32; 2]; rows] = mem.filled([Float32(0.0), 0.0])
+    for row in UInt64(0)..rows {
+        let (features, values) = reading(&random)
+        inputs[row] = features
+        targets[row] = values
+    }
+    (inputs, targets)
+}
+
+fn score[let rows: UInt64](inout predictor: nn.Predictor[nn.Features[3], nn.Features[2], rows], inputs: [[Float32; 3]; rows], targets: [[Float32; 2]; rows], means: [Float64; 2], inout baseline: Float64) -> Result[nn.RegressionMetrics, nn.TrainingError] {
+    let metrics = &predictor.evaluate_regression_batch(nn.features(inputs)?, nn.features(targets)?)?
+    for row in UInt64(0)..rows {
+        for column in UInt64(0)..2 {
+            let residual = Float64(targets[row][column]) - means[column]
+            baseline += residual * residual
+        }
+    }
+    .Ok(metrics)
+}
+
 fn main() -> Result[UInt8, Error] {
     defer let schema = cli.argument_schema[Options]() else |error| {
         io.eprintln("error: {error}")
@@ -43,40 +67,145 @@ fn main() -> Result[UInt8, Error] {
         return .Ok(status)
     }
     let optimizer = nn.adamw(learning_rate: 0.03)?
-    let trainer = nn.train_model(nn.seeded_dense[3, 2](), optimizer, device: copy(options.device).unwrap_or(.Cpu))?
+    let request = options.device.request() else |error| {
+        return .Ok(schema.report(env.args(), error))
+    }
+    let trainer = nn.train_model(nn.seeded_dense[3, 2](), optimizer, device: request)?
     var random = num.XorShift64.new(41).unwrap()
     var totals = [Float64(0.0), 0.0]
     var sample = inout [inout random, inout totals] |_index: UInt64, inout inputs: [[Float32; 3]; 16], inout targets: [[Float32; 2]; 16]| -> Result[(), Error] {
+        let (features, values) = readings[16](&random)
+        inputs = features
+        targets = copy(values)
         for row in UInt64(0)..16 {
-            let (features, values) = reading(&random)
-            inputs[row] = features
-            targets[row] = copy(values)
             for column in UInt64(0)..2 {
-                totals[column] += Float64(values[column])
+                totals[column] += Float64(values[row][column])
             }
         }
         .Ok(())
     }
     defer let trained = trainer.fit_regression_batches(&sample, updates: options.steps)?
     let count = Float64(options.steps) * 16.0
+    let means = [totals[0] / count, totals[1] / count]
     // A separate stream supplies the 37 held-out observations.
     var held = num.XorShift64.new(1729).unwrap()
-    var inputs: [[Float32; 3]; 37] = mem.filled([Float32(0.0), 0.0, 0.0])
-    var targets: [[Float32; 2]; 37] = mem.filled([Float32(0.0), 0.0])
+    let (first, first_targets) = readings[16](&held)
+    let (second, second_targets) = readings[16](&held)
+    let (tail, tail_targets) = readings[5](&held)
     var baseline = Float64(0.0)
-    for row in UInt64(0)..37 {
-        let (features, values) = reading(&held)
-        inputs[row] = features
-        targets[row] = copy(values)
-        for column in UInt64(0)..2 {
-            let residual = Float64(values[column]) - totals[column] / count
-            baseline += residual * residual
-        }
-    }
-    let metrics = trained.evaluate_regression(inputs, targets)?
-    let prediction: [[Float32; 2]; 1] = trained.forward([copy(inputs[0])])?
-    io.println("Training-mean MSE: {baseline / 74.0:.4}")?
+    defer var predictor = trained.batch_predictor[16]()?
+    let a = score(&predictor, first, first_targets, means, &baseline)?
+    let b = score(&predictor, second, second_targets, means, &baseline)?
+    defer var remainder = trained.batch_predictor[5]()?
+    let c = score(&remainder, tail, tail_targets, means, &baseline)?
+    let metrics = a.combine(b)?.combine(c)?
+    let prediction: [[Float32; 2]; 1] = trained.forward([copy(first[0])])?
+    io.println("Training-mean MSE: {baseline / Float64(metrics.count):.4}")?
     io.println("Held-out MAE: {metrics.mae:.4} MSE: {metrics.mse:.4} RMSE: {metrics.rmse:.4}")?
     io.println("First prediction: {prediction[0][0]:.3} {prediction[0][1]:.3}")?
     .Ok(0)
+}
+
+test "uneven sensor batches agree with a single held-out evaluation" {
+    let optimizer = nn.adamw(learning_rate: 0.03).unwrap()
+    defer let model = nn.train_model(nn.seeded_dense[3, 2](), optimizer).unwrap()
+    var random = num.XorShift64.new(1729).unwrap()
+    let (all, expected) = readings[37](&random)
+    let whole = model.evaluate_regression(all, expected).unwrap()
+    random = num.XorShift64.new(1729).unwrap()
+    let (a, ta) = readings[16](&random)
+    let (b, tb) = readings[16](&random)
+    let (c, tc) = readings[5](&random)
+    var baseline = Float64(0.0)
+    let means = [Float64(0.0), 0.0]
+    defer var full = model.batch_predictor[16]().unwrap()
+    defer var tail = model.batch_predictor[5]().unwrap()
+    let first = score(&full, a, ta, means, &baseline).unwrap()
+    let second = score(&full, b, tb, means, &baseline).unwrap()
+    let last = score(&tail, c, tc, means, &baseline).unwrap()
+    let combined = first.combine(second).unwrap().combine(last).unwrap()
+    testing.assert_eq(combined.count, UInt64(74), "lost held-out targets")?
+    testing.assert_close(combined.mae, whole.mae, .Absolute(0.000000000001), "uneven MAE")?
+    testing.assert_close(combined.mse, whole.mse, .Absolute(0.000000000001), "uneven MSE")?
+    testing.assert_close(combined.rmse, whole.rmse, .Absolute(0.000000000001), "uneven RMSE")
+}
+
+@derive(Release)
+enum SampleError {
+    Training(@from nn.TrainingError),
+    Sampling(@from num.EpochError),
+}
+
+// Penalize large errors more heavily than ordinary mean squared error.
+fn fourth_power(inout graph: nn.Graph, prediction: nn.Value, target: nn.Value) -> Result[nn.Value, tensor.GradientError] where carries(.Ok: graph) {
+    let error = &graph.subtract(prediction, target)?
+    let squared = &graph.multiply(error, error)?
+    let fourth = &graph.multiply(squared, squared)?
+    &graph.mean(fourth)
+}
+
+fn sampled(sink trainer: nn.ModuleTrainer[nn.Dense[3, 2]], inout sampler: num.EpochSampler, updates: UInt64) -> Result[nn.ModuleTrainer[nn.Dense[3, 2]], SampleError] {
+    var random = num.XorShift64.new(41).unwrap()
+    let (inputs, targets) = readings[37](&random)
+    var loss = inout [] |inout graph: nn.Graph, prediction: nn.Value, target: nn.Value| -> Result[nn.Value, tensor.GradientError] where carries(.Ok: graph) {
+        fourth_power(&graph, prediction, target)
+    }
+    var sample = inout [inputs, targets] |indices: [UInt64; 16], inout x: [[Float32; 3]; 16], inout y: [[Float32; 2]; 16]| -> Result[(), SampleError] {
+        for row in UInt64(0)..16 {
+            x[row] = copy(inputs[indices[row]])
+            y[row] = copy(targets[indices[row]])
+        }
+        .Ok(())
+    }
+    let (trained, refused) = trainer.fit_sampled_with(&sampler, &sample, &loss, updates: updates, identity: "mean-fourth-power-v1")?
+    defer let result = trained
+    match refused {
+        Some(error) => return .Err(error),
+        None => (),
+    }
+    .Ok(result)
+}
+
+fn check_continuation(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
+    let optimizer = nn.adamw(learning_rate: 0.03).unwrap()
+    let initial = nn.train_model(nn.seeded_dense[3, 2](), optimizer, device: device).unwrap()
+    defer var sampler = num.EpochSampler.new(37, 41).unwrap()
+    defer let first = sampled(initial, &sampler, 2).unwrap()
+    let digest = hash.sha256("sensor-readings-v1-seed-41-count-37".as_bytes()).unwrap()
+    defer let bytes = first.checkpoint(sampler, digest, batch_size: 16).unwrap().into_bytes().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    let objective = nn.TrainingObjective.custom("mean-fourth-power-v1").unwrap()
+    let (resumed, cursor) = nn.restore_model(nn.seeded_dense[3, 2](), optimizer, archive, digest, sample_count: 37, batch_size: 16, device: device, objective: objective).unwrap()
+    defer var restored = cursor
+    // The next batch crosses the epoch boundary.
+    defer let result = sampled(resumed, &restored, 3).unwrap()
+    let control = nn.train_model(nn.seeded_dense[3, 2](), optimizer, device: device).unwrap()
+    defer var uninterrupted = num.EpochSampler.new(37, 41).unwrap()
+    defer let direct = sampled(control, &uninterrupted, 5).unwrap()
+    defer let actual = result.checkpoint(restored, digest, batch_size: 16).unwrap().into_bytes().unwrap()
+    defer let reference = direct.checkpoint(uninterrupted, digest, batch_size: 16).unwrap().into_bytes().unwrap()
+    testing.assert_eq(actual.as_slice(), reference.as_slice(), "resumed optimizer, weights or sample order")?
+    defer let weights = result.save_weights().unwrap()
+    defer var imported = nn.train_model(nn.seeded_dense[3, 2](), optimizer, seed: 987).unwrap()
+    (&imported.load_weights(weights.as_slice())).unwrap()
+    var held = num.XorShift64.new(1729).unwrap()
+    let (inputs, _) = readings[5](&held)
+    let expected: [[Float32; 2]; 5] = result.forward(inputs).unwrap()
+    let predictions: [[Float32; 2]; 5] = imported.forward(inputs).unwrap()
+    for row in UInt64(0)..5 {
+        for column in UInt64(0)..2 {
+            testing.assert_close(predictions[row][column], expected[row][column], .Absolute(0.00001), "portable sensor weights")?
+        }
+    }
+    .Ok(())
+}
+
+test "custom sensor objective resumes exactly and exports portable weights" {
+    check_continuation(.Cpu)?
+    match gpu.Device.open() {
+        Ok(device) => device.release(),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    check_continuation(.Gpu)
 }

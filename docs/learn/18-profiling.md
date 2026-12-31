@@ -94,6 +94,12 @@ buffers and arena backing blocks; private driver or framework allocations
 are outside the runtime's accounting. A complete storage record is published
 when the device releases its final backing allocations.
 
+The adjacent `host_access` record counts successful nonempty runtime buffer
+reads and writes and their logical byte counts. These include internal
+buffer accesses. Boolean buffers count their device words. They measure
+host access to mapped storage, which can be shared memory. They do not
+measure physical bus traffic, device copies or private framework transfers.
+
 GPU commands can continue after the host has submitted them. A host call may
 spend time preparing commands, waiting for another operation or transferring
 results. Device timestamps describe intervals on the device clock. The

@@ -1,6 +1,29 @@
 /* Exercise the terminal Metal observation contract without depending on a
  * driver being able to inject a lost timeline signal on demand. */
+#include <stdlib.h>
+#include <dlfcn.h>
+#include <string.h>
+
+enum refusal { available, host_memory, framework, symbol_missing, no_device, no_queue,
+    no_class, no_capacity, descriptor_failure, product_memory, product_failure };
+static enum refusal injected;
+static void *test_calloc(size_t n, size_t size) {
+    return injected == host_memory ? NULL : calloc(n, size);
+}
+static void *test_dlopen(const char *name, int flags) {
+    return injected == framework ? NULL : dlopen(name, flags);
+}
+static void *test_dlsym(void *handle, const char *name) {
+    if (injected == symbol_missing && !strcmp(name, "MTLCreateSystemDefaultDevice")) return NULL;
+    return dlsym(handle, name);
+}
+#define calloc test_calloc
+#define dlopen test_dlopen
+#define dlsym test_dlsym
 #include "../../gpu_metal.c"
+#undef calloc
+#undef dlopen
+#undef dlsym
 
 #if !defined(__APPLE__)
 #error This fixture exercises the Apple Metal message boundary.
@@ -80,7 +103,66 @@ static int row_width_admission(void) {
     return !metal_pipeline_compatible(&api, &o, "linea_matmul_rows");
 }
 
+static metal_object fixture_device(void) {
+    return injected == no_device ? NULL : &injected;
+}
+
+static metal_object fixture_class(const char *name) {
+    return injected == no_class && !strcmp(name, "MPSMatrix") ? NULL : &injected;
+}
+
+static metal_object fixture_object(metal_object object, metal_selector selector) {
+    if (injected == no_queue && !strcmp(selector, "newCommandQueue")) return NULL;
+    if (injected == product_memory && !strcmp(selector, "alloc")) return NULL;
+    return object;
+}
+
+static unsigned long fixture_capacity(metal_object object, metal_selector selector) {
+    (void)object; (void)selector;
+    return injected == no_capacity ? 0 : 4096;
+}
+
+static metal_object fixture_descriptor(metal_object object, metal_selector selector,
+        unsigned long rows, unsigned long columns, unsigned long batches,
+        unsigned long stride, unsigned long plane, uint32_t type) {
+    (void)selector; (void)rows; (void)columns; (void)batches; (void)stride; (void)plane; (void)type;
+    return injected == descriptor_failure ? NULL : object;
+}
+
+static metal_object fixture_product(metal_object object, metal_selector selector, metal_object device,
+        signed char left, signed char right, unsigned long rows, unsigned long columns,
+        unsigned long inner, double alpha, double beta) {
+    (void)selector; (void)device; (void)left; (void)right; (void)rows; (void)columns;
+    (void)inner; (void)alpha; (void)beta;
+    return injected == product_failure ? NULL : object;
+}
+
+static int admission_failures(void) {
+    const int opening[] = { 0, -ENOMEM, -EIO, -EIO, -ENODEV, -EIO };
+    for (injected = host_memory; injected <= symbol_missing; ++injected) {
+        int failure = 0;
+        if (linea_metal_open_default(&failure) || failure != opening[injected]) return 0;
+    }
+    struct linea_metal_device device = { .mps = &injected, .api = {
+        .get_class = fixture_class, .selector = test_selector, .object = fixture_object,
+        .pool_push = test_pool_push, .pool_pop = test_pool_pop, .action = test_action,
+        .number = fixture_capacity, .matrix_descriptor = fixture_descriptor, .matrix_product = fixture_product,
+    } };
+    for (injected = no_device; injected <= no_queue; ++injected)
+        if (default_device_queue(&device, fixture_device) != opening[injected]) return 0;
+    const int planning[] = { 0, -ENOMEM, 0, 0, 0, 0, -ENODEV, -EIO, -EIO, -ENOMEM, -EIO };
+    for (injected = host_memory; injected <= product_failure; ++injected) {
+        if (!planning[injected]) continue;
+        int failure = 0;
+        if (linea_metal_mps_plan_new(&device, 1, 4, 4, 4, 0, 0, &failure) || failure != planning[injected]) return 0;
+    }
+    injected = available;
+    int failure = 0;
+    return !linea_metal_mps_plan_new(&device, 1, 64, 64, 64, 0, 0, &failure) && failure == -ENODEV;
+}
+
 int main(void) {
+    if (!admission_failures()) return 1;
     if (!terminal_case(4, 20, 1, 0) || !terminal_case(4, 19, 0, 1) ||
             !terminal_case(5, 19, 0, 1) || !terminal_case(5, 20, 0, 0)) return 1;
     if (!ordinary_case(4, 1) || !ordinary_case(5, 1) || !ordinary_case(4, 0) ||

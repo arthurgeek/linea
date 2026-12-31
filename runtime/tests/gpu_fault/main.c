@@ -140,6 +140,8 @@ struct fake_state {
     VkMappedMemoryRange last_flush, last_invalidate;
     uint32_t loader_version, device_version, application_version;
     int float_extension, subset_extension, enabled_float_extension, enabled_subset;
+    int metal_extension, enabled_metal, semaphore_live;
+    unsigned semaphore_calls;
     int controls2_extension, fma_extension, enabled_controls2, enabled_fma;
     VkBool32 rte, preserve_special, preserve_denorm, controls2, fma32;
     VkBool32 float64, int64, rte64, preserve_special64, preserve_denorm64;
@@ -158,11 +160,11 @@ struct fake_state {
     unsigned queue_submits;
     unsigned metal_prepared, metal_committed, metal_waited, metal_dropped;
     unsigned mps_plans, mps_plan_drops, mps_committed, mps_layout;
-    int mps_enable_failure, mps_plan_failure, mps_prepare_failure, interop_failure;
+    int mps_enable_failure, mps_plan_failure, mps_prepare_failure, interop_failure, native_open_failure;
     unsigned metal_classifier, metal_final;
     int metal_prepare_failure, metal_completion_failure;
     int native_batch_failure, native_pipeline_failure, native_buffer_failure, matrix_alloc_failure;
-    int native_float32_capability, native_guarded_pipeline_failure, native_compensated_pipeline_failure;
+    int native_float32_capability, native_guarded_pipeline_failure, native_compensated_pipeline_failure, native_zero_capacity;
     unsigned native_float32_probes;
     unsigned native_live, native_batch_prepared, native_batch_commands;
     uint32_t native_last_group_x, native_last_group_y, native_last_width;
@@ -225,13 +227,14 @@ static struct native_object *native_object_new(size_t bytes) {
     lock_state(); ++state.native_live; unlock_state();
     return object;
 }
-struct linea_metal_device *test_metal_open_default(void) {
-    return (void *)&metal_fixture_device;
+struct linea_metal_device *test_metal_open_default(int *failure) {
+    *failure = state.native_open_failure;
+    return *failure ? NULL : (void *)&metal_fixture_device;
 }
 struct linea_metal_device *test_metal_open(void *device, void *event, int *failure) {
     REQUIRE(device && event);
     *failure = state.interop_failure;
-    return state.interop_failure ? NULL : test_metal_open_default();
+    return state.interop_failure ? NULL : (void *)&metal_fixture_device;
 }
 int test_metal_guarded_float32_supported(struct linea_metal_device *device) {
     REQUIRE(device == (void *)&metal_fixture_device);
@@ -240,7 +243,7 @@ int test_metal_guarded_float32_supported(struct linea_metal_device *device) {
 }
 uint64_t test_metal_max_buffer_length(struct linea_metal_device *device) {
     REQUIRE(device == (void *)&metal_fixture_device);
-    return UINT32_MAX;
+    return state.native_zero_capacity ? 0 : UINT32_MAX;
 }
 uint64_t test_metal_device_identity(struct linea_metal_device *device, char *name, size_t capacity) {
     REQUIRE(device == (void *)&metal_fixture_device && capacity >= sizeof("mock Metal"));
@@ -401,8 +404,8 @@ struct linea_metal_mps_plan *test_metal_mps_plan_new(struct linea_metal_device *
         uint32_t transpose_left, uint32_t transpose_right, int *failure) {
     REQUIRE(device == (void *)&metal_fixture_device && batches && rows && inner && columns && transpose_left <= 1 && transpose_right <= 1);
     if (state.matrix_alloc_failure) { *failure = -ENOMEM; return NULL; }
-    *failure = -ENODEV;
-    if (state.mps_plan_failure) return NULL;
+    *failure = state.mps_plan_failure;
+    if (*failure) return NULL;
     struct linea_metal_mps_plan *plan = calloc(1, sizeof(*plan));
     REQUIRE(plan); plan->valid = 1;
     lock_state(); ++state.mps_plans; state.mps_layout = (transpose_left << 1) | transpose_right; unlock_state();
@@ -1529,6 +1532,19 @@ static void native_automatic_matrix_provider(void) {
 
 static void forced_mps_unavailable(void) {
     reset();
+    state.native_zero_capacity = 1;
+    REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL) == -EIO);
+    REQUIRE(!state.loader_calls && !state.metal_committed);
+    clean();
+    const int failures[] = { -ENODEV, -ENOMEM, -EIO };
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+        reset();
+        state.native_open_failure = failures[i];
+        REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL) == failures[i]);
+        REQUIRE(!state.loader_calls && !state.metal_committed);
+        clean();
+    }
+    reset();
     REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
     REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "mps", 1) == 0);
     state.mps_enable_failure = 1;
@@ -1543,6 +1559,56 @@ static void forced_mps_unavailable(void) {
     REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
     clean();
 }
+
+#if defined(__APPLE__)
+static void interop_admission_failures(void) {
+    const struct { const char *operation; VkResult status; long expected; } failures[] = {
+        { "CreateInstance", VK_ERROR_INITIALIZATION_FAILED, -EIO },
+        { "CreateDevice", VK_ERROR_INITIALIZATION_FAILED, -EIO },
+        { "CreateSemaphore", VK_ERROR_OUT_OF_HOST_MEMORY, -ENOMEM },
+        { "CreateSemaphore", VK_ERROR_OUT_OF_DEVICE_MEMORY, -ENOMEM },
+        { "CreateSemaphore", VK_ERROR_DEVICE_LOST, -EIO },
+        { "CreateSemaphore", VK_ERROR_INITIALIZATION_FAILED, -EIO },
+        { "CreateSemaphore", VK_ERROR_FEATURE_NOT_PRESENT, -ENODEV },
+    };
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "mps", 1) == 0);
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+        reset();
+        state.device_version = VK_API_VERSION_1_2;
+        state.metal_extension = 1;
+        inject(failures[i].operation, 1);
+        state.fail_result = failures[i].status;
+        REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN) == failures[i].expected);
+        REQUIRE(state.named_calls == 1 && !state.semaphore_live && !state.metal_committed);
+        clean();
+    }
+    reset();
+    state.device_version = VK_API_VERSION_1_2;
+    state.metal_extension = 1;
+    state.interop_failure = -EIO;
+    REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN) == -EIO);
+    REQUIRE(state.semaphore_calls == 1 && !state.semaphore_live);
+    clean();
+    reset();
+    state.device_version = VK_API_VERSION_1_2;
+    state.metal_extension = 1;
+    long owner = linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN);
+    REQUIRE(owner > 0 && state.semaphore_live && state.semaphore_calls == 1);
+    REQUIRE(linea_gpu_execution_identity((uintptr_t)owner, 8) == 1);
+    linea_gpu_close((uintptr_t)owner);
+    REQUIRE(!state.semaphore_live);
+    clean();
+    reset();
+    state.device_version = VK_API_VERSION_1_2;
+    state.metal_extension = 1;
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "vulkan", 1) == 0);
+    owner = linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN);
+    REQUIRE(owner > 0 && !state.semaphore_calls && !state.enabled_metal);
+    linea_gpu_close((uintptr_t)owner);
+    REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
+    clean();
+}
+#endif
 
 static void explicit_backend_selection(void) {
     reset();
@@ -1572,7 +1638,7 @@ static void explicit_backend_selection(void) {
 static void native_matrix_retirement(void) {
     enum { pipeline_refusal, prepare_refusal, accelerated_refusal, indirect_allocation_failure, shader_allocation_failure, terminal_failure, success, chain,
            mps_plan_refusal, mps_refusal, mps_success, mps_chain, mps_terminal, mps_aligned32, mps_small_output,
-           mps_unaligned, mps_left, mps_both, auto_plan_refusal, auto_prepare_refusal, auto_allocation_failure, auto_plan_allocation_failure, auto_success };
+           mps_unaligned, mps_left, mps_both, auto_plan_refusal, auto_plan_error, auto_prepare_refusal, auto_allocation_failure, auto_plan_allocation_failure, auto_success };
     for (unsigned scenario = pipeline_refusal; scenario <= auto_success; ++scenario) {
         reset();
         REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
@@ -1609,16 +1675,17 @@ static void native_matrix_retirement(void) {
         if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure) state.native_buffer_failure = 1;
         if (scenario == shader_allocation_failure || scenario == auto_plan_allocation_failure) state.matrix_alloc_failure = 1;
         if (scenario == terminal_failure || scenario == mps_terminal) state.metal_completion_failure = 1;
-        if (scenario == mps_plan_refusal || scenario == auto_plan_refusal) state.mps_plan_failure = 1;
+        if (scenario == mps_plan_refusal || scenario == auto_plan_refusal) state.mps_plan_failure = -ENODEV;
+        if (scenario == auto_plan_error) state.mps_plan_failure = -EIO;
         if (scenario == mps_refusal || scenario == auto_prepare_refusal) state.mps_prepare_failure = 1;
         if (scenario == chain || scenario == mps_chain) state.allow_completion = 0;
         long job = submit_batched_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output, (uintptr_t)&kernel, 1, rows, inner, columns,
             NULL, NULL, 0, layout, 1, 0);
         if (scenario == pipeline_refusal || scenario == prepare_refusal || scenario == mps_plan_refusal || scenario == mps_refusal ||
-            scenario == accelerated_refusal || scenario == auto_prepare_refusal ||
+            scenario == accelerated_refusal || scenario == auto_prepare_refusal || scenario == auto_plan_error ||
             scenario == indirect_allocation_failure || scenario == auto_allocation_failure || state.matrix_alloc_failure) {
             REQUIRE(job < 0 && !state.metal_committed);
-            if (scenario == pipeline_refusal) REQUIRE(job == -EIO);
+            if (scenario == pipeline_refusal || scenario == auto_plan_error) REQUIRE(job == -EIO);
             if (scenario == mps_plan_refusal) REQUIRE(job == -ENODEV);
             if (scenario == mps_refusal || scenario == accelerated_refusal || scenario == auto_prepare_refusal) REQUIRE(job == -EIO);
             if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure || state.matrix_alloc_failure) REQUIRE(job == -ENOMEM);
@@ -1666,7 +1733,7 @@ static void native_matrix_retirement(void) {
 }
 
 static void mixed_metal_retirement(void) {
-    enum { prepare_failure, classifier_refusal, final_refusal, classifier_lost,
+    enum { prepare_failure, classifier_refusal, final_refusal, refusal_then_loss, classifier_lost,
            metal_failure, final_lost, success };
     for (unsigned scenario = prepare_failure; scenario <= success; ++scenario) {
         reset();
@@ -1677,7 +1744,8 @@ static void mixed_metal_retirement(void) {
         REQUIRE(acquire_completion_worker(owner, &worker) == 0);
         if (scenario == prepare_failure) state.metal_prepare_failure = 1;
         if (scenario == classifier_refusal) inject("QueueSubmit", 1);
-        if (scenario == final_refusal) inject("QueueSubmit", 2);
+        if (scenario == final_refusal || scenario == refusal_then_loss) inject("QueueSubmit", 2);
+        if (scenario == refusal_then_loss) state.fence_results[state.metal_classifier] = VK_ERROR_DEVICE_LOST;
         if (scenario == classifier_lost) state.fence_results[state.metal_classifier] = VK_ERROR_DEVICE_LOST;
         if (scenario == classifier_lost || scenario == final_lost)
             state.fence_results[state.metal_final] = VK_ERROR_DEVICE_LOST;
@@ -1703,9 +1771,10 @@ static void mixed_metal_retirement(void) {
         } else {
             job = submission_enqueue(s, worker, 0, 1);
         }
-        if (scenario <= final_refusal) {
-            REQUIRE(job == -ENOMEM);
-            REQUIRE(owner->metal_value == (scenario == final_refusal ? 1u : 0u));
+        if (scenario <= refusal_then_loss) {
+            REQUIRE(job == (scenario == refusal_then_loss ? -EIO : -ENOMEM));
+            REQUIRE(owner->metal_value == (scenario >= final_refusal ? 1u : 0u));
+            if (scenario == refusal_then_loss) REQUIRE(linea_gpu_buffer_new((unsigned long)d, 4) == -EIO);
         } else {
             REQUIRE(job > 0 && owner->metal_value == 2);
             REQUIRE(linea_gpu_wait((unsigned long)job) == (scenario == success ? 0 : -EIO));
@@ -1717,13 +1786,13 @@ static void mixed_metal_retirement(void) {
         REQUIRE(state.metal_prepared == state.metal_dropped);
         REQUIRE(state.metal_committed == (scenario >= metal_failure ? 1u : 0u));
         REQUIRE(state.metal_waited == state.metal_committed);
-        REQUIRE(state.queue_submits == (scenario < final_refusal ? 0u : scenario == final_refusal ? 1u : 2u));
+        REQUIRE(state.queue_submits == (scenario < final_refusal ? 0u : scenario <= refusal_then_loss ? 1u : 2u));
     }
 
     /* The MPS candidate must never execute before the classifier selects
      * its certified result. A refused forced provider preparation fails
      * before submission; already accepted work retires before an error. */
-    for (unsigned scenario = 0; scenario < 6; ++scenario) {
+    for (unsigned scenario = 0; scenario < 9; ++scenario) {
         reset();
         long d = device(), left = buffer(d), right = buffer(d), output = buffer(d);
         struct gpu_submission *s = metal_fixture(d, left, output, right, NULL);
@@ -1734,6 +1803,10 @@ static void mixed_metal_retirement(void) {
         uint32_t admitted = scenario == 1 ? 0 : 1;
         REQUIRE(linea_gpu_buffer_write((unsigned long)(uintptr_t)s->dispatch_arguments, &admitted, 4) == 0);
         state.mps_prepare_failure = scenario == 2;
+        if (scenario >= 6) {
+            const int failures[] = { -ENODEV, -ENOMEM, -EIO };
+            state.mps_plan_failure = failures[scenario - 6];
+        }
         if (scenario == 3) inject("InvalidateMappedMemoryRanges", 1);
         if (scenario == 4) state.allow_completion = 0;
         if (scenario == 5) {
@@ -1744,11 +1817,11 @@ static void mixed_metal_retirement(void) {
         struct gpu_completion_worker *worker = NULL;
         REQUIRE(acquire_completion_worker(owner, &worker) == 0);
         long job = submission_enqueue(s, worker, 0, 1);
-        if (scenario == 2) {
-            REQUIRE(job == -EIO);
+        if (scenario == 2 || scenario >= 6) {
+            REQUIRE(job == (scenario == 2 ? -EIO : state.mps_plan_failure));
             owners(d, left, right, output); clean();
             REQUIRE(state.queue_submits == 0 && state.metal_committed == 0);
-            REQUIRE(state.mps_plans == 1 && state.mps_plan_drops == 1);
+            REQUIRE(state.mps_plans == (scenario == 2) && state.mps_plan_drops == state.mps_plans);
             REQUIRE(state.metal_prepared == 1 && state.metal_dropped == 1);
             continue;
         }
@@ -1781,34 +1854,37 @@ static void mixed_metal_retirement(void) {
     /* Reject a successor after its classifier was accepted. The old
      * completion worker must be able to settle the original submission,
      * and the caller still owns its predecessor regardless of the error. */
-    reset();
-    state.allow_completion = 0;
-    long d = device(), input = buffer(d), middle = buffer(d), right = buffer(d), output = buffer(d);
-    long prior = linea_gpu_submit((unsigned long)input, (unsigned long)middle,
-        image_words, sizeof(image_words), 1);
-    REQUIRE(prior > 0);
-    struct gpu_submission *predecessor = (struct gpu_submission *)(uintptr_t)prior;
-    struct gpu_submission *s = metal_fixture(d, middle, output, right, predecessor);
-    inject("QueueSubmit", 2);
-    struct mixed_enqueue_work work = { .submission = s, .follows_pending = 1 };
-    pthread_t thread;
-    REQUIRE(pthread_create(&thread, NULL, mixed_enqueue_thread, &work) == 0);
-    struct timespec end = deadline();
-    lock_state();
-    while (!state.fence_entered[state.metal_classifier]) wait_changed(&end);
-    REQUIRE(state.gpu_pending == 2 && !state.metal_committed && !state.metal_dropped);
-    unlock_state();
-    linea_park_lock(&predecessor->park);
-    REQUIRE(!predecessor->successor);
-    linea_park_unlock(&predecessor->park);
-    release_completion();
-    REQUIRE(pthread_join(thread, NULL) == 0 && work.result == -ENOMEM);
-    REQUIRE(linea_gpu_wait((unsigned long)prior) == 0);
-    linea_gpu_submission_drop((unsigned long)prior);
-    linea_gpu_buffer_drop((unsigned long)middle);
-    owners(d, input, right, output);
-    clean();
-    REQUIRE(state.queue_submits == 2 && state.metal_dropped == 1 && !state.metal_committed);
+    for (unsigned loss = 0; loss <= 1; ++loss) {
+        reset();
+        state.allow_completion = 0;
+        long d = device(), input = buffer(d), middle = buffer(d), right = buffer(d), output = buffer(d);
+        long prior = linea_gpu_submit((unsigned long)input, (unsigned long)middle,
+            image_words, sizeof(image_words), 1);
+        REQUIRE(prior > 0);
+        struct gpu_submission *predecessor = (struct gpu_submission *)(uintptr_t)prior;
+        struct gpu_submission *s = metal_fixture(d, middle, output, right, predecessor);
+        inject("QueueSubmit", 2);
+        if (loss) state.fence_results[state.metal_classifier] = VK_ERROR_DEVICE_LOST;
+        struct mixed_enqueue_work work = { .submission = s, .follows_pending = 1 };
+        pthread_t thread;
+        REQUIRE(pthread_create(&thread, NULL, mixed_enqueue_thread, &work) == 0);
+        struct timespec end = deadline();
+        lock_state();
+        while (!state.fence_entered[state.metal_classifier]) wait_changed(&end);
+        REQUIRE(state.gpu_pending == 2 && !state.metal_committed && !state.metal_dropped);
+        unlock_state();
+        linea_park_lock(&predecessor->park);
+        REQUIRE(!predecessor->successor);
+        linea_park_unlock(&predecessor->park);
+        release_completion();
+        REQUIRE(pthread_join(thread, NULL) == 0 && work.result == (loss ? -EIO : -ENOMEM));
+        REQUIRE(linea_gpu_wait((unsigned long)prior) == 0);
+        linea_gpu_submission_drop((unsigned long)prior);
+        linea_gpu_buffer_drop((unsigned long)middle);
+        owners(d, input, right, output);
+        clean();
+        REQUIRE(state.queue_submits == 2 && state.metal_dropped == 1 && !state.metal_committed);
+    }
 }
 
 static void float_images(void) {
@@ -5387,6 +5463,9 @@ static void split_map_owns_two_distinct_generations(void) {
     inject("QueueSubmit", 1);
     REQUIRE(linea_gpu_map_split_retained((uintptr_t)producer, (uintptr_t)input, (uintptr_t)first,
         (uintptr_t)second, (uintptr_t)&split, 16) == -ENOMEM);
+    accessible(input);
+    accessible(first);
+    accessible(second);
     const long pair = linea_gpu_map_split_retained((uintptr_t)producer, (uintptr_t)input, (uintptr_t)first,
         (uintptr_t)second, (uintptr_t)&split, 16);
     REQUIRE(pair > 0);
@@ -8153,6 +8232,13 @@ static void profile_device_identity_records(int native, int conflict) {
     const long result = linea_gpu_result_buffer_sized_like((unsigned long)input, 64);
     REQUIRE(result > 0);
     uint64_t observation[13] = { 17 };
+    const uint32_t sent[2] = { 7, 11 };
+    uint32_t received = 0;
+    REQUIRE(linea_gpu_buffer_write((unsigned long)input, sent, sizeof(sent)) == 0);
+    REQUIRE(linea_gpu_buffer_read((unsigned long)input, &received, sizeof(received)) == 0);
+    REQUIRE(received == sent[0]);
+    REQUIRE(linea_gpu_buffer_read((unsigned long)input, &received, 0) == 0);
+    REQUIRE(linea_gpu_buffer_read((unsigned long)input, &received, 65) == -EINVAL);
     if (!native) {
         REQUIRE(linea_gpu_storage_observation((unsigned long)owner, 0, 13) == -EINVAL);
         REQUIRE(linea_gpu_storage_observation((unsigned long)owner, (uintptr_t)observation + 1, 13) == -EINVAL);
@@ -8189,6 +8275,7 @@ static void profile_device_identity_records(int native, int conflict) {
     REQUIRE(strstr(json, native ? "\"peak_allocated_bytes\":\"128\",\"peak_live_bytes\":\"128\"" : "\"peak_allocated_bytes\":\"512\",\"peak_live_bytes\":\"512\""));
     REQUIRE(strstr(json, "\"allocations\":\"2\",\"reuses\":\"1\""));
     REQUIRE(strstr(json, native ? "\"reused_bytes\":\"64\"" : "\"reused_bytes\":\"256\""));
+    REQUIRE(strstr(json, "\"host_access\":{\"reads\":\"1\",\"read_bytes\":\"4\",\"writes\":\"1\",\"write_bytes\":\"8\"}"));
     if (native) {
         REQUIRE(strstr(json, "\"backend\":\"metal\""));
         REQUIRE(strstr(json, "\"name\":\"mock Metal\""));
@@ -8473,6 +8560,9 @@ int main(int argc, char **argv) {
     scratch_pool_does_not_keep_device_alive();
     map_batch_rejection_preserves_predecessor();
     device_recording_backpressure();
+#if defined(__APPLE__)
+    interop_admission_failures();
+#endif
     long_dependent_chains(0);
     mixed_pipeline_working_set_stays_resident();
     reuse_stress();

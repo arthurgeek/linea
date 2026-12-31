@@ -23,9 +23,13 @@ declare its own type or trait under a prelude name; its declaration shadows the
 prelude's there. The [prelude tables](../docs/linea-semantics.md#37-modules) are
 authoritative.
 
-Task combinators and owners inherit the caller's execution context. Start a
-coordinator with `task.prepare(body, on: execution)` or pass `on: execution` to
-HTTP serving to use an `io.Loop`. `task.Policy` limits concurrent jobs;
+Task combinators and owners inherit the caller's execution context. Use
+`task.run_on(execution, sink [] || compute())` to run one computation on a
+chosen executor and join it before returning its result. Preparation errors
+are returned separately from the computation's own result. Create a loop
+once at the application boundary and reuse it across repeated operations.
+You can also start a coordinator with `task.prepare(body, on: execution)`
+or pass `on: execution` to HTTP serving. `task.Policy` limits concurrent jobs;
 the loop's carrier count limits their OS threads. Idle carriers can steal
 eligible runnable fibers, including continuations that have already started.
 Ordinary collection and iterator operations remain sequential and preserve
@@ -757,9 +761,12 @@ observable even when its slot has been replaced.
 
 Use `GradientTape[Float32, 2].plan_only()` when the recording is only needed
 for `matrix_program`. It retains supplied leaf values, checked shapes,
-operation dependencies, indices and masks while omitting computed CPU values
-and CPU derivative storage. The same matrix-program lowering consumes either
-recording. The input values remain available for resident bindings; asking
+operation dependencies, indices and explicit masks while omitting computed CPU
+values and CPU derivative storage. A planned causal mask needs only its shape.
+The matrix program builds one mask per reachable causal extent, so these masks
+add no Boolean entries to the planned tape's `mask_entries` count.
+The same matrix-program lowering consumes either recording. The input values
+remain available for resident bindings; asking
 for a computed primal returns `GradientError.UncomputedValue`. CPU pullbacks
 and unsupported eager operations return `GradientError.UnsupportedDerivative`.
 `reset()` preserves the chosen recording mode and matrix arithmetic.
@@ -1109,6 +1116,10 @@ compile time. `nn.train_model(specification, optimizer, seed:, device:, numerics
 returns a `ModuleTrainer` that owns the built module, canonical parameters,
 optimizer and selected execution device. `device:` is a `gpu.DeviceRequest`;
 explicit unavailable GPU requests fail, and only Auto allows CPU fallback.
+For command-line programs, flatten an `nn.DeviceOptions` field into your
+arguments with `@cli.flatten`. Call `options.device.request()` to resolve
+`--cpu`, `--gpu` or `--device` to one request. The default is CPU and
+conflicting selections return a CLI error before training starts.
 `fit` and `fit_batches` consume and return the updated trainer. `evaluate`
 returns the typed classification report and `evaluate_batches` returns
 aggregate metrics using the existing inference paths. The report's row count
@@ -1123,7 +1134,9 @@ scalar target count and calculate RMSE from the combined MSE. For a custom loss,
 callback once with the graph, prediction and target. Return a scalar graph
 value, for example by reducing the elementwise loss with `&graph.mean(values)`.
 Both methods use the same prepared execution and optimizer as classification.
-For logical inputs, `nn.sequences` borrows a batch in sample, step, channel
+For tabular inputs or continuous targets, `nn.features` borrows a matrix
+in sample, feature order. Its array dimensions determine the batch size
+and feature count. For sequences, `nn.sequences` borrows a batch in sample, step, channel
 order. `nn.images` uses sample, height, width, channel order. Each returns
 a checked `Batch` whose type records the input geometry and sample count.
 For example, compose `nn.LastStepSpec[2, 1] {}` with a dense specification,
@@ -1135,13 +1148,38 @@ rows per sample. For continuous targets, `fit_regression_batch` and
 `fit_objective_batch` accept a second batch with the model's output shape.
 Use `nn.stepwise[2, 1, 1, nn.DenseRows[1, 1]](layer)` to apply the same
 feature module at both time steps. For such a model, `predictor.output_shape()`
-gives the physical row and channel counts. `&predictor.forward_values(batch)`
-returns every output in sample order, and `trainer.evaluate_regression_batch`
+gives the physical row and channel counts. `&predictor.forward_typed(batch)`
+returns an owned prediction whose `batch()` borrows the model's output shape.
+Use `into_values()` to take the flat values in sample order.
+`trainer.evaluate_regression_batch`
 compares every position with the corresponding target. For repeated scoring,
-prepare `trainer.regression_predictor[rows]()` once and call
+prepare `trainer.batch_predictor[rows]()` once and call
 `&predictor.evaluate_regression_batch(inputs, targets)`. The predictor
 retains both logical shapes, including sequence and image dimensions. Combine reports with `metrics.combine(next)` to weight
 uneven batches by the number of scalar targets.
+For a stream of logical batches, use `trainer.fit_source(&source, updates: n)`.
+The callback returns the input batch and its targets for each index. Use
+`nn.class_labels(labels)` for cross-entropy with one label per sample, or a
+batch matching the model output for mean squared error. A sequence model
+can therefore train on labels after a last-step layer or on a complete
+target sequence when it predicts every step. The source retains ownership
+of the storage behind its views. For a custom continuous objective, pass
+the same source to `trainer.fit_stream(&source, &loss, updates: n, identity: name)`.
+For shuffled batches, use
+`trainer.fit_sampled(&sampler, &sample, updates: n)` as in
+`examples/mnist/main.lin`. The callback fills the input and target arrays
+for the proposed indices. Use one feature vector, sequence or image per
+sample. A `UInt32` label selects cross-entropy for feature outputs. A
+continuous target matching the output shape selects mean squared error.
+For a named custom loss, use
+`trainer.fit_sampled_with(&sampler, &sample, &loss, updates: n, identity: name)`
+as in `examples/sensor_regression.lin`. The returned pair contains the trainer and an optional
+batch error. If a batch fails, retry with that trainer and the same sampler.
+Only a successful update advances the permutation, cursor and random state.
+An error preparing the plan or recovering committed state fails the outer
+result. For custom loops, wrap materialization and the prepared step in
+`&sampler.with_next(&consume)`. Arbitrary callback side effects remain
+the caller's responsibility.
 For changing logical inputs, open one plan with `trainer.with_training_batch`
 or `trainer.with_regression_batch`. The callback can call `&session.step()`
 on the most recently bound batch or `&session.step_classification(batch, labels)` and
@@ -1196,10 +1234,15 @@ completed update, including its optimizer moments and clock. A failure on
 the first sample returns the original trainer. Preparation, execution and
 publication errors use the outer `TrainingError` result. The callback index
 starts at zero for each segment. Callers that maintain an external sampling
-cursor should commit its advance only after filling a complete batch.
-For an epoch sampler, use `&sampler.with_next(&fill)` inside the
-sampling callback. The consumer receives the proposed indices. A failed
-fill preserves the order, cursor and random stream even across a shuffle.
+cursor should commit its advance only after a successful optimizer update.
+For an epoch sampler, use `&sampler.with_next(&consume)` inside a scoped
+training loop. The consumer receives the proposed indices, fills the
+batch and calls the prepared step. A failure preserves the order, cursor
+and random stream even across a shuffle. To recover the last published
+trainer after a refused update, return the error as the callback's success
+payload and start a new training segment. A failed execution plan cannot
+advance again. If the device cannot supply the committed state, finishing
+the segment reports that failure.
 `nn.UpdateInterval.new(500)` schedules actions on the optimizer clock.
 Use `interval.due(update)` after a completed step and
 `interval.next(completed, last)` to inspect the next boundary in a segment,
@@ -1332,6 +1375,10 @@ prepared decoder; a full-prefix refusal preserves it. The definition declares it
 uses bounded candidate sampling with an explicit random key and checked
 context. It uses the cache while the prefix fits and replays a fixed-span
 full-context forward plan after eviction, when learned position indices shift.
+`nn.generate_token` consumes an owned parameter collection to predict one
+token with the same sampling, context and device rules. CPU inference adopts
+the parameter buffers after checking the bindings. The reusable generation
+operations keep the caller's model available for further predictions.
 `nn.generate_tokens_into` uses the same sampling and context rules, passing
 each token to an `nn.GenerationSink` without retaining the continuation.
 Returning false from `accept` stops generation and reports the number of
@@ -1494,10 +1541,14 @@ element count and zero count after activation. Profiling selects
 intermediates of the original packed forward computation. The plan retains
 the selected outputs. On a GPU, activation RMS uses the scaled gradient
 norm reduction and zero counts use exact sums of bounded row segments.
-Only the norm scalars and one count per segment are read back. The host
-staging buffer holds residuals for one layer at a time, including the
-attention probabilities for `profile_details`. Use bounded
-batches when observing deep or wide models. To compare attention over
+For each residual pair, the GPU reduces products and shifted sums within
+each row. The host pools the resulting eight scalars per row in Float64
+and computes nearest-rank percentiles of row variance. A pair with
+overflow, underflow or severe cancellation within or across rows uses the
+Float64 host calculation for that pair.
+`profile_details` reads six statistics per attention query, with a host
+check of the visible prefix when rounding could change mass validation.
+Use bounded batches when observing deep or wide models. To compare attention over
 specific positions, pass one half-open `AttentionQueryRange` per window
 to `profile_details` through `attention_queries`. Each range selects
 queries while retaining their original positions and available keys.
@@ -1757,12 +1808,29 @@ arena budgets use the original product layout. Integer and other element
 types retain their existing contracts.
 
 On qualified Apple Silicon CPUs, eligible accelerated Float32 products use
-the system Accelerate provider. The runtime scans the entire operand range
-and writes directly into the reserved output. Strict products, rejected
+the system Accelerate provider or a direct SIMD projection. The runtime
+resolves the BLAS entry from the system BLAS library first, with the full
+Accelerate framework as a fallback. The direct projection handles
+an unbatched single row against transposed weights with a contraction length
+divisible by 16 and at most 2048 output columns. It checks weights during
+the dot product and publishes the private result only after every operand
+passes. Accelerate checks both operands before writing. It can use the
+original transposed layout for short unbatched projections with at least
+131072 elements in the right operand, avoiding a full transpose even below
+the general work threshold. Batched products can also use Accelerate at
+65536 multiply-adds per plane and 1048576 across the batch. With at least
+four planes the thresholds are 16384 per plane and 131072 across the batch.
+Strict products, rejected
 operands and unsupported systems use the portable implementation, which
 interleaves independent output columns while preserving ordered
 contractions. Float64 and checked integer arithmetic keep their existing
 contracts. Compiled epilogues run in output row order.
+
+For an isolated measurement, read `tensor.cpu_matrix_admissions()` and
+`tensor.cpu_direct_row_admissions()` before and after execution. The first
+counts all native products and the second counts the direct SIMD subset.
+The difference between their deltas counts Accelerate products. Both counters
+cover the process, so unrelated concurrent work contributes to the totals.
 
 For a plain heap-backed CPU product, `left.batched_matmul_with_policy(right,
 policy: .Threads(4))` uses disjoint output-row views for the portable

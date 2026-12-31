@@ -58,6 +58,7 @@ struct profile_gpu_event {
 struct profile_device_storage {
     uint64_t allocated_bytes, live_bytes, peak_allocated_bytes, peak_live_bytes;
     uint64_t allocations, reuses, reused_bytes, peak_active_submissions;
+    uint64_t host_reads, host_read_bytes, host_writes, host_write_bytes;
     int overflow;
 };
 /* Compact provenance counts preserve the actual provider-stage outcomes

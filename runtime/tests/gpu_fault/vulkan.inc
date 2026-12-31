@@ -52,6 +52,12 @@ static void VKAPI_CALL fake_GetPhysicalDeviceFeatures2(VkPhysicalDevice physical
     features->features.shaderInt64 = state.int64;
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR *controls = features->pNext;
     if (!controls) return;
+    if (controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+        VkPhysicalDeviceTimelineSemaphoreFeatures *timeline = features->pNext;
+        timeline->timelineSemaphore = VK_TRUE;
+        controls = timeline->pNext;
+        if (!controls) return;
+    }
     REQUIRE(controls && controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR);
     VkPhysicalDeviceShaderFmaFeaturesKHR *fma = controls->pNext;
     REQUIRE(fma && fma->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR);
@@ -74,6 +80,10 @@ static VkResult VKAPI_CALL fake_EnumerateDeviceExtensionProperties(VkPhysicalDev
     uint32_t count = 0;
     if (state.float_extension) {
         if (pProperties) strcpy(pProperties[count].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+        ++count;
+    }
+    if (state.metal_extension) {
+        if (pProperties) strcpy(pProperties[count].extensionName, VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
         ++count;
     }
     if (state.subset_extension) {
@@ -99,6 +109,7 @@ static VkResult VKAPI_CALL fake_CreateDevice(VkPhysicalDevice physicalDevice, co
         else if (!strcmp(name, "VK_KHR_portability_subset")) ++state.enabled_subset;
         else if (!strcmp(name, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME)) ++state.enabled_controls2;
         else if (!strcmp(name, VK_KHR_SHADER_FMA_EXTENSION_NAME)) ++state.enabled_fma;
+        else if (!strcmp(name, VK_EXT_METAL_OBJECTS_EXTENSION_NAME)) ++state.enabled_metal;
         else REQUIRE(0);
     }
     if (pCreateInfo->pEnabledFeatures) {
@@ -108,6 +119,11 @@ static VkResult VKAPI_CALL fake_CreateDevice(VkPhysicalDevice physicalDevice, co
         REQUIRE(!state.enabled_int64 || state.int64);
     }
     const VkPhysicalDeviceShaderFloatControls2FeaturesKHR *controls = pCreateInfo->pNext;
+    if (state.enabled_metal) {
+        const VkPhysicalDeviceTimelineSemaphoreFeatures *timeline = pCreateInfo->pNext;
+        REQUIRE(timeline && timeline->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES && timeline->timelineSemaphore);
+        controls = timeline->pNext;
+    }
     REQUIRE((controls != NULL) == (state.enabled_controls2 && state.enabled_fma));
     if (controls) {
         REQUIRE(controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR);
@@ -524,9 +540,52 @@ static VkResult VKAPI_CALL fake_WaitForFences(VkDevice device, uint32_t fenceCou
     }
     changed(); unlock_state(); return result;
 }
+static VkResult VKAPI_CALL fake_CreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
+        const VkAllocationCallbacks *allocator, VkSemaphore *semaphore) {
+    (void)device; (void)allocator;
+    REQUIRE(info->sType == VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO && info->pNext && !state.semaphore_live);
+    ++state.semaphore_calls;
+    const VkResult status = tick("CreateSemaphore");
+    if (status == VK_SUCCESS) {
+        state.semaphore_live = 1;
+        *semaphore = HANDLE(VkSemaphore, 1);
+    }
+    return status;
+}
+static void VKAPI_CALL fake_DestroySemaphore(VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks *allocator) {
+    (void)device; (void)allocator;
+    REQUIRE(state.semaphore_live && semaphore == HANDLE(VkSemaphore, 1));
+    state.semaphore_live = 0;
+}
+static void VKAPI_CALL fake_ExportMetalObjects(VkDevice device, VkExportMetalObjectsInfoEXT *info) {
+    (void)device;
+    VkExportMetalDeviceInfoEXT *metal = (VkExportMetalDeviceInfoEXT *)info->pNext;
+    VkExportMetalSharedEventInfoEXT *event = (VkExportMetalSharedEventInfoEXT *)metal->pNext;
+    REQUIRE(state.semaphore_live && event->semaphore == HANDLE(VkSemaphore, 1));
+    metal->mtlDevice = &metal_fixture_device;
+    event->mtlSharedEvent = &metal_fixture_device;
+}
+static PFN_vkVoidFunction VKAPI_CALL fake_GetDeviceProcAddr(VkDevice device, const char *name) {
+    (void)device;
+    if (!strcmp(name, "vkCreateSemaphore")) return (PFN_vkVoidFunction)fake_CreateSemaphore;
+    if (!strcmp(name, "vkDestroySemaphore")) return (PFN_vkVoidFunction)fake_DestroySemaphore;
+    if (!strcmp(name, "vkExportMetalObjectsEXT")) return (PFN_vkVoidFunction)fake_ExportMetalObjects;
+    return NULL;
+}
+static PFN_vkVoidFunction VKAPI_CALL fake_GetInstanceProcAddr(VkInstance instance, const char *name) {
+    (void)instance;
+    return !strcmp(name, "vkGetDeviceProcAddr") ? (PFN_vkVoidFunction)fake_GetDeviceProcAddr : NULL;
+}
 static void *test_dlsym(void *library, const char *name) {
     /* Optional extension lookup: the mock exposes only portable Vulkan. */
-    if (!strcmp(name, "vkGetInstanceProcAddr")) return NULL;
+    if (!strcmp(name, "vkGetInstanceProcAddr")) {
+        if (!state.metal_extension) return NULL;
+        PFN_vkGetInstanceProcAddr function = fake_GetInstanceProcAddr;
+        void *address = NULL;
+        REQUIRE(sizeof(address) == sizeof(function));
+        memcpy(&address, &function, sizeof(address));
+        return address;
+    }
     REQUIRE(library == &state); lock_state(); unsigned call = ++state.dlsym_calls; int missing = state.fail_symbol == call; unlock_state(); if (missing) return NULL;
     if (!strcmp(name, "vkEnumerateInstanceVersion")) { PFN_vkEnumerateInstanceVersion function = fake_EnumerateInstanceVersion; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkEnumerateInstanceExtensionProperties")) { PFN_vkEnumerateInstanceExtensionProperties function = fake_EnumerateInstanceExtensionProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }

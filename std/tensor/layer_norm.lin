@@ -51,12 +51,7 @@ internal fn layer_norm_scale(anchor: Float32) -> Float32 {
 }
 
 internal fn layer_norm_offset(anchor: Float32, value: Float32) -> Float32 {
-    let scale = layer_norm_scale(anchor)
-    if scale == 1.0 {
-        value - anchor
-    } else {
-        (0.5 * value - 0.5 * anchor) / (0.5 * scale)
-    }
+    value.layer_offset(anchor, layer_norm_scale(anchor))
 }
 
 internal fn layer_norm_inverse_deviation(variance: Float32, anchor: Float32, epsilon: Float32) -> Float32 {
@@ -93,8 +88,14 @@ impl LayerFloat for Float32 {
         (anchor, layer_norm_scale(anchor))
     }
 
-    fn layer_offset(self: Self, anchor: Self, _scale: Self) -> Self where carries() {
-        layer_norm_offset(anchor, self)
+    // The CPU row already selected its frame. Reuse that scale for both
+    // reductions and the final elementwise pass.
+    fn layer_offset(self: Self, anchor: Self, scale: Self) -> Self where carries() {
+        if scale == 1.0 {
+            self - anchor
+        } else {
+            (0.5 * self - 0.5 * anchor) / (0.5 * scale)
+        }
     }
 
     fn layer_inverse(variance: Self, anchor: Self, scale: Self, epsilon: Self) -> (Self, Self) where carries() {

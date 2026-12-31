@@ -69,7 +69,7 @@ pub const site_col_name = "sc";
 /// built against the wrong runtime refuses to link rather than running with
 /// halves that disagree. It stays 1 until the runtime ships separately from the
 /// compiler.
-const runtime_abi = 1;
+pub const runtime_abi = 1;
 
 /// The width the C runtime exchanges a status in. Named once: the wrapper's
 /// result, the entry's, and the narrowing between them have to agree, and

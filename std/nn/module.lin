@@ -5,7 +5,7 @@ import std.task
 import std.tensor
 import std.testing
 
-pub trait FeatureShape {
+pub trait FeatureShape: ClassOutput {
     fn width() -> UInt64
 
     /// Number of consecutive matrix rows occupied by one example.
@@ -14,6 +14,22 @@ pub trait FeatureShape {
 
 @copyable
 pub struct Features[phantom let size: UInt64] {}
+
+pub trait ClassOutput {
+    fn accepts_class_labels() -> Bool
+}
+
+default impl[T] ClassOutput for T {
+    fn accepts_class_labels() -> Bool {
+        false
+    }
+}
+
+impl[let size: UInt64] ClassOutput for Features[size] {
+    fn accepts_class_labels() -> Bool {
+        true
+    }
+}
 
 impl[let size: UInt64] FeatureShape for Features[size] {
     fn width() -> UInt64 {
@@ -84,6 +100,12 @@ fn batch_shape[S: FeatureShape](count: UInt64) -> Result[[UInt64; 2], TrainingEr
     .Ok([rows, width])
 }
 
+/// Borrow a fixed matrix as a batch of feature vectors. The array supplies
+/// both the logical sample count and the number of features per sample.
+pub fn features[let count: UInt64, let columns: UInt64](inputs: [[Float32; columns]; count]) -> Result[Batch[Features[columns], count], TrainingError] where borrows(inputs), carries(.Ok: inputs) {
+    Batch.from_slice(inputs.as_slice().flatten())
+}
+
 pub fn sequences[let count: UInt64, let steps: UInt64, let channels: UInt64](inputs: [[[Float32; channels]; steps]; count]) -> Result[Batch[Sequence[steps, channels], count], TrainingError] where borrows(inputs), carries(.Ok: inputs) {
     Batch.from_slice(inputs.as_slice().flatten().flatten())
 }
@@ -98,6 +120,10 @@ fn feature_width[T: FeatureShape]() -> UInt64 {
 
 fn sample_rows[T: FeatureShape]() -> UInt64 {
     T.rows_per_sample()
+}
+
+fn class_output[T: FeatureShape]() -> Bool {
+    T.accepts_class_labels() && sample_rows[T]() == 1
 }
 
 // Hash each field separately so adjacent variable-length names cannot
@@ -327,6 +353,10 @@ impl[S: FeatureShape] Module for Activation[S] {
 impl SupervisedTrainer {
     /// Train a statically compatible feature module on fixed rows.
     pub fn fit_module[let rows: UInt64, let columns: UInt64, M: Module](sink self: Self, module: M, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, TrainingError] where M.Input == Features[columns] {
+        if !class_output[M.Output]() {
+            self.release()
+            return .Err(.InvalidState)
+        }
         let held = borrow module
         var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             held.forward(&graph, bindings, input)
@@ -336,6 +366,10 @@ impl SupervisedTrainer {
 
     /// Train changing batches without repeating a model-recording callback.
     pub fn fit_batches_module[let rows: UInt64, let columns: UInt64, M: Module, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, module: M, inout sample: B, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[Self, E] where M.Input == Features[columns] {
+        if !class_output[M.Output]() {
+            self.release()
+            return .Err(E.from(TrainingError.InvalidState))
+        }
         let held = borrow module
         var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             held.forward(&graph, bindings, input)
@@ -356,6 +390,9 @@ pub fn evaluate_module[let rows: UInt64, let columns: UInt64, let classes: UInt6
 
 /// Evaluate many batches through the module's inferred class dimension.
 pub fn evaluate_module_batches[let rows: UInt64, let columns: UInt64, M: Module, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](parameters: Parameters, module: M, batches: UInt64, inout sample: B, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = true, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
+    if !class_output[M.Output]() {
+        return .Err(E.from(TrainingError.InvalidState))
+    }
     let held = borrow module
     var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
         held.forward(&graph, bindings, input)

@@ -17,6 +17,18 @@ impl UpdateInterval {
         update != 0 && self.every != 0 && update % self.every == 0
     }
 
+    /// Last scheduled boundary in the same half-open segment as next.
+    pub fn last(self: Self, completed: UInt64, limit: UInt64) -> Option[UInt64] {
+        if self.every == 0 || completed >= limit {
+            return .None
+        }
+        let boundary = limit - limit % self.every
+        if boundary <= completed {
+            return .None
+        }
+        .Some(boundary)
+    }
+
     /// Return the next update strictly after completed, up to the inclusive
     /// limit. No arithmetic wraps at the last representable update.
     pub fn next(self: Self, completed: UInt64, limit: UInt64) -> Option[UInt64] {

@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fenv.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -505,6 +506,205 @@ static void cpu_matrix_provider(void) {
     assert(linea_cpu_matrix_admissions() == 6);
 }
 
+static void cpu_row_projection(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    enum { inner = 384, columns = 2048, words = inner * columns };
+    static float input[inner], weight[words], output[columns];
+    const uintptr_t a = (uintptr_t)input, b = (uintptr_t)weight, c = (uintptr_t)output;
+    for (unsigned i = 0; i < inner; ++i) input[i] = (float)(i % 17) / 11.0f - 0.5f;
+    for (unsigned i = 0; i < words; ++i) weight[i] = (float)(i % 29) / 13.0f - 1.0f;
+    input[0] = float_word(UINT32_C(0x00800000));
+    weight[0] = float_word(UINT32_C(0x53800000));
+    weight[1] = float_word(UINT32_C(0x80000000));
+    weight[2] = float_word(UINT32_C(0x80800000));
+    weight[3] = float_word(UINT32_C(0xd3800000));
+    const unsigned long before = linea_cpu_matrix_admissions();
+    const unsigned long direct = linea_cpu_direct_row_admissions();
+    assert(linea_cpu_matmul_f32(a, inner, b, words, c, columns, 1, 1, inner, columns, 2));
+    assert(linea_cpu_matrix_admissions() == before + 1);
+    assert(linea_cpu_direct_row_admissions() == direct + 1);
+    const double ku = 2.0 * (double)inner * 0x1p-24;
+    for (unsigned j = 0; j < columns; ++j) {
+        double dot = 0, magnitude = 0;
+        for (unsigned i = 0; i < inner; ++i) {
+            const double term = (double)input[i] * weight[j * inner + i];
+            dot += term;
+            magnitude += fabs(term);
+        }
+        const double bound = (ku * magnitude + 6.0 * (double)inner * 0x1p-126) / (1.0 - ku);
+        assert(fabs((double)output[j] - dot) <= bound);
+        output[j] = -77.0f;
+    }
+    const uint32_t invalid[] = {1, 0x80000001, 0x007fffff, 0x807fffff, 0x53800001,
+        0xd3800001, 0x7f800000, 0xff800000, 0x7f800001};
+    const int raised = fetestexcept(FE_ALL_EXCEPT);
+    for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        weight[words - 1] = float_word(invalid[i]);
+        assert(!linea_cpu_matmul_f32(a, inner, b, words, c, columns, 1, 1, inner, columns, 2));
+        assert(fetestexcept(FE_ALL_EXCEPT) == raised);
+        for (unsigned j = 0; j < columns; ++j) assert(output[j] == -77.0f);
+    }
+    weight[words - 1] = 1.0f;
+    input[inner - 1] = float_word(1);
+    assert(!linea_cpu_matmul_f32(a, inner, b, words, c, columns, 1, 1, inner, columns, 2));
+    assert(linea_cpu_matrix_admissions() == before + 1);
+    assert(linea_cpu_direct_row_admissions() == direct + 1);
+    for (unsigned j = 0; j < columns; ++j) assert(output[j] == -77.0f);
+#endif
+}
+
+static void cpu_wide_projection(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    enum { rows = 3, inner = 256, columns = 512, words = inner * columns };
+    static float input[rows * inner], weight[words], output[rows * columns];
+    const uintptr_t a = (uintptr_t)input, b = (uintptr_t)weight, c = (uintptr_t)output;
+    assert(!linea_cpu_matrix_available(1, rows, inner, columns - 1, 2));
+    assert(!linea_cpu_matrix_available(1, rows, inner, columns, 0));
+    assert(!linea_cpu_matrix_available(2, rows, inner, columns, 2));
+    assert(linea_cpu_matrix_available(1, rows, inner, columns, 2));
+    for (unsigned i = 0; i < rows * inner; ++i) input[i] = (float)(i % 17) - 8.0f;
+    for (unsigned i = 0; i < words; ++i) weight[i] = (float)(i % 11) - 5.0f;
+    const unsigned long before = linea_cpu_matrix_admissions();
+    const unsigned long direct = linea_cpu_direct_row_admissions();
+    assert(linea_cpu_matmul_f32(a, rows * inner, b, words, c, rows * columns, 1, rows, inner, columns, 2));
+    for (unsigned row = 0; row < rows; ++row) {
+        for (unsigned col = 0; col < columns; ++col) {
+            // Integer inputs keep every intermediate exactly representable.
+            float expected = 0;
+            for (unsigned i = 0; i < inner; ++i)
+                expected += input[row * inner + i] * weight[col * inner + i];
+            assert(output[row * columns + col] == expected);
+            output[row * columns + col] = -77.0f;
+        }
+    }
+    weight[words - 1] = float_word(1);
+    assert(!linea_cpu_matmul_f32(a, rows * inner, b, words, c, rows * columns, 1, rows, inner, columns, 2));
+    for (unsigned i = 0; i < rows * columns; ++i) assert(output[i] == -77.0f);
+    assert(linea_cpu_matrix_admissions() == before + 1);
+    assert(linea_cpu_direct_row_admissions() == direct);
+#endif
+}
+
+static void cpu_batched_products(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    enum { batches = 8, width = 32, words = batches * width * width };
+    static float left[words], right[words], result[words];
+    const uintptr_t a = (uintptr_t)left, b = (uintptr_t)right, c = (uintptr_t)result;
+    assert(!linea_cpu_matrix_available(batches - 1, width, 16, width, 2));
+    assert(!linea_cpu_matrix_available(batches, width, 16, width - 1, 0));
+    assert(linea_cpu_matrix_available(batches, width, 16, width, 0));
+    assert(!linea_cpu_matrix_available(32, 32, 64, 7, 2));
+    assert(!linea_cpu_matrix_available(3, width, 64, width, 2));
+    assert(linea_cpu_matrix_available(4, width, 64, width, 2));
+    assert(!linea_cpu_matrix_available(2, 64, 64, 127, 2));
+    assert(linea_cpu_matrix_available(2, 64, 64, 128, 2));
+    const unsigned long before = linea_cpu_matrix_admissions();
+    const unsigned long direct = linea_cpu_direct_row_admissions();
+    for (unsigned i = 0; i < words; ++i) {
+        left[i] = (float)(i % 13) - 6.0f;
+        right[i] = (float)(i % 19) - 9.0f;
+    }
+    for (unsigned flags = 0; flags <= 2; flags += 2) {
+        assert(linea_cpu_matrix_available(batches, width, width, width, flags));
+        assert(linea_cpu_matmul_f32(a, words, b, words, c, words, batches, width, width, width, flags));
+        for (unsigned plane = 0; plane < batches; ++plane) {
+            const unsigned base = plane * width * width;
+            for (unsigned row = 0; row < width; ++row) {
+                for (unsigned col = 0; col < width; ++col) {
+                    float expected = 0;
+                    for (unsigned k = 0; k < width; ++k) {
+                        const unsigned index = flags ? col * width + k : k * width + col;
+                        expected += left[base + row * width + k] * right[base + index];
+                    }
+                    assert(result[base + row * width + col] == expected);
+                    result[base + row * width + col] = -1.0f;
+                }
+            }
+        }
+        const float tail = right[words - 1];
+        right[words - 1] = float_word(UINT32_C(0x7fc00000));
+        assert(!linea_cpu_matmul_f32(a, words, b, words, c, words, batches, width, width, width, flags));
+        for (unsigned i = 0; i < words; ++i) assert(result[i] == -1.0f);
+        right[words - 1] = tail;
+    }
+    assert(linea_cpu_matrix_admissions() == before + 2);
+    assert(linea_cpu_direct_row_admissions() == direct);
+#endif
+}
+
+static void cpu_gelu_packets(void) {
+    const float input[] = {0.0f, -0.0f, INFINITY, -INFINITY, -16.0f, 16.0f,
+        float_word(UINT32_C(0x7f800001)), 1.0f};
+    float output[8] = {0};
+    const uintptr_t src = (uintptr_t)input, dst = (uintptr_t)output;
+    assert(!linea_cpu_gelu_f32(src, dst, 7));
+    assert(!linea_cpu_gelu_f32(src, src, 8));
+    assert(!linea_cpu_gelu_f32(src, src + sizeof(float), 4));
+    assert(!linea_cpu_gelu_f32(src, dst + 1, 8));
+    assert(!linea_cpu_gelu_f32(src, UINTPTR_MAX - 3, 8));
+    for (unsigned i = 0; i < 8; ++i) assert(float_bits(output[i]) == 0);
+#if defined(__APPLE__) && defined(__aarch64__)
+    const int raised = fetestexcept(FE_ALL_EXCEPT);
+    const uint64_t saved = control();
+    assert(linea_cpu_gelu_f32(src, dst, 8));
+    assert(control() == saved && fetestexcept(FE_ALL_EXCEPT) == raised);
+    assert(float_bits(output[0]) == 0 && float_bits(output[1]) == 0x80000000);
+    assert(output[2] == INFINITY && float_bits(output[3]) == 0x80000000);
+    assert(float_bits(output[4]) == 0x80000000 && output[5] == 16.0f);
+    assert(float_bits(output[6]) == 0x7fc00000);
+    assert(output[7] > 0.84134f && output[7] < 0.84135f);
+#else
+    assert(!linea_cpu_gelu_f32(src, dst, 8));
+#endif
+}
+
+static void cpu_softmax_rows(void) {
+    enum { width = 16, count = 4 * width };
+    float input[count] = {0}, mask[count] = {0}, output[count];
+    const uintptr_t src = (uintptr_t)input, excluded = (uintptr_t)mask, dst = (uintptr_t)output;
+    for (unsigned i = 0; i < count; ++i) output[i] = -1.0f;
+    assert(!linea_cpu_softmax_rows_f32(src, excluded, dst, count, 0, float_bits(1.0f)));
+    assert(!linea_cpu_softmax_rows_f32(src, excluded, dst, count - 1, width, float_bits(1.0f)));
+    assert(!linea_cpu_softmax_rows_f32(src, excluded, excluded, count, width, float_bits(1.0f)));
+    assert(!linea_cpu_softmax_rows_f32(src, excluded, src + sizeof(float), count, width, float_bits(1.0f)));
+    assert(!linea_cpu_softmax_rows_f32(src, excluded, dst, UINTPTR_MAX / 4 + 1, width, float_bits(1.0f)));
+    for (unsigned i = 0; i < count; ++i) assert(output[i] == -1.0f);
+    for (unsigned i = 0; i < width; ++i) {
+        mask[i] = 1.0f;
+        mask[width + i] = i > 2 ? 1.0f : -0.0f;
+    }
+    input[width + 3] = NAN;
+    mask[2 * width + 3] = 1.0f;
+#if defined(__APPLE__) && defined(__aarch64__)
+    const int raised = fetestexcept(FE_ALL_EXCEPT);
+    const uint64_t saved = control();
+    assert(linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(1.0f)) == 2);
+    assert(control() == saved && fetestexcept(FE_ALL_EXCEPT) == raised);
+    for (unsigned i = 0; i < width; ++i) {
+        assert(float_bits(output[i]) == 0);
+        assert(float_bits(output[width + i]) == (i < 3 ? UINT32_C(0x3eaaaaab) : 0));
+    }
+    mask[2 * width + 3] = 0.0f;
+    input[2 * width] = NAN;
+    assert(linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(1.0f)) == 2);
+    input[2 * width] = INFINITY;
+    assert(linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(1.0f)) == 2);
+    input[2 * width] = -73.0f;
+    assert(linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(1.0f)) == 2);
+    for (unsigned i = 2 * width; i < count; ++i) assert(output[i] == -1.0f);
+    input[2 * width] = -72.0f;
+    assert(linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(1.0f)) == 4);
+    assert(linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(2.0f)) == 2);
+    assert(linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(-0.5f)) == 4);
+    assert(output[2 * width] > 0.99999f);
+    assert(linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(0.0f)) == 4);
+    assert(output[2 * width] == 1.0f / (float)width);
+#else
+    assert(!linea_cpu_softmax_rows_f32(src, excluded, dst, count, width, float_bits(1.0f)));
+    for (unsigned i = 0; i < count; ++i) assert(output[i] == -1.0f);
+#endif
+}
+
 static void cpu_squared_sum(void) {
     fenv_t saved;
     assert(fegetenv(&saved) == 0);
@@ -562,6 +762,11 @@ int main(void) {
     reference_vectors();
     power();
     cpu_matrix_provider();
+    cpu_row_projection();
+    cpu_wide_projection();
+    cpu_batched_products();
+    cpu_gelu_packets();
+    cpu_softmax_rows();
     cpu_squared_sum();
     return 0;
 }

@@ -164,7 +164,8 @@ struct TrainingInvocation {
     steps: UInt64,
     report_every: UInt64,
     events: TrainingEvents,
-    profile_gradients: Bool,
+    profile_skip: UInt64,
+    profile_updates: UInt64,
     overrides: TrainingOverrides,
     vocabulary_file: Option[Str],
     continuation: Continuation,
@@ -193,6 +194,28 @@ impl TrainingInvocation {
         if values.profile_gradients && steps == 0 {
             return .Err(.InvalidValue("--profile-gradients requires positive steps"))
         }
+        if !values.profile_gradients && (values.profile_skip.is_some() || values.profile_updates.is_some()) {
+            return .Err(.InvalidValue("gradient windows require --profile-gradients"))
+        }
+        let profile_skip = copy(values.profile_skip).unwrap_or(0)
+        if values.profile_gradients && profile_skip >= steps {
+            return .Err(.InvalidValue("--profile-skip must leave at least one update"))
+        }
+        let available = steps - profile_skip
+        let profile_updates = if values.profile_gradients {
+            copy(values.profile_updates).unwrap_or(
+                if available > 10000 {
+                    UInt64(10000)
+                } else {
+                    available
+                },
+            )
+        } else {
+            UInt64(0)
+        }
+        if values.profile_gradients && (profile_updates == 0 || profile_updates > available) {
+            return .Err(.InvalidValue("--profile-updates must fit the remaining training segment"))
+        }
         let overrides = TrainingOverrides.decode(values)?
         let vocabulary_file = option_view(values.vocabulary_file)
         if vocabulary_file.is_some() && values.vocabulary.is_some() {
@@ -215,7 +238,7 @@ impl TrainingInvocation {
         if resume.is_none() && continuation == .Numerical {
             return .Err(.InvalidValue("--numerical-continuation requires --resume"))
         }
-        .Ok(.{ corpus, destination, steps, report_every, events, profile_gradients = values.profile_gradients, overrides, vocabulary_file, continuation, resume, initialize, export_path })
+        .Ok(.{ corpus, destination, steps, report_every, events, profile_skip, profile_updates, overrides, vocabulary_file, continuation, resume, initialize, export_path })
     }
 }
 

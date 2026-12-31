@@ -130,38 +130,44 @@ struct linea_metal_device *linea_metal_open(void *device, void *event, int *fail
     if (!device || !event) return NULL;
     struct linea_metal_device *d = calloc(1, sizeof(*d));
     if (!d) { *failure = -ENOMEM; return NULL; }
-    if (!load_api(d)) { linea_metal_close(d); return NULL; }
+    if (!load_api(d)) { *failure = -EIO; linea_metal_close(d); return NULL; }
     struct metal_api *a = &d->api;
     void *pool = a->pool_push();
     d->native_device = a->object(device, a->selector("retain"));
-    if (linea_metal_matrix_pipeline(d, failure)) {
+    if (!d->native_device) *failure = -EIO;
+    else if (linea_metal_matrix_pipeline(d, failure)) {
         *failure = -EIO;
         d->queue = a->object(device, a->selector("newCommandQueue"));
         if (d->queue) d->event = a->object(event, a->selector("retain"));
     }
     a->pool_pop(pool);
     if (!d->pipeline || !d->queue || !d->event) { linea_metal_close(d); return NULL; }
+    *failure = 0;
     return d;
 }
 
-struct linea_metal_device *linea_metal_open_default(void) {
-    struct linea_metal_device *d = calloc(1, sizeof(*d));
-    if (!d) return NULL;
-    if (!load_api(d)) { linea_metal_close(d); return NULL; }
-    metal_object (*create_device)(void) = NULL;
-    void *symbol = dlsym(d->metal, "MTLCreateSystemDefaultDevice");
-    if (!symbol || sizeof(symbol) != sizeof(create_device)) { linea_metal_close(d); return NULL; }
-    memcpy(&create_device, &symbol, sizeof(symbol));
+static int default_device_queue(struct linea_metal_device *d, metal_object (*create_device)(void)) {
     void *pool = d->api.pool_push();
     // MTLCreateSystemDefaultDevice is NS_RETURNS_RETAINED.
     d->native_device = create_device();
     if (d->native_device)
         d->queue = d->api.object(d->native_device, d->api.selector("newCommandQueue"));
     d->api.pool_pop(pool);
-    if (!d->queue) { linea_metal_close(d); return NULL; }
-    // The standalone device may select MPS in addition to generated Metal.
-    // Load the optional framework once, before the device can be shared.
-    (void)linea_metal_enable_mps(d);
+    if (!d->native_device) return -ENODEV;
+    return d->queue ? 0 : -EIO;
+}
+
+struct linea_metal_device *linea_metal_open_default(int *failure) {
+    struct linea_metal_device *d = calloc(1, sizeof(*d));
+    if (!d) { *failure = -ENOMEM; return NULL; }
+    *failure = -EIO;
+    if (!load_api(d)) { linea_metal_close(d); return NULL; }
+    metal_object (*create_device)(void) = NULL;
+    void *symbol = dlsym(d->metal, "MTLCreateSystemDefaultDevice");
+    if (!symbol || sizeof(symbol) != sizeof(create_device)) { linea_metal_close(d); return NULL; }
+    memcpy(&create_device, &symbol, sizeof(symbol));
+    *failure = default_device_queue(d, create_device);
+    if (*failure) { linea_metal_close(d); return NULL; }
     return d;
 }
 
@@ -361,6 +367,7 @@ struct linea_metal_mps_plan *linea_metal_mps_plan_new(struct linea_metal_device 
     const metal_object descriptor_class = a->get_class("MPSMatrixDescriptor");
     const metal_object product_class = a->get_class("MPSMatrixMultiplication");
     if (!descriptor_class || !product_class || !a->get_class("MPSMatrix")) goto failure;
+    if (!maximum) { *failure = -EIO; goto failure; }
     for (unsigned i = 0; i < 3; ++i) {
         const uint64_t row_bytes = (uint64_t)physical_columns[i] * 4;
         uint64_t matrix_bytes;
@@ -371,15 +378,19 @@ struct linea_metal_mps_plan *linea_metal_mps_plan_new(struct linea_metal_device 
         const metal_object descriptor = a->matrix_descriptor(descriptor_class,
             a->selector("matrixDescriptorWithRows:columns:matrices:rowBytes:matrixBytes:dataType:"),
             physical_rows[i], physical_columns[i], batches, row_bytes, matrix_bytes, UINT32_C(0x10000020));
-        if (!descriptor) goto failure;
+        if (!descriptor) { *failure = -EIO; goto failure; }
         plan->descriptors[i] = a->object(descriptor, a->selector("retain"));
+        if (!plan->descriptors[i]) { *failure = -EIO; goto failure; }
     }
-    plan->product = a->matrix_product(a->object(product_class, a->selector("alloc")),
+    const metal_object product = a->object(product_class, a->selector("alloc"));
+    if (!product) { *failure = -ENOMEM; goto failure; }
+    plan->product = a->matrix_product(product,
         a->selector("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"),
         d->native_device, (signed char)transpose_left, (signed char)transpose_right, rows, columns, inner, 1.0, 0.0);
-    if (!plan->product) goto failure;
+    if (!plan->product) { *failure = -EIO; goto failure; }
     a->set_number(plan->product, a->selector("setBatchSize:"), batches);
     a->pool_pop(pool);
+    *failure = 0;
     return plan;
 failure:
     a->pool_pop(pool);
@@ -791,7 +802,7 @@ void linea_metal_command_drop(struct linea_metal_command *command) {
 struct linea_metal_device *linea_metal_open(void *device, void *event, int *failure) {
     (void)device; (void)event; *failure = -ENODEV; return NULL;
 }
-struct linea_metal_device *linea_metal_open_default(void) { return NULL; }
+struct linea_metal_device *linea_metal_open_default(int *failure) { *failure = -ENODEV; return NULL; }
 uint64_t linea_metal_max_buffer_length(struct linea_metal_device *device) { (void)device; return 0; }
 int linea_metal_memory_observation(struct linea_metal_device *d, uint64_t *allocated, uint64_t *recommended) {
     (void)d; (void)allocated; (void)recommended; return 0;

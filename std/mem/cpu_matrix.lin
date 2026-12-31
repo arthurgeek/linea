@@ -3,12 +3,45 @@ import std.testing
 
 extern fn linea_cpu_matrix_admissions() -> UInt64
 
+extern fn linea_cpu_direct_row_admissions() -> UInt64
+
+extern fn linea_cpu_gelu_f32(input: UInt64, output: UInt64, count: UInt64) -> Int32
+
+extern fn linea_cpu_softmax_rows_f32(input: UInt64, mask: UInt64, output: UInt64, count: UInt64, width: UInt64, factor_bits: UInt32) -> UInt64
+
+impl View[Float32] {
+    // Only publish complete SIMD packets. The caller handles the tail.
+    internal fn gelu_prefix(inout self: Self, input: Slice[Float32]) -> UInt64 where carries() {
+        if input.length() != self.length() {
+            return 0
+        }
+        let count = self.length() - self.length() % 4
+        if count == 0 || linea_cpu_gelu_f32(address.raw(slice_address(input)), address.raw(self.at), count) == 0 {
+            return 0
+        }
+        count
+    }
+
+    // A refusal leaves the first unsupported row and its suffix untouched.
+    internal fn softmax_rows(inout self: Self, input: Slice[Float32], mask: Slice[Float32], width: UInt64, factor: Float32) -> UInt64 where carries() {
+        let count = self.length()
+        if count == 0 || input.length() != count || mask.length() != count || width < 16 || width % 4 != 0 || count % width != 0 {
+            return 0
+        }
+        linea_cpu_softmax_rows_f32(address.raw(slice_address(input)), address.raw(slice_address(mask)), address.raw(self.at), count, width, factor.to_bits())
+    }
+}
+
 extern fn linea_cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Int32
 
 extern fn linea_cpu_matmul_f32(left: UInt64, left_count: UInt64, right: UInt64, right_count: UInt64, output: UInt64, output_count: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Int32
 
 internal fn cpu_matrix_admissions() -> UInt64 {
     linea_cpu_matrix_admissions()
+}
+
+internal fn cpu_direct_row_admissions() -> UInt64 {
+    linea_cpu_direct_row_admissions()
 }
 
 internal fn cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64 = 0) -> Bool {

@@ -17,7 +17,7 @@ void linea_metal_close(struct linea_metal_device *device);
  * buffer, pipeline and command lifetimes and checks graph dependencies. The
  * native device never imports Vulkan storage. All transfers are explicit,
  * and only legal once the shared runtime has settled conflicting work. */
-struct linea_metal_device *linea_metal_open_default(void);
+struct linea_metal_device *linea_metal_open_default(int *failure);
 uint64_t linea_metal_max_buffer_length(struct linea_metal_device *device);
 int linea_metal_memory_observation(struct linea_metal_device *device, uint64_t *allocated, uint64_t *recommended);
 /* Physical identity of the actual retained Metal device, sampled outside dispatch. */

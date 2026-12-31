@@ -226,6 +226,10 @@ pub const RawAccesses = struct {
     vec_initialize_reserved_tail: DeclId = .none,
     /// `View.split` alone may advance a checked address to its suffix.
     view_split: DeclId = .none,
+    /// Only this Float32 view operation lends the checked packet extent to GELU.
+    view_gelu_prefix: DeclId = .none,
+    /// A checked slice of complete rows, including the matching mask.
+    view_softmax_rows: DeclId = .none,
     address_advance: DeclId = .none,
     /// `mem.Arena`, whose `chunks` is the address of its table of later chunks
     /// inside its first buffer; `Arena.open`, which builds one, and
@@ -534,6 +538,8 @@ pub const RawAccesses = struct {
             .vec_split = memberOf(program, ast, "mem", "Vec", "split"),
             .vec_initialize_reserved_tail = memberOf(program, ast, "mem", "Vec", "initialize_reserved_tail"),
             .view_split = memberOf(program, ast, "mem", "View", "split"),
+            .view_gelu_prefix = memberOf(program, ast, "mem", "View", "gelu_prefix"),
+            .view_softmax_rows = memberOf(program, ast, "mem", "View", "softmax_rows"),
             .address_advance = moduleFunction(program, ast, "address", "advance"),
             .arena = structIn(program, ast, "mem", "Arena"),
             .arena_open = memberOf(program, ast, "mem", "Arena", "open"),
@@ -1065,7 +1071,7 @@ pub const RawAccesses = struct {
     /// bytes ([T-RawAddress]).
     pub const byte_operations: Confinement = .{
         .decls = &.{},
-        .allowed = &.{ "arena_write", "system_allocator_dispose", "runtime_byte_callers", "call_owner", "next_owner_request", "send_payload", "receive_payload", "receive_payload_until", "test_allocator_fail_at", "test_acquire", "test_dispose", "record_release", "foreign_byte", "foreign_word", "vec_test_log_store", "task_slot_start" },
+        .allowed = &.{ "arena_write", "system_allocator_dispose", "runtime_byte_callers", "call_owner", "next_owner_request", "send_payload", "receive_payload", "receive_payload_until", "test_allocator_fail_at", "test_acquire", "test_dispose", "record_release", "foreign_byte", "foreign_word", "vec_test_log_store", "task_slot_start", "view_gelu_prefix", "view_softmax_rows" },
         .types = &.{ "buffer", "storage", "endpoint" },
         .message = "trusts the extent beside its address, so only the declarations the table names pass one",
         .help = "use the operation of what owns the bytes",

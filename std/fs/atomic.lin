@@ -96,9 +96,176 @@ pub fn check_new_files(first: Path, second: Option[Path] = .None) -> Result[(), 
     .Ok(())
 }
 
+// Match exactly the canonical decimal spelling used to generate each name.
+fn output_number(name: mem.Slice[UInt8], prefix: mem.Slice[UInt8], suffix: mem.Slice[UInt8], insensitive: Bool) -> Option[UInt64] {
+    if prefix.length() >= name.length() || suffix.length() >= name.length() - prefix.length() {
+        return .None
+    }
+    let end = name.length() - suffix.length()
+    if !same_output_name(prefix, name.subspan(0, prefix.length()).unwrap(), insensitive) || !same_output_name(suffix, name.subspan(end, suffix.length()).unwrap(), insensitive) {
+        return .None
+    }
+    if name[prefix.length()] == 48 && end - prefix.length() > 1 {
+        return .None
+    }
+    let digits = Str.from_bytes(name.subspan(prefix.length(), end - prefix.length()).unwrap()) else |_| {
+        return .None
+    }
+    match digits.parse[UInt64]() {
+        Ok(index) => .Some(index),
+        Err(_) => .None,
+    }
+}
+
+/// Check a family of new outputs named prefix + decimal number + suffix.
+/// Visit each existing directory entry once and check a proposed sibling
+/// separately, even when its parent is reached through a symbolic link.
+pub fn check_numbered_files[F: fn(index: UInt64) -> Bool](prefix: Path, suffix: Str, selected: F, other: Option[Path] = .None) -> Result[(), FsFailure] where carries() {
+    defer let parent = output_parent(prefix)?
+    let base = prefix.components().unwrap().name
+    let insensitive = parent.case_insensitive()
+    let conflict = io.IoError { operation = .Open, category = .AlreadyExists, code = .None, progress = 0 }
+    match read other {
+        Some(path) => {
+            defer let sibling = output_parent(path)?
+            if output_identity(parent)? == output_identity(sibling)? {
+                match output_number(path.components().unwrap().name, base, suffix.as_bytes(), insensitive) {
+                    Some(index) => if selected(index) {
+                        return .Err(FsFailure.new(.Io(conflict)))
+                    },
+                    None => (),
+                }
+            }
+        },
+        None => (),
+    }
+    defer var record = mem.system().acquire(mem.dir_record_bytes).map_err(|sink reason| FsFailure.new(.Allocation(reason)))?
+    while true {
+        let length = parent.next(&record, follow: false)
+        if length < 0 {
+            return .Err(FsFailure.new(.Io(io.IoError.from_os(.Metadata, Int32(-length)))))
+        }
+        if length == 0 {
+            break
+        }
+        let name = record.as_slice().subspan(mem.dir_record_header, UInt64(length)).unwrap()
+        match output_number(name, base, suffix.as_bytes(), insensitive) {
+            Some(index) => if selected(index) {
+                return .Err(FsFailure.new(.Io(conflict)))
+            },
+            None => (),
+        }
+    }
+    .Ok(())
+}
+
+/// A recoverable file in the destination's directory. Each successful write
+/// atomically replaces this writer's previous version. Closing without
+/// publication preserves the latest complete version for recovery.
+@opaque
+struct StagedFile {
+    target: Target[mem.SystemAllocator],
+    destination: OwnedPath,
+    private_name: mem.Buffer[mem.SystemAllocator],
+    ready: Bool,
+}
+
+impl StagedFile {
+    /// Acquire the staging name on the first write. Preserve the previous
+    /// version and its open parent if a later write fails.
+    pub fn stage(inout pending: Option[Self], path: Path, parts: mem.Slice[mem.Slice[UInt8]]) -> Result[(), FsFailure] {
+        let existing = mem.exchange(&pending, .None)
+        if existing.is_none() {
+            existing.release()
+            defer var fresh = StagedFile.new(path)?
+            &fresh.write(parts)?
+            mem.exchange(&pending, .Some(fresh)).release()
+            return .Ok(())
+        }
+        var file = existing.unwrap()
+        if file.destination.view().as_bytes() != path.as_bytes() {
+            mem.exchange(&pending, .Some(file)).release()
+            let error = io.IoError { operation = .Publish, category = .InvalidInput, code = .None, progress = 0 }
+            return .Err(FsFailure.new(.Io(error)))
+        }
+        let result = &file.write(parts)
+        mem.exchange(&pending, .Some(file)).release()
+        result
+    }
+
+    pub fn new(path: Path) -> Result[Self, FsFailure] where carries() {
+        defer let destination = path.to_owned().map_err(|sink reason| FsFailure.new(.Allocation(reason)))?
+        defer var private_name = mem.system().acquire(temporary_name_size).map_err(|sink reason| FsFailure.new(.Allocation(reason)))?
+        random_name(&private_name).map_err(|sink reason| FsFailure.new(.Io(reason)))?
+        let target = prepare(mem.system(), path)?
+        if same_name(private_name, target.name) {
+            let error = io.IoError { operation = .Open, category = .AlreadyExists, code = .None, progress = 0 }
+            complete(target, FsFailure.new(.Io(copy(error))))?
+            return .Err(FsFailure.new(.Io(error)))
+        }
+        .Ok(.{ target, destination, private_name, ready = false })
+    }
+
+    /// The recovery name is relative to the original destination's parent.
+    pub fn recovery_name(self: Self) -> Str where borrows(self) {
+        Str.from_bytes(self.private_name.as_slice().subspan(0, temporary_name_size - 1).unwrap()).unwrap()
+    }
+
+    pub fn write(inout self: Self, parts: mem.Slice[mem.Slice[UInt8]]) -> Result[(), FsFailure] {
+        let policy: WritePolicy = if self.ready {
+            .Replace
+        } else {
+            .CreateNew
+        }
+        save_atomic_at(mem.system(), self.target.parent, self.private_name, parts, policy, .Exact(384))?
+        self.ready = true
+        .Ok(())
+    }
+
+    /// Install the staged version once, without replacing a competing writer.
+    pub fn publish(sink self: Self) -> Result[(), FsFailure] {
+        let StagedFile { target, destination, private_name, ready } = self
+        destination.release()
+        defer let name = private_name
+        if !ready {
+            let error = io.IoError { operation = .Publish, category = .InvalidInput, code = .None, progress = 0 }
+            return complete(target, FsFailure.new(.Io(error)))
+        }
+        let answer = mem.publish_at_fd(name, target.name, target.parent, 0)
+        if answer < 0 {
+            return complete(target, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-answer)))))
+        }
+        complete(target, FsFailure { published = true, ..FsFailure.empty() })
+    }
+}
+
+impl Release for StagedFile {
+    fn release(sink self: Self) {
+        let StagedFile { target, destination, private_name, ready: _ } = self
+        destination.release()
+        private_name.release()
+        complete(target, FsFailure.empty()).release()
+    }
+}
+
 /// Publish the concatenation of borrowed byte slices in order. Scratch
 /// allocation is independent of payload size. Failure progress spans parts.
 pub fn save_atomic_parts_in[A: Allocator](allocator: A, path: Path, parts: mem.Slice[mem.Slice[UInt8]], policy: WritePolicy, permissions: SavePermissions = .Preserve) -> Result[(), FsFailure] where carries() {
+    let target = prepare(allocator, path)?
+    let result = save_atomic_at(allocator, target.parent, target.name, parts, policy, permissions)
+    match result {
+        Ok(_) => {
+            var total = UInt64(0)
+            for index in UInt64(0)..parts.length() {
+                total += parts[index].length()
+            }
+            complete(target, FsFailure { published = true, written = total, ..FsFailure.empty() })
+        },
+        Err(failure) => complete(target, failure),
+    }
+}
+
+fn save_atomic_at[A: Allocator](allocator: A, parent: Int32, name: mem.Buffer[A], parts: mem.Slice[mem.Slice[UInt8]], policy: WritePolicy, permissions: SavePermissions) -> Result[(), FsFailure] where carries() {
     match read permissions {
         Exact(mode) => if mode > permission_bits {
             return .Err(FsFailure.new(.InvalidPermissions))
@@ -113,14 +280,13 @@ pub fn save_atomic_parts_in[A: Allocator](allocator: A, path: Path, parts: mem.S
         }
         total += parts[i].length()
     }
-    let target = prepare(allocator, path)?
-    let observed = mem.mode_at_fd(target.name, target.parent)
+    let observed = mem.mode_at_fd(name, parent)
     var mode: Option[UInt64] = .None
     if observed < 0 {
         let error = io.IoError.from_os(.Metadata, Int32(-observed))
         match read error.category {
             NotFound => {},
-            _ => return complete(target, FsFailure.new(.Io(error))),
+            _ => return .Err(FsFailure.new(.Io(error))),
         }
     } else {
         mode = .Some(UInt64(observed))
@@ -130,33 +296,33 @@ pub fn save_atomic_parts_in[A: Allocator](allocator: A, path: Path, parts: mem.S
         Preserve => {},
     }
     var temporary = allocator.acquire(temporary_name_size) else |reason| {
-        return complete(target, FsFailure.new(.Allocation(reason)))
+        return .Err(FsFailure.new(.Allocation(reason)))
     }
     var last_error = io.IoError { operation = .Open, category = .AlreadyExists, code = .None, progress = 0 }
     for attempt in UInt64(0)..temporary_name_attempts {
         match random_name(&temporary) {
-            Err(reason) => return finish_atomic(target, temporary, .None, false, FsFailure.new(.Io(reason))),
+            Err(reason) => return finish_temporary(parent, temporary, .None, false, FsFailure.new(.Io(reason))),
             Ok(_) => {},
         }
         // Even an improbable equal random name must not create the destination
         // before publication when that entry did not previously exist.
-        if same_name(temporary, target.name) {
+        if same_name(temporary, name) {
             if attempt == temporary_name_attempts - 1 {
-                return finish_atomic(target, temporary, .None, false, FsFailure.new(.Io(last_error)))
+                return finish_temporary(parent, temporary, .None, false, FsFailure.new(.Io(last_error)))
             }
             continue
         }
-        let opened = open_temporary(temporary, target.parent, mode)
+        let opened = open_temporary(temporary, parent, mode)
         if opened < 0 {
             last_error = io.IoError.from_os(.Open, Int32(-opened))
             match read last_error.category {
                 AlreadyExists => {
                     if attempt == temporary_name_attempts - 1 {
-                        return finish_atomic(target, temporary, .None, false, FsFailure.new(.Io(last_error)))
+                        return finish_temporary(parent, temporary, .None, false, FsFailure.new(.Io(last_error)))
                     }
                     continue
                 },
-                _ => return finish_atomic(target, temporary, .None, false, FsFailure.new(.Io(last_error))),
+                _ => return finish_temporary(parent, temporary, .None, false, FsFailure.new(.Io(last_error))),
             }
         }
         let fd = Int32(opened)
@@ -167,7 +333,7 @@ pub fn save_atomic_parts_in[A: Allocator](allocator: A, path: Path, parts: mem.S
                 Err(reason) => {
                     var error = io.IoError.from(reason)
                     error.progress += written
-                    return finish_atomic(target, temporary, .Some(fd), true, FsFailure.new(.Io(copy(error)), written: error.progress))
+                    return finish_temporary(parent, temporary, .Some(fd), true, FsFailure.new(.Io(copy(error)), written: error.progress))
                 },
                 Ok(count) => written += count,
             }
@@ -176,24 +342,24 @@ pub fn save_atomic_parts_in[A: Allocator](allocator: A, path: Path, parts: mem.S
             Some(bits) => {
                 let answer = linea_set_mode(fd, bits)
                 if answer < 0 {
-                    return finish_atomic(target, temporary, .Some(fd), true, FsFailure.new(.Io(io.IoError.from_os(.Permissions, Int32(-answer))), written: total))
+                    return finish_temporary(parent, temporary, .Some(fd), true, FsFailure.new(.Io(io.IoError.from_os(.Permissions, Int32(-answer))), written: total))
                 }
             },
             None => {},
         }
         match close_descriptor(fd) {
-            Some(reason) => return finish_atomic(target, temporary, .None, true, FsFailure.new(.Io(reason), written: total)),
+            Some(reason) => return finish_temporary(parent, temporary, .None, true, FsFailure.new(.Io(reason), written: total)),
             None => {},
         }
         let replace: UInt8 = match read policy { CreateNew => 0, Replace => 1 }
-        let published = mem.publish_at_fd(temporary, target.name, target.parent, replace)
+        let published = mem.publish_at_fd(temporary, name, parent, replace)
         if published < 0 {
-            return finish_atomic(target, temporary, .None, true, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-published))), written: total))
+            return finish_temporary(parent, temporary, .None, true, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-published))), written: total))
         }
         let success = FsFailure { published = true, written = total, ..FsFailure.empty() }
-        return finish_atomic(target, temporary, .None, true, success)
+        return finish_temporary(parent, temporary, .None, true, success)
     }
-    finish_atomic(target, temporary, .None, false, FsFailure.new(.Io(last_error)))
+    finish_temporary(parent, temporary, .None, false, FsFailure.new(.Io(last_error)))
 }
 
 // A known final mode is installed only after writing. Until then the
@@ -496,22 +662,30 @@ fn same_name[A: Allocator, B: Allocator](left: mem.Buffer[A], right: mem.Buffer[
 }
 
 // Close the temporary file if it is still open, remove it unless it was
-// published, and release the target. Every cleanup error is kept beside the
+// published. Every cleanup error is kept beside the
 // primary failure.
-fn finish_atomic[A: Allocator](sink target: Target[A], sink temporary: mem.Buffer[A], descriptor: Option[Int32], created: Bool, sink failure: FsFailure) -> Result[(), FsFailure] where carries(.Err: failure) {
+fn finish_temporary[A: Allocator](parent: Int32, sink temporary: mem.Buffer[A], descriptor: Option[Int32], created: Bool, sink failure: FsFailure) -> Result[(), FsFailure] where carries(.Err: failure) {
     var result = failure
     match read descriptor {
         Some(fd) => result.close = close_descriptor(fd),
         None => {},
     }
     if created && !result.published {
-        let removed = mem.unlink_at_fd(temporary, target.parent)
+        let removed = mem.unlink_at_fd(temporary, parent)
         if removed < 0 {
             result.remove = .Some(io.IoError.from_os(.Remove, Int32(-removed)))
         }
     }
     temporary.release()
-    complete(target, result)
+    result.result()
+}
+
+fn finish_atomic[A: Allocator](sink target: Target[A], sink temporary: mem.Buffer[A], descriptor: Option[Int32], created: Bool, sink failure: FsFailure) -> Result[(), FsFailure] where carries(.Err: failure) {
+    let result = finish_temporary(target.parent, temporary, descriptor, created, failure)
+    match result {
+        Ok(_) => complete(target, FsFailure.empty()),
+        Err(reason) => complete(target, reason),
+    }
 }
 
 test "atomic cleanup retains primary close remove and parent errors" {
@@ -588,4 +762,32 @@ test "new output preflight rejects same parent aliases and existing destinations
     testing.assert(check_new_files(path).is_err(), "accepted an existing target")?
     defer let contents = read_file(path, max_bytes: 8).settled().unwrap()
     testing.assert_eq(contents.as_slice(), "old".as_bytes(), "preflight changed an existing file")
+}
+
+test "staged files preserve the last complete version on a publication conflict" {
+    defer let owned = scratch_path()
+    let path = Path.from_str(owned.view()).unwrap()
+    defer remove_scratch(path)
+    var file = StagedFile.new(path).unwrap()
+    defer var recovery = "/tmp/".to_owned().unwrap()
+    &recovery.append(file.recovery_name()).unwrap()
+    let private = Path.from_str(recovery.view()).unwrap()
+    defer remove_scratch(private)
+    &file.write(["first".as_bytes()].as_slice()).unwrap()
+    &file.write(["last".as_bytes()].as_slice()).unwrap()
+    let _ = write_file(path, "other".as_bytes(), .CreateNew).unwrap()
+    testing.assert(file.publish().is_err(), "overwrote a competing writer")?
+    defer let preserved = read_file(private, max_bytes: 8).settled().unwrap()
+    defer let public = read_file(path, max_bytes: 8).settled().unwrap()
+    testing.assert_eq(preserved.as_slice(), "last".as_bytes(), "lost recovery version")?
+    testing.assert_eq(public.as_slice(), "other".as_bytes(), "replaced competing contents")
+}
+
+test "numbered preflight matches canonical names at the clock limit" {
+    let prefix = "run.step".as_bytes()
+    let suffix = ".safetensors".as_bytes()
+    testing.assert_eq(output_number("run.step18446744073709551615.safetensors".as_bytes(), prefix, suffix, false), Option.Some(UInt64.max), "missed maximum")?
+    testing.assert(output_number("run.step18446744073709551616.safetensors".as_bytes(), prefix, suffix, false).is_none(), "overflowed name")?
+    testing.assert(output_number("run.step01.safetensors".as_bytes(), prefix, suffix, false).is_none(), "noncanonical number")?
+    testing.assert(output_number("RUN.step1.safetensors".as_bytes(), prefix, suffix, true).is_some(), "case alias")
 }

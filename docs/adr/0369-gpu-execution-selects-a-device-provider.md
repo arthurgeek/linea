@@ -141,7 +141,8 @@ step requires actual native SIMD and MPS admissions, including a recorded
 backward pass and the ordered alternative for an unaligned vocabulary
 projection. It rejects
 missing, duplicate or inconsistent command evidence.
-Run `fish build/qualification/qualify-native-map.fish zig-out/bin/linea NEW_RUN_DIRECTORY`
+Run `linea-update` in the development shell, then
+`fish build/qualification/qualify-native-map.fish build/bin/linea NEW_RUN_DIRECTORY`
 for a same-executable Metal and Vulkan capture that verifies the fused
 command, provider identities, complete event counts and artifact
 checksums. The native path opens Metal before attempting any Vulkan loader

@@ -704,8 +704,9 @@ long linea_gpu_open_backend(unsigned long request) {
     VkPhysicalDevice *devices = NULL;
     if (backend && !strcmp(backend, "metal")) {
         d->native_metal = 1;
-        d->metal = linea_metal_open_default();
-        if (!d->metal) goto fail;
+        int failure;
+        d->metal = linea_metal_open_default(&failure);
+        if (!d->metal) { error = failure; goto fail; }
         if (d->metal_mps && !linea_metal_enable_mps(d->metal)) goto fail;
         /* Auto prefers the qualified MPS geometry on stand-alone Metal.
          * Missing optional framework leaves the generated provider active. */
@@ -716,7 +717,7 @@ long linea_gpu_open_backend(unsigned long request) {
         if (d->native_guarded < 0) { error = d->native_guarded; goto fail; }
         if (float_profile && !strcmp(float_profile, "guarded") && !d->native_guarded) goto fail;
         uint64_t maximum = linea_metal_max_buffer_length(d->metal);
-        if (!maximum) goto fail;
+        if (!maximum) { error = -EIO; goto fail; }
         /* The current portable shader ABI uses 32-bit element indices.
          * Keep arena offsets conservative and qualify each pipeline width
          * against Metal's actual maxTotalThreadsPerThreadgroup on encoding. */
@@ -788,7 +789,7 @@ long linea_gpu_open_backend(unsigned long request) {
     /* Export capability is optional. Unsupported drivers keep the portable
      * path, including when the instance rejects the export declaration. */
 #if defined(__APPLE__)
-    int metal_requested = application_version >= VK_API_VERSION_1_2;
+    int metal_requested = !d->metal_disabled && application_version >= VK_API_VERSION_1_2;
 #else
     int metal_requested = 0;
 #endif
@@ -801,7 +802,7 @@ long linea_gpu_open_backend(unsigned long request) {
         .flags = portable ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0u };
     VkInstance made_instance;
     r = d->api.CreateInstance(&instance, NULL, &made_instance);
-    if (metal_requested && (r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_INITIALIZATION_FAILED)) {
+    if (metal_requested && (r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT)) {
         metal_requested = 0;
         instance.pNext = NULL;
         r = d->api.CreateInstance(&instance, NULL, &made_instance);
@@ -960,7 +961,7 @@ long linea_gpu_open_backend(unsigned long request) {
         .enabledExtensionCount = enabled_count, .ppEnabledExtensionNames = enabled };
     VkDevice made_device;
     r = d->api.CreateDevice(d->physical, &device, NULL, &made_device);
-    if (metal_requested && (r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_INITIALIZATION_FAILED)) {
+    if (metal_requested && (r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT)) {
         metal_requested = 0;
         device.pNext = d->f32_fma ? &controls2 : NULL;
         device.enabledExtensionCount = --enabled_count;
@@ -982,7 +983,12 @@ long linea_gpu_open_backend(unsigned long request) {
                     .pNext = &export_event, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
                 VkSemaphoreCreateInfo semaphore_info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &timeline_type };
                 VkSemaphore semaphore;
-                if (create_semaphore(d->logical, &semaphore_info, NULL, &semaphore) == VK_SUCCESS) {
+                r = create_semaphore(d->logical, &semaphore_info, NULL, &semaphore);
+                if (r != VK_SUCCESS && r != VK_ERROR_FEATURE_NOT_PRESENT && r != VK_ERROR_EXTENSION_NOT_PRESENT) {
+                    error = gpu_error(r);
+                    goto fail;
+                }
+                if (r == VK_SUCCESS) {
                     VkExportMetalSharedEventInfoEXT event = { .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_SHARED_EVENT_INFO_EXT,
                         .semaphore = semaphore };
                     VkExportMetalDeviceInfoEXT metal = { .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT, .pNext = &event };
@@ -1004,6 +1010,10 @@ long linea_gpu_open_backend(unsigned long request) {
     d->api.GetPhysicalDeviceProperties2(d->physical, &properties);
     for (unsigned i = 0; i < 16; ++i)
         d->physical_identity[i / 8] |= (uint64_t)ids.deviceUUID[i] << (8 * (i % 8));
+    if (d->metal_mps) {
+        const int available = metal_matrix_available(d);
+        if (available <= 0) { error = available < 0 ? available : -ENODEV; goto fail; }
+    }
     if (d->profile_enabled) {
         d->profile_identity = profile_identity();
         struct profile_device_identity identity = { .device = d->profile_identity, .vulkan_physical_count = physical_count,
@@ -1014,11 +1024,9 @@ long linea_gpu_open_backend(unsigned long request) {
         memcpy(identity.vulkan_uuid, ids.deviceUUID, sizeof(identity.vulkan_uuid));
         memcpy(identity.name, d->properties.deviceName, sizeof(identity.name));
         identity.name[sizeof(identity.name) - 1] = 0;
+        if (d->metal)
+            identity.metal_registry_id = linea_metal_device_identity(d->metal, identity.metal_name, sizeof(identity.metal_name));
         profile_device_record(&identity);
-    }
-    if (d->metal_mps) {
-        const int available = metal_matrix_available(d);
-        if (available <= 0) { error = available < 0 ? available : -ENODEV; goto fail; }
     }
     if (calibrated_proc) {
         PFN_vkGetDeviceProcAddr device_proc = (PFN_vkGetDeviceProcAddr)instance_proc(d->instance, "vkGetDeviceProcAddr");
@@ -1329,6 +1337,11 @@ static long buffer_write(unsigned long buffer, const void *source, unsigned long
     } else memcpy(b->mapped, source, bytes);
     VkMappedMemoryRange range = cache_range(b, bytes);
     VkResult r = b->device->native_metal ? VK_SUCCESS : b->device->api.FlushMappedMemoryRanges(b->device->logical, 1, &range);
+    if (r == VK_SUCCESS && b->device->profile_enabled) {
+        struct profile_device_storage *storage = &b->device->profile_storage;
+        storage_add(storage, &storage->host_writes, 1);
+        storage_add(storage, &storage->host_write_bytes, bytes);
+    }
     return buffer_access_end(b, r);
 }
 
@@ -1348,6 +1361,11 @@ static long buffer_read(unsigned long buffer, void *destination, unsigned long b
                 output[i] = word != 0;
             }
         } else memcpy(destination, b->mapped, bytes);
+        if (b->device->profile_enabled) {
+            struct profile_device_storage *storage = &b->device->profile_storage;
+            storage_add(storage, &storage->host_reads, 1);
+            storage_add(storage, &storage->host_read_bytes, bytes);
+        }
     }
     return buffer_access_end(b, r);
 }
@@ -2514,11 +2532,15 @@ static VkResult retire_metal_fence(struct gpu_submission *s, VkFence fence) {
  * classifier owns its pins until its fence settles. This runs outside
  * the queue and predecessor locks; rejecting a successor never changes
  * the caller's predecessor ownership. */
-static void retire_rejected_metal_classifier(struct gpu_submission *s) {
-    if (s->metal_lifecycle != metal_classifier_accepted) return;
+static VkResult retire_rejected_metal_classifier(struct gpu_submission *s, VkResult refusal) {
+    if (s->metal_lifecycle != metal_classifier_accepted) return refusal;
     VkResult result = retire_metal_fence(s, s->metal_classify_fence);
     s->metal_lifecycle = result == VK_SUCCESS ? metal_retired : metal_lost;
-    if (result == VK_ERROR_DEVICE_LOST) device_mark_lost(s->device);
+    if (result == VK_ERROR_DEVICE_LOST) {
+        device_mark_lost(s->device);
+        return result;
+    }
+    return refusal;
 }
 
 /* The classifier fence has completed. Its indirect arguments are a private
@@ -3358,7 +3380,7 @@ static int metal_matrix_available(struct gpu_device *d) {
         if (d->metal && d->profile_enabled) {
             char metal_name[256];
             const uint64_t registry = linea_metal_device_identity(d->metal, metal_name, sizeof(metal_name));
-            profile_device_metal(d->profile_identity, registry, metal_name);
+            if (d->profile_identity) profile_device_metal(d->profile_identity, registry, metal_name);
             d->metal_pipeline_identity = profile_identity();
             d->metal_shader_hash = (unsigned long)linea_metal_shader_hash();
         }
@@ -3419,7 +3441,11 @@ static struct gpu_mps_cached_plan *mps_cached_plan(struct gpu_submission *s, con
 static VkResult prepare_mps_candidate(struct gpu_submission *s, uint64_t wait_value, uint64_t signal_value, const char *label) {
     int failure;
     struct gpu_mps_cached_plan *cached = mps_cached_plan(s, s->metal_dimensions, &failure);
-    if (!cached) return failure == -ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!cached) {
+        if (failure == -ENODEV) return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (failure == -ENOMEM) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     s->metal_mps_command = linea_metal_mps_prepare_timeline(cached->plan,
         s->metal_buffers[0], s->input->offset, s->metal_buffers[1], s->right->offset,
         s->metal_buffers[2], s->output->offset, wait_value, signal_value, label, &s->metal_mps_named);
@@ -3516,24 +3542,28 @@ static long submission_enqueue(struct gpu_submission *s, struct gpu_completion_w
         if (r == VK_SUCCESS) predecessor->successor = s;
         linea_park_unlock(&predecessor->park);
         if (r == VK_SUCCESS) return (long)(uintptr_t)s;
-        retire_rejected_metal_classifier(s);
+    }
+    if (r != VK_SUCCESS) {
+        r = retire_rejected_metal_classifier(s, r);
+        /* No command owns these buffers. Retire the reservation before
+         * returning the failure so the caller can immediately reuse them.
+         * Waiting for a worker here could block on an uncompleted input. */
+        if (!follows_pending) {
+            linea_park_lock(&worker->park);
+            worker->stopping = 1;
+            linea_unpark(&worker->park);
+            linea_park_unlock(&worker->park);
+        }
         s->references = 1;
         submission_detach(s, 0, 0);
         submission_release(s);
         return gpu_error(r);
     }
-    if (r != VK_SUCCESS) {
-        retire_rejected_metal_classifier(s);
-        s->status = gpu_error(r);
-    }
     linea_park_lock(&worker->park);
     worker->job = s;
     linea_unpark(&worker->park);
     linea_park_unlock(&worker->park);
-    if (r == VK_SUCCESS) return (long)(uintptr_t)s;
-    const long error = gpu_error(r);
-    submission_release(s);
-    return error;
+    return (long)(uintptr_t)s;
 }
 
 static void record_host_reads(struct gpu_device *d, VkCommandBuffer command, int inspect_classifier) {

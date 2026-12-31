@@ -113,12 +113,12 @@ fn resident_activation(sink input: gpu.Pending[mem.GpuBuffer, Float32, 2]) -> Re
     .Ok(.{ rows = shape[0], count, zeros, rms = norm.value() / Float64(count).sqrt() })
 }
 
-fn summarize_decoder_layer(values: mem.Slice[ProfileMatrix], activation: ActivationStatistics) -> Result[DecoderLayerProfile, TrainingError] {
-    if values.length() != 4 || activation.rows != values[0].dimensions()[0] {
+fn summarize_decoder_layer(values: mem.Slice[ResidualProfile], activation: ActivationStatistics) -> Result[DecoderLayerProfile, TrainingError] {
+    if values.length() != 2 || activation.rows != values[0].rows || activation.rows != values[1].rows {
         return .Err(.InvalidState)
     }
-    let attention = residual_statistics(values[0], values[1])?
-    let feed_forward = residual_statistics(values[2], values[3])?
+    let attention = copy(values[0].summary)
+    let feed_forward = copy(values[1].summary)
     .Ok(.{ attention, feed_forward, activation_rms = activation.rms, activation_count = activation.count, activation_zeros = activation.zeros })
 }
 
@@ -129,6 +129,23 @@ pub struct ResidualPercentiles {
     p50: Float64,
     p90: Float64,
     p99: Float64,
+}
+
+@(copyable, derive(Release))
+struct ResidualProfile {
+    rows: UInt64,
+    summary: num.PairedRowSummary,
+    variance: Option[ResidualPercentiles],
+}
+
+fn host_residual_profile(left: ProfileMatrix, right: ProfileMatrix, details: Bool) -> Result[ResidualProfile, TrainingError] {
+    let summary = residual_statistics(left, right)?
+    let variance: Option[ResidualPercentiles] = if details {
+        .Some(residual_percentiles(left)?)
+    } else {
+        .None
+    }
+    .Ok(.{ rows = left.dimensions()[0], summary, variance })
 }
 
 @(copyable, derive(Release))
@@ -168,8 +185,13 @@ fn residual_percentiles(matrix: ProfileMatrix) -> Result[ResidualPercentiles, Tr
         }
         &values.push(variance).unwrap()
     }
+    .Ok(variance_percentiles(&values))
+}
+
+fn variance_percentiles(inout values: mem.Vec[Float64]) -> ResidualPercentiles {
+    let rows = values.length()
     &values.sort_by(Float64.total_less)
-    .Ok(.{ p50 = values[rows - rows / 2 - 1], p90 = values[rows - rows / 10 - 1], p99 = values[rows - rows / 100 - 1] })
+    .{ p50 = values[rows - rows / 2 - 1], p90 = values[rows - rows / 10 - 1], p99 = values[rows - rows / 100 - 1] }
 }
 
 /// Half-open query interval inside one window. Positions remain relative
@@ -229,8 +251,15 @@ fn attention_rows(windows: UInt64, heads: UInt64, span: UInt64, queries: Option[
     .Ok(indices)
 }
 
-// Each plane is one window and one head. Single-key queries contribute to
-// peak and distance, but have neither normalized entropy nor a previous key.
+@(copyable, derive(Release))
+struct HeadObservation {
+    peak: Float64,
+    distance: Float64,
+    normalized_entropy: Option[Float64],
+    previous: Float64,
+    previous_peak: Bool,
+}
+
 fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UInt64, queries: Option[mem.Slice[AttentionQueryRange]] = .None) -> Result[mem.Vec[DecoderHeadProfile], TrainingError] {
     let rows = tensor.element_count([windows, heads, span]) else {
         return .Err(.InvalidState)
@@ -240,6 +269,41 @@ fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UI
     if rows == 0 || (!compact && matrix.dimensions() != [rows, span]) {
         return .Err(.InvalidState)
     }
+    let probabilities = matrix.values()
+    pool_heads(
+        windows,
+        heads,
+        span,
+        queries,
+        compact,
+        [probabilities, span] |index: UInt64, query: UInt64| -> Result[HeadObservation, TrainingError] {
+            let values = probabilities.subspan(index * span, span).unwrap()
+            host_head_observation(values, query)
+        },
+    )
+}
+
+fn host_head_observation(values: mem.Slice[Float32], query: UInt64) -> Result[HeadObservation, TrainingError] {
+    let row = tensor.CausalAttentionRow.new(values, query, 0.00001).map_err(|sink _error| TrainingError.InvalidState)?
+    let stats = row.summary()
+    .Ok(
+        .{
+            peak = stats.peak,
+            distance = stats.mean_distance,
+            normalized_entropy = copy(stats.normalized_entropy),
+            previous = if query == 0 {
+                Float64(0.0)
+            } else {
+                row.lag_mass(1, 1).unwrap()
+            },
+            previous_peak = stats.peak_lag == 1,
+        },
+    )
+}
+
+// Each plane is one window and one head. Single-key queries contribute to
+// peak and distance, but have neither normalized entropy nor a previous key.
+fn pool_heads[F: fn(index: UInt64, query: UInt64) -> Result[HeadObservation, TrainingError] where carries()](windows: UInt64, heads: UInt64, span: UInt64, queries: Option[mem.Slice[AttentionQueryRange]], compact: Bool, observe: F) -> Result[mem.Vec[DecoderHeadProfile], TrainingError] {
     defer var result: mem.Vec[DecoderHeadProfile] = mem.Vec.new()
     &result.reserve(heads)?
     for head in UInt64(0)..heads {
@@ -260,13 +324,12 @@ fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UI
                 } else {
                     first + query
                 }
-                let values = matrix.values().subspan(row_index * span, span).unwrap()
-                let row = tensor.CausalAttentionRow.new(values, query, 0.00001).map_err(|sink _error| TrainingError.InvalidState)?
-                &pool.include(row).map_err(|sink _error| TrainingError.InvalidState)?
+                let row = observe(row_index, query)?
+                &pool.include_measurement(row.peak, row.distance, row.normalized_entropy).map_err(|sink _error| TrainingError.InvalidState)?
                 if query > 0 {
                     eligible += 1
-                    previous += row.lag_mass(1, 1).unwrap()
-                    if row.summary().peak_lag == 1 {
+                    previous += row.previous
+                    if row.previous_peak {
                         peaks += 1
                     }
                 }
@@ -294,17 +357,360 @@ fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UI
     .Ok(result)
 }
 
+fn query_lag(key: Float32, query: Float32) -> Float32 where carries() {
+    if key > query {
+        return -1.0
+    }
+    query - key
+}
+
+fn visible_probability(value: Float32, lag: Float32) -> Float32 where carries() {
+    if lag < 0.0 {
+        return 0.0
+    }
+    if !(value >= 0.0 && value <= 1.0) {
+        return Float32.from_bits(2143289344)
+    }
+    value
+}
+
+fn entropy_term(value: Float32) -> Float32 where carries() {
+    if value == 0.0 {
+        return 0.0
+    }
+    0.0 - value * value.ln()
+}
+
+fn weighted_lag(value: Float32, lag: Float32) -> Float32 where carries() {
+    value * lag
+}
+
+fn attention_peak(left: Float32, right: Float32) -> Float32 where carries() {
+    if right > left {
+        return right
+    }
+    left
+}
+
+// Fold groups of at most 16 elements. Pad only a partial final group,
+// preserving row boundaries and a bounded rounding depth at any span.
+fn observation_sums(matrix: tensor.Matrix[Float32, gpu.Storage]) -> Result[mem.Vec[Float32], TrainingError] {
+    fold_observation_sums(gpu.ready(matrix)?)
+}
+
+fn reduction_depth(columns: UInt64) -> UInt64 {
+    var width = columns
+    var depth = UInt64(0)
+    while width > 16 {
+        depth += 16
+        width = (width + 15) / 16
+    }
+    depth + width
+}
+
+fn fold_observation_sums(sink current: gpu.Pending[mem.GpuBuffer, Float32, 2]) -> Result[mem.Vec[Float32], TrainingError] {
+    let shape = current.dimensions()
+    let rows = shape[0]
+    let width = shape[1]
+    if width <= 16 {
+        defer let result = current.then_reduce_axes_keep_dims([UInt64(1)], 0.0, tensor.add_elements)?.wait()?
+        return .Ok(gpu.download(result)?)
+    }
+    let groups = (width + 15) / 16
+    let padding = groups * 16 - width
+    let ready = if padding != 0 {
+        defer let retained = current
+        retained.retain_output()?.pad([UInt64(0), 0], [UInt64(0), padding], 0.0)?
+    } else {
+        current
+    }
+    let grouped = ready.reshape_or_release([rows * groups, UInt64(16)])?
+    let partials = grouped.then_reduce_axes_keep_dims([UInt64(1)], 0.0, tensor.add_elements)?
+    fold_observation_sums(partials.reshape_or_release([rows, groups])?)
+}
+
+alias ResidentMatrix = tensor.Matrix[Float32, gpu.Storage]
+
+fn shift_residual(origin: Float32, value: Float32) -> Float32 where carries() {
+    let shifted = value - origin
+    // An outlying origin can round a nonzero value to the same difference
+    // as zero, concealing its contribution to a small cross product.
+    if value != 0.0 && shifted == 0.0 - origin {
+        return Float32.from_bits(2143289344)
+    }
+    shifted
+}
+
+fn residual_product(left: Float32, right: Float32) -> Float32 where carries() {
+    let product = left * right
+    // A subnormal or vanished product can lose the entire variance of
+    // a low-energy row. Mark it for the wider host calculation.
+    if left != 0.0 && right != 0.0 && product.abs() < 0.00000000000000000000000000000000000002 {
+        return Float32.from_bits(2143289344)
+    }
+    product
+}
+
+fn shifted_residual(matrix: ResidentMatrix) -> Result[ResidentMatrix, TrainingError] {
+    defer let values = gpu.ready(matrix)?
+    let rows = matrix.dimensions()[0]
+    defer let origin = values.retain_output()?.slice([UInt64(0), 0], [rows, UInt64(1)])?
+    let original = values.retain_output()?
+    .Ok(origin.then_broadcast_zip_retained(original, shift_residual)?.wait()?)
+}
+
+fn product_sums(left: ResidentMatrix, right: ResidentMatrix) -> Result[mem.Vec[Float32], TrainingError] {
+    defer let products = gpu.zip_with(left, right, residual_product)?
+    observation_sums(products)
+}
+
+fn download_residual_profile(left: ResidentMatrix, right: ResidentMatrix, details: Bool) -> Result[ResidualProfile, TrainingError] {
+    let shape = left.dimensions()
+    defer let x = tensor.cpu_matrix_from_vec(gpu.download(left)?, shape)?
+    defer let y = tensor.cpu_matrix_from_vec(gpu.download(right)?, shape)?
+    host_residual_profile(x.view(), y.view(), details)
+}
+
+// Subtract the first element before reducing each row. Correct the
+// remaining mean in Float64 so large common offsets do not erase variance.
+fn resident_residual_profile(left: ResidentMatrix, right: ResidentMatrix, details: Bool) -> Result[ResidualProfile, TrainingError] {
+    let shape = left.dimensions()
+    let rows = shape[0]
+    let width = shape[1]
+    if rows == 0 || width == 0 || right.dimensions() != shape {
+        return .Err(.InvalidState)
+    }
+    defer let x = shifted_residual(left)?
+    defer let y = shifted_residual(right)?
+    defer let sum_x = observation_sums(x)?
+    defer let sum_y = observation_sums(y)?
+    defer let xx = product_sums(x, x)?
+    defer let yy = product_sums(y, y)?
+    defer let xy = product_sums(x, y)?
+    defer let energy_x = product_sums(left, left)?
+    defer let energy_y = product_sums(right, right)?
+    defer let dot = product_sums(left, right)?
+    defer var variances: mem.Vec[Float64] = mem.Vec.new()
+    if details {
+        &variances.reserve(rows)?
+    }
+    var energy = [Float64(0.0), 0.0, 0.0]
+    var centered = [Float64(0.0), 0.0, 0.0]
+    let n = Float64(width)
+    // Bound rounding against the magnitude of the operands, not the
+    // result of a potentially cancelling signed reduction. Cauchy-Schwarz
+    // bounds the absolute sum of products by the product of row norms.
+    let uncertainty = Float64(reduction_depth(width) + 2) / 4194304.0
+    var cross_bound = Float64(0.0)
+    var dot_bound = Float64(0.0)
+    defer var uncertain: mem.Vec[UInt32] = mem.Vec.new()
+    for i in UInt64(0)..rows {
+        let sx = Float64(sum_x[i])
+        let sy = Float64(sum_y[i])
+        let vx = Float64(xx[i]) - sx * sx / n
+        let vy = Float64(yy[i]) - sy * sy / n
+        let cross = Float64(xy[i]) - sx * sy / n
+        // Overflow and severe cancellation require the Float64 oracle.
+        let unstable = !vx.is_finite() || !vy.is_finite() || !cross.is_finite() || !energy_x[i].is_finite() || !energy_y[i].is_finite() || !dot[i].is_finite() || vx < Float64(xx[i]) * 0.0001 || vy < Float64(yy[i]) * 0.0001
+        let cross_scale = (Float64(xx[i]) * Float64(yy[i])).sqrt()
+        let dot_scale = (Float64(energy_x[i]) * Float64(energy_y[i])).sqrt()
+        if unstable || cross.abs() < uncertainty * cross_scale || Float64(dot[i]).abs() < uncertainty * dot_scale {
+            if i > UInt64(UInt32.max) {
+                return download_residual_profile(left, right, details)
+            }
+            &uncertain.push(UInt32(i)).settled()?
+            continue
+        }
+        cross_bound += cross_scale
+        dot_bound += dot_scale
+        energy[0] += Float64(energy_x[i])
+        energy[1] += Float64(energy_y[i])
+        energy[2] += Float64(dot[i])
+        centered[0] += vx
+        centered[1] += vy
+        centered[2] += cross
+        if details {
+            &variances.push(vx / n).unwrap()
+        }
+    }
+    if uncertain.length() == rows {
+        return download_residual_profile(left, right, details)
+    }
+    var stats = num.PairedRows.from_totals((rows - uncertain.length()) * width, energy, centered)
+    if uncertain.length() != 0 {
+        // A single outlier need not force every row across the device boundary.
+        let indices = uncertain.as_slice()
+        defer let selected_left = left.gather_rows(indices)?
+        defer let selected_right = right.gather_rows(indices)?
+        defer let exact_left = gpu.download(selected_left)?
+        defer let exact_right = gpu.download(selected_right)?
+        for row in UInt64(0)..indices.length() {
+            let before = exact_left.as_slice().subspan(row * width, width).unwrap()
+            let branch = exact_right.as_slice().subspan(row * width, width).unwrap()
+            &stats.include(before, branch).map_err(|sink _error| TrainingError.Nonfinite)?
+            if details {
+                var moments = num.Moments.new()
+                for value in before {
+                    &moments.add(Float64(*value))
+                }
+                &variances.push(moments.population_variance().unwrap()).unwrap()
+            }
+        }
+    }
+    // Opposite signs in different rows can also hide a small total.
+    let (combined_energy, combined_centered) = stats.totals()
+    if combined_centered[2].abs() < uncertainty * cross_bound || combined_energy[2].abs() < uncertainty * dot_bound {
+        return download_residual_profile(left, right, details)
+    }
+    let summary = stats.summary().unwrap()
+    if copy(summary.cosine).unwrap_or(0.0).abs() > 1.0 {
+        return download_residual_profile(left, right, details)
+    }
+    let variance: Option[ResidualPercentiles] = if details {
+        .Some(variance_percentiles(&variances))
+    } else {
+        .None
+    }
+    .Ok(.{ rows, summary, variance })
+}
+
+// Six compact columns replace the probability matrix on the host. Keep
+// the exact visible prefix for each query, even after gathering a tail.
+fn resident_heads(device: gpu.Device, probabilities: tensor.Matrix[Float32, gpu.Storage], windows: UInt64, heads: UInt64, span: UInt64, queries: Option[mem.Slice[AttentionQueryRange]], indices: mem.Slice[UInt32]) -> Result[mem.Vec[DecoderHeadProfile], TrainingError] {
+    let shape = probabilities.dimensions()
+    let rows = shape[0]
+    if span == 0 || span > 16777216 || shape[1] != span || rows == 0 || (indices.length() != 0 && indices.length() != rows) {
+        return .Err(.InvalidState)
+    }
+    let compact = indices.length() != 0
+    let expected = if compact {
+        selected_queries(windows, span, queries)?
+    } else {
+        tensor.element_count([windows, span]).unwrap_or(0)
+    }
+    if tensor.element_count([expected, heads]) != .Some(rows) {
+        return .Err(.InvalidState)
+    }
+    defer let keys = mem.Vec.from_fn(span, |index| Float32(index))?
+    defer let positions = mem.Vec.from_fn(
+        rows,
+        [indices, compact, span] |index| {
+            if compact {
+                return Float32(UInt64(indices[index]) % span)
+            }
+            Float32(index % span)
+        },
+    )?
+    defer let columns = device.upload(keys.as_slice(), [span])?
+    defer let positions_gpu = device.upload(positions.as_slice(), [rows])?
+    defer let lags = gpu.outer_map(columns, positions_gpu, query_lag)?
+    defer let visible = gpu.zip_with(probabilities, lags, visible_probability)?
+    defer let mass = observation_sums(visible)?
+    defer let peak_gpu = visible.reduce_axes_keep_dims([UInt64(1)], 0.0, attention_peak)?
+    defer let winners_gpu = visible.argmax[1](1)?
+    defer let distances = {
+        defer let weighted = visible.zip_with(lags, weighted_lag)?
+        observation_sums(weighted)?
+    }
+    defer let entropies = {
+        defer let entropy = gpu.map(visible, entropy_term)?
+        observation_sums(entropy)?
+    }
+    let elements = tensor.element_count(shape).unwrap()
+    if elements > UInt64(UInt32.max) {
+        return .Err(.InvalidState)
+    }
+    let queries_at = positions.as_slice()
+    defer let previous_indices = mem.Vec.from_fn(
+        rows,
+        [queries_at, span] |index| {
+            let query = UInt64(queries_at[index])
+            let column = if query == 0 {
+                UInt64(0)
+            } else {
+                query - 1
+            }
+            UInt32(index * span + column)
+        },
+    )?
+    let flat = gpu.ready(probabilities)?.reshape_or_release([elements, UInt64(1)])?
+    defer let lag_one_gpu = flat.then_gather_rows(previous_indices.as_slice())?.wait()?
+    defer let peaks = gpu.download(peak_gpu)?
+    defer let winners = gpu.download(winners_gpu)?
+    defer let lag_one = gpu.download(lag_one_gpu)?
+    let totals = mass.as_slice()
+    let maxima = peaks.as_slice()
+    let best = winners.as_slice()
+    let distance = distances.as_slice()
+    let information = entropies.as_slice()
+    let preceding = lag_one.as_slice()
+    // A nonnegative Float32 fold near unit mass can differ from the
+    // Float64 reference by at most one rounding per addition on its
+    // longest path. Recheck only rows whose admission is ambiguous.
+    let uncertainty = Float64(reduction_depth(span)) / 8388608.0
+    let original = borrow probabilities
+    pool_heads(
+        windows,
+        heads,
+        span,
+        queries,
+        compact,
+        [totals, maxima, best, distance, information, preceding, uncertainty, original] |index: UInt64, query: UInt64| -> Result[HeadObservation, TrainingError] {
+            let total = Float64(totals[index])
+            if !total.is_finite() || (total - 1.0).abs() > 0.00001 + uncertainty || best[index] > query {
+                return .Err(.InvalidState)
+            }
+            if (total - 1.0).abs() + uncertainty >= 0.00001 {
+                defer let prefix = original.slice([index, UInt64(0)], [UInt64(1), query + 1])?
+                defer let host = gpu.download(prefix)?
+                return host_head_observation(host.as_slice(), query)
+            }
+            let normalized: Option[Float64] = if query == 0 {
+                .None
+            } else {
+                .Some(Float64(information[index]) / Float64(query + 1).ln())
+            }
+            .Ok(
+                .{
+                    peak = Float64(maxima[index]),
+                    distance = Float64(distance[index]) / total,
+                    normalized_entropy = normalized,
+                    previous = if query == 0 {
+                        Float64(0.0)
+                    } else {
+                        Float64(preceding[index])
+                    },
+                    previous_peak = query - best[index] == 1,
+                },
+            )
+        },
+    )
+}
+
 impl CausalDecoder {
     /// Evaluate one batch with dropout suppressed. Each observation is
     /// selected from the same packed graph used by the ordinary scorer.
     pub fn profile(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[mem.Vec[DecoderLayerProfile, mem.SystemAllocator], TrainingError] {
-        self.profile_layers(model, ids, windows, span, device, numerics, matrix_arithmetic, workers, .Residuals, summarize_decoder_layer)
+        self.profile_layers(
+            model,
+            ids,
+            windows,
+            span,
+            device,
+            numerics,
+            matrix_arithmetic,
+            workers,
+            .Residuals,
+            [] |branches: mem.Slice[ResidualProfile], activation: ActivationStatistics, sink observations: mem.Vec[DecoderHeadProfile]| -> Result[DecoderLayerProfile, TrainingError] {
+                observations.release()
+                summarize_decoder_layer(branches, activation)
+            },
+        )
     }
 
     /// Restrict attention statistics by window while retaining the full
     /// history of each query and all residual and activation observations.
     pub fn profile_details(self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, attention_queries: Option[mem.Slice[AttentionQueryRange]] = .None) -> Result[mem.Vec[DecoderLayerDetail, mem.SystemAllocator], TrainingError] {
-        let heads = self.geometry.heads
         self.profile_layers(
             model,
             ids,
@@ -315,21 +721,20 @@ impl CausalDecoder {
             matrix_arithmetic,
             workers,
             .Detailed,
-            [windows, heads, span, attention_queries] |branches: mem.Slice[ProfileMatrix], activation: ActivationStatistics| -> Result[DecoderLayerDetail, TrainingError] {
-                let summary = summarize_decoder_layer(branches.subspan(0, 4).unwrap(), activation)?
-                let input_variance = residual_percentiles(branches[0])?
-                let after_attention_variance = residual_percentiles(branches[2])?
-                let observations = head_profiles(branches[4], windows, heads, span, queries: attention_queries)?
-                .Ok(.{ summary, input_variance, after_attention_variance, heads = observations })
+            [] |branches: mem.Slice[ResidualProfile], activation: ActivationStatistics, sink observations: mem.Vec[DecoderHeadProfile]| -> Result[DecoderLayerDetail, TrainingError] {
+                defer let heads = observations
+                let summary = summarize_decoder_layer(branches, activation)?
+                let input_variance = copy(branches[0].variance).unwrap()
+                let after_attention_variance = copy(branches[1].variance).unwrap()
+                .Ok(.{ summary, input_variance, after_attention_variance, heads })
             },
             attention_queries: attention_queries,
         )
     }
 
     // The forward plan retains the observed outputs. On a device the
-    // activation matrix stays resident. Only residuals and, for detailed
-    // profiles, the current layer's attention probabilities reach the host.
-    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[ProfileMatrix], activation: ActivationStatistics) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F, attention_queries: Option[mem.Slice[AttentionQueryRange]] = .None) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
+    // ordinary observations reach the host as compact row statistics.
+    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[ResidualProfile], activation: ActivationStatistics, sink observations: mem.Vec[DecoderHeadProfile]) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F, attention_queries: Option[mem.Slice[AttentionQueryRange]] = .None) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
         var scope = GraphScope.new()
         defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, training: false)
         defer let bindings = model.bind(&graph, shapes_only: true)?
@@ -371,7 +776,13 @@ impl CausalDecoder {
                         views[next] = matrix.view()
                         next += 1
                     }
-                    &result.push(summarize(views.as_slice().subspan(0, next).unwrap(), activation.unwrap())?).unwrap()
+                    defer let heads = if count == 6 {
+                        head_profiles(views[4], windows, self.geometry.heads, span, queries: attention_queries)?
+                    } else {
+                        mem.Vec.new()
+                    }
+                    let branches = [host_residual_profile(views[0], views[1], count == 6)?, host_residual_profile(views[2], views[3], count == 6)?]
+                    &result.push(summarize(branches.as_slice(), activation.unwrap(), heads)?).unwrap()
                 }
             },
             Some(accelerator) => {
@@ -384,10 +795,13 @@ impl CausalDecoder {
                 }
                 primary.wait()?.release()
                 defer let queries = attention_rows(windows, self.geometry.heads, span, attention_queries)?
-                defer var values: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
-                &values.reserve(count - 1)?
+                defer var values: mem.Vec[ResidentMatrix] = mem.Vec.new()
+                &values.reserve(2)?
+                defer var branches: mem.Vec[ResidualProfile] = mem.Vec.new()
+                &branches.reserve(2)?
                 for layer in UInt64(0)..layers {
                     var activation: Option[ActivationStatistics] = .None
+                    defer var heads: mem.Vec[DecoderHeadProfile] = mem.Vec.new()
                     for slot in UInt64(0)..count {
                         let pending = &replay.take(slots[1 + layer * count + slot]) else {
                             return .Err(.InvalidState)
@@ -401,15 +815,19 @@ impl CausalDecoder {
                         } else {
                             pending.wait()?
                         }
-                        &values.push(tensor.cpu_matrix_from_vec(gpu.download(matrix)?, matrix.dimensions())?).unwrap()
+                        if slot == 5 {
+                            let observed = resident_heads(accelerator, matrix, windows, self.geometry.heads, span, attention_queries, queries.as_slice())?
+                            mem.replace(&heads, observed).release()
+                            continue
+                        }
+                        &values.push(matrix).unwrap()
+                        if values.length() == 2 {
+                            &branches.push(resident_residual_profile(values[0], values[1], count == 6)?).unwrap()
+                            &values.clear()
+                        }
                     }
-                    let empty: [Float32; 0] = []
-                    var views: [ProfileMatrix; 5] = mem.filled(ProfileMatrix.from_slice(empty.as_slice(), [UInt64(0), 0]).unwrap())
-                    for slot in UInt64(0)..values.length() {
-                        views[slot] = values[slot].view()
-                    }
-                    &result.push(summarize(views.as_slice().subspan(0, values.length()).unwrap(), activation.unwrap())?).unwrap()
-                    &values.clear()
+                    &result.push(summarize(branches.as_slice(), activation.unwrap(), heads)?).unwrap()
+                    &branches.clear()
                 }
                 &plan.finish_selected(replay)?
             },
@@ -427,14 +845,14 @@ test "decoder layer profile pools centered residuals and counts activation zeros
     &observations.push(tensor.matrix([[Float32(3.0), 1.0], [8.0, 6.0]]).unwrap()).unwrap()
     &observations.push(tensor.matrix([[Float32(0.0), 2.0, 0.0], [-2.0, 0.0, 0.0]]).unwrap()).unwrap()
     let activation = host_activation(observations[4].view()).unwrap()
-    let views = [observations[0].view(), observations[1].view(), observations[2].view(), observations[3].view()]
-    let measured = summarize_decoder_layer(views.as_slice().subspan(0, 4).unwrap(), activation).unwrap()
+    let views = [host_residual_profile(observations[0].view(), observations[1].view(), false).unwrap(), host_residual_profile(observations[2].view(), observations[3].view(), false).unwrap()]
+    let measured = summarize_decoder_layer(views.as_slice(), activation).unwrap()
     testing.assert_eq(measured.attention.covariance, Float64(2.0), "attention covariance")?
     testing.assert_eq(measured.feed_forward.covariance, Float64(-3.0), "feed covariance")?
     testing.assert_eq(measured.activation_count, UInt64(6), "activation count")?
     testing.assert_eq(measured.activation_zeros, UInt64(4), "zero count")?
     testing.assert_close(measured.activation_rms, (Float64(8.0) / 6.0).sqrt(), .Absolute(0.000000000001), "activation RMS")?
-    testing.assert(summarize_decoder_layer(views.as_slice().subspan(0, 3).unwrap(), activation).is_err(), "incomplete observation accepted")
+    testing.assert(summarize_decoder_layer(views.as_slice().subspan(0, 1).unwrap(), activation).is_err(), "incomplete observation accepted")
 }
 
 test "decoder profile resident activation reductions count signed zeros and reject nonfinite input" {
@@ -451,7 +869,82 @@ test "decoder profile resident activation reductions count signed zeros and reje
     testing.assert_close(measured.rms, (Float64(8.0) / 6.0).sqrt(), .Absolute(0.00001), "resident RMS")?
     let bad = [Float32.from_bits(2139095040), 1.0]
     defer let invalid = device.upload(bad.as_slice(), [UInt64(1), 2]).unwrap()
-    testing.assert(resident_activation(gpu.ready(invalid).unwrap()).is_err(), "accepted infinite activation")
+    testing.assert(resident_activation(gpu.ready(invalid).unwrap()).is_err(), "accepted infinite activation")?
+    defer let residual = device.matrix([[Float32(10000000.0), 10000002.0], [6.0, 8.0]]).unwrap()
+    defer let branch = device.matrix([[Float32(4.0), 8.0], [5.0, 1.0]]).unwrap()
+    let paired = resident_residual_profile(residual, branch, true).unwrap()
+    testing.assert_eq(paired.summary.left_variance, Float64(1.0), "centered variance")?
+    testing.assert_eq(paired.summary.covariance, Float64(0.0), "signed covariance")?
+    testing.assert_eq(copy(paired.variance).unwrap().p99, Float64(1.0), "row variance percentile")?
+    defer let extreme = device.matrix([[Float32(1e20), -1e20], [1e-25, -1e-25]]).unwrap()
+    let wide_energy = resident_residual_profile(extreme, branch, true).unwrap()
+    testing.assert(wide_energy.summary.left_rms > 1e19, "overflow in residual energy")?
+    let tiny = copy(wide_energy.variance).unwrap().p50
+    testing.assert(tiny > 0.0 && tiny < 1e-48, "underflow in row variance")?
+    defer let outlier = device.matrix([[Float32(1e8), 1.0, -1.0, 0.0]]).unwrap()
+    defer let small = device.matrix([[Float32(0.0), 1.0, -1.0, 0.0]]).unwrap()
+    let mixed = resident_residual_profile(outlier, small, true).unwrap()
+    testing.assert_close(mixed.summary.covariance, 0.5, .Absolute(0.00000001), "covariance lost to offset rounding")?
+    // One exact row and one ordinary reduced row contribute to the
+    // same statistics and both participate in the variance percentiles.
+    defer let partial = device.matrix([[Float32(1e8), 1.0, -1.0, 0.0], [1.0, 3.0, 1.0, 3.0]]).unwrap()
+    defer let updates = device.matrix([[Float32(0.0), 1.0, -1.0, 0.0], [0.0, 2.0, 0.0, 2.0]]).unwrap()
+    let combined = resident_residual_profile(partial, updates, true).unwrap()
+    testing.assert_close(combined.summary.covariance, 0.75, .Absolute(0.00000001), "selective residual covariance")?
+    testing.assert_eq(copy(combined.variance).unwrap().p50, Float64(1.0), "selective row variance")?
+    defer let cancelling = device.matrix([[Float32(0.0), 1e8, 1.0, -1e8]]).unwrap()
+    defer let scoring = device.matrix([[Float32(0.0), 1.0, 1.0, 1.0]]).unwrap()
+    let signed = resident_residual_profile(cancelling, scoring, false).unwrap()
+    testing.assert_close(signed.summary.covariance, 0.0625, .Absolute(0.00000001), "covariance lost to reduction rounding")?
+    testing.assert(copy(signed.summary.cosine).unwrap() > 0.0, "dot product lost to cancellation")?
+    defer let opposite = device.matrix([[Float32(0.0), 1e8], [0.0, -1e8]]).unwrap()
+    defer let scaled = device.matrix([[Float32(0.0), 1.0], [0.0, 1.00000011920928955078125]]).unwrap()
+    let pooled = resident_residual_profile(opposite, scaled, false).unwrap()
+    testing.assert_close(pooled.summary.covariance, -1.4901161193847656, .Absolute(0.00000001), "covariance lost across rows")?
+    defer let unit = device.matrix([[Float32(1.0)]]).unwrap()
+    defer let nearby = device.matrix([[Float32(1.000244140625)]]).unwrap()
+    let aligned = resident_residual_profile(unit, nearby, false).unwrap()
+    testing.assert_eq(copy(aligned.summary.cosine).unwrap(), Float64(1.0), "cosine outside its domain")?
+    for width in [UInt64(255), 256, 257, 1024] {
+        defer let values_by_row = mem.Vec.from_fn(
+            width * 2,
+            [width] |index| if index < width {
+                Float32(1.0)
+            } else {
+                Float32(0.25)
+            },
+        ).unwrap()
+        defer let wide = device.upload(values_by_row.as_slice(), [UInt64(2), width]).unwrap()
+        defer let sums = observation_sums(wide).unwrap()
+        testing.assert_eq(sums[0], Float32(width), "first row reduction")?
+        testing.assert_eq(sums[1], Float32(width) * 0.25, "second row reduction")?
+    }
+    let masked = Float32.from_bits(2143289344)
+    let probabilities = [Float32(1.0), masked, masked, 0.5, 0.5, masked, 0.25, 0.5, 0.25]
+    defer let input = device.upload(probabilities.as_slice(), [UInt64(3), 3]).unwrap()
+    let view = ProfileMatrix.from_slice(probabilities.as_slice(), [UInt64(3), 3]).unwrap()
+    let intervals = [AttentionQueryRange { first = 1, end = 3 }]
+    let selection = Option.Some(intervals.as_slice())
+    defer let expected = head_profiles(view, 1, 1, 3, queries: selection).unwrap()
+    defer let indices = attention_rows(1, 1, 3, selection).unwrap()
+    defer let packed = input.gather_rows(indices.as_slice()).unwrap()
+    defer let observed = resident_heads(device, packed, 1, 1, 3, selection, indices.as_slice()).unwrap()
+    testing.assert_eq(observed[0].mean_peak, expected[0].mean_peak, "scored peak")?
+    testing.assert_eq(observed[0].mean_distance, expected[0].mean_distance, "scored distance")?
+    testing.assert_eq(observed[0].previous_peak_rate, expected[0].previous_peak_rate, "peak tie")?
+    testing.assert_eq(observed[0].previous_mass, expected[0].previous_mass, "lag one")?
+    testing.assert_close(copy(observed[0].normalized_entropy).unwrap(), copy(expected[0].normalized_entropy).unwrap(), .Absolute(0.00001), "scored entropy")?
+    let all: [UInt32; 0] = []
+    defer let bad_rows = device.upload([Float32(1.0), masked, masked, 1.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let rejected = resident_heads(device, bad_rows, 1, 1, 2, .None, all.as_slice())
+    testing.assert(rejected.is_err(), "accepted a nonfinite visible probability")?
+    for delta in [Float32(0.00000999), 0.00001001] {
+        let near = [Float32(1.0), masked, 1.0, delta]
+        defer let boundary = device.upload(near.as_slice(), [UInt64(2), 2]).unwrap()
+        defer let measured = resident_heads(device, boundary, 1, 1, 2, .None, all.as_slice())
+        testing.assert_eq(measured.is_ok(), Float64(delta) < 0.00001, "rounded mass crossed the admission boundary")?
+    }
+    .Ok(())
 }
 
 test "decoder profile separates heads across windows and excludes the first query" {

@@ -221,6 +221,13 @@ compiler in `zig-out/release/bin`. Run `nix develop -c linea-update` from the ch
 after changing the compiler, runtime or bundled standard library. Zig reuses
 unchanged build steps. Editing a Linea application only requires rebuilding
 that application. Shell startup never triggers a compiler build.
+`linea --build-info --json` reports the embedded revision, checkout and
+source identities, optimization level, GPU support, tracing, target, runtime
+ABI, arithmetic default and executable digest. The launcher checks the
+current inputs, including untracked source files, and rejects stale builds
+and symlinks. It verifies both runtime archives and checks that the target
+planner on PATH matches the installed copy. Qualification also verifies explicit compiler paths and
+records the build information alongside the results.
 If this checkout has no release compiler, `linea` tells you to run
 `linea-update` and exits. This also applies to noninteractive commands
 with another installation later on `PATH`.

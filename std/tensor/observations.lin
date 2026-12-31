@@ -218,14 +218,18 @@ impl AttentionDistribution {
     }
 
     pub fn include(inout self: Self, row: CausalAttentionRow) -> Result[(), num.StatisticsError] {
+        let stats = row.summary()
+        &self.include_measurement(stats.peak, stats.mean_distance, stats.normalized_entropy)
+    }
+
+    internal fn include_measurement(inout self: Self, peak: Float64, distance: Float64, normalized_entropy: Option[Float64]) -> Result[(), num.StatisticsError] {
         if self.rows == UInt64.max {
             return .Err(.Range)
         }
-        let stats = row.summary()
         self.rows += 1
-        self.peak += stats.peak
-        self.distance += stats.mean_distance
-        match read stats.normalized_entropy {
+        self.peak += peak
+        self.distance += distance
+        match read normalized_entropy {
             Some(entropy) => {
                 self.entropy += entropy
                 self.multiple += 1

@@ -4,7 +4,8 @@
 #include <stdio.h>
 
 int main(void) {
-    struct linea_metal_device *device = linea_metal_open_default();
+    int failure;
+    struct linea_metal_device *device = linea_metal_open_default(&failure);
     if (!device) return 1;
     int passed = linea_metal_guarded_float32_supported(device);
     linea_metal_close(device);

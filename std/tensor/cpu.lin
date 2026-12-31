@@ -15,6 +15,12 @@ pub fn cpu_matrix_admissions() -> UInt64 {
     mem.cpu_matrix_admissions()
 }
 
+/// Completed direct SIMD row projections, included in cpu_matrix_admissions.
+/// Compare deltas across a quiescent interval to distinguish providers.
+pub fn cpu_direct_row_admissions() -> UInt64 {
+    mem.cpu_direct_row_admissions()
+}
+
 internal trait CpuArithmetic: Copyable + Release {
     fn cpu_bytes() -> UInt64
 
@@ -1168,18 +1174,31 @@ fn copy_cpu_slice[A: Allocator, T: CpuArithmetic + Owned](allocator: A, values: 
     .Ok(.{ values = copied })
 }
 
+// A host tensor owns its snapshot. Fill the reserved storage in one pass
+// without publishing each scalar separately. No floating-point arithmetic
+// is performed, including on exceptional values.
+fn copy_host_floats[A: Allocator](allocator: A, values: mem.Slice[Float32]) -> Result[Cpu[A], CpuError] where carries(.Ok: allocator) {
+    var copied: mem.Vec[Float32, A] = allocate_in(allocator, values.length())?
+    var fill = inout [values] |_prefix: mem.Slice[Float32], inout tail: mem.View[Float32]| -> Result[(), mem.Oom] {
+        host_copy_row(values, &tail)
+        .Ok(())
+    }
+    &copied.initialize_reserved_tail(values.length(), &fill).unwrap()
+    .Ok(.{ values = copied })
+}
+
 impl[A: Allocator] AllocationDomain for A {
     type Store = Cpu[A]
 
     fn copy_slice(self: Self, values: mem.Slice[Float32]) -> Result[Cpu[A], CpuError] where carries(.Ok: self) {
-        copy_cpu_slice(self, values)
+        copy_host_floats(self, values)
     }
 
     fn copy_rows[let rows: UInt64, let columns: UInt64](self: Self, values: [[Float32; columns]; rows]) -> Result[Cpu[A], CpuError] where carries(.Ok: self) {
         if float_count([rows, columns]).is_none() {
             return .Err(.Shape)
         }
-        copy_cpu_slice(self, values.as_slice().flatten())
+        copy_host_floats(self, values.as_slice().flatten())
     }
 }
 
@@ -1202,6 +1221,23 @@ test "CPU constructors infer matrices and copy slices without borrowing their da
     let empty: [Float32; 0] = []
     defer let zero = from_slice(empty.as_slice(), [UInt64.max, 2, 0]).unwrap()
     testing.assert_eq(zero.values().length(), UInt64(0), "empty shape acquired an element")?
+}
+
+test "CPU constructors preserve every float word across bulk copies and tails" {
+    let words = [UInt32(0), 2147483648, 1, 2147483649, 2139095040, 4286578688, 2143289345, 2139095041, 4294967295]
+    var source: [Float32; 65] = mem.filled(0.0)
+    for i in UInt64(0)..source.length() {
+        source[i] = Float32.from_bits(words[i % words.length()])
+    }
+    for count in [UInt64(1), 3, 4, 7, 8, 15, 16, 31, 32, 64] {
+        let range = source.as_slice().subspan(1, count).unwrap()
+        defer let snapshot = from_slice(range, [count]).unwrap()
+        for i in UInt64(0)..count {
+            testing.assert_eq(snapshot.values()[i].to_bits(), words[(i + 1) % words.length()], "bulk copy changed a float word")?
+        }
+    }
+    defer let arena = mem.Arena.open(mem.system(), 24)
+    testing.assert(from_slice_in(arena.handle(), source.as_slice(), [source.length()]).is_err(), "snapshot ignored allocator refusal")?
 }
 
 test "CPU outputs preserve allocator refusal and can outlive the input vector" {

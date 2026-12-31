@@ -50,13 +50,18 @@ impl CpuPartition {
 // must not implicitly change the thresholds of other kernels.
 let cpu_reduction = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
 
-let cpu_binary = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+// A pointwise operation or a contiguous row copy has little arithmetic
+// per element. Keep SIMD available for short inputs without starting
+// workers for each small intermediate in a prepared graph.
+let cpu_binary = CpuPartition { minimum_elements = 8192, elements_per_worker = 32768 }
 
-let cpu_copy_rows = CpuPartition { minimum_elements = 0, elements_per_worker = 4096 }
+let cpu_copy_rows = CpuPartition { minimum_elements = 0, elements_per_worker = 32768 }
 
 let cpu_transpose = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
 
-let cpu_normalization = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+// The statistics and output passes share complete rows. Amortize worker
+// startup across more of these rows on short, wide matrices.
+let cpu_normalization = CpuPartition { minimum_elements = 8192, elements_per_worker = 12288 }
 
 let cpu_softmax = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
 
@@ -88,9 +93,10 @@ test "CPU replay partitions complete rows with independent grain sizes" {
     testing.assert(!cpu_gelu.resolve(8191, 1, .Threads(2)).parallel() && cpu_gelu.resolve(8192, 1, .Threads(2)).parallel(), "GELU threshold changed")?
     testing.assert(!cpu_copy_rows.resolve(0, 0, .Threads(3)).parallel(), "empty axis selected workers")?
     testing.assert_eq(cpu_transpose.units(4097), UInt64(1), "one full output row")?
-    testing.assert_eq(cpu_normalization.units(127), UInt64(33), "rounded up worker grain")?
+    testing.assert_eq(cpu_normalization.units(127), UInt64(97), "rounded up worker grain")?
     testing.assert_eq(cpu_dropout.units(4), UInt64(1024), "Philox blocks")?
-    testing.assert_eq(cpu_binary.units(1), UInt64(4096), "pointwise grain")?
+    testing.assert_eq(cpu_binary.units(1), UInt64(32768), "pointwise grain")?
+    testing.assert_eq(cpu_copy_rows.units(384), UInt64(86), "copy grain split a row")?
     testing.assert(cpu_copy_rows.resolve(1, 1, .Threads(3)).policy == .Threads(3), "copy worker policy changed")?
     testing.assert_eq(product_minimum_rows(.Automatic, 100, 100), UInt64(101), "automatic contraction grain")
 }

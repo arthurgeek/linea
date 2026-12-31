@@ -138,9 +138,14 @@ int linea_cpu_squared_sum_f32(unsigned long at, unsigned long count,
 }
 
 static _Atomic unsigned long cpu_matrix_admitted;
+static _Atomic unsigned long cpu_direct_row_admitted;
 
 unsigned long linea_cpu_matrix_admissions(void) {
     return atomic_load_explicit(&cpu_matrix_admitted, memory_order_relaxed);
+}
+
+unsigned long linea_cpu_direct_row_admissions(void) {
+    return atomic_load_explicit(&cpu_direct_row_admitted, memory_order_relaxed);
 }
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -156,16 +161,25 @@ typedef void (*cpu_sgemm_fn)(enum cpu_blas_layout, enum cpu_blas_transpose,
 static pthread_once_t cpu_matrix_once = PTHREAD_ONCE_INIT;
 static cpu_sgemm_fn cpu_sgemm;
 
-static void load_cpu_matrix(void) {
-    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
-        RTLD_NOW | RTLD_LOCAL);
-    if (!library) return;
+static cpu_sgemm_fn open_cpu_sgemm(const char *path) {
+    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!library) return NULL;
     void *symbol = dlsym(library, "cblas_sgemm");
-    if (symbol && sizeof(symbol) == sizeof(cpu_sgemm)) {
-        memcpy(&cpu_sgemm, &symbol, sizeof(symbol));
-    } else {
+    if (!symbol || sizeof(symbol) != sizeof(cpu_sgemm)) {
         dlclose(library);
+        return NULL;
     }
+    cpu_sgemm_fn result;
+    memcpy(&result, &symbol, sizeof(result));
+    return result;
+}
+
+static void load_cpu_matrix(void) {
+    /* The system BLAS entry loads just the matrix provider. The umbrella
+     * framework also loads unrelated components on the first product. */
+    cpu_sgemm = open_cpu_sgemm("/usr/lib/libblas.dylib");
+    if (!cpu_sgemm)
+        cpu_sgemm = open_cpu_sgemm("/System/Library/Frameworks/Accelerate.framework/Accelerate");
 }
 
 struct cpu_matrix_words {
@@ -182,13 +196,24 @@ static int cpu_matrix_geometry(unsigned long batches, unsigned long rows,
     const unsigned long left = rows * inner, right = inner * columns, output = rows * columns;
     if (batches > limit / left || batches > limit / right || batches > limit / output)
         return 0;
-    /* A single row with a transposed right operand would otherwise copy
-     * the whole matrix before each projection. Its checked extent is also
-     * its work per plane. Ordinary rows already have a blocked traversal. */
+    /* A transposed right operand would otherwise require a full transpose.
+     * For a short unbatched projection, the cost of that copy depends on
+     * the size of the right matrix even when the product is below the
+     * general work threshold. Ordinary rows already have a blocked path. */
+    const int wide_projection = batches == 1 && flags == 2 && right >= (1ul << 17);
+    /* Independent planes amortize admission over the entire batch. Require
+     * enough work per call as well as in aggregate because Accelerate runs
+     * one product per plane. Compare quotients to avoid overflowing work. */
+    const unsigned long plane_work = batches >= 4 ? 1ul << 14 : 1ul << 16;
+    const unsigned long batch_work = batches >= 4 ? 1ul << 17 : 1ul << 20;
+    const int batched_product = batches > 1 &&
+        output >= (plane_work + inner - 1) / inner &&
+        batches * output >= (batch_work + inner - 1) / inner;
     if (rows == 1 && (flags & 2)) {
         if (right < (1ul << 14)) return 0;
-    } else if (output < ((1ul << 18) + inner - 1) / inner ||
-               batches * output < ((1ul << 24) + inner - 1) / inner) return 0;
+    } else if (!wide_projection && !batched_product &&
+               (output < ((1ul << 18) + inner - 1) / inner ||
+               batches * output < ((1ul << 24) + inner - 1) / inner)) return 0;
     *words = (struct cpu_matrix_words){ batches * left, batches * right, batches * output };
     return 1;
 }
@@ -196,27 +221,51 @@ static int cpu_matrix_geometry(unsigned long batches, unsigned long rows,
 /* Classify loaded words with integer vector instructions. Subtracting
  * one in a modular lane makes zero pass while rejecting every positive
  * subnormal magnitude below the smallest normal. */
-static inline uint32x4_t cpu_invalid_lanes(float32x4_t values) {
+struct cpu_magnitudes {
+    uint32x4_t smallest_nonzero;
+    uint32x4_t largest;
+};
+
+static inline struct cpu_magnitudes cpu_empty_magnitudes(void) {
+    return (struct cpu_magnitudes){vdupq_n_u32(UINT32_MAX), vdupq_n_u32(0)};
+}
+
+static inline struct cpu_magnitudes cpu_magnitude_range(float32x4_t values) {
     const uint32x4_t magnitude = vandq_u32(vreinterpretq_u32_f32(values),
         vdupq_n_u32(UINT32_C(0x7fffffff)));
-    return vorrq_u32(
-        vcltq_u32(vsubq_u32(magnitude, vdupq_n_u32(1)), vdupq_n_u32(UINT32_C(0x007fffff))),
-        vcgtq_u32(magnitude, vdupq_n_u32(UINT32_C(0x53800000))));
+    return (struct cpu_magnitudes){vsubq_u32(magnitude, vdupq_n_u32(1)), magnitude};
+}
+
+static inline struct cpu_magnitudes cpu_merge_magnitudes(struct cpu_magnitudes a, struct cpu_magnitudes b) {
+    return (struct cpu_magnitudes){
+        vminq_u32(a.smallest_nonzero, b.smallest_nonzero), vmaxq_u32(a.largest, b.largest)
+    };
+}
+
+// Reduce independent pairs before updating the running limits once per packet.
+static inline struct cpu_magnitudes cpu_packet_range(float32x4x4_t values) {
+    const struct cpu_magnitudes a = cpu_merge_magnitudes(
+        cpu_magnitude_range(values.val[0]), cpu_magnitude_range(values.val[1]));
+    const struct cpu_magnitudes b = cpu_merge_magnitudes(
+        cpu_magnitude_range(values.val[2]), cpu_magnitude_range(values.val[3]));
+    return cpu_merge_magnitudes(a, b);
+}
+
+static inline int cpu_magnitudes_admitted(struct cpu_magnitudes limits) {
+    return vminvq_u32(limits.smallest_nonzero) >= UINT32_C(0x007fffff) &&
+        vmaxvq_u32(limits.largest) <= UINT32_C(0x53800000);
 }
 
 static int cpu_operand_admitted(const float *values, unsigned long count) {
-    uint32x4_t invalid_lanes = vdupq_n_u32(0);
+    struct cpu_magnitudes limits = cpu_empty_magnitudes();
     unsigned long i = 0;
     for (; count - i >= 16; i += 16) {
         const float32x4x4_t packet = vld1q_f32_x4(values + i);
-        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(packet.val[0]));
-        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(packet.val[1]));
-        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(packet.val[2]));
-        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(packet.val[3]));
+        limits = cpu_merge_magnitudes(limits, cpu_packet_range(packet));
     }
     for (; count - i >= 4; i += 4)
-        invalid_lanes = vorrq_u32(invalid_lanes, cpu_invalid_lanes(vld1q_f32(values + i)));
-    uint32_t invalid = vmaxvq_u32(invalid_lanes);
+        limits = cpu_merge_magnitudes(limits, cpu_magnitude_range(vld1q_f32(values + i)));
+    uint32_t invalid = !cpu_magnitudes_admitted(limits);
     for (; i < count; ++i) {
         uint32_t word;
         memcpy(&word, values + i, sizeof(word));
@@ -226,21 +275,243 @@ static int cpu_operand_admitted(const float *values, unsigned long count) {
     return !invalid;
 }
 
+enum { cpu_row_limit = 2048 };
+
+// Bound the private result to 8 KiB and only use full 16-word packets.
+// Larger or irregular products keep the general Accelerate provider.
+static int cpu_direct_row(unsigned long batches, unsigned long rows,
+        unsigned long inner, unsigned long columns, unsigned long flags) {
+    return batches == 1 && rows == 1 && flags == 2 &&
+        inner % 16 == 0 && columns <= cpu_row_limit;
+}
+
+// A transposed single-row product reads each weight once. The full result
+// stays private until the last weight has passed the same admission test
+// as the general provider. Four independent accumulators cover 16 terms.
+static int cpu_row_projection(const float *input, const float *weights, float *output,
+        unsigned long inner, unsigned long columns) {
+    if (!cpu_operand_admitted(input, inner)) return 0;
+    float scratch[cpu_row_limit];
+    const struct math_environment saved = enter();
+    struct cpu_magnitudes limits = cpu_empty_magnitudes();
+    for (unsigned long row = 0; row < columns; ++row) {
+        // Keep all four sums in registers even in the checked size build.
+        // The geometry check guarantees whole packets and a complete row.
+        float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0;
+        const float *x = input;
+        for (unsigned long remaining = inner; remaining; remaining -= 16) {
+            const float32x4x4_t a = vld1q_f32_x4(x);
+            const float32x4x4_t w = vld1q_f32_x4(weights);
+            x += 16;
+            weights += 16;
+            limits = cpu_merge_magnitudes(limits, cpu_packet_range(w));
+            s0 = vfmaq_f32(s0, a.val[0], w.val[0]);
+            s1 = vfmaq_f32(s1, a.val[1], w.val[1]);
+            s2 = vfmaq_f32(s2, a.val[2], w.val[2]);
+            s3 = vfmaq_f32(s3, a.val[3], w.val[3]);
+        }
+        scratch[row] = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    }
+    leave(&saved);
+    if (!cpu_magnitudes_admitted(limits)) return 0;
+    memcpy(output, scratch, columns * sizeof(float));
+    return 1;
+}
+
 static int checked_cpu_range(unsigned long at, unsigned long words) {
-    return at && at % sizeof(float) == 0 && at <= UINTPTR_MAX - words * sizeof(float);
+    return at && words <= UINTPTR_MAX / sizeof(float) && at % sizeof(float) == 0 &&
+        at <= UINTPTR_MAX - words * sizeof(float);
 }
 
 static int cpu_ranges_overlap(unsigned long a, unsigned long a_words,
         unsigned long b, unsigned long b_words) {
     return a < b + b_words * sizeof(float) && b < a + a_words * sizeof(float);
 }
+
+// The bounded exponential in std/scalar/float.lin, evaluated independently
+// in four lanes. Each multiply and addition rounds separately.
+static inline float32x4_t cpu_normal_exp(float32x4_t input) {
+    const float32x4_t offset = vdupq_n_f32(12583168.0f);
+    float32x4_t rounded = vaddq_f32(vmulq_f32(input, vdupq_n_f32(1.4426950408889634f)), offset);
+    float32x4_t exponent = vsubq_f32(rounded, offset);
+    float32x4_t r = vsubq_f32(input, vmulq_n_f32(exponent, 0.693145751953125f));
+    r = vsubq_f32(r, vmulq_n_f32(exponent, 0.0000014286068203094172f));
+    float32x4_t tail = vdupq_n_f32(0.0001984126984126984f);
+    tail = vaddq_f32(vmulq_f32(tail, r), vdupq_n_f32(0.001388888888888889f));
+    tail = vaddq_f32(vmulq_f32(tail, r), vdupq_n_f32(0.008333333333333333f));
+    tail = vaddq_f32(vmulq_f32(tail, r), vdupq_n_f32(0.041666666666666664f));
+    tail = vaddq_f32(vmulq_f32(tail, r), vdupq_n_f32(0.16666666666666667f));
+    tail = vaddq_f32(vmulq_f32(tail, r), vdupq_n_f32(0.5f));
+    float32x4_t p = vaddq_f32(vdupq_n_f32(1.0f), vaddq_f32(r, vmulq_f32(vmulq_f32(r, r), tail)));
+    uint32x4_t bits = vaddq_u32(vreinterpretq_u32_f32(rounded), vdupq_n_u32(127));
+    bits = vandq_u32(bits, vdupq_n_u32(255));
+    return vmulq_f32(p, vreinterpretq_f32_u32(vshlq_n_u32(bits, 23)));
+}
+
+// Parallel form of gaussian_tail_factor and gelu_finish in std/tensor/activation.lin.
+static inline float32x4_t cpu_gelu_packet(float32x4_t x) {
+    // Keep NaN and limiting lanes out of the normal exponential domain.
+    float32x4_t a = vabsq_f32(x);
+    const uint32x4_t limit = vcgeq_f32(a, vdupq_n_f32(16.0f));
+    const uint32x4_t zero = vceqq_f32(a, vdupq_n_f32(0.0f));
+    const uint32x4_t nan = vmvnq_u32(vceqq_f32(x, x));
+    a = vbslq_f32(vorrq_u32(limit, nan), vdupq_n_f32(0.0f), a);
+    // Split the exponential above 12 to retain the negative subnormal tail.
+    const uint32x4_t large = vcgtq_f32(a, vdupq_n_f32(12.0f));
+    float32x4_t scale = vbslq_f32(large, vdupq_n_f32(-0.25f), vdupq_n_f32(-0.5f));
+    const float32x4_t exp = cpu_normal_exp(vmulq_f32(vmulq_f32(scale, a), a));
+    float32x4_t denom = vaddq_f32(a, vdupq_n_f32(2.0f));
+    float32x4_t t = vdivq_f32(vsubq_f32(a, vdupq_n_f32(2.0f)), denom);
+    float32x4_t p = vdupq_n_f32(0.000014659116097f);
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(-0.000054636409580f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(-0.00018689324633f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(0.00010549088877f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(0.00087074961821f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(0.00084725754396f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(-0.0019652340572f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(-0.0067430825325f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(-0.00046737593666f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(0.036720627884f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(0.028797227494f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(-0.33140452305f));
+    p = vaddq_f32(vmulq_f32(p, t), vdupq_n_f32(0.67240800620f));
+    float32x4_t factor = vdivq_f32(p, denom);
+    float32x4_t term = vmulq_f32(vmulq_f32(vnegq_f32(a), factor), exp);
+    float32x4_t tail = vbslq_f32(large, vmulq_f32(term, exp), term);
+    const uint32x4_t neg = vcltq_f32(x, vdupq_n_f32(0.0f));
+    float32x4_t result = vbslq_f32(neg, tail, vaddq_f32(x, tail));
+    float32x4_t end = vbslq_f32(neg, vdupq_n_f32(-0.0f), x);
+    const float32x4_t canonical = vreinterpretq_f32_u32(vdupq_n_u32(0x7fc00000));
+    result = vbslq_f32(vorrq_u32(limit, zero), end, result);
+    return vbslq_f32(nan, canonical, result);
+}
+
+// The mask consists of a zero prefix followed by excluded lanes. Check
+// its entire suffix before publishing anything, including for empty rows.
+static unsigned long cpu_active_prefix(const float *mask, unsigned long width) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    unsigned long i = 0;
+    for (; i < width; i += 4) {
+        uint32x4_t active = vceqq_f32(vld1q_f32(mask + i), zero);
+        if (!vminvq_u32(active)) break;
+    }
+    if (i == width) return width;
+    unsigned long count = i;
+    while (count < i + 4 && mask[count] == 0.0f) ++count;
+    for (unsigned long j = count; j < i + 4; ++j)
+        if (mask[j] == 0.0f) return width + 1;
+    for (i += 4; i < width; i += 4)
+        if (vmaxvq_u32(vceqq_f32(vld1q_f32(mask + i), zero))) return width + 1;
+    return count;
+}
+
+static int cpu_softmax_row(const float *values, const float *mask, float *output,
+        unsigned long width, float factor) {
+    const unsigned long count = cpu_active_prefix(mask, width);
+    if (count > width) return 0;
+    if (!count) {
+        memset(output, 0, width * sizeof(float));
+        return 1;
+    }
+    const unsigned long packets = count - count % 4;
+    // Round the broadcast product before selecting the maximum or centering.
+    float32x4_t high = vdupq_n_f32(values[0] * factor), low = high;
+    for (unsigned long i = 0; i < packets; i += 4) {
+        const float32x4_t v = vmulq_n_f32(vld1q_f32(values + i), factor);
+        high = vmaxq_f32(high, v);
+        low = vminq_f32(low, v);
+    }
+    float maximum = vmaxvq_f32(high), minimum = vminvq_f32(low);
+    for (unsigned long i = packets; i < count; ++i) {
+        float x = values[i] * factor;
+        if (isnan(x) || x > maximum) maximum = x;
+        if (x < minimum) minimum = x;
+    }
+    // The range check also rejects infinities, NaNs and overflow. Zero
+    // ties can select either sign since exp(+0) and exp(-0) are both one.
+    if (!(maximum - minimum <= 72.0f)) return 0;
+    const float32x4_t peak = vdupq_n_f32(maximum);
+    for (unsigned long i = 0; i < packets; i += 4) {
+        float32x4_t centered = vsubq_f32(vmulq_n_f32(vld1q_f32(values + i), factor), peak);
+        vst1q_f32(output + i, cpu_normal_exp(centered));
+    }
+    if (packets != count) {
+        const uint32x4_t active = vceqzq_f32(vld1q_f32(mask + packets));
+        const float32x4_t v = vbslq_f32(active, vmulq_n_f32(vld1q_f32(values + packets), factor), peak);
+        vst1q_f32(output + packets, cpu_normal_exp(vsubq_f32(v, peak)));
+    }
+    // Preserve compensated_add's source order and every rounding point.
+    float total = 0.0f, correction = 0.0f;
+    for (unsigned long i = 0; i < count; ++i) {
+        float adjusted = output[i] - correction;
+        float next = total + adjusted;
+        correction = (next - total) - adjusted;
+        total = next;
+    }
+    const float32x4_t scale = vdupq_n_f32(total);
+    for (unsigned long i = 0; i < packets; i += 4)
+        vst1q_f32(output + i, vdivq_f32(vld1q_f32(output + i), scale));
+    for (unsigned long i = packets; i < count; ++i) output[i] /= total;
+    memset(output + count, 0, (width - count) * sizeof(float));
+    return 1;
+}
 #endif
+
+unsigned long linea_cpu_softmax_rows_f32(unsigned long input, unsigned long mask,
+        unsigned long output, unsigned long count, unsigned long width, uint32_t factor_bits) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (!count || width < 16 || width % 4 || count % width ||
+        !checked_cpu_range(input, count) || !checked_cpu_range(mask, count) ||
+        !checked_cpu_range(output, count) || cpu_ranges_overlap(input, count, output, count) ||
+        cpu_ranges_overlap(mask, count, output, count)) return 0;
+    const float *values = (const float *)(uintptr_t)input;
+    const float *excluded = (const float *)(uintptr_t)mask;
+    float *destination = (float *)(uintptr_t)output;
+    float factor;
+    memcpy(&factor, &factor_bits, sizeof factor);
+    const struct math_environment saved = enter();
+    unsigned long first = 0;
+    while (first < count && cpu_softmax_row(values + first, excluded + first,
+            destination + first, width, factor)) first += width;
+    leave(&saved);
+    return first / width;
+#else
+    (void)input;
+    (void)mask;
+    (void)output;
+    (void)count;
+    (void)width;
+    (void)factor_bits;
+    return 0;
+#endif
+}
+
+int linea_cpu_gelu_f32(unsigned long input, unsigned long output, unsigned long count) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (!count || count % 4 || !checked_cpu_range(input, count) ||
+        !checked_cpu_range(output, count) || cpu_ranges_overlap(input, count, output, count))
+        return 0;
+    const float *source = (const float *)(uintptr_t)input;
+    float *destination = (float *)(uintptr_t)output;
+    const struct math_environment saved = enter();
+    for (unsigned long i = 0; i < count; i += 4)
+        vst1q_f32(destination + i, cpu_gelu_packet(vld1q_f32(source + i)));
+    leave(&saved);
+    return 1;
+#else
+    (void)input;
+    (void)output;
+    (void)count;
+    return 0;
+#endif
+}
 
 int linea_cpu_matrix_available(unsigned long batches, unsigned long rows,
         unsigned long inner, unsigned long columns, unsigned long flags) {
 #if defined(__APPLE__) && defined(__aarch64__)
     struct cpu_matrix_words words;
     if (!cpu_matrix_geometry(batches, rows, inner, columns, flags, &words)) return 0;
+    if (cpu_direct_row(batches, rows, inner, columns, flags)) return 1;
     const int saved_errno = errno;
     const int initialized = pthread_once(&cpu_matrix_once, load_cpu_matrix) == 0;
     errno = saved_errno;
@@ -272,6 +543,12 @@ int linea_cpu_matmul_f32(unsigned long left_at, unsigned long left_count,
         !linea_cpu_matrix_available(batches, rows, inner, columns, flags)) return 0;
     const float *a = (const float *)(uintptr_t)left_at, *b = (const float *)(uintptr_t)right_at;
     float *c = (float *)(uintptr_t)output_at;
+    if (cpu_direct_row(batches, rows, inner, columns, flags)) {
+        if (!cpu_row_projection(a, b, c, inner, columns)) return 0;
+        atomic_fetch_add_explicit(&cpu_direct_row_admitted, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&cpu_matrix_admitted, 1, memory_order_relaxed);
+        return 1;
+    }
     /* Classify every operand before writing any plane. A refused operation
      * can therefore use the existing strict algorithm without partial state. */
     if (!cpu_operand_admitted(a, left_count) || !cpu_operand_admitted(b, right_count))

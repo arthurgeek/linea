@@ -10,7 +10,8 @@ case "${LINEA_DEV_GPU:-}" in
 esac
 prefix="$root/zig-out/$variant"
 if [ -n "$variant" ] && [ "${LINEA_DEV_ROOT:-}" = "$root" ] &&
-    [ "${LINEA_RELEASE_PREFIX:-}" = "$prefix" ] && [ -x "$prefix/bin/linea" ]; then
+    [ "${LINEA_RELEASE_PREFIX:-}" = "$prefix" ] && [ -x "$prefix/bin/linea" ] && [ ! -L "$prefix/bin/linea" ]; then
+    python3 "$root/build/qualification/compiler_identity.py" verify "$prefix/bin/linea" "$LINEA_DEV_GPU" >/dev/null
     if [ "$#" -eq 1 ] && [ "$1" = --print-compiler-path ]; then
         printf '%s\n' "$prefix/bin/linea"
         exit 0

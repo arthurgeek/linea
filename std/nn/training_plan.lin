@@ -173,6 +173,16 @@ impl ResidentTrainingPlan {
         .Ok(())
     }
 
+    fn step_supervised(inout self: Self, device: gpu.Device, slot: UInt64, target_slot: Option[UInt64], features: Option[mem.Slice[Float32]], continuous: Option[mem.Slice[Float32]], labels: mem.Slice[UInt32], rows: UInt64) -> Result[Float32, TrainingError] {
+        if features.is_some() {
+            &self.refresh_supervised_batch(device, slot, copy(features).unwrap(), labels)?
+            if target_slot.is_some() {
+                &self.refresh_supervised_batch(device, copy(target_slot).unwrap(), copy(continuous).unwrap(), labels)?
+            }
+        }
+        &self.step_fixed(device, rows)
+    }
+
     /// Execute the already bound batch once, without a sampling callback.
     pub fn step_fixed(inout self: Self, device: gpu.Device, targets: UInt64) -> Result[Float32, TrainingError] {
         if targets == 0 || self.failed {
@@ -332,8 +342,8 @@ impl ResidentTrainingPlan {
         .Ok(self.bindings[slot].slice([0, 0], self.bindings[slot].dimensions())?)
     }
 
-    fn stage_weights(self: Self, model: Parameters) -> Result[mem.Vec[mem.Vec[Float32, mem.SystemAllocator], mem.SystemAllocator], TrainingError] {
-        if self.failed || model.length() != self.names.length() || !matches_parameter_aliases(model, self.aliases.as_slice()) {
+    fn stage_weights(self: Self, model: Parameters, committed_only: Bool = false) -> Result[mem.Vec[mem.Vec[Float32, mem.SystemAllocator], mem.SystemAllocator], TrainingError] {
+        if (self.failed && !committed_only) || model.length() != self.names.length() || !matches_parameter_aliases(model, self.aliases.as_slice()) {
             return .Err(.InvalidState)
         }
         defer var weights: mem.Vec[mem.Vec[Float32]] = mem.Vec.new()
@@ -363,18 +373,18 @@ impl ResidentTrainingPlan {
 
     // Stage both groups before exposing a completed update to the caller.
     // The device remains authoritative while the plan is live.
-    fn snapshot(self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64) -> Result[(), TrainingError] {
+    fn snapshot(self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64, committed_only: Bool = false) -> Result[(), TrainingError] {
         if model.constructing || !optimizer.matches_model(model) {
             return .Err(.InvalidState)
         }
-        defer let weights = self.stage_weights(model)?
-        self.snapshot_moments(model, &optimizer, completed)?
+        defer let weights = self.stage_weights(model, committed_only: committed_only)?
+        self.snapshot_moments(model, &optimizer, completed, committed_only: committed_only)?
         mem.replace(&model.weights, weights).release()
         .Ok(())
     }
 
-    fn snapshot_moments(self: Self, model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64) -> Result[(), TrainingError] {
-        self.trainer.snapshot_model(model, &optimizer, completed)?
+    fn snapshot_moments(self: Self, model: Parameters, inout optimizer: ModelOptimizer, completed: UInt64, committed_only: Bool = false) -> Result[(), TrainingError] {
+        self.trainer.snapshot_model(model, &optimizer, completed, committed_only: committed_only)?
         optimizer.supervised_samples = self.supervised_samples
         .Ok(())
     }

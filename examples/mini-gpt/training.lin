@@ -171,7 +171,39 @@ struct TrainingEvents {
     identity: Str,
 }
 
+@derive(Release)
+struct TrainingArtifacts {
+    winner: Option[fs.StagedFile],
+    best_failed: Bool,
+    periodic_failed: Bool,
+}
+
+impl TrainingArtifacts {
+    fn new() -> Self {
+        .{ winner = .None, best_failed = false, periodic_failed = false }
+    }
+
+    fn stage(inout self: Self, schedule: TrainingEvents, encoded: safetensors.Encoded) -> Result[(), TrainError] {
+        let first = self.winner.is_none()
+        defer let path = schedule.best_name()?
+        fs.StagedFile.stage(&self.winner, fs.Path.from_str(path.view())?, encoded.parts().as_slice())?
+        if first {
+            match read self.winner {
+                Some(file) => io.eprintln("best checkpoint staged beside {path.view()} as {file.recovery_name()}"),
+                None => (),
+            }
+        }
+        .Ok(())
+    }
+}
+
 impl TrainingEvents {
+    fn save_periodic(self: Self, update: UInt64, encoded: safetensors.Encoded) -> Result[(), TrainError] {
+        defer let path = self.periodic_name(update)?
+        fs.save_atomic_parts(fs.Path.from_str(path.view())?, encoded.parts().as_slice(), policy: .CreateNew, permissions: .Exact(384))?
+        .Ok(())
+    }
+
     fn periodic_name(self: Self, update: UInt64) -> Result[String, mem.Oom] {
         fmt.render_owned("{self.destination}.step{update}.safetensors")
     }
@@ -180,8 +212,8 @@ impl TrainingEvents {
         fmt.render_owned("{self.destination}.best.safetensors")
     }
 
-    // Enumerate only boundaries in the requested segment. Subtraction
-    // bounds each addition, including the last update at UInt64.max.
+    // Check existing names against the global clock without enumerating
+    // future updates, even for a checkpoint on every step.
     fn check_outputs(self: Self, completed: UInt64, updates: UInt64, export_file: Option[fs.Path]) -> Result[(), AppError] {
         if updates > UInt64.max - completed {
             return .Err(.Configuration)
@@ -191,14 +223,21 @@ impl TrainingEvents {
             defer let name = self.best_name()?
             fs.check_new_files(fs.Path.from_str(name.view())?, second: export_file)?
         }
-        var previous = completed
-        while previous < end {
-            let update = self.checkpoints.next(previous, end) else {
-                break
-            }
-            defer let name = self.periodic_name(update)?
-            fs.check_new_files(fs.Path.from_str(name.view())?, second: export_file)?
-            previous = update
+        let interval = copy(self.checkpoints)
+        match interval.next(completed, end) {
+            Some(first) => {
+                // Probe both ends for filesystem limits, including NAME_MAX.
+                defer let start = self.periodic_name(first)?
+                fs.check_new_files(fs.Path.from_str(start.view())?, second: export_file)?
+                let last = interval.last(completed, end).unwrap()
+                if first != last {
+                    defer let final = self.periodic_name(last)?
+                    fs.check_new_files(fs.Path.from_str(final.view())?, second: export_file)?
+                }
+                defer let prefix = fmt.render_owned("{self.destination}.step")?
+                fs.check_numbered_files(fs.Path.from_str(prefix.view())?, ".safetensors", [interval, completed, end] |index| index > completed && index <= end && interval.due(index), other: export_file)?
+            },
+            None => (),
         }
         .Ok(())
     }
@@ -231,7 +270,7 @@ impl DecoderSession {
     // The proposed RNG lives inside this owned segment. Nothing is returned
     // on refusal and no durable cursor is overwritten. A progress callback
     // only observes completed updates; it may refuse the entire segment.
-    fn train[P: inout fn(update: UInt64, loss: Float32, multiplier: Float64) -> Result[(), TrainError]](sink self: Self, dataset: Dataset, updates: UInt64, device: Option[gpu.Device], inout progress: P, inout profile: nn.GradientProfile, events: Option[TrainingEvents] = .None) -> Result[Self, TrainError] {
+    fn train[P: inout fn(update: UInt64, loss: Float32, multiplier: Float64) -> Result[(), TrainError]](sink self: Self, dataset: Dataset, updates: UInt64, device: Option[gpu.Device], inout progress: P, inout profile: nn.GradientProfile, inout artifacts: TrainingArtifacts, events: Option[TrainingEvents] = .None) -> Result[Self, TrainError] {
         let DecoderSession { config, digest, layers, trainer, cursor, completed } = self
         defer let definition = layers
         defer let session = trainer
@@ -248,10 +287,6 @@ impl DecoderSession {
         var scope = nn.TrainingScope.new()
         defer var active = session.prepare_decoder(&scope, definition, config.batch, rule, config.dropout_seed, updates, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, clipping: config.clipping, replay_depth: config.replay_depth)?
         var best = nn.BestLoss.new()
-        // Keep the winning archive private until this segment completes.
-        // The public path is created exactly once, even if another writer
-        // claims it between two improvements.
-        defer var winner: Option[safetensors.Encoded] = .None
         for offset in UInt64(0)..updates {
             var sample = inout [source, span, inout proposed] |_offset: UInt64, _microbatch: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), TrainError] {
                 proposed = source.sample(proposed, span, &ids, &targets)?
@@ -284,23 +319,25 @@ impl DecoderSession {
             defer let state = config.state(proposed, update)
             defer let encoded = snapshot.indexed_checkpoint(config.contract(digest, schedule.identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock))?
             if checkpoint {
-                defer let path = schedule.periodic_name(update)?
-                fs.save_atomic_parts(fs.Path.from_str(path.view())?, encoded.parts().as_slice(), policy: .CreateNew, permissions: .Exact(384))?
+                match schedule.save_periodic(update, encoded) {
+                    Err(error) => {
+                        io.eprintln("could not save {schedule.destination}.step{update}.safetensors ({error})")
+                        artifacts.periodic_failed = true
+                    },
+                    Ok(_) => (),
+                }
             }
-            if improved {
-                mem.replace(&winner, .Some(encoded)).release()
-            } else {
-                encoded.release()
+            if improved && !artifacts.best_failed {
+                match &artifacts.stage(schedule, encoded) {
+                    Err(error) => {
+                        io.eprintln("could not stage best checkpoint at update {update} ({error})")
+                        artifacts.best_failed = true
+                    },
+                    Ok(_) => (),
+                }
             }
         }
-        defer let trained = active.finish()?.into_trainer()?
-        match read winner {
-            Some(encoded) => {
-                defer let path = copy(events).unwrap().best_name()?
-                fs.save_atomic_parts(fs.Path.from_str(path.view())?, encoded.parts().as_slice(), policy: .CreateNew, permissions: .Exact(384))?
-            },
-            None => (),
-        }
+        let trained = active.finish()?.into_trainer()?
         .Ok(.{ config, digest, layers = definition, trainer = trained, cursor = proposed, completed = completed + updates })
     }
 
@@ -398,8 +435,9 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
         .Ok(())
     }
     defer var profile = nn.GradientProfile.new(0).unwrap()
-    defer let direct = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 2, cpu_device, &progress, &profile).unwrap()
-    defer let first = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 1, device, &progress, &profile).unwrap()
+    defer var artifacts = TrainingArtifacts.new()
+    defer let direct = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 2, cpu_device, &progress, &profile, &artifacts).unwrap()
+    defer let first = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 1, device, &progress, &profile, &artifacts).unwrap()
     let identity = if exact {
         "fixture-cpu"
     } else {
@@ -450,7 +488,7 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     defer let resumed = resume_decoder(config, dataset, archive, identity, .Exact).unwrap()
     testing.assert_eq(resumed.completed, UInt64(1), "restored clock")?
     testing.assert_eq(resumed.cursor.state_word(), first.cursor.state_word(), "restored sampler")?
-    defer let continued = resumed.train(dataset, 1, device, &progress, &profile).unwrap()
+    defer let continued = resumed.train(dataset, 1, device, &progress, &profile, &artifacts).unwrap()
     testing.assert_eq(continued.completed, UInt64(2), "two effective updates")?
     testing.assert_eq(continued.cursor.state_word(), direct.cursor.state_word(), "physical batches changed sampler")?
     testing.assert_eq(continued.cursor.draws(), direct.cursor.draws(), "resume lost rejected draws")?

@@ -113,7 +113,7 @@ impl CpuMatrixForwardPlan {
                 return .Err(.Shape)
             }
         }
-        let { last: ends, omitted: hidden, row_group_slices: windows, joins: padding, join_sources: padding_sources, gelu_pairs: paired } = program.host_replay_layout(retained)?
+        let { last: ends, omitted: hidden, row_group_slices: windows, joins: padding, join_sources: padding_sources, gelu_pairs: paired } = program.host_replay_layout(retained, training)?
         defer let row_group_slices = windows
         defer let last = ends
         defer let omitted = hidden
@@ -145,6 +145,11 @@ impl CpuMatrixForwardPlan {
             }
             let mask = program.mask(slot) else {
                 return .Err(.Shape)
+            }
+            // Replay borrows the immutable packed mask directly. Only a
+            // selected mask needs a separate, observable matrix value.
+            if last[slot] != steps.length() {
+                continue
             }
             let value = from_slice(mask, steps[slot].shape).map_err(gradient_error)?
             mem.replace(&values[slot], .Some(value)).release()
@@ -327,9 +332,22 @@ impl CpuMatrixForwardPlan {
             } else {
                 .None
             }
+            let scaled: Option[[UInt64; 2]] = match copy(step.operation) {
+                AcceleratedMaskedRowSoftmax(args) => if self.is_omitted(args[0]) {
+                    self.program.masked_scale_inputs(args[0])
+                } else {
+                    .None
+                },
+                _ => .None,
+            }
             let value = if window.is_some() {
                 let plan = copy(window).unwrap()
                 host_row_group_slice(*self.matrix_at(plan.source), plan, step.shape, self.workers)?
+            } else if scaled.is_some() {
+                let inputs = copy(scaled).unwrap()
+                let mask = step.operation.operands()[1].unwrap()
+                let factor = self.matrix_at(inputs[1]).values()[0]
+                host_softmax(*self.matrix_at(inputs[0]), 1, self.program.mask(mask), self.workers, prefix: true, factor: factor)?
             } else if slot < self.gelu_pairs.length() && self.gelu_pairs[slot] {
                 match copy(step.operation) {
                     Activate((_, source)) => {
@@ -398,9 +416,14 @@ impl CpuMatrixForwardPlan {
                 }
             }
             mem.replace(&self.values[slot], .Some(value)).release()
-            let dependencies = match window {
-                Some(plan) => [Option.Some(plan.source), .None, .None],
-                None => step.operation.operands(),
+            let dependencies = if scaled.is_some() {
+                let inputs = scaled.unwrap()
+                [Option.Some(inputs[0]), .Some(inputs[1]), .None]
+            } else {
+                match window {
+                    Some(plan) => [Option.Some(plan.source), .None, .None],
+                    None => step.operation.operands(),
+                }
             }
             for dependency in dependencies {
                 match dependency {
@@ -486,7 +509,7 @@ impl CpuMatrixForwardPlan {
                     _ => return .Err(.Shape),
                 }
                 let excluded: Option[mem.Slice[Float32]] = match mask {
-                    Some(slot) => .Some(self.matrix_at(slot).values()),
+                    Some(slot) => self.program.mask(slot),
                     None => .None,
                 }
                 host_softmax_pullback(*self.matrix_at(incoming), *self.matrix_at(probability), axis, excluded, self.workers)
@@ -542,17 +565,17 @@ impl CpuMatrixForwardPlan {
                 match kind {
                     Relu => input.map(relu).map_err(gradient_error),
                     Gelu => host_gelu(*input, self.workers),
-                    GeluAccelerated => host_gelu(*input, self.workers),
+                    GeluAccelerated => host_gelu(*input, self.workers, accelerated: true),
                 }
             },
             Softmax((source, axis, mask)) => {
                 let excluded: Option[mem.Slice[Float32]] = match mask {
-                    Some(slot) => .Some(self.matrix_at(slot).values()),
+                    Some(slot) => self.program.mask(slot),
                     None => .None,
                 }
                 host_softmax(*self.matrix_at(source), axis, excluded, self.workers)
             },
-            AcceleratedMaskedRowSoftmax(args) => host_softmax(*self.matrix_at(args[0]), 1, .Some(self.matrix_at(args[1]).values()), self.workers, prefix: !self.training),
+            AcceleratedMaskedRowSoftmax(args) => host_softmax(*self.matrix_at(args[0]), 1, self.program.mask(args[1]), self.workers, prefix: !self.training),
             LayerNorm((source, epsilon, _, _)) => host_layer_norm(*self.matrix_at(source), epsilon, self.workers),
             MeanCrossEntropy(args) => {
                 let first = self.label_offsets[args[1]]
@@ -1123,6 +1146,7 @@ test "CPU forward plan admits a shared transposed operand and refuses exceptiona
     defer let weights = from_slice(values.as_slice().subspan(width, words).unwrap(), [columns, width]).unwrap()
     defer let right = weights.permute_axes([UInt64(1), 0]).unwrap()
     let start = cpu_matrix_admissions()
+    let direct = cpu_direct_row_admissions()
     defer let expected = row.matmul(right, .Strict).unwrap()
     defer let ordinary = row.matmul(right).unwrap()
     testing.assert_eq(cpu_matrix_admissions(), start, "ordinary single-row product reached the provider")?
@@ -1136,6 +1160,15 @@ test "CPU forward plan admits a shared transposed operand and refuses exceptiona
             0
         },
         "transposed row provider selection",
+    )?
+    testing.assert_eq(
+        cpu_direct_row_admissions() - direct,
+        if available {
+            UInt64(1)
+        } else {
+            0
+        },
+        "single-row projection did not reach the direct SIMD provider",
     )?
     testing.assert_eq(projected.values(), expected.values(), "single-row projection changed the contraction")?
 }
@@ -1197,19 +1230,144 @@ test "CPU forward plan parallel GELU and masked rows preserve scalar bits" {
 }
 
 fn compare_masked_softmax(input: HostMatrix, bits: mem.Slice[Bool], mask: mem.Slice[Float32], axis: UInt64) -> Result[(), testing.Failure] where carries() {
+    let shape = input.dimensions()
+    let line = axis_line_plan(shape, axis).unwrap()
+    defer let seeds = mem.Vec.from_fn(
+        bits.length(),
+        [bits] |i| if bits[i] {
+            Float32.from_bits(2143289344)
+        } else {
+            Float32(i % 19) / 8.0 - 1.0
+        },
+    ).unwrap()
+    defer let upstream = from_slice(seeds.as_slice(), shape).unwrap()
     for policy in [Numerics.Strict, .Accelerated] {
         defer var tape: GradientTape[Float32, 2] = GradientTape.new_with_policy(.Sequential, numerics: policy)
         let leaf = &tape.input(input).unwrap()
         let node = &tape.masked_softmax(leaf, axis, bits).unwrap()
         defer let eager = tape.value(node).unwrap()
+        defer let gradients = tape.backward_seeded(node, upstream).unwrap()
+        defer let expected = gradients.value(leaf).unwrap()
         for workers in [task.Policy.Sequential, .Threads(2), .Threads(4)] {
             defer let actual = host_softmax(input, axis, .Some(copy(mask)), workers, prefix: policy == .Accelerated).unwrap()
+            defer let adjoint = host_softmax_pullback(upstream, actual, axis, .Some(copy(mask)), workers).unwrap()
             for i in UInt64(0)..bits.length() {
                 testing.assert_eq(actual.values()[i].to_bits(), eager.values()[i].to_bits(), "masked softmax changed a probability")?
+                // The eager tape adds this contribution to an initially +0 leaf.
+                let accumulated = Float32(0.0).cpu_add(adjoint.values()[i])
+                testing.assert_eq(accumulated.to_bits(), expected.values()[i].to_bits(), "masked softmax changed a derivative")?
+                if bits[i] {
+                    testing.assert_eq(actual.values()[i].to_bits(), UInt32(0), "excluded probability")?
+                    testing.assert_eq(adjoint.values()[i].to_bits(), UInt32(0), "excluded derivative")?
+                }
+            }
+            for group in UInt64(0)..(line.length() / line.width()) {
+                let origin = line.line_origin(group)
+                var total = Float64(0.0)
+                var active = false
+                for column in UInt64(0)..line.width() {
+                    let i = origin + column * line.stride()
+                    total += Float64(actual.values()[i])
+                    active = active || !bits[i]
+                }
+                if total.is_finite() && active {
+                    testing.assert_close(total, Float64(1.0), .Absolute(0.000001), "masked row mass")?
+                }
             }
         }
     }
     .Ok(())
+}
+
+test "masked softmax folds exclusive scalar products and preserves observed scores" {
+    let shape = [UInt64(128), 128]
+    let count = shape[0] * shape[1]
+    defer var scores = mem.Vec.from_fn(count, |i| Float32(Int64(i % 107) - 53) / 8.0).unwrap()
+    scores[2] = Float32.from_bits(2143289345)
+    scores[12 * 128] = -1000.0
+    scores[30 * 128] = Float32.from_bits(2139095040)
+    defer let mask = mem.Vec.from_fn(count, |i| i % 128 > i / 128 || (i / 128 == 7 && i % 128 == 2)).unwrap()
+    let empty: [UInt32; 0] = []
+    for policy in [Numerics.Strict, .Accelerated] {
+        for factor in [Float32(0.125), -0.3, 0.0, 1.0] {
+            defer var tape: GradientTape[Float32, 2] = GradientTape.new(numerics: policy)
+            let data = &tape.input_slice(scores.as_slice(), shape).unwrap()
+            let scale = &tape.input_slice([factor].as_slice(), [UInt64(1), 1]).unwrap()
+            let product = if factor < 0.0 {
+                &tape.binary_broadcast(scale, data, .Multiply).unwrap()
+            } else {
+                &tape.binary_broadcast(data, scale, .Multiply).unwrap()
+            }
+            let result = &tape.masked_softmax(product, 1, mask.as_slice()).unwrap()
+            defer let expected = tape.value(result).unwrap()
+            defer let raw = tape.value(product).unwrap()
+            for pinned in [false, true] {
+                let program = tape.matrix_indexed_forward(result, empty.as_slice(), empty.as_slice()).unwrap()
+                let output = program.output()
+                let source = program.steps()[output].operation.operands()[0].unwrap()
+                let retained = [output, source]
+                let selected = retained.as_slice().subspan(
+                    0,
+                    if pinned {
+                        UInt64(2)
+                    } else {
+                        UInt64(1)
+                    },
+                ).unwrap()
+                var bindings: mem.Vec[HostMatrix] = mem.Vec.new()
+                &bindings.push(tape.value(data).unwrap()).unwrap()
+                &bindings.push(tape.value(scale).unwrap()).unwrap()
+                let immutable: [UInt64; 0] = []
+                defer var plan = CpuMatrixForwardPlan.new_selected(program, bindings, selected, mutable_inputs: immutable.as_slice(), workers: .Threads(3)).unwrap()
+                testing.assert_eq(plan.is_omitted(source), policy == .Accelerated && !pinned, "incorrect scale fusion")?
+                &plan.run_selected(empty.as_slice(), empty.as_slice()).unwrap()
+                let observed = plan.output_at(output).unwrap()
+                for i in UInt64(0)..count {
+                    testing.assert_eq(observed.values()[i].to_bits(), expected.values()[i].to_bits(), "scaled softmax changed probability")?
+                }
+                if pinned {
+                    let actual = plan.output_at(source).unwrap()
+                    for i in UInt64(0)..count {
+                        testing.assert_eq(actual.values()[i].to_bits(), raw.values()[i].to_bits(), "retained scores changed")?
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+test "bulk causal softmax preserves eager bits across worker and plane boundaries" {
+    for width in [UInt64(31), 65, 128] {
+        let rows = width * (8192 / (width * width) + 2)
+        let shape = [rows, width]
+        defer var scores = mem.Vec.from_fn(rows * width, |i| Float32(Int64(i % 107) - 53) / 8.0).unwrap()
+        scores[1] = Float32.from_bits(2143289344)
+        scores[width] = Float32.from_bits(2139095040)
+        scores[width * width + 1] = Float32.from_bits(4286578688)
+        defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+        let leaf = &tape.input_slice(scores.as_slice(), shape).unwrap()
+        let result = &tape.stacked_causal_softmax(leaf).unwrap()
+        defer let expected = tape.value(result).unwrap()
+        let empty: [UInt32; 0] = []
+        let program = tape.matrix_indexed_forward(result, empty.as_slice(), empty.as_slice()).unwrap()
+        var bindings: mem.Vec[HostMatrix] = mem.Vec.new()
+        &bindings.push(tape.value(leaf).unwrap()).unwrap()
+        defer var plan = CpuMatrixForwardPlan.new(program, bindings, workers: .Threads(3)).unwrap()
+        testing.assert(plan.values[1].is_none(), "causal mask was copied into the plan")?
+        defer let actual = &plan.run(empty.as_slice(), empty.as_slice()).unwrap()
+        for i in UInt64(0)..scores.length() {
+            testing.assert_eq(actual.values()[i].to_bits(), expected.values()[i].to_bits(), "causal replay changed a lane")?
+        }
+        let observed = tape.matrix_indexed_forward(result, empty.as_slice(), empty.as_slice()).unwrap()
+        let retained = [observed.output(), UInt64(1)]
+        var selected: mem.Vec[HostMatrix] = mem.Vec.new()
+        &selected.push(tape.value(leaf).unwrap()).unwrap()
+        let immutable: [UInt64; 0] = []
+        defer var pinned = CpuMatrixForwardPlan.new_selected(observed, selected, retained.as_slice(), mutable_inputs: immutable.as_slice()).unwrap()
+        &pinned.run_selected(empty.as_slice(), empty.as_slice()).unwrap()
+        testing.assert_eq(pinned.output_at(1).unwrap().values(), pinned.program.mask(1).unwrap(), "selected mask lost its values")?
+    }
 }
 
 test "bulk masked softmax preserves eager bits across packet boundaries and irregular masks" {
@@ -1233,7 +1391,7 @@ test "bulk masked softmax preserves eager bits across packet boundaries and irre
                 if row == 2 {
                     return column == 1
                 }
-                row >= 8 && column > row % width
+                row >= 11 && column > row % width
             },
         ).unwrap()
         let bits = excluded.as_slice()
@@ -1258,6 +1416,14 @@ test "bulk masked softmax preserves eager bits across packet boundaries and irre
                 -1000.0
             }
             scores[7 * width + column] = -3.0
+        }
+        // These full rows straddle the normal exponential bound by one ULP.
+        for offset in UInt32(0)..3 {
+            let row = 8 + UInt64(offset)
+            for column in UInt64(0)..width {
+                scores[row * width + column] = 0.0
+            }
+            scores[row * width + width - 1] = -Float32.from_bits(Float32(72.0).to_bits() - 1 + offset)
         }
         defer let input = from_slice(scores.as_slice(), [rows, width]).unwrap()
         compare_masked_softmax(input, bits, mask.as_slice(), 1)?
@@ -1465,7 +1631,8 @@ test "CPU training replay joins disjoint padded gradients and retains pinned int
 }
 
 test "CPU training computes independent layer gradients in original row order" {
-    let shape = [UInt64(129), 127]
+    // Keep three workers active with an uneven final range.
+    let shape = [UInt64(293), 127]
     let count = shape[0] * shape[1]
     var features = mem.Vec.from_fn(count, |i| Float32(i % 197) / 100.0 - 0.5).unwrap()
     let width = shape[1]
@@ -1726,9 +1893,13 @@ test "CPU replay preserves GELU activation and slope across worker tails" {
         defer let source = mem.Vec.from_fn(count, [patterns] |i| patterns[i % patterns.length()]).unwrap()
         for workers in [task.Policy.Sequential, .Threads(3)] {
             defer var input = from_slice(source.as_slice(), [UInt64(1), count]).unwrap()
+            defer let standalone = host_gelu(input, workers, accelerated: true).unwrap()
             defer let result = host_gelu_pair(&input, workers).unwrap()
             for i in UInt64(0)..count {
                 let (activation, slope) = gelu_with_derivative(source[i])
+                testing.assert_eq(standalone.values()[i].to_bits(), gelu(source[i]).to_bits(), "standalone activation changed")?
+                testing.assert_eq(activation.to_bits(), gelu(source[i]).to_bits(), "scalar GELU paths disagree")?
+                testing.assert_eq(slope.to_bits(), gelu_backward(1.0, source[i]).to_bits(), "scalar GELU derivatives disagree")?
                 testing.assert_eq(result.values()[i].to_bits(), activation.to_bits(), "paired activation changed")?
                 testing.assert_eq(input.values()[i].to_bits(), slope.to_bits(), "paired derivative changed")?
             }

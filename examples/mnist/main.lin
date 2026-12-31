@@ -72,9 +72,8 @@ struct Options {
     /// Directory with the four uncompressed MNIST IDX files
     @cli.positional("dataset")
     directory: String,
-    /// Select cpu (default), gpu, metal, vulkan or auto
-    @cli.option("--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
-    device: Option[gpu.DeviceRequest],
+    @cli.flatten
+    device: nn.DeviceOptions,
     /// Number of 100-image training updates
     @cli.option("--updates")
     updates: Positive = Positive(1800),
@@ -101,7 +100,10 @@ fn main() -> Result[UInt8, MnistError] {
     let Positive(updates) = copy(options.updates)
     let Positive(seed) = copy(options.seed)
     let EvaluationBatches(eval_batches) = copy(options.eval_batches)
-    let request = copy(options.device).unwrap_or(gpu.DeviceRequest.Cpu)
+    let request = options.device.request() else |error| {
+        io.eprintln("error: {error}")
+        return .Ok(64)
+    }
     defer let training = open_split(directory, "train", 60000)?
     defer let held_out = open_split(directory, "t10k", 10000)?
     let optimizer = nn.adamw(learning_rate: 0.001)?
@@ -124,12 +126,16 @@ fn main() -> Result[UInt8, MnistError] {
     defer var sampler = saved_sampler
     let initial = report(trainer, held_out, eval_batches)?
     let data = borrow training
-    var sample = inout [inout sampler, data] |_index: UInt64, inout inputs: [[Float32; image_pixels]; batch_size], inout labels: [UInt32; batch_size]| -> Result[(), MnistError] {
-        let indices = (&sampler.next[batch_size]())?
+    var sample = inout [data] |indices: [UInt64; batch_size], inout inputs: [[Float32; image_pixels]; batch_size], inout labels: [UInt32; batch_size]| -> Result[(), MnistError] {
         data.fill_batch(indices, &inputs, &labels)?
         .Ok(())
     }
-    defer let trained = trainer.fit_batches(&sample, updates: updates)?
+    let (finished, refused) = trainer.fit_sampled(&sampler, &sample, updates: updates)?
+    defer let trained = finished
+    match refused {
+        Some(error) => return .Err(error),
+        None => (),
+    }
     let final = report(trained, held_out, eval_batches)?
     io.println("Held-out loss: {initial.loss:.4} -> {final.loss:.4}")?
     io.println("Held-out accuracy: {initial.accuracy() * 100.0:.2}% -> {final.accuracy() * 100.0:.2}% ({final.samples} images)")?

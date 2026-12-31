@@ -239,6 +239,12 @@ struct GradientNormalization {
     arithmetic: SoftmaxArithmetic,
 }
 
+impl GradientNormalization {
+    fn masked(self: Self) -> Bool {
+        self.causal || self.mask_start.is_some()
+    }
+}
+
 @(copyable, derive(Release))
 struct GradientCrossEntropy {
     axis: UInt64,
@@ -1361,7 +1367,9 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
         if causal && (excluded.is_some() || rank != 2 || axis != 1 || line.width() == 0 || source.count / line.width() % line.width() != 0) {
             return .Err(.Shape)
         }
-        let mask_start: Option[UInt64] = if causal || excluded.is_some() {
+        // Planning can recover a causal mask from the shape. Only explicit
+        // exclusions and eager execution need a copy on the tape.
+        let mask_start: Option[UInt64] = if excluded.is_some() || (causal && !self.planning) {
             if excluded.is_some() && copy(excluded).unwrap().length() != source.count {
                 return .Err(.Shape)
             }
@@ -1372,7 +1380,7 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
         }
         let store_forward = !self.planning
         &self.reserve_node(source.count, store_forward: store_forward)?
-        if causal {
+        if causal && !self.planning {
             // Every square [query, key] plane restarts its causal positions.
             for row in UInt64(0)..(source.count / line.width()) {
                 for column in UInt64(0)..line.width() {

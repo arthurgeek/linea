@@ -118,18 +118,33 @@ device results resident. See the [tensor chapter](../docs/learn/15-gpu-tensors.m
 - [xor_basic.lin](xor_basic.lin) trains a seeded classifier with statically compatible dense layers and reports accuracy and initial and final loss. Pass `-- --device metal` or `-- --device vulkan` to select resident execution.
 - [MNIST](mnist/main.lin) trains a handwritten-digit classifier with shared CPU/GPU execution, shuffled batches, held-out evaluation and full training checkpoints. Supply a directory containing the four uncompressed official IDX files. The `--help` option lists training, evaluation, device and checkpoint settings.
 - [MiniGPT](mini-gpt/README.md) trains a configurable Transformer on characters or bytes, evaluates held-out text, resumes checkpoints and generates continuations. Use `--device cpu` or select a GPU backend.
-- [sensor_regression.lin](sensor_regression.lin) predicts two noisy continuous readings from three inputs using changing batches. The training mean is the baseline. The independent test stream contains 37 readings. Run `linea run examples/sensor_regression.lin -- --device cpu`. The default run reports training-mean MSE 1.0056 and held-out RMSE 0.0133.
-- [temporal_classifier.lin](temporal_classifier.lin) learns a shared filter on successive two-channel changes. Each pair ends at the same observation, so a last-step classifier can only get one of the pair right. Run `linea run examples/temporal_classifier.lin -- --device cpu`. The default run reports 50% for the baseline and 100% for the temporal model.
+- [sensor_regression.lin](sensor_regression.lin) predicts two noisy continuous readings from three inputs using changing batches. The held-out stream has 37 readings. The example reuses one prepared predictor for two batches of 16, then scores the final five and combines metrics by target count. Run `linea run examples/sensor_regression.lin -- --device cpu`. The default run reports training-mean MSE 1.0056 and held-out RMSE 0.0133. Run `linea test examples/sensor_regression.lin` to check the uneven batches, custom loss, exact continuation and weights-only transfer.
+- [temporal_classifier.lin](temporal_classifier.lin) learns a shared filter on successive two-channel changes. Each pair ends at the same observation, so a last-step classifier can only get one of the pair right. Run `linea run examples/temporal_classifier.lin -- --device cpu`. The default run reports 50% for the baseline and 100% for the temporal model. Shuffling the three time steps independently in each held-out sequence with seed 2027 reduces accuracy to 53.1%.
 
 The XOR examples accept `--steps` or `-n` with a positive update count. For
 example, run `linea run examples/xor_basic.lin -- --cpu -n 150`. The interactive
 classifier also accepts a pair of literal bits, as in
 `linea run examples/nn_classifier.lin -- --device cpu 1 0`.
 
-For MNIST, use `linea run examples/mnist/ -- ./data --updates 100 --save first.safetensors`.
-Continue with `--resume first.safetensors --save next.safetensors`. The checkpoint
-supplies the sampler state, so an explicit `--seed` conflicts with `--resume`.
-Use `--eval-batches` to select 1 to 100 held-out batches of 100 images.
+For MNIST, decompress the official IDX files into `./data`. Keep the names
+`train-images-idx3-ubyte`, `train-labels-idx1-ubyte`, `t10k-images-idx3-ubyte`
+and `t10k-labels-idx1-ubyte`. The loader checks the headers, image dimensions,
+split sizes, file lengths and label ranges before training.
+
+```fish
+linea run examples/mnist/ -- ./data --device cpu --updates 100 --save first.safetensors
+linea run examples/mnist/ -- ./data --device metal --updates 100 --resume first.safetensors --save next.safetensors
+```
+
+The checkpoint supplies the sampler state, so an explicit `--seed` conflicts
+with `--resume`. Changing the training bytes invalidates the checkpoint.
+The program reports loss and accuracy before and after training on the same
+held-out images. Use `--eval-batches` to select 1 to 100 batches of 100 images.
+
+For a real-data check, use seed 42, 1,800 updates and all 100 evaluation
+batches. Require a lower held-out loss and at least 95% accuracy on the 10,000
+test images. This allows at most 500 errors after three passes over the 60,000
+training images. The small synthetic IDX tests exercise loading and validation.
 
 XOR and MNIST default to CPU. Choose one of `--cpu`, `--gpu` or `--device`.
 Use `--help` for the available options or `--generate-completions fish` to

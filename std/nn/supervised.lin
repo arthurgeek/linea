@@ -91,7 +91,10 @@ impl SupervisedTrainer {
         defer let bindings = parameters.bind(&graph).map_err(|sink error| E.from(TrainingError.Graph(error)))?
         let input = &graph.input(inputs.as_slice().flatten(), shape).map_err(|sink error| E.from(TrainingError.Graph(error)))?
         let input_node = graph.node_id(input).map_err(|sink error| E.from(TrainingError.Graph(error)))?
-        let loss = classification_loss(&graph, bindings, input, labels.as_slice(), &forward).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+        let logits = &forward(&graph, bindings, input).map_err(|sink error| E.from(TrainingError.Graph(error)))?
+        let classes = graph.shape(logits).map_err(|sink error| E.from(TrainingError.Graph(error)))?[1]
+        validate_classification_batch(inputs.as_slice().flatten(), labels.as_slice(), classes).map_err(|sink error| E.from(error))?
+        let loss = &graph.cross_entropy(logits, labels.as_slice()).map_err(|sink error| E.from(TrainingError.Graph(error)))?
         match read device {
             Some(accelerator) => {
                 defer var target_values: mem.Vec[UInt32] = mem.Vec.new()
@@ -104,6 +107,7 @@ impl SupervisedTrainer {
                 for index in UInt64(0)..updates {
                     if changing && index != 0 {
                         &sample(index, &inputs, &labels)?
+                        validate_classification_batch(inputs.as_slice().flatten(), labels.as_slice(), classes).map_err(|sink error| E.from(error))?
                         &resident.refresh_supervised_batch(accelerator, slot, inputs.as_slice().flatten(), labels.as_slice()).map_err(|sink error| E.from(error))?
                     }
                     let _ = &resident.step_fixed(accelerator, rows).map_err(|sink error| E.from(error))?
@@ -117,6 +121,7 @@ impl SupervisedTrainer {
                 for index in UInt64(0)..updates {
                     if changing && index != 0 {
                         &sample(index, &inputs, &labels)?
+                        validate_classification_batch(inputs.as_slice().flatten(), labels.as_slice(), classes).map_err(|sink error| E.from(error))?
                         &cpu.refresh_features(slot, inputs.as_slice().flatten()).map_err(|sink error| E.from(error))?
                     }
                     &cpu.refresh_weights(parameters).map_err(|sink error| E.from(error))?
@@ -140,9 +145,16 @@ fn feature_binding(program: tensor.MatrixProgram, node: UInt64) -> Option[UInt64
     .None
 }
 
-fn classification_loss[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value, targets: mem.Slice[UInt32], inout forward: F) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-    let logits = &forward(&graph, bindings, input)?
-    &graph.cross_entropy(logits, targets)
+fn validate_classification_batch(inputs: mem.Slice[Float32], labels: mem.Slice[UInt32], classes: UInt64) -> Result[(), TrainingError] {
+    for index in UInt64(0)..labels.length() {
+        if UInt64(labels[index]) >= classes {
+            return .Err(.InvalidState)
+        }
+    }
+    if !state_dict_finite(inputs) {
+        return .Err(.Nonfinite)
+    }
+    .Ok(())
 }
 
 test "supervised trainer retains optimizer clock and supports resumed CPU batches" {

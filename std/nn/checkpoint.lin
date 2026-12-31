@@ -25,7 +25,19 @@ pub enum CheckpointError {
 }
 
 fn valid_supervised_clock(objective: Str, updates: UInt64, samples: UInt64) -> Bool {
-    samples >= updates && (objective != "untrained-v1" || (updates == 0 && samples == 0))
+    if updates == 0 {
+        return samples == 0
+    }
+    objective != "untrained-v1" && samples >= updates
+}
+
+test "supervised sample clocks admit variable batches but no samples before the first update" {
+    testing.assert(valid_supervised_clock("manual-v1", 0, 0), "empty clock")?
+    testing.assert(!valid_supervised_clock("manual-v1", 0, 1), "sample without update")?
+    testing.assert(!valid_supervised_clock("manual-v1", 0, UInt64.max), "overflowed empty clock")?
+    testing.assert(!valid_supervised_clock("manual-v1", 10, 9), "fewer samples than updates")?
+    testing.assert(valid_supervised_clock("manual-v1", 10, 37), "variable batch history")?
+    testing.assert(!valid_supervised_clock("untrained-v1", 1, 1), "untrained model with a clock")
 }
 
 fn initial_moments(values: mem.Slice[Float32]) -> Bool {
@@ -660,6 +672,21 @@ test "supervised checkpoint restores moments, sampling cursor and exact CPU cont
     defer var sampler = num.EpochSampler.new(5, 42).unwrap()
     let _ = (&sampler.next[2]()).unwrap()
     let digest: [UInt8; 32] = mem.filled(12)
+    defer let initial = SupervisedTrainer.new(checkpoint_fixture(group)).unwrap()
+    defer let pristine = initial.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    // The last three payload tensors are the clock, permutation and digest.
+    // Mutate the sample word alone, leaving the update clock and moments zero.
+    let sample_word = pristine.length() - 32 - sampler.permutation().length() * 8 - 8
+    let raw = pristine.as_slice()
+    for byte in [UInt8(1), 255] {
+        defer var altered = mem.Vec.from_fn(raw.length(), [raw] |index| raw[index]).unwrap()
+        for index in UInt64(0)..8 {
+            altered[sample_word + index] = byte
+        }
+        defer let corrupted = safetensors.Archive.open(altered.as_slice()).unwrap()
+        defer let rejected = SupervisedTrainer.restore_checkpoint(checkpoint_fixture(group), corrupted, digest, sample_count: 5, batch_size: 2)
+        testing.assert(match read rejected { Err(Contract) => true, _ => false }, "accepted a zero-update archive with consumed samples")?
+    }
     defer let bytes = first.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
     defer let untrained = first.checkpoint(sampler, digest, batch_size: 2, objective: "untrained-v1")
     testing.assert(untrained.is_err(), "trained checkpoint claimed an untrained objective")?

@@ -635,21 +635,9 @@ test "Float32 exponential preserves special values and endpoint rounding" {
 }
 
 impl Float32 {
-    // Negate negative values and return positive zero for either zero, so
-    // the result never carries a sign. A NaN stays a NaN with its payload,
-    // and its sign bit is cleared, as IEEE 754's `abs` and Rust's
-    // `f32::abs` clear it.
+    // Clear only the sign, including on negative zero and signaling NaNs.
     pub fn abs(self: Self) -> Float32 {
-        if self.is_nan() {
-            let sign_bit: UInt32 = 2147483648
-            Float32.from_bits(self.to_bits() % sign_bit)
-        } else if self < 0.0 {
-            -self
-        } else if self == 0.0 {
-            0.0
-        } else {
-            self
-        }
+        Float32.from_bits(self.to_bits() & UInt32(2147483647))
     }
 }
 
@@ -663,6 +651,10 @@ test "a float32 absolute value drops the sign and keeps everything else" {
     let positive_nan: UInt32 = 2143289345
     testing.assert_eq(Float32.from_bits(negative_nan).abs().to_bits(), positive_nan, "the magnitude of a NaN kept its sign")?
     testing.assert_eq(Float32.from_bits(positive_nan).abs().to_bits(), positive_nan, "the magnitude of a positive NaN changed")?
+    for magnitude in [UInt32(0), 1, 8388607, 8388608, 2139095039, 2139095040, 2139095041, 2147483647] {
+        let negative = Float32.from_bits(magnitude + 2147483648)
+        testing.assert_eq(negative.abs().to_bits(), magnitude, "magnitude changed payload or exponent")?
+    }
     .Ok(())
 }
 

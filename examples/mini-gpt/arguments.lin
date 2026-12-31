@@ -90,6 +90,12 @@ struct TrainArguments {
     /// summarize pre-clip norms and clipping frequency
     @cli.option("--profile-gradients")
     profile_gradients: Bool,
+    /// skip this many new updates before measuring gradients
+    @cli.option("--profile-skip")
+    profile_skip: Option[UInt64],
+    /// number of gradient norms to collect (default at most 10000)
+    @cli.option("--profile-updates")
+    profile_updates: Option[UInt64],
     /// dropout probability
     @cli.option("--dropout")
     dropout: Option[Float32],

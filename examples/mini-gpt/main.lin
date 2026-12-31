@@ -10,11 +10,13 @@ import std.json
 import std.mem
 import std.nn
 import std.safetensors
+import std.task
 import std.tensor
 import std.text
 
 @derive(Display, Release, From[TrainError], From[DatasetError], From[nn.TrainingError], From[nn.CheckpointError], From[safetensors.ArchiveError], From[fs.ReadFileReason], From[fs.FsFailure], From[fs.PathError], From[gpu.GpuError], From[nn.ExecutionIdentityError], From[mem.Oom], From[io.IoError])
 enum AppError {
+    Task(@from task.PrepareError),
     Train(TrainError),
     Dataset(DatasetError),
     Training(nn.TrainingError),
@@ -57,7 +59,11 @@ fn report_json[T: json.Encode](report: T) -> Result[String, AppError] {
     .Ok(encoded)
 }
 
-fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, report_every: UInt64, destination: Str, export_path: Option[Str], device: Option[gpu.Device], identity: Str, events: TrainingEvents, profile_gradients: Bool = false) -> Result[UInt8, AppError] {
+fn train_session(sink session: DecoderSession, dataset: Dataset, invocation: TrainingInvocation, device: Option[gpu.Device], identity: Str, events: TrainingEvents) -> Result[UInt8, AppError] {
+    let steps = invocation.steps
+    let report_every = invocation.report_every
+    let destination = copy(invocation.destination)
+    let export_path = copy(invocation.export_path)
     defer let initial = session
     if steps > UInt64.max - initial.completed {
         return .Err(.Configuration)
@@ -70,15 +76,11 @@ fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, 
         }
         .Ok(())
     }
-    defer var profile = nn.GradientProfile.new(
-        if profile_gradients {
-            steps
-        } else {
-            UInt64(0)
-        },
-    )?
-    defer let trained = initial.train(dataset, steps, device, &progress, &profile, events: .Some(copy(events)))?
-    if profile_gradients {
+    defer var profile = nn.GradientProfile.window(invocation.profile_updates, skip: invocation.profile_skip)?
+    defer var artifacts = TrainingArtifacts.new()
+    defer let trained = initial.train(dataset, steps, device, &progress, &profile, &artifacts, events: .Some(copy(events)))?
+    let status = publish_training(trained, destination, export_path, identity, artifacts)?
+    if invocation.profile_updates != 0 {
         let summary = &profile.summary() else {
             return .Err(.Configuration)
         }
@@ -86,20 +88,60 @@ fn train_session(sink session: DecoderSession, dataset: Dataset, steps: UInt64, 
         io.println("gradient norm before clipping min {summary.minimum:.6} p50 {summary.p50:.6} p90 {summary.p90:.6} p99 {summary.p99:.6} max {summary.maximum:.6}")?
         io.println("clipped {summary.clipped} of {summary.updates} updates ({percent:.2}%)")?
     }
-    trained.save(fs.Path.from_str(destination)?, identity, policy: .CreateNew)?
-    io.println("saved {trained.completed} updates to {destination}")?
-    match read export_path {
-        Some(path) => {
-            export_model(trained, fs.Path.from_str(path)?, identity)?
-            io.println("exported model weights to {path}")?
+    .Ok(status)
+}
+
+fn publish_training(trained: DecoderSession, destination: Str, export_path: Option[Str], identity: Str, sink artifacts: TrainingArtifacts) -> Result[UInt8, AppError] {
+    let TrainingArtifacts { winner, best_failed, periodic_failed } = artifacts
+    defer let staged = winner
+    var incomplete = best_failed || periodic_failed
+    match trained.save(fs.Path.from_str(destination)?, identity, policy: .CreateNew) {
+        Ok(_) => io.println("saved {trained.completed} updates to {destination}").release(),
+        Err(error) => {
+            io.eprintln("completed {trained.completed} updates but could not save {destination} ({error})")
+            incomplete = true
+        },
+    }
+    match staged {
+        Some(file) => {
+            if best_failed {
+                file.release()
+            } else {
+                match file.publish() {
+                    Err(error) => {
+                        io.eprintln("could not publish {destination}.best.safetensors ({error})")
+                        incomplete = true
+                    },
+                    Ok(_) => (),
+                }
+            }
         },
         None => (),
     }
-    .Ok(0)
+    match read export_path {
+        Some(path) => {
+            match export_model(trained, fs.Path.from_str(path)?, identity) {
+                Ok(_) => io.println("exported model weights to {path}").release(),
+                Err(error) => {
+                    io.eprintln("could not export model weights to {path} ({error})")
+                    error.release()
+                    incomplete = true
+                },
+            }
+        },
+        None => (),
+    }
+    .Ok(
+        if incomplete {
+            UInt8(1)
+        } else {
+            UInt8(0)
+        },
+    )
 }
 
 fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) -> Result[CommandOutcome, AppError] where carries() {
-    let { corpus, destination, steps, report_every, events, profile_gradients, overrides, vocabulary_file, continuation, resume, initialize, export_path } = invocation
+    let { corpus, destination, steps, report_every: _, events, profile_skip: _, profile_updates: _, overrides, vocabulary_file, continuation, resume, initialize, export_path } = copy(invocation)
     let checkpoint = fs.Path.from_str(destination)?
     let export_file: Option[fs.Path] = match read export_path {
         Some(path) => .Some(fs.Path.from_str(path)?),
@@ -162,7 +204,6 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     if steps > UInt64.max - completed || completed + steps > UInt64.max / config.batch.effective() {
         return .Err(.Configuration)
     }
-    events.check_outputs(completed, steps, export_file)?
     if initialize.is_some() && base.geometry != config.geometry {
         return .Ok(.Usage(.InvalidValue("initial weights must match the requested architecture")))
     }
@@ -191,6 +232,7 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
         return .Ok(.Usage(.InvalidValue("initial weights must match the requested architecture")))
     }
     defer let dataset = Dataset.new(data.as_slice(), config.geometry.vocabulary, config.geometry.context, split: config.split)?
+    events.check_outputs(completed, steps, export_file)?
     defer let device = request.device.open()?
     defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
     let session = match read archive {
@@ -206,7 +248,7 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     }
     var schedule = events
     schedule.identity = identity.view()
-    let status = train_session(session, dataset, steps, report_every, destination, export_path, device, identity.view(), schedule, profile_gradients: profile_gradients)?
+    let status = train_session(session, dataset, invocation, device, identity.view(), schedule)?
     .Ok(.Exit(status))
 }
 
@@ -584,6 +626,19 @@ fn generate_command(sink invocation: GenerationInvocation, request: PolicyReques
         var diagnostics = io.stderr()
         io.line(encoded.view(), &diagnostics)?
     }
+    if count == 1 {
+        let DecoderModel { parameters, layers } = model
+        defer let definition = layers
+        let token = nn.generate_token(parameters, definition, tokens.as_slice(), config.geometry.context, key, sampling, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
+        var output = io.stdout()
+        let _ = io.write_all(&output, [vocabulary.token_byte(token).unwrap()].as_slice()) else |failure| {
+            let reason = copy(failure.reason) else {
+                return .Err(.RawOutput)
+            }
+            return .Err(.Output(reason))
+        }
+        return .Ok(.Exit(0))
+    }
     if !buffered {
         defer var receiver = TokenOutput { vocabulary, output = io.stdout(), failure = .None }
         let accepted = nn.generate_tokens_into(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, &receiver, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
@@ -643,6 +698,17 @@ fn report_command(schema: cli.ArgumentSchema[DecoderArguments], args: env.Args, 
 }
 
 fn main() -> Result[UInt8, AppError] {
+    // One loop for the command. Repeated numerical traversals reuse its
+    // carriers while each operation still observes its own worker limit.
+    let carriers = env.available_parallelism()
+    if carriers <= 1 {
+        return run_command()
+    }
+    let execution = io.Loop.open(carriers: carriers)?
+    task.run_on(execution, sink [] || run_command())?
+}
+
+fn run_command() -> Result[UInt8, AppError] {
     let args = env.args()
     defer let schema = cli.argument_schema[DecoderArguments]() else |error| {
         io.eprintln("error: {error}")

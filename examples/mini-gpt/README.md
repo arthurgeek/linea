@@ -57,6 +57,11 @@ before the optimizer update. The learning rate rises to 0.001 at update 101
 and decays on a cosine schedule toward 0.0001. The default 5,000 updates
 each score 64 windows of 256 targets, in physical batches of eight windows.
 
+On multicore hosts the command runs on one fiber loop sized to the available
+processors. CPU tensor operations inherit that loop and reuse its carrier
+threads across layers and updates. The training option `--workers` still
+limits the jobs in each parallel operation. The loop lives until process exit.
+
 For a short CPU trial, use a smaller geometry and a fresh destination.
 
 ```fish
@@ -121,14 +126,16 @@ tokens, entropy divided by the log of the visible key count, and the
 mean probability and peak frequency of the immediately preceding token.
 Entropy and previous-token statistics exclude the first query of each window.
 The forward plan retains the selected matrices. CPU profiling reads views of
-those outputs directly. GPU profiling reduces activation RMS and zero counts
-on the device and downloads one layer of residuals and attention probabilities
-at a time. For eight windows at the default geometry, the six selected matrices
-hold 36 MiB per layer. The four residual matrices and attention probabilities
-account for 24 MiB of host staging per layer with all queries selected.
-For a restricted query population, the GPU gathers only the requested
-attention rows before download. Each retained query still has all key
-positions. This reduces the transfer, while the forward plan still retains
+those outputs directly. GPU profiling reduces activations, residual pairs
+and attention rows on the device. The host normally receives eight Float32
+values per residual pair and token, and five Float32 values and a UInt64
+per selected attention query and head. A numerically extreme residual pair
+or an ambiguous probability sum can trigger a wider host calculation.
+For eight windows at the default geometry, the six selected matrices hold
+36 MiB per layer. The residual and attention statistics account for
+464 KiB of ordinary readback per layer with all queries selected, excluding
+activation statistics and exceptional checks. Restricting the query population
+reduces the number of attention rows gathered. The forward plan retains
 the full attention matrix.
 
 ```fish
@@ -177,11 +184,16 @@ update divisible by N. With destination `run`, update 500 writes
 `run.step500.safetensors`. Use `--evaluate-every N` to score the training
 split's held-out validation data at the same kind of boundary. Add
 `--keep-best` to save the lowest validation loss in this training segment
-to `run.best.safetensors`. The winning archive stays in memory until the
-segment completes. Publication creates the file atomically and refuses an
-existing destination, including one created during training. Periodic
-checkpoints are published at their scheduled updates. The final checkpoint still
-goes to the requested destination. The training plan stays prepared across
+to `run.best.safetensors`. The first improvement creates a private file beside
+the destination and prints its recovery name on stderr. Each improvement
+atomically replaces that file. After an interruption, use the staged file
+with `describe` or `--resume`. On completion MiniGPT attempts the final
+checkpoint, best checkpoint and weights export independently. It reports
+each failure and returns a nonzero status for partial publication. If another
+writer claims the best path, the winning archive stays at its recovery name.
+All public destinations require new files. If publication of a periodic
+checkpoint fails, training continues and reports partial publication at exit.
+The training plan stays prepared across
 these events. GPU validation copies the updated weights on the device for an
 independent inference plan. Resumable checkpoints, including a new best
 checkpoint, also download the optimizer moments.
@@ -201,5 +213,8 @@ the minimum, nearest-rank p50, p90, p99 and maximum global L2 norm of the
 averaged gradient before clipping. The summary counts published updates
 with an applied multiplier below one, including a zero count when clipping
 is disabled. On resume the interval covers only the newly requested steps.
-Profiling reserves one Float64 per update and adds device reductions and
-scalar readbacks on GPU.
+The default window covers at most the first 10,000 new updates. Use
+`--profile-gradients --profile-skip 1000 --profile-updates 100` to measure
+updates 1001 through 1100 of this segment. Set `--profile-updates` to the
+requested step count for a full run. Profiling reserves one Float64 per
+observed update and adds device reductions and scalar readbacks on GPU.

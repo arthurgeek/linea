@@ -2,7 +2,6 @@
 import std.cli
 import std.fmt
 import std.text
-import std.gpu
 import std.io
 import std.nn
 import std.tensor
@@ -22,8 +21,8 @@ type Steps = UInt64 where it in 1..=18446744073709551615
 @derive(Release, cli.Arguments)
 @cli.command(name: "xor_basic", about: "Learn XOR with seeded layers.")
 struct Options {
-    @cli.option("--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
-    device: Option[gpu.DeviceRequest],
+    @cli.flatten
+    device: nn.DeviceOptions,
     @cli.option("--steps", short: "-n")
     steps: Steps = Steps(150),
 }
@@ -33,7 +32,10 @@ fn main() -> Result[UInt8, XorError] {
         Run(values) => values,
         Exit(status) => return .Ok(status),
     }
-    let request = copy(options.device).unwrap_or(gpu.DeviceRequest.Cpu)
+    let request = options.device.request() else |error| {
+        io.eprintln("error: {error}")
+        return .Ok(64)
+    }
     let Steps(steps) = copy(options.steps)
     let inputs = [[Float32(0.0), 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
     let labels = [UInt32(0), 1, 1, 0]
