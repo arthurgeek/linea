@@ -180,6 +180,13 @@ known capable device:
 fish build/qualification/profile-gpu.fish (which linea) --require-calibration
 ```
 
+Inside the development shell, `linea --print-compiler-path` resolves the
+checkout's selected executable. The qualification scripts record its path
+and SHA-256, then check the digest again after execution. They also save
+the checkout revision, tracked patch and untracked file names. The checkout
+revision describes the sources at capture time. Use `linea-update` to build
+the release compiler from that checkout before collecting a new run.
+
 On the M1 Pro the isolated fixture preserved all 60 GPU records under a
 64-event capacity, captured two valid clock samples and labeled every recorded
 dispatch. The full optimized V9 physical-eight two-update profile retained

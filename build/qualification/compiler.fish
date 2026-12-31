@@ -1,0 +1,18 @@
+# Capture the executable that will actually run. A development shell exposes
+# a launcher, whose bytes are independent of the compiler it selects.
+function qualification_compiler -a requested destination
+    set -l compiler (realpath "$requested"); or return 1
+    set -l launcher (realpath build/bin/linea); or return 1
+    if test "$compiler" = "$launcher"
+        set compiler ("$launcher" --print-compiler-path); or return 1
+        set compiler (realpath "$compiler"); or return 1
+    end
+    test -f "$compiler"; and test -x "$compiler"; or return 1
+    set -l revision (git rev-parse --verify HEAD); or return 1
+    printf '%s\n' "$compiler" > "$destination/compiler.path"; or return 1
+    printf '%s\n' "$revision" > "$destination/checkout.revision"; or return 1
+    git diff --binary HEAD -- > "$destination/checkout.patch"; or return 1
+    git ls-files --others --exclude-standard > "$destination/checkout.untracked"; or return 1
+    shasum -a 256 "$compiler" > "$destination/compiler.sha256"; or return 1
+    printf '%s\n' "$compiler"
+end

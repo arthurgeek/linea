@@ -1,7 +1,7 @@
 #!/usr/bin/env fish
 # Physical GPU qualification for independent recording capacity and shader IDs.
 # Run serially on an idle device inside nix develop.
-set -l compiler (realpath "$argv[1]"); or exit 2
+source build/qualification/compiler.fish; or exit 2
 set -l require_calibration 0
 if contains -- --require-calibration $argv[2..-1]
     set require_calibration 1
@@ -11,6 +11,7 @@ if set -q LINEA_PROFILE_SUBMISSION_CREDITS
     set expected_credits $LINEA_PROFILE_SUBMISSION_CREDITS
 end
 set -l destination (mktemp -d); or exit 1
+set -l compiler (qualification_compiler "$argv[1]" "$destination"); or exit 2
 set -l trace "$destination/calibration.json"
 env LINEA_PROFILE_CAPACITY=64 LINEA_PROFILE_LABELS=1 "$compiler" profile -O3 runtime/tests/gpu_runtime/profile_calibration.lin --gpu --trace "$trace"; or exit 1
 jq -e --argjson required "$require_calibration" --argjson credits "$expected_credits" '
@@ -84,3 +85,4 @@ if env LINEA_PROFILE_TIMESTAMPS=invalid "$compiler" profile -O3 runtime/tests/gp
 end
 not test -e "$invalid"; or exit 1
 grep -Fq 'invalid LINEA_PROFILE_TIMESTAMPS (0 or 1)' "$destination/invalid.stderr"; or exit 1
+shasum -a 256 -c "$destination/compiler.sha256"; or exit 1

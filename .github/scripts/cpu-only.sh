@@ -14,6 +14,10 @@ if LINEA_RELEASE_PREFIX="$PWD/zig-out/release" linea --help >/dev/null 2>&1; the
   echo 'CPU shell accepted a mismatched release prefix' >&2
   exit 1
 fi
+if LINEA_RELEASE_PREFIX="$PWD/zig-out/release" linea --print-compiler-path >/dev/null 2>&1; then
+  echo 'CPU shell reported a compiler from a mismatched prefix' >&2
+  exit 1
+fi
 if test "${1-}" = --check-shell; then
   echo 'CPU shell retains common checkout setup'
   exit 0
