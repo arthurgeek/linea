@@ -45,6 +45,14 @@ the resolved device, numerical policy and sampling settings to stderr.
 
 ## Architecture and training
 
+Start with [model.lin](model.lin) to see the model declaration.
+`architecture` selects the dimensions, activation, normalization epsilon
+and weight tying. `build_decoder` uses the same declaration for a seeded
+model and for weights read from an archive. The shared
+[`DecoderArchitecture.build`](../../std/nn/decoder_model.lin) constructs
+the layers and registers the parameters. [training.lin](training.lin)
+connects the resulting model to the sampler and optimizer.
+
 The default model has 256 positions, width 384, six pre-normalized blocks,
 six 64-wide attention heads, and a 1,536-wide GELU feed-forward layer.
 It uses learned absolute positions, gain-only layer normalization with
