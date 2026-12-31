@@ -480,6 +480,20 @@ impl[T: Copyable, let count: UInt64, S: FeatureShape] SampleTarget[S] for [T; co
     }
 }
 
+impl SampleTarget[Features[1]] for Float32 {
+    fn empty() -> Self {
+        0.0
+    }
+
+    fn objective() -> TrainingObjective {
+        .MeanSquaredError
+    }
+
+    fn binding[let rows: UInt64](values: [Self; rows]) -> StreamBinding[rows] where borrows(values) {
+        .Values(values.as_slice())
+    }
+}
+
 impl[let classes: UInt64] SampleTarget[Features[classes]] for UInt32 {
     fn empty() -> Self {
         0
@@ -1044,6 +1058,35 @@ fn changing_regression(device: gpu.DeviceRequest) -> Result[(), testing.Failure]
     let reference = expected.session.optimizer_state().states()
     testing.assert_eq(observed[0].first_moment(), reference[0].first_moment(), "continuous first moment")?
     testing.assert_eq(observed[0].second_moment(), reference[0].second_moment(), "continuous second moment")
+}
+
+test "scalar sampled regression agrees with fixed and streamed targets" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    let inputs = [[Float32(1.0)], [2.0]]
+    let targets = [Float32(0.0), 3.0]
+    defer let fixed = train_model(seeded_dense[1, 1]("output"), group).unwrap().fit_regression(inputs, [[Float32(0.0)], [3.0]], updates: 1).unwrap()
+    let features: Batch[Features[1], 2] = Batch.from_slice(inputs.as_slice().flatten()).unwrap()
+    let expected: Batch[Features[1], 2] = Batch.from_slice(targets.as_slice()).unwrap()
+    var source = inout [features, expected] |_index: UInt64| -> Result[(Batch[Features[1], 2], Batch[Features[1], 2]), FixedStepError] where borrows(features, expected) {
+        .Ok((copy(features), copy(expected)))
+    }
+    defer let streamed = train_model(seeded_dense[1, 1]("output"), group).unwrap().fit_source(&source, updates: 1).unwrap()
+    defer var sampler = num.EpochSampler.new(2, 42).unwrap()
+    var sample = inout [inputs, targets] |_indices: [UInt64; 2], inout x: [[Float32; 1]; 2], inout y: [Float32; 2]| -> Result[(), SampledStepError] {
+        x = copy(inputs)
+        y = copy(targets)
+        .Ok(())
+    }
+    let (model, error) = train_model(seeded_dense[1, 1]("output"), group).unwrap().fit_sampled(&sampler, &sample, updates: 1).unwrap()
+    defer let sampled = model
+    defer error.release()
+    testing.assert(error.is_none(), "scalar target was rejected")?
+    let digest: [UInt8; 32] = mem.filled(3)
+    defer let direct = fixed.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    defer let stream = streamed.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    defer let result = sampled.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    testing.assert_eq(result.as_slice(), direct.as_slice(), "scalar targets changed training state")?
+    testing.assert_eq(result.as_slice(), stream.as_slice(), "streamed and sampled targets differ")
 }
 
 test "regression CPU averages over rows and outputs and rejects nonscalar objectives" {
