@@ -256,6 +256,19 @@ fn check_profile(device: Option[gpu.Device]) -> Result[(), testing.Failure] {
     defer let expected = model.layers.profile(model.parameters, ids.as_slice(), 2, 3, cpu, numerics: .Strict).unwrap()
     defer let actual = model.layers.profile(model.parameters, ids.as_slice(), 2, 3, device, numerics: .Strict).unwrap()
     defer let details = model.layers.profile_details(model.parameters, ids.as_slice(), 2, 3, device, numerics: .Strict).unwrap()
+    let ranges = [nn.AttentionQueryRange { first = 0, end = 1 }, .{ first = 1, end = 3 }]
+    defer let scoped_cpu = model.layers.profile_details(model.parameters, ids.as_slice(), 2, 3, cpu, numerics: .Strict, attention_queries: .Some(ranges.as_slice())).unwrap()
+    defer let scoped_device = model.layers.profile_details(model.parameters, ids.as_slice(), 2, 3, device, numerics: .Strict, attention_queries: .Some(ranges.as_slice())).unwrap()
+    for layer in UInt64(0)..geometry.depth {
+        for head in UInt64(0)..geometry.heads {
+            let reference = copy(scoped_cpu[layer].heads[head])
+            let selected = copy(scoped_device[layer].heads[head])
+            testing.assert_close(selected.mean_distance, reference.mean_distance, .Absolute(0.00001), "scoped query distance")?
+            testing.assert_close(selected.mean_peak, reference.mean_peak, .Absolute(0.00001), "scoped query peak")?
+            testing.assert_close(copy(selected.normalized_entropy).unwrap(), copy(reference.normalized_entropy).unwrap(), .Absolute(0.00001), "scoped query entropy")?
+            testing.assert_close(copy(selected.previous_mass).unwrap(), copy(reference.previous_mass).unwrap(), .Absolute(0.00001), "scoped previous mass")?
+        }
+    }
     testing.assert_eq(actual.length(), UInt64(2), "layer count")?
     testing.assert_eq(details.length(), actual.length(), "detailed layer count")?
     for layer in UInt64(0)..actual.length() {

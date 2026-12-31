@@ -180,28 +180,65 @@ pub struct AttentionQueryRange {
     end: UInt64,
 }
 
+// Count the selected queries in one head, validating the ranges before
+// either collecting host statistics or scheduling a device gather.
+fn selected_queries(windows: UInt64, span: UInt64, queries: Option[mem.Slice[AttentionQueryRange]]) -> Result[UInt64, TrainingError] {
+    let ranges = copy(queries) else {
+        let count = tensor.element_count([windows, span]) else {
+            return .Err(.InvalidState)
+        }
+        return .Ok(count)
+    }
+    if ranges.length() != windows {
+        return .Err(.InvalidState)
+    }
+    var total = UInt64(0)
+    for interval in ranges {
+        if interval.first >= interval.end || interval.end > span || interval.end - interval.first > UInt64.max - total {
+            return .Err(.InvalidState)
+        }
+        total += interval.end - interval.first
+    }
+    .Ok(total)
+}
+
+// Preserve window, head and query order. A full selection needs no extra
+// dispatch or indices. Each retained row still has its original key positions.
+fn attention_rows(windows: UInt64, heads: UInt64, span: UInt64, queries: Option[mem.Slice[AttentionQueryRange]]) -> Result[mem.Vec[UInt32], TrainingError] {
+    defer var indices: mem.Vec[UInt32] = mem.Vec.new()
+    let ranges = copy(queries) else {
+        return .Ok(indices)
+    }
+    let rows = tensor.element_count([windows, heads, span]) else {
+        return .Err(.InvalidState)
+    }
+    let selected = selected_queries(windows, span, queries)? * heads
+    if selected == rows || rows > UInt64(UInt32.max) {
+        return .Ok(indices)
+    }
+    &indices.reserve(selected)?
+    for window in UInt64(0)..windows {
+        let interval = copy(ranges[window])
+        for head in UInt64(0)..heads {
+            let first = (window * heads + head) * span
+            for query in interval.first..interval.end {
+                &indices.push(UInt32(first + query)).unwrap()
+            }
+        }
+    }
+    .Ok(indices)
+}
+
 // Each plane is one window and one head. Single-key queries contribute to
 // peak and distance, but have neither normalized entropy nor a previous key.
 fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UInt64, queries: Option[mem.Slice[AttentionQueryRange]] = .None) -> Result[mem.Vec[DecoderHeadProfile], TrainingError] {
     let rows = tensor.element_count([windows, heads, span]) else {
         return .Err(.InvalidState)
     }
-    if rows == 0 || matrix.dimensions() != [rows, span] {
+    let selected = selected_queries(windows, span, queries)? * heads
+    let compact = matrix.dimensions() == [selected, span]
+    if rows == 0 || (!compact && matrix.dimensions() != [rows, span]) {
         return .Err(.InvalidState)
-    }
-    match read queries {
-        None => (),
-        Some(ranges) => {
-            if ranges.length() != windows {
-                return .Err(.InvalidState)
-            }
-            for i in UInt64(0)..windows {
-                let interval = copy(ranges[i])
-                if interval.first >= interval.end || interval.end > span {
-                    return .Err(.InvalidState)
-                }
-            }
-        },
     }
     defer var result: mem.Vec[DecoderHeadProfile] = mem.Vec.new()
     &result.reserve(heads)?
@@ -210,6 +247,7 @@ fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UI
         var previous = Float64(0.0)
         var peaks = UInt64(0)
         var eligible = UInt64(0)
+        var packed = UInt64(0)
         for window in UInt64(0)..windows {
             let first = (window * heads + head) * span
             let interval: AttentionQueryRange = match read queries {
@@ -217,7 +255,12 @@ fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UI
                 Some(ranges) => copy(ranges[window]),
             }
             for query in interval.first..interval.end {
-                let values = matrix.values().subspan((first + query) * span, span).unwrap()
+                let row_index = if compact {
+                    packed + head * (interval.end - interval.first) + (query - interval.first)
+                } else {
+                    first + query
+                }
+                let values = matrix.values().subspan(row_index * span, span).unwrap()
                 let row = tensor.CausalAttentionRow.new(values, query, 0.00001).map_err(|sink _error| TrainingError.InvalidState)?
                 &pool.include(row).map_err(|sink _error| TrainingError.InvalidState)?
                 if query > 0 {
@@ -228,6 +271,7 @@ fn head_profiles(matrix: ProfileMatrix, windows: UInt64, heads: UInt64, span: UI
                     }
                 }
             }
+            packed += heads * (interval.end - interval.first)
         }
         &result.push(
             .{
@@ -278,13 +322,14 @@ impl CausalDecoder {
                 let observations = head_profiles(branches[4], windows, heads, span, queries: attention_queries)?
                 .Ok(.{ summary, input_variance, after_attention_variance, heads = observations })
             },
+            attention_queries: attention_queries,
         )
     }
 
     // The forward plan retains the observed outputs. On a device the
     // activation matrix stays resident. Only residuals and, for detailed
     // profiles, the current layer's attention probabilities reach the host.
-    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[ProfileMatrix], activation: ActivationStatistics) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
+    fn profile_layers[T: Owned + Release, F: fn(branches: mem.Slice[ProfileMatrix], activation: ActivationStatistics) -> Result[T, TrainingError] where carries()](self: Self, model: Parameters, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, mode: DecoderCapture, summarize: F, attention_queries: Option[mem.Slice[AttentionQueryRange]] = .None) -> Result[mem.Vec[T, mem.SystemAllocator], TrainingError] {
         var scope = GraphScope.new()
         defer var graph = &scope.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, training: false)
         defer let bindings = model.bind(&graph, shapes_only: true)?
@@ -338,6 +383,7 @@ impl CausalDecoder {
                     return .Err(.InvalidState)
                 }
                 primary.wait()?.release()
+                defer let queries = attention_rows(windows, self.geometry.heads, span, attention_queries)?
                 defer var values: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
                 &values.reserve(count - 1)?
                 for layer in UInt64(0)..layers {
@@ -350,7 +396,11 @@ impl CausalDecoder {
                             activation = .Some(resident_activation(pending)?)
                             continue
                         }
-                        defer let matrix = pending.wait()?
+                        defer let matrix = if slot == 5 && queries.length() != 0 {
+                            pending.then_gather_rows(queries.as_slice())?.wait()?
+                        } else {
+                            pending.wait()?
+                        }
                         &values.push(tensor.cpu_matrix_from_vec(gpu.download(matrix)?, matrix.dimensions())?).unwrap()
                     }
                     let empty: [Float32; 0] = []
@@ -415,6 +465,12 @@ test "decoder profile separates heads across windows and excludes the first quer
     defer let scoped = head_profiles(matrix.view(), 2, 2, 2, queries: .Some(selected.as_slice())).unwrap()
     testing.assert_eq(scoped[0].mean_distance, Float64(0.25), "selected queries")?
     testing.assert_eq(copy(scoped[0].previous_mass).unwrap(), Float64(0.5), "one eligible query")?
+    defer let ids = attention_rows(2, 2, 2, .Some(selected.as_slice())).unwrap()
+    testing.assert_eq(ids.as_slice(), [UInt32(0), 2, 5, 7].as_slice(), "packed query positions")?
+    defer let packed = tensor.matrix([[Float32(1.0), 0.0], [1.0, 0.0], [0.5, 0.5], [0.0, 1.0]]).unwrap()
+    defer let compact = head_profiles(packed.view(), 2, 2, 2, queries: .Some(selected.as_slice())).unwrap()
+    testing.assert_eq(compact[0].mean_distance, scoped[0].mean_distance, "packed head distance")?
+    testing.assert_eq(compact[1].mean_peak, scoped[1].mean_peak, "packed peak")?
     let first_only = [AttentionQueryRange { first = 0, end = 1 }, .{ first = 0, end = 1 }]
     defer let initial = head_profiles(matrix.view(), 2, 2, 2, queries: .Some(first_only.as_slice())).unwrap()
     testing.assert(initial[0].previous_mass.is_none() && initial[0].normalized_entropy.is_none(), "only first queries")?

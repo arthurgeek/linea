@@ -125,7 +125,11 @@ those outputs directly. GPU profiling reduces activation RMS and zero counts
 on the device and downloads one layer of residuals and attention probabilities
 at a time. For eight windows at the default geometry, the six selected matrices
 hold 36 MiB per layer. The four residual matrices and attention probabilities
-account for 24 MiB of host staging per layer in a detailed GPU profile.
+account for 24 MiB of host staging per layer with all queries selected.
+For a restricted query population, the GPU gathers only the requested
+attention rows before download. Each retained query still has all key
+positions. This reduces the transfer, while the forward plan still retains
+the full attention matrix.
 
 ```fish
 ./mini-gpt describe step100.safetensors
