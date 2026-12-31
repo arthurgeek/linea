@@ -31,17 +31,10 @@ int main(void) {
     assert(linea_gpu_buffer_read(0, 0, 0) == -ENODEV);
     assert(linea_gpu_submit(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_ready(0) == -ENODEV);
-    assert(linea_gpu_row_softmax_available(0, 5) == 0);
-    assert(linea_gpu_row_softmax_retained(0, 0, 0, 0, 0, 0, 5, 1) == -ENODEV);
-    assert(linea_gpu_finite_pair_available(0, 0, 0, 0) == 0);
-    assert(linea_gpu_finite_accumulate_available(0, 0, 0, 0) == 0);
-    assert(linea_gpu_finite_pair_retained(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
-    assert(linea_gpu_finite_accumulate_retained(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_zip_uniform_chain(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_zip_uniform_shared(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_uniform_map_group(0, 0) == -ENODEV);
     assert(linea_gpu_uniform_zip_program(0, 0, 0, 0, 0, 0) == -ENODEV);
-    assert(linea_gpu_finite_accumulate_group(0, 0, 0) == -ENODEV);
     assert(linea_gpu_wait(0) == -ENODEV);
     assert(linea_gpu_submission_retain_output(0, 0) == -ENODEV);
     assert(linea_gpu_buffer_like(0) == -ENODEV);

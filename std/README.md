@@ -123,12 +123,8 @@ Empty or unaligned extents fall back to the ordered fold. GPU pending matrices
 offer `then_sum_axis_blocked`, and retained inputs offer `sum_axis_blocked`.
 These forms keep intermediate sums resident and preserve dependency failure
 propagation. The grouping can change the result bits relative to the generic
-seeded fold. Regular ordered Float32 addition folds can use a native Metal
-prefix that preserves each scalar rounding and continues with the original
-checked addition at the first refused term. Ordinary and compensated sums
-retain their respective orders, initial values and exceptional-value
-contracts. Unsupported providers and other callbacks retain the portable
-fold.
+seeded fold. Ordinary and compensated sums retain their respective orders,
+initial values and exceptional-value contracts on every backend.
 
 A signature spells out a fact the programmer decides: which allocator a
 container takes memory from, whether an argument is lent with `inout` or given
@@ -968,8 +964,8 @@ independent gradient-mean maps into one command, preserving the existing
 rounded scale and division and each output generation. The trainer reuses
 the host group capacity across steps. Portable execution uses the same
 preallocated destinations and individual maps. `gpu.FiniteCheck.including_pair`
-checks two equally shaped retained outputs with one native exact Boolean
-reduction where available, retaining the ordinary portable reduction path.
+checks two equally shaped retained outputs through the same resident
+reductions used for individual inputs.
 The resident trainer pairs the moments and, when clipping is disabled,
 the original gradient with its prospective weight. `download` consumes the completed
 trainer and restores its moments into a host checkpoint group. A failed
@@ -1755,12 +1751,9 @@ its slope at the newly supplied preactivation. `tensor.gelu_slope` is
 the derivative of Gaussian-CDF GELU. `tensor.relu_slope` returns one
 for positive inputs and zero otherwise, including at zero. The named
 rules use the same slope multiplication as `map_with_derivative`.
-Use `.GeluAccelerated` to permit the qualified full-precision Gaussian-CDF
-algorithm of [ADR 0372](../docs/adr/0372-recorded-gelu-admits-a-qualified-gaussian-cdf-algorithm.md).
-Its selected native replay can use fused Float32 arithmetic to compute the
-value and slope together within the documented error limits. Other inputs
-and unsupported execution paths use the strict algorithm. The selected
-activation policy is part of the recorded graph.
+Both `.Gelu` and `.GeluAccelerated` use the Linea Gaussian-CDF value
+and slope. The graph preserves the requested policy. A split map can
+produce both components in one pass.
 An arbitrary callback passed to `map_with_derivative` works for eager
 backward and fixed-recording pullbacks. Matrix compilation rejects it
 because recorded numeric slopes cannot determine a new input's slope.
@@ -1807,30 +1800,9 @@ accelerated matrix products while preserving their logical shape. Explicit
 arena budgets use the original product layout. Integer and other element
 types retain their existing contracts.
 
-On qualified Apple Silicon CPUs, eligible accelerated Float32 products use
-the system Accelerate provider or a direct SIMD projection. The runtime
-resolves the BLAS entry from the system BLAS library first, with the full
-Accelerate framework as a fallback. The direct projection handles
-an unbatched single row against transposed weights with a contraction length
-divisible by 16 and at most 2048 output columns. It checks weights during
-the dot product and publishes the private result only after every operand
-passes. Accelerate checks both operands before writing. It can use the
-original transposed layout for short unbatched projections with at least
-131072 elements in the right operand, avoiding a full transpose even below
-the general work threshold. Batched products can also use Accelerate at
-65536 multiply-adds per plane and 1048576 across the batch. With at least
-four planes the thresholds are 16384 per plane and 131072 across the batch.
-Strict products, rejected
-operands and unsupported systems use the portable implementation, which
-interleaves independent output columns while preserving ordered
-contractions. Float64 and checked integer arithmetic keep their existing
-contracts. Compiled epilogues run in output row order.
-
-For an isolated measurement, read `tensor.cpu_matrix_admissions()` and
-`tensor.cpu_direct_row_admissions()` before and after execution. The first
-counts all native products and the second counts the direct SIMD subset.
-The difference between their deltas counts Accelerate products. Both counters
-cover the process, so unrelated concurrent work contributes to the totals.
+Both CPU policies use the same ordered Linea contraction. The CPU implementation
+interleaves independent output columns and preserves the order of each dot
+product. There is no external matrix provider on this path.
 
 For a plain heap-backed CPU product, `left.batched_matmul_with_policy(right,
 policy: .Threads(4))` uses disjoint output-row views for the portable
@@ -1848,14 +1820,11 @@ and uses the ordered kernel. See [ADR 0452](../docs/adr/0452-strict-recorded-con
 context and work per row. For the ordered implementation, `.Sequential` and
 `.Threads(1)` select the ordinary serial product, as do checked integer
 products and empty contractions.
-The native provider manages its own internal workers within the synchronous
-product call. Compiled epilogues remain sequential.
+Compiled epilogues remain sequential.
 
-The eager CPU tape uses the selected matrix arithmetic contract for forward
-products and both adjoints. Accelerated products can use direct transpose
-flags and independently contracted contributions. Strict also blocks
-sufficiently large matrix-product pullbacks with distinct operand nodes.
-Each strict contraction starts at its existing adjoint and visits the same
+The eager CPU tape uses ordered products and adjoints under both policies.
+For sufficiently large products it blocks the pullback of distinct operands.
+Each contraction starts at its existing adjoint and visits the same
 terms in the original order. It transposes the
 right operand per batch and product node, and snapshots the incoming
 derivative into a second reusable scratch buffer. The other gradient reads
@@ -2189,20 +2158,12 @@ Reset makes old rows invisible and retains their storage.
 ### Recorded softmax arithmetic
 
 `stacked_causal_softmax(input)` and `masked_softmax(input, axis, excluded)`
-inherit the tape's Accelerated policy by default, permitting the qualified
-stable row algorithm for contiguous last-axis masks. Pass
-`arithmetic: .Some(.Strict)` for the existing ordered operation.
-Unmasked forward and other axes retain the portable algorithm. The native Metal provider can fuse
-masked normalization for contiguous rows of up to 256 Float32 elements.
-Other providers execute the portable strict composition. The saved forward
-probabilities and requested policy also guide the adjoint. Native Metal
-can fuse the accelerated row dot, with exact ordered fallback on rejected
-rows. Rejected rows compute independently rounded products in parallel
-and add them in original column order, using the exact scalar helpers
-whenever a native arithmetic guard refuses. The direct pending backward
-and masked forward APIs default to Accelerated and accept explicit `.Strict`. See
-ADR 0373, ADR 0376 and ADR 0404 for the numerical contract and
-exceptional-value handling.
+inherit the tape's Accelerated policy by default. Both policies use the
+ordered Linea calculation. The GPU composes mask, maximum, exponential,
+compensated sum and normalization operations. The adjoint uses the saved
+probabilities, evaluates the weighted products independently and sums
+them in column order. The direct pending backward and masked forward APIs
+default to Accelerated and accept explicit `.Strict`.
 
 ## Record layer normalization
 
@@ -2550,14 +2511,10 @@ row factor. Components that become subnormal during scaling can still
 lose precision or flush to zero on the device.
 
 `tensor.LayerNormArithmetic` is an independent normalization policy.
-Recorded layer normalization inherits `tensor.Numerics`; the default
-Accelerated permits qualified native row algorithms. Pass
-`arithmetic: .Some(.Strict)` to the recorded operation or
-`arithmetic: .Strict` to the direct pending GPU operation for the ordered
-algorithm described above. Direct pending GPU normalization also defaults
-to Accelerated. The saved state supplies the
-actual forward statistics to backward. See ADR 0374 for the admitted native
-shapes, row bounds and ordered fallbacks.
+Recorded layer normalization inherits `tensor.Numerics`. Both the
+default Accelerated policy and explicit Strict policy use the ordered
+row calculation. The saved state supplies the actual forward statistics
+to backward.
 
 The GPU returns a pending matrix and a linear `gpu.LayerNormState` that retains
 the normalized features and one pending inverse deviation per row.
@@ -2591,15 +2548,9 @@ device per check. The device folds exponent-field predicates into Boolean
 failure summaries, with more parallel columns for aligned large tensors.
 Smaller portable summaries can be broadcast across larger ones because
 repeating a finiteness failure preserves the result.
-`including_pair` checks two same-shaped retained results. A native Metal
-collection beginning with an admitted pair initializes one resident flag.
-Further pair contributions atomically set that flag for nonfinite input,
-without additional summary merges. Native Metal encodes up to eight pair
-contributions per command buffer. The collection retains producer
-dependencies and their storage until each accepted command retires,
-including the final partial group. It observes every accepted completion
-before reading the flag. The ordinary
-portable summary path remains available for unsupported devices and layouts.
+`including_pair` checks two same-shaped retained results. Each contributes
+a summary to the same reduction as `including`. Both retain their
+dependencies until the check settles.
 `let status = check.submit()?` queues any remaining final reduction. This lets the
 caller submit independent work before observing the result. Calling
 `status.wait()?` reads one scalar and returns false for either infinity or

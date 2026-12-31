@@ -42,37 +42,6 @@ pub fn writeScopedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, 
     try w.print("r{d}.w{d}", .{ recipe.index(), width });
 }
 
-fn writeSqrtSymbol(w: *std.Io.Writer, width: u32, namespace: ?Namespace) std.Io.Writer.Error!void {
-    try w.writeAll("@linea.lanes.sqrt.");
-    if (namespace) |scope| try w.print("f{d}.b{d}.", .{ scope.function.index(), scope.header.index() });
-    try w.print("w{d}", .{width});
-}
-
-/// The packet helper owns its scratch slot for one invocation, including when
-/// a lifted caller executes inside a loop. Its width comes from target planning.
-pub fn needsSqrtPacket(module: *const mir.Module, report: *const lanes.Report) bool {
-    for (report.recipes) |recipe| {
-        const f = module.functionOf(recipe.function);
-        const plan = &report.plans[recipe.plan.index()];
-        for (plan.blocks) |block| for (f.instsOf(block)) |id| {
-            if (!plan.omits(id) and f.tagOf(id) == .float_math and f.floatMathOf(id).operation == .sqrt) return true;
-        };
-    }
-    return false;
-}
-
-fn emitSqrtPacket(w: *std.Io.Writer, width: u32, namespace: ?Namespace) std.Io.Writer.Error!void {
-    try w.writeAll("  func.func private ");
-    try writeSqrtSymbol(w, width, namespace);
-    try w.print("(%values: vector<{d}xf64>) -> vector<{d}xf64> attributes {{llvm.linkage = #llvm.linkage<internal>}} {{\n", .{ width, width });
-    try w.print("    %width = arith.constant {d} : i64\n", .{width});
-    try w.writeAll("    %storage = llvm.alloca %width x f64 {alignment = 8 : i64} : (i64) -> !llvm.ptr\n");
-    try w.print("    llvm.store %values, %storage {{alignment = 8 : i64}} : vector<{d}xf64>, !llvm.ptr\n", .{width});
-    try w.print("    func.call @{s}(%storage, %storage, %width) : (!llvm.ptr, !llvm.ptr, i64) -> ()\n", .{runtime_symbols.math_sqrt_packet_signature.symbol});
-    try w.print("    %roots = llvm.load %storage {{alignment = 8 : i64}} : !llvm.ptr -> vector<{d}xf64>\n", .{width});
-    try w.print("    func.return %roots : vector<{d}xf64>\n  }}\n", .{width});
-}
-
 pub fn writePairedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, namespace: Namespace) std.Io.Writer.Error!void {
     try writeScopedSymbol(w, recipe, width, namespace);
     try w.writeAll(".p2");
@@ -266,7 +235,6 @@ pub const PairedReduction = struct {
 
 pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, integer_count: bool, reduction: PairedReduction) Error!void {
     if (!canPairDivergent(module, report, root)) return error.UnsupportedRecipe;
-    if (needsSqrtPacket(module, report)) try emitSqrtPacket(w, width, namespace);
     for (report.recipes, 0..) |*recipe, index| {
         if (report.plans[recipe.plan.index()].may_iterate) continue;
         var function = try Function.init(gpa, w, module, report, recipe, width, namespace, false);
@@ -600,7 +568,6 @@ fn emitIn(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, 
     if (!bounded) for (report.plans) |plan| {
         if (plan.divergent != null) return error.UnsupportedRecipe;
     };
-    if (needsSqrtPacket(module, report)) try emitSqrtPacket(w, width, namespace);
     for (report.recipes, 0..) |*recipe, ordinal| {
         var function = try Function.init(gpa, w, module, report, recipe, width, namespace, bounded);
         defer function.deinit();
@@ -1724,13 +1691,27 @@ const Function = struct {
                 const math = self.f.floatMathOf(id);
                 std.debug.assert(math.operation == .sqrt);
                 const operand = self.values[math.lhs.index()].?;
-                try self.w.print("    {s} = func.call ", .{result.text()});
-                if (role == .varying) {
-                    try writeSqrtSymbol(self.w, self.width, self.namespace);
-                    try self.w.print("({s}) : (vector<{d}xf64>) -> vector<{d}xf64>\n", .{ operand.text(), self.width, self.width });
+                const symbol = runtime_symbols.math_functions[@intFromEnum(math.operation)].symbol;
+                const raw = self.fresh(result.ty, role);
+                if (role == .uniform) {
+                    try self.w.print("    {s} = func.call @{s}({s}) : (f64) -> f64\n", .{ raw.text(), symbol, operand.text() });
                 } else {
-                    try self.w.print("@{s}({s}) : (f64) -> f64\n", .{ runtime_symbols.math_functions[@intFromEnum(math.operation)].symbol, operand.text() });
+                    // Each scalar call preserves the caller's floating environment.
+                    var assembled = operand;
+                    for (0..self.width) |lane| {
+                        const input = self.fresh(operand.ty, .uniform);
+                        const output = self.fresh(result.ty, .uniform);
+                        const next = if (lane + 1 == self.width) raw else self.fresh(result.ty, .varying);
+                        try self.w.print("    {s} = vector.extract {s}[{d}] : f64 from vector<{d}xf64>\n", .{ input.text(), operand.text(), lane, self.width });
+                        try self.w.print("    {s} = func.call @{s}({s}) : (f64) -> f64\n", .{ output.text(), symbol, input.text() });
+                        try self.w.print("    {s} = vector.insert {s}, {s}[{d}] : f64 into vector<{d}xf64>\n", .{ next.text(), output.text(), assembled.text(), lane, self.width });
+                        assembled = next;
+                    }
                 }
+                // Match the scalar emitter even when the platform returns a
+                // negative NaN or preserves an input payload.
+                var operations = self.primitiveEmitter();
+                try operations.canonical(result, raw);
             },
             .call, .call_indirect => {
                 const call = self.report.calls[self.recipe.call_ids[id.index()].?.index()];

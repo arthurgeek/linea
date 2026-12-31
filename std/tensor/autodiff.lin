@@ -1794,36 +1794,6 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
         self.reverse(seeds, &active, &adjoints, limit, eager.as_slice())
     }
 
-    // Prepare both independently contracted adjoints before publishing
-    // either contribution. Refused providers and scratch allocation failures
-    // retain the ordered traversal, including shared-operand updates.
-    fn accelerated_product_pullback(self: Self, node: GradientNode[rank], left: GradientNode[rank], right: GradientNode[rank], dimensions: [UInt64; 4], inout adjoints: mem.Vec[T], inout first: mem.Vec[T], inout second: mem.Vec[T]) -> Bool {
-        let (rows, inner, columns, batches) = (dimensions[0], dimensions[1], dimensions[2], dimensions[3])
-        if self.matrix_arithmetic != .Accelerated || !T.cpu_matrix_available(batches, rows, columns, inner) || !T.cpu_matrix_available(batches, inner, rows, columns) {
-            return false
-        }
-        &first.clear()
-        &second.clear()
-        if &first.reserve(left.count).is_err() || &second.reserve(right.count).is_err() {
-            return false
-        }
-        let incoming = adjoints.as_slice().subspan(node.adjoint_start, node.count).unwrap()
-        let left_values = self.values.as_slice().subspan(left.start, left.count).unwrap()
-        let right_values = self.values.as_slice().subspan(right.start, right.count).unwrap()
-        if !T.cpu_accelerated_product(&first, incoming, right_values, batches, rows, columns, inner, 2) || !T.cpu_accelerated_product(&second, left_values, incoming, batches, inner, rows, columns, 1) {
-            return false
-        }
-        for i in UInt64(0)..left.count {
-            let target = left.adjoint_start + i
-            adjoints[target] = adjoints[target].cpu_add(first[i])
-        }
-        for i in UInt64(0)..right.count {
-            let target = right.adjoint_start + i
-            adjoints[target] = adjoints[target].cpu_add(second[i])
-        }
-        true
-    }
-
     // For distinct operands, each output gradient is an independent ordered
     // dot product starting at its existing adjoint. Transpose only the right
     // operand, one batch at a time, so both products have contiguous lanes.
@@ -2296,9 +2266,6 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
                     if node.count == 0 {
                         continue
                     }
-                    if self.accelerated_product_pullback(node, left, right, dimensions, &adjoints, &transposed, &incoming_product) {
-                        continue
-                    }
                     if node.left != node.right {
                         if self.blocked_product_pullback(node, left, right, dimensions, &adjoints, &transposed, &incoming_product) {
                             continue
@@ -2375,11 +2342,10 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
         }
         let start = self.values.length()
         &self.reserve_node(plan.count)?
-        let accelerated = self.matrix_arithmetic == .Accelerated && T.cpu_matrix_available(plan.batches, rows, inner, columns)
-        if plan.count != 0 && inner != 0 && (accelerated || (self.host_policy.worker_limit() > 1 && plan.count / columns / product_minimum_rows(self.host_policy, inner, columns) >= 2)) {
+        if plan.count != 0 && inner != 0 && self.host_policy.worker_limit() > 1 && plan.count / columns / product_minimum_rows(self.host_policy, inner, columns) >= 2 {
             let first = self.values.as_slice().subspan(a, plan.batches * rows * inner).unwrap()
             let second = self.values.as_slice().subspan(b, plan.batches * inner * columns).unwrap()
-            match matmul_cpu_plain(mem.system(), first, second, plan.batches, rows, inner, columns, self.host_policy, self.matrix_arithmetic) {
+            match matmul_cpu_plain(mem.system(), first, second, plan.batches, rows, inner, columns, self.host_policy) {
                 Ok(result) => {
                     defer let result = result
                     &self.values.append_slice(result.values.as_slice()).unwrap()
@@ -2755,12 +2721,7 @@ impl[T: GradientFloat + Owned + Shareable] GradientTape[T, 2] {
 }
 
 test "accelerated CPU tape products and adjoints retain full precision and strict control" {
-    let available = Float32.cpu_matrix_available(1, 256, 256, 256)
-    let width = if available {
-        UInt64(256)
-    } else {
-        UInt64(4)
-    }
+    let width = UInt64(256)
     let count = width * width
     let shape = [width, width]
     defer let values = mem.Vec.from_fn(count, |i| Float32.from_bits(1065353217 + UInt32(i % 31))).unwrap()
@@ -2773,13 +2734,12 @@ test "accelerated CPU tape products and adjoints retain full precision and stric
         },
     ).unwrap()
     defer let seed = from_slice_typed(identity.as_slice(), shape).unwrap()
-    let before = cpu_matrix_admissions()
     defer var tape: GradientTape[Float32, 2] = GradientTape.new()
     let left = &tape.input_slice(values.as_slice(), shape).unwrap()
     let right = &tape.input_slice(identity.as_slice(), shape).unwrap()
     let product = &tape.matmul(left, right).unwrap()
     defer let forward = tape.value(product).unwrap()
-    testing.assert_eq(forward.values(), values.as_slice(), "native identity product lost precision")?
+    testing.assert_eq(forward.values(), values.as_slice(), "identity product lost precision")?
     defer let gradients = tape.backward_seeded(product, seed).unwrap()
     defer let da = gradients.value(left).unwrap()
     defer let db = gradients.value(right).unwrap()
@@ -2788,15 +2748,6 @@ test "accelerated CPU tape products and adjoints retain full precision and stric
         let transpose = (i % width) * width + i / width
         testing.assert_eq(db.values()[i].to_bits(), values[transpose].to_bits(), "right adjoint lost or transposed the wrong mantissa")?
     }
-    testing.assert_eq(
-        cpu_matrix_admissions() - before,
-        if available {
-            UInt64(3)
-        } else {
-            0
-        },
-        "forward and adjoint provider evidence",
-    )?
     &tape.reset()
     let shared = &tape.input_slice(identity.as_slice(), shape).unwrap()
     let square = &tape.matmul(shared, shared).unwrap()
@@ -2806,14 +2757,12 @@ test "accelerated CPU tape products and adjoints retain full precision and stric
         testing.assert_eq(tied_gradient.values()[i], 2.0 * identity[i], "shared matrix lost an adjoint contribution")?
     }
 
-    let strict_before = cpu_matrix_admissions()
     defer var strict: GradientTape[Float32, 2] = GradientTape.new(numerics: .Strict)
     let a = &strict.input_slice(values.as_slice(), shape).unwrap()
     let b = &strict.input_slice(identity.as_slice(), shape).unwrap()
     let c = &strict.matmul(a, b).unwrap()
     defer let strict_forward = strict.value(c).unwrap()
     testing.assert_eq(strict_forward.values(), values.as_slice(), "strict CPU identity")?
-    testing.assert_eq(cpu_matrix_admissions(), strict_before, "Strict unexpectedly reached the native provider")
 }
 
 impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] Release for GradientTape[T, rank] {

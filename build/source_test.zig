@@ -13,6 +13,7 @@ const test_roots = @import("test_roots.zig");
 comptime {
     _ = @import("pool.zig");
     _ = @import("gpu_matrix_layout.zig");
+    _ = @import("native_boundary.zig");
 }
 const runtime_symbols = @import("runtime_symbols");
 

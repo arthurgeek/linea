@@ -7,14 +7,11 @@ if test (count $argv) -ne 4
 end
 set -l backend "$argv[3]"
 set -l request "$argv[4]"
-set -l packing
 switch "$backend:$request"
     case metal:mps metal:auto
         set expected linea_mps_matrix_product
-        set packing packed
     case metal:generated
         set expected linea_metal_matrix_product
-        set packing packed
     case vulkan:mps
         set expected linea_mps_matrix_product
     case vulkan:auto
@@ -40,6 +37,6 @@ set -lx LINEA_PROFILE_LABELS 1
 "$compiler" profile -O3 "$fixture" --gpu --trace "$trace" -- --require-device --native-fixtures > "$out/fixture.log" 2>&1; or exit 1
 "$compiler" build -O3 "$verifier" -o "$out/verifier" > "$out/build.log" 2>&1; or exit 1
 shasum -a 256 -c "$out/compiler.sha256"; or exit 1
-"$out/verifier" --matrix-provider-fixture "$trace" "$backend" "$expected" $packing > "$out/result.json"; or exit 1
+"$out/verifier" --matrix-provider-fixture "$trace" "$backend" "$expected" > "$out/result.json"; or exit 1
 shasum -a 256 "$compiler" "$fixture" "$verifier" build/qualification/{compiler,qualify-matrix-provider}.fish "$out"/compiler.* "$out"/checkout.* "$out"/provider.txt "$out"/verifier "$out"/*.json "$out"/*.log > "$out/checksums"; or exit 1
 shasum -a 256 -c "$out/checksums"

@@ -2964,7 +2964,7 @@ first invalid element in increasing order determines the failure kind. Floating
 operations round separately, canonicalize computed NaNs and preserve subnormal
 values. Negation and copying preserve the scalar bit rules. No reassociation or
 contraction is permitted. The binary64 square-root intrinsic can participate
-in an admitted SIMD computation. Its packet implementation preserves the
+in an admitted SIMD computation. Each lane uses the scalar operation with the
 scalar nearest-even and canonical-NaN result contract and restores the
 ambient floating-point environment, including when helper lanes are inactive.
 
@@ -6217,8 +6217,7 @@ by that existing rule. Their result selects an immutable compiled device image;
 zero means that no image is available for the requested function and profile.
 An ordinary user declaration does not acquire this primitive capability.
 
-The private `std.scalar` declarations `linea_math_sqrt`, `linea_math_floor`,
-`linea_math_ceil`, `linea_math_trunc`, `linea_math_round`, `linea_math_sin`,
+The private `std.scalar` declarations `linea_math_sqrt`, `linea_math_sin`,
 `linea_math_cos`, `linea_math_ln`, and `linea_math_exp` have the exact signature
 `(value: Float64) -> Float64`; `linea_math_pow` additionally takes
 `exponent: Float64`. These checked primitives are compiler-owned rather than

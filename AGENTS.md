@@ -697,6 +697,16 @@ depends on it, remove it, within the change's scope.
 
 ## Implementation languages
 
+- Follow ADR 0482. Linea must be capable of implementing its own standard
+  library. Before proposing native code, identify the specific capability
+  missing from safe, idiomatic Linea and address it in the language, library,
+  compiler or general lowering first. Keep one semantic implementation in
+  Linea. Target-specific instruction selection belongs in the backend.
+- Keep native code to the smallest necessary platform interface. Document
+  its safety contract, reason, replacement and verification in the native
+  inventory. Performance never justifies duplicating an algorithm in C,
+  assembly, Metal, SPIR-V, MLIR or a compiler special case. Never grant raw
+  access by the name of a library algorithm.
 - Prefer Linea for reusable project tools and test orchestration outside the compiler,
   where practical.
 - Keep C callers and callees, ABI fixtures, and independent native references in

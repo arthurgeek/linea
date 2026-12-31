@@ -91,18 +91,6 @@ static int ordinary_case(unsigned long status, int observe) {
     return valid && o.waits == 1;
 }
 
-static int row_width_admission(void) {
-    struct metal_api api = { .number = test_number, .selector = test_selector };
-    struct observation o = { .capacity = 64 };
-    for (o.width = 16; o.width <= 64; o.width *= 2) {
-        if (metal_pipeline_compatible(&api, &o, "linea_matmul_rows") != (o.width == 32)) return 0;
-        if (!metal_pipeline_compatible(&api, &o, "linea_matmul")) return 0;
-    }
-    o.width = 32;
-    o.capacity = 32;
-    return !metal_pipeline_compatible(&api, &o, "linea_matmul_rows");
-}
-
 static metal_object fixture_device(void) {
     return injected == no_device ? NULL : &injected;
 }
@@ -166,7 +154,7 @@ int main(void) {
     if (!terminal_case(4, 20, 1, 0) || !terminal_case(4, 19, 0, 1) ||
             !terminal_case(5, 19, 0, 1) || !terminal_case(5, 20, 0, 0)) return 1;
     if (!ordinary_case(4, 1) || !ordinary_case(5, 1) || !ordinary_case(4, 0) ||
-            !ordinary_case(5, 0) || !row_width_admission()) return 1;
+            !ordinary_case(5, 0)) return 1;
     puts("metal_terminal_signal=passed,cases=4");
     return 0;
 }

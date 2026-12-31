@@ -296,52 +296,6 @@ pub fn verify(
             return false;
         }
     }
-    if (module.gpu_gelu_pair != .none) {
-        const id = module.gpu_gelu_pair;
-        const valid = valid: {
-            if (id.index() >= module.functions.len or module.isExternal(id)) break :valid false;
-            const function = module.functionOf(id);
-            const signature = module.types.get(function.signature).callable;
-            if (signature.param_count != 1 or module.types.callableParams(signature)[0].ty != .f32) break :valid false;
-            const result = module.types.get(signature.result);
-            if (result != .array or result.array.element != .f32) break :valid false;
-            const length = module.types.get(result.array.length);
-            break :valid length == .length and length.length.value == 2;
-        };
-        if (!valid) {
-            try sink.add(.{
-                .severity = .err,
-                .message = "compiler defect: semantic GPU GELU metadata does not identify a Float32 value and slope body",
-                .notes = &.{defect_note},
-            });
-            return false;
-        }
-    }
-    for ([_]struct { id: FunctionId, parameters: u32, message: []const u8 }{
-        .{ .id = module.gpu_layer_norm_inverse, .parameters = 3, .message = "compiler defect: semantic GPU layer normalization metadata does not identify a Float32 inverse callback" },
-        .{ .id = module.gpu_softmax_adjoint, .parameters = 3, .message = "compiler defect: semantic GPU softmax adjoint metadata does not identify a Float32 element callback" },
-        .{ .id = module.gpu_softmax_forward, .parameters = 3, .message = "compiler defect: semantic GPU softmax forward metadata does not identify a Float32 element callback" },
-        .{ .id = module.gpu_add_elements, .parameters = 2, .message = "compiler defect: semantic GPU sum metadata does not identify a Float32 addition callback" },
-    }) |callback| {
-        const id = callback.id;
-        if (id == .none) continue;
-        const valid = valid: {
-            if (id.index() >= module.functions.len or module.isExternal(id)) break :valid false;
-            const signature = module.types.get(module.functionOf(id).signature).callable;
-            if (signature.param_count != callback.parameters or signature.result != .f32) break :valid false;
-            for (module.types.callableParams(signature)) |parameter|
-                if (parameter.ty != .f32) break :valid false;
-            break :valid true;
-        };
-        if (!valid) {
-            try sink.add(.{
-                .severity = .err,
-                .message = callback.message,
-                .notes = &.{defect_note},
-            });
-            return false;
-        }
-    }
     if (module.zeroed_allocator == .none) return true;
     const allocator = module.zeroed_allocator;
     const valid = valid: {

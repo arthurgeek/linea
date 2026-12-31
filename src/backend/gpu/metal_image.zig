@@ -49,11 +49,6 @@ pub const Entry = struct {
 /// The checked portable strided copy also admits native, word-preserving
 /// layout algorithms. Their bindings follow the portable entry's identities;
 /// the runtime validates the additional geometry and alignment requirements.
-pub const strided_copy_entries = [_]Entry{
-    .{ .name = "linea_copy_four", .source = @embedFile("strided_copy.metal"), .bindings = 0x04030201 },
-    .{ .name = "linea_transpose_tile", .source = @embedFile("strided_copy.metal"), .bindings = 0x04000201 },
-};
-
 pub const Entries = struct {
     remaining: []const u8,
 
@@ -138,11 +133,11 @@ fn parameters(source: []const u8, name: []const u8) ?[]const u8 {
 /// callbacks can legitimately omit an unused input (e.g. a constant map).
 fn needsBothInputs(name: []const u8) bool {
     const fixed = [_][]const u8{
-        matrix_classifier,   "linea_map_split",       "linea_gelu_pair",                     "linea_matmul_rows",
-        "linea_row_softmax", "linea_softmax_adjoint", "linea_batched_matmul_rhs_transposed",
+        matrix_classifier,                     "linea_map_split",
+        "linea_batched_matmul_rhs_transposed",
     };
     for (fixed) |entry| if (std.mem.eql(u8, entry, name)) return true;
-    return std.mem.startsWith(u8, name, "linea_layer_norm_");
+    return false;
 }
 
 pub fn bindingLayout(image: []const u8, source: []const u8, name: []const u8) !?u32 {
@@ -243,35 +238,6 @@ test "native binding reflection handles compact reordered and omitted resources"
         defer t.allocator.free(bad);
         try t.expectEqual(null, try bindingLayout(&blob, bad, "linea_map"));
     }
-    const classifier_source = @embedFile("matmul_classify_packed.metal");
-    try t.expectEqual(@as(?u32, 0x04030201), try bindingLayout(&blob, classifier_source, matrix_classifier));
     try t.expectEqual(null, try bindingLayout(&blob, "kernel void linea_map(device T& _output [[buffer(0)]], device T& unknown [[buffer(1)]], constant C& count [[buffer(2)]])", "linea_map"));
     try t.expectEqual(null, try bindingLayout(&blob, "kernel void linea_map(device T& _output [[buffer(0)]], constant C& count [[buffer(0)]])", "linea_map"));
-}
-
-// These two entry points implement the checked Philox integer recurrence
-// directly. The portable SPIR-V entry still supplies the validated binding
-// identities, and no translated source spelling is part of admission.
-pub fn philoxSource(gpa: std.mem.Allocator, name: []const u8) !?[]const u8 {
-    const entry = if (std.mem.eql(u8, name, "linea_random_uniform"))
-        @embedFile("philox_uniform.metal")
-    else if (std.mem.eql(u8, name, "linea_random_dropout_mask"))
-        @embedFile("philox_dropout.metal")
-    else
-        return null;
-    return try std.mem.concat(gpa, u8, &.{ @embedFile("philox.metal"), entry });
-}
-
-test "native Philox source selects only checked random entry points" {
-    const gpa = std.testing.allocator;
-    for ([_][]const u8{ "linea_random_uniform", "linea_random_dropout_mask" }) |name| {
-        const source = (try philoxSource(gpa, name)).?;
-        defer gpa.free(source);
-        const signature = try std.fmt.allocPrint(gpa, "kernel void {s}(", .{name});
-        defer gpa.free(signature);
-        try std.testing.expect(std.mem.indexOf(u8, source, signature) != null);
-        try std.testing.expect(std.mem.indexOf(u8, source, "#pragma clang loop unroll(full)") != null);
-        try std.testing.expect(std.mem.count(u8, source, "kernel void ") == 1);
-    }
-    try std.testing.expectEqual(@as(?[]const u8, null), try philoxSource(gpa, "linea_other"));
 }

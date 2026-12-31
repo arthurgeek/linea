@@ -1075,20 +1075,11 @@ fn gelu_replay_components(input: Float32) -> [Float32; 2] where carries() {
     [value, slope]
 }
 
-// The compiler resolves this private semantic operation by its standard
-// library declaration identity. Its ordinary body is the portable fallback.
-fn gelu_accelerated_components(input: Float32) -> [Float32; 2] where carries() {
-    gelu_replay_components(input)
-}
-
 // Both components retain the original allocation domain. A device lacking
 // the split image can compute the same strictly rounded components
 // separately. Allocation and execution failures remain errors.
-fn replay_gelu_pair[R: mem.GpuResidentBuffer, Jobs: MatrixReplayJobs[R]](jobs: Jobs, source: UInt64, kind: tensor.GradientActivation) -> Result[(Pending[R, Float32, 2], Pending[R, Float32, 2]), GpuError] where carries(.Ok: jobs) {
-    let pair = match kind {
-        GeluAccelerated => (*jobs.slot(source)).retain_output()?.map_split(gelu_accelerated_components),
-        _ => (*jobs.slot(source)).retain_output()?.map_split(gelu_replay_components),
-    }
+fn replay_gelu_pair[R: mem.GpuResidentBuffer, Jobs: MatrixReplayJobs[R]](jobs: Jobs, source: UInt64) -> Result[(Pending[R, Float32, 2], Pending[R, Float32, 2]), GpuError] where carries(.Ok: jobs) {
+    let pair = (*jobs.slot(source)).retain_output()?.map_split(gelu_replay_components)
     match pair {
         Ok((value, slope)) => .Ok((value.dependency(), slope.dependency())),
         Err(error) => {
@@ -1237,7 +1228,7 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
             AcceleratedMaskedRowSoftmax(args) => {
                 defer let logits = (*jobs.slot(args[0])).retain_output()?
                 let excluded = (*jobs.slot(args[1])).retain_output()?
-                logits.accelerated_masked_row_softmax(excluded)?
+                logits.zip(excluded, mask_logit)?.then_marked_softmax(1)?
             },
             SoftmaxBackward((gradient, probability, axis, arithmetic)) => {
                 defer let incoming = (*jobs.slot(gradient)).retain_output()?
@@ -1301,7 +1292,7 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
                     },
                     _ => {
                         if split {
-                            let (value, slope) = replay_gelu_pair[R, Jobs](jobs, source, kind)?
+                            let (value, slope) = replay_gelu_pair[R, Jobs](jobs, source)?
                             &jobs.replace_result(source, slope)
                             value
                         } else {

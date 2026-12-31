@@ -32,16 +32,6 @@ fn normalize_logit(sum: Float32, weight: Float32) -> Float32 {
     }
 }
 
-// The same scalar operations supply the native specialization and the
-// portable ordered graph. The mode keeps both helpers in the emitted image.
-fn softmax_row_scalar(left: Float32, right: Float32, mode: Float32) -> Float32 {
-    if mode == 0.0 {
-        centered_exponential(left, right)
-    } else {
-        normalize_logit(left, right)
-    }
-}
-
 // Mark exclusions in this private pipeline. Visible NaNs are canonicalized
 // first, so a user's NaN payload cannot impersonate the exclusion marker.
 fn mask_logit(value: Float32, masked: Float32) -> Float32 {
@@ -97,17 +87,6 @@ fn softmax_center_gradient(dot: Float32, incoming: Float32) -> Float32 {
     incoming - dot
 }
 
-// The uniform callback supplies the exact scalar fallback to the native row
-// adjoint. It uses the same weighting and centering as the portable path.
-fn softmax_adjoint_element(incoming: Float32, probability: Float32, dot: Float32) -> Float32 {
-    softmax_weighted_gradient(softmax_center_gradient(dot, incoming), probability)
-}
-
-// The portable fallback passes unmasked logits through unchanged.
-fn unmasked_softmax_value(value: Float32, _mask: Float32) -> Float32 {
-    value
-}
-
 impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
     /// Normalize scores along axis. Nonzero mask entries are excluded.
     /// Excluded entries and fully masked lines yield positive zeros. Invalid
@@ -117,10 +96,7 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
         if axis >= rank || pending_logits.dimensions() != mask.dimensions() {
             return .Err(.Shape)
         }
-        if arithmetic == .Accelerated && axis + 1 == rank {
-            let retained_mask = ready(mask)?.into_operand()
-            return pending_logits.into_operand().accelerated_masked_row_softmax(retained_mask)
-        }
+        let _ = arithmetic
         pending_logits.then_zip(mask, mask_logit)?.then_marked_softmax(axis)
     }
 
@@ -136,21 +112,9 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
         self.into_operand().start_softmax[1](axis, .Advance)
     }
 
-    /// Use the native row algorithm for an unmasked finite line when
-    /// supported. Otherwise retain the ordinary ordered implementation on
-    /// the same device.
     internal fn then_softmax_with_policy(sink self: Self, axis: UInt64, arithmetic: tensor.SoftmaxArithmetic) -> Result[Self, GpuError] where carries(.Ok: self) {
-        defer let scores = self
-        if axis >= rank {
-            return .Err(.Shape)
-        }
-        if arithmetic == .Accelerated && axis + 1 == rank && scores.job.row_softmax_available(scores.shape[axis]) {
-            // The native ABI has two read-only inputs. With no explicit
-            // mask the second binding can retain the same producer.
-            let retained = scores.retain_output()?
-            return scores.into_operand().accelerated_masked_row_softmax(retained, explicit_mask: false)
-        }
-        scores.then_softmax(axis)
+        let _ = arithmetic
+        self.then_softmax(axis)
     }
 
     /// Apply the softmax Jacobian to this upstream gradient using saved
@@ -161,42 +125,6 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
 }
 
 impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, Float32, rank] {
-    /// Use the qualified native row algorithm when supported; otherwise
-    /// execute the existing mask and strict normalization on the same device.
-    /// Both inputs may still be pending, without a host synchronization.
-    internal fn accelerated_masked_row_softmax(sink self: Self, sink mask: Self, explicit_mask: Bool = true) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, mask) {
-        defer let scores = self
-        defer let excluded = mask
-        if rank == 0 || scores.shape != excluded.shape {
-            return .Err(.Shape)
-        }
-        let width = scores.shape[rank - 1]
-        let kernel = if explicit_mask {
-            mem.gpu_binary_typed[Float32, Float32, Float32](mask_logit)
-        } else {
-            mem.gpu_binary_typed[Float32, Float32, Float32](unmasked_softmax_value)
-        }
-        if !kernel.is_available() {
-            return .Err(.UnsupportedFunction)
-        }
-        let PendingInput { job, shape, inputs } = scores
-        let PendingInput { job: mask_job, shape: _, inputs: _ } = excluded
-        let native = mem.gpu_zip_uniform(softmax_row_scalar)
-        match job.row_softmax_or_mask(mask_job, width, kernel, native, explicit_mask: explicit_mask) {
-            Ok((next, fused)) => {
-                let pending: Pending[R, Float32, rank] = .{ job = next, shape, inputs }
-                if fused {
-                    .Ok(pending)
-                } else if explicit_mask {
-                    pending.then_marked_softmax(rank - 1)
-                } else {
-                    pending.then_softmax(rank - 1)
-                }
-            },
-            Err(code) => .Err(runtime_error(code)),
-        }
-    }
-
     /// Start a new chain with the same semantics as then_softmax.
     pub fn softmax(sink self: Self, axis: UInt64) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self) {
         self.start_softmax[0](axis, .Retained)
@@ -240,21 +168,7 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, Float32, rank] 
         if axis >= rank || shape != saved.shape {
             return .Err(.Shape)
         }
-        if arithmetic == .Accelerated && axis + 1 == rank {
-            let kernel = mem.gpu_zip_uniform(softmax_adjoint_element)
-            let PendingInput { job, shape: _, inputs } = upstream
-            let PendingInput { job: probability_job, shape: _, inputs: probability_inputs } = saved
-            let (first, original) = match job.row_softmax_adjoint_or_original(probability_job, shape[axis], kernel) {
-                Ok(result) => result,
-                Err(code) => return .Err(runtime_error(code)),
-            }
-            let probability = original else {
-                return .Ok(.{ job = first, shape, inputs })
-            }
-            let portable: PendingInput[R, Float32, rank] = .{ job = first, shape = copy(shape), inputs }
-            let weights: PendingInput[R, Float32, rank] = .{ job = probability, shape, inputs = probability_inputs }
-            return portable.start_softmax_backward(weights, axis, mode, .Strict)
-        }
+        let _ = arithmetic
         defer let incoming = upstream.save_again()?
         defer let weights = saved.save_again()?
         let weighted = upstream.queue_zip(saved, softmax_weighted_gradient, mode == .Retained)?

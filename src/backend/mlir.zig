@@ -413,16 +413,6 @@ pub fn emit(
             }
         }
     }
-    for (options.vector_regions) |selection| {
-        if (options.definitions) |definitions| if (!definitions[selection.function.index()]) continue;
-        if (selection.report.functions) |*functions| {
-            if (@import("lane_vector.zig").needsSqrtPacket(module, functions)) {
-                math_operations[@intFromEnum(FloatMathOperation.sqrt)] = true;
-                try declareOwned(w, runtime_symbols.math_sqrt_packet_signature);
-                break;
-            }
-        }
-    }
     for (math_operations, runtime_symbols.math_functions) |used, signature| {
         if (used) try declareOwned(w, signature);
     }

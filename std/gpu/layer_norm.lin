@@ -8,7 +8,6 @@ import std.testing
 struct LayerNormState[R: mem.GpuResidentBuffer] {
     for_mean: PendingInput[R, Float32, 2],
     inverse: Pending[R, Float32, 2],
-    fused: Bool,
 }
 
 fn norm_subtract(left: Float32, right: Float32) -> Float32 {
@@ -80,22 +79,7 @@ impl[R: mem.GpuResidentBuffer] PendingInput[R, Float32, 2] {
         if shape[1] == 0 || !(epsilon > 0.0 && epsilon.is_finite()) {
             return .Err(.Shape)
         }
-        if arithmetic == .Accelerated {
-            let kernel = mem.gpu_zip_uniform(tensor.layer_norm_inverse_deviation)
-            let PendingInput { job, shape: _, inputs } = values
-            let (first, second) = match job.row_layer_norm_forward(kernel, shape[0], shape[1], epsilon) {
-                Ok(pair) => pair,
-                Err(code) => return .Err(runtime_error(code)),
-            }
-            let stats = second else {
-                let portable: PendingInput[R, Float32, 2] = .{ job = first, shape, inputs }
-                return portable.start_layer_norm(epsilon, mode, .Strict)
-            }
-            defer let normalized: Pending[R, Float32, 2] = .{ job = first, shape = copy(shape), inputs = copy(inputs) }
-            defer let inverse: Pending[R, Float32, 2] = .{ job = stats, shape = [shape[0], UInt64(1)], inputs }
-            let for_mean = normalized.retain_output()?
-            return .Ok((normalized, LayerNormState[R] { for_mean, inverse, fused = true }))
-        }
+        let _ = arithmetic
         defer let saved_input = values.save_again()?
         let minimum_input = values.save_again()?
         defer let low = minimum_input.reduce_axes_keep_dims([UInt64(1)], Float32.from_bits(2139095040), tensor.layer_norm_min)?
@@ -116,7 +100,7 @@ impl[R: mem.GpuResidentBuffer] PendingInput[R, Float32, 2] {
         defer let saved_inverse = scales.zip_uniform_retained(saved_root, tensor.layer_norm_unscale, epsilon)?
         defer let normalized = inverse.then_broadcast_zip_retained(saved_center, norm_multiply)?
         let for_mean = normalized.retain_output()?
-        .Ok((normalized, LayerNormState[R] { for_mean, inverse = saved_inverse, fused = false }))
+        .Ok((normalized, LayerNormState[R] { for_mean, inverse = saved_inverse }))
     }
 
     /// Start a new chain with the same semantics as then_layer_norm_backward.
@@ -126,34 +110,13 @@ impl[R: mem.GpuResidentBuffer] PendingInput[R, Float32, 2] {
 
     fn start_layer_norm_backward(sink self: Self, sink state: LayerNormState[R], mode: mem.AxisSubmission) -> Result[Pending[R, Float32, 2], GpuError] where carries(.Ok: self, state) {
         defer let incoming = self
-        let LayerNormState { for_mean, inverse: deviation, fused } = state
+        let LayerNormState { for_mean, inverse: deviation } = state
         defer let saved_mean = for_mean
         defer let inverse = deviation
         let shape = copy(incoming.shape)
         if shape != saved_mean.shape {
             return .Err(.Shape)
         }
-        if fused {
-            // Consume the original references when correction accepts. Only
-            // a pre-submission refusal returns all three intact for fallback.
-            let kernel = mem.gpu_zip_uniform(tensor.layer_norm_inverse_deviation)
-            let PendingInput { job, shape: _, inputs } = incoming
-            let PendingInput { job: norm_job, shape: _, inputs: norm_inputs } = saved_mean
-            let Pending { job: stats_job, shape: stats_shape, inputs: stats_inputs } = inverse
-            let (first, saved) = match job.row_layer_norm_backward(norm_job, stats_job, kernel, shape[0], shape[1], norm_gradient_limit(shape[1])) {
-                Ok(result) => result,
-                Err(code) => return .Err(runtime_error(code)),
-            }
-            let (normalized, stats) = saved else {
-                return .Ok(.{ job = first, shape, inputs })
-            }
-            let portable: PendingInput[R, Float32, 2] = .{ job = first, shape = copy(shape), inputs }
-            let for_mean: PendingInput[R, Float32, 2] = .{ job = normalized, shape, inputs = norm_inputs }
-            let saved_inverse: Pending[R, Float32, 2] = .{ job = stats, shape = stats_shape, inputs = stats_inputs }
-            return portable.start_layer_norm_backward(LayerNormState[R] { for_mean, inverse = saved_inverse, fused = false }, mode)
-        }
-        // Only the composed adjoint needs a second reference to the forward
-        // values. The fused path consumes the single saved reference.
         defer let saved_scale = saved_mean.save_again()?
         // Both the direct and projected row sums need the same scale.
         defer let original = incoming.save_again()?
@@ -401,21 +364,17 @@ test "accelerated layer normalization retains ordered exceptional row and adjoin
     .Ok(())
 }
 
-test "layer normalization backward preserves the original operands on native refusal" {
+test "layer normalization backward preserves subnormal upstream values across independently prepared states" {
     defer let device = compiled_test_device()?
     let tiny = Float32.from_bits(1)
     defer let input = device.matrix([[Float32(1.0), 2.0, 3.0]]).unwrap()
     defer let seed = device.matrix([[tiny, -tiny, Float32(0.0)]]).unwrap()
     let (first, strict) = ready(input).unwrap().then_layer_norm(0.25, .Strict).unwrap()
     first.wait().unwrap().release()
-    let (second, portable) = ready(input).unwrap().then_layer_norm(0.25, .Strict).unwrap()
+    let (second, portable) = ready(input).unwrap().then_layer_norm(0.25, .Accelerated).unwrap()
     second.wait().unwrap().release()
-    let LayerNormState { for_mean, inverse, fused: _ } = portable
-    // Exercise the pre-submission fallback on a non-native device. A native
-    // device can instead compute this exceptional adjoint in the fused entry.
-    let probe = LayerNormState[mem.GpuBuffer] { for_mean, inverse, fused = true }
     defer let expected = ready(seed).unwrap().then_layer_norm_backward(strict).unwrap().wait().unwrap()
-    defer let actual = ready(seed).unwrap().then_layer_norm_backward(probe).unwrap().wait().unwrap()
+    defer let actual = ready(seed).unwrap().then_layer_norm_backward(portable).unwrap().wait().unwrap()
     defer let expected_values = download(expected).unwrap()
     defer let actual_values = download(actual).unwrap()
     for i in UInt64(0)..3 {

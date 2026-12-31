@@ -1,8 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "gpu.h"
 #include "gpu_metal.h"
-#include "gpu_metal_peak.h"
-#include "gpu_metal_finite.h"
 #include "park.h"
 #include "profile.h"
 
@@ -3709,26 +3707,7 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
     int failure;
     void *pipeline = d->metal_mps ? NULL : native_matrix_pipeline(d, &failure);
     if (!d->metal_mps && !pipeline) return failure == -ENODEV ? 0 : failure;
-    VkResult acquired = VK_ERROR_FEATURE_NOT_PRESENT;
-    uint32_t classifier_elements_per_thread = 1;
-    struct gpu_native_entry packed;
-    uint32_t packed_x, packed_y;
-    const unsigned long scan_words = grid.left_words > grid.right_words ? grid.left_words : grid.right_words;
-    if (!(s->input->offset % 16) && !(s->right->offset % 16) &&
-            native_entry(kernel.native_entries, "packed:linea_matmul_classify_accelerated", &packed) &&
-            dispatch_grid(ceil_div(scan_words, 4 * gpu_workgroup_width),
-                d->properties.limits.maxComputeWorkGroupCount[0], d->properties.limits.maxComputeWorkGroupCount[1],
-                1, gpu_workgroup_width, &packed_x, &packed_y)) {
-        acquired = acquire_pipeline(d, packed.source, packed.bytes, "linea_matmul_classify_accelerated", &s->classifier);
-        if (acquired == VK_SUCCESS) {
-            classifier = packed;
-            classifier_elements_per_thread = 4;
-            grid.scan_x = packed_x;
-            grid.scan_y = packed_y;
-        }
-    }
-    if (acquired == VK_ERROR_FEATURE_NOT_PRESENT)
-        acquired = acquire_pipeline(d, classifier.source, classifier.bytes, "linea_matmul_classify_accelerated", &s->classifier);
+    VkResult acquired = acquire_pipeline(d, classifier.source, classifier.bytes, "linea_matmul_classify_accelerated", &s->classifier);
     if (acquired != VK_SUCCESS)
         return acquired == VK_ERROR_FEATURE_NOT_PRESENT && d->requested_matrix_provider != 1 ? 0 : (int)gpu_error(acquired);
     failure = -ENOMEM;
@@ -3808,7 +3787,7 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
             .profile_hash = s->metal_mps_used ? 0 : d->metal_shader_hash,
         };
         profile_dispatch_begin(s, s->classifier, scan, 8, grid.scan_x, grid.scan_y, gpu_workgroup_width, 0);
-        s->profile->stages[s->profile->count - 1].classifier_elements_per_thread = classifier_elements_per_thread;
+        s->profile->stages[s->profile->count - 1].classifier_elements_per_thread = 1;
         profile_dispatch_begin(s, &observed, dimensions, 16, s->metal_mps_used ? 0 : tiled_x,
             s->metal_mps_used ? 0 : 1, s->metal_mps_used ? 0 : 128, !s->metal_mps_used);
         s->profile->stages[s->profile->count - 1].metal_right_transposed = !!(kernel.matrix_layout & 1);
@@ -3891,30 +3870,9 @@ static long native_dispatch(struct gpu_buffer *a, struct gpu_buffer *b, struct g
         struct gpu_kernel_selection kernel, const char *entry, const uint32_t *push, uint32_t push_bytes,
         unsigned long groups, uint32_t grid_rows, struct gpu_submission *predecessor, struct gpu_submission *right_predecessor) {
     struct gpu_native_entry selected;
-    // Two 32-lane SIMD groups per workgroup. Limit the flattened launch
-    // to one grid row and the contraction to the accelerated envelope.
-    if (kernel.matrix_accelerated && kernel.matrix_layout == 1 && a->device->native_guarded &&
-        !a->device->metal_disabled && push_bytes == 16 && push[1] == 1 &&
-        push[2] >= 32 && push[2] <= (1u << 20) && push[0] && push[0] <= UINT32_MAX / 32 &&
-        native_entry(kernel.native_entries, "linea_matmul_rows", &selected)) {
-        const long result = native_dispatch_selected(a, b, c, kernel, selected, "linea_matmul_rows", push, push_bytes,
-            ceil_div(push[0], 2), 0, predecessor, right_predecessor);
-        if (result != -ENODEV) return result;
-    }
     if (!native_arithmetic_entry(a->device, kernel.native_entries, entry, &selected)) return -ENODEV;
     return native_dispatch_selected(a, b, c, kernel, selected, entry, push, push_bytes, groups, grid_rows, predecessor, right_predecessor);
 }
-
-/* The specialized operation consumes a retained producer, using the same
- * asynchronous reservation, pipeline cache, pins and completion as a map. */
-int linea_gpu_row_softmax_available(unsigned long input, unsigned long width) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    if (!a || !a->device->native_metal || !a->device->native_guarded || !width || width > 256 ||
-        !a->bytes || a->bytes % (4 * width) || a->bytes / 4 > UINT32_MAX) return 0;
-    const unsigned long rows = a->bytes / (4 * width);
-    return ceil_div(rows, 2) <= a->device->properties.limits.maxComputeWorkGroupCount[0];
-}
-
 
 static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long output,
                          struct gpu_kernel_selection kernel, const char *entry,
@@ -4452,338 +4410,6 @@ long linea_gpu_map_retained(unsigned long predecessor, unsigned long input, unsi
 
 /* The retained producer supplies binding 0; bindings 1 and 2 are distinct
  * outputs. On success the caller's producer reference is consumed. */
-/* A peak leaf uses the same NaN selection and binary32 magnitude as
- * the historical ordered clipping fold. Packed partials retain the original
- * first NaN word, so the finishing command does not pin the dense input. */
-static const char *const gradient_peak_entries[] = {
-    "linea_gradient_peak_partials", "linea_gradient_peak_finish"
-};
-
-static int gradient_peak_geometry(struct gpu_device *d, unsigned long count, unsigned long columns) {
-    return d->native_metal && count >= 16384 && count <= UINT32_MAX - 4095 &&
-        columns == (count % 256 == 0 ? 256u : 1u) &&
-        ceil_div(count, 4096) <= d->properties.limits.maxComputeWorkGroupCount[0];
-}
-
-int linea_gpu_gradient_peak_available(unsigned long input, unsigned long count, unsigned long columns) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    if (!a || !gradient_peak_geometry(a->device, count, columns) ||
-            a->bytes != count * 4 || a->offset % 4) return 0;
-    for (unsigned i = 0; i < sizeof gradient_peak_entries / sizeof *gradient_peak_entries; ++i) {
-        struct gpu_pipeline *pipeline = NULL;
-        if (acquire_pipeline(a->device, linea_metal_gradient_peak_source,
-                sizeof(linea_metal_gradient_peak_source) - 1, gradient_peak_entries[i], &pipeline) != VK_SUCCESS) return 0;
-        pipeline_release(a->device, pipeline);
-    }
-    return 1;
-}
-
-long linea_gpu_gradient_peak_retained(unsigned long predecessor, unsigned long input, unsigned long output,
-        unsigned long count, unsigned long columns, unsigned long stage) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    if (!a || !b || !prior || stage > 1 || a->device != b->device || prior->device != a->device ||
-            a->offset % 4 || b->offset % 4 || buffer_overlap(a, b)) return -EINVAL;
-    if (!gradient_peak_geometry(a->device, count, columns)) return -ENODEV;
-    const unsigned long groups = ceil_div(count, 4096), packed = groups * 16;
-    if (a->bytes != (stage ? packed : count * 4) || b->bytes != (stage ? 4 : packed)) return -EINVAL;
-    if ((stage ? a->offset : b->offset) % 16) return -ENODEV;
-    const uint32_t push[] = {(uint32_t)count, (uint32_t)columns, (uint32_t)(count / columns), (uint32_t)groups};
-    const struct gpu_kernel_selection kernel = {.input_bytes = 4, .output_bytes = 4, .right_bytes = 4};
-    const struct gpu_native_entry entry = {linea_metal_gradient_peak_source,
-        sizeof(linea_metal_gradient_peak_source) - 1, UINT32_C(0x03000201)};
-    /* Partial reduction retains the source without taking its advancement
-     * right. Finish advances only the unique packed-result chain. */
-    long result = native_dispatch_selected(a, b, a, kernel, entry, gradient_peak_entries[stage],
-        push, sizeof push, stage ? 1 : groups, 0, stage ? prior : NULL, stage ? NULL : prior);
-    if (result >= 0) submission_release(prior);
-    return result;
-}
-
-static int finite_pair_geometry(struct gpu_buffer *a, struct gpu_buffer *b,
-        unsigned long count, unsigned long lanes) {
-    return a && b && a->device == b->device && a->device->native_metal &&
-        count && count <= UINT32_MAX - 4096 && (lanes == 1 || lanes == 64) &&
-        a->bytes == count * 4 && b->bytes == count * 4 &&
-        !(a->offset % 4) && !(b->offset % 4);
-}
-
-static int finite_pair_available(unsigned long left, unsigned long right,
-        unsigned long count, unsigned long lanes, int accumulate) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
-    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
-    if (!finite_pair_geometry(a, b, count, lanes)) return 0;
-    struct gpu_pipeline *pipeline = NULL;
-    const char *source = accumulate ? linea_metal_finite_accumulate_source : linea_metal_finite_pair_source;
-    const size_t bytes = accumulate ? sizeof(linea_metal_finite_accumulate_source) - 1 : sizeof(linea_metal_finite_pair_source) - 1;
-    const char *name = accumulate ? "linea_finite_accumulate" : "linea_finite_pair";
-    if (acquire_pipeline(a->device, source, bytes, name, &pipeline) != VK_SUCCESS) return 0;
-    pipeline_release(a->device, pipeline);
-    return 1;
-}
-
-static long finite_pair_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output,
-        unsigned long count, unsigned long lanes, int accumulate) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
-    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    struct gpu_submission *saved = (struct gpu_submission *)(uintptr_t)right_predecessor;
-    if (!a || !b || !c || !prior || !saved || a->device != b->device ||
-            a->device != c->device || prior->device != a->device || saved->device != a->device ||
-            b->bytes != (accumulate ? 4 : lanes * 4) || b->offset % 4 || buffer_overlap(a, b) || buffer_overlap(c, b)) return -EINVAL;
-    if (!finite_pair_geometry(a, c, count, lanes)) return -ENODEV;
-    const uint32_t push[] = {(uint32_t)count, (uint32_t)lanes, a == c};
-    const struct gpu_kernel_selection kernel = {.input_bytes = 4, .output_bytes = 4, .right_bytes = 4, .retained_pair = 1};
-    const struct gpu_native_entry entry = {
-        accumulate ? linea_metal_finite_accumulate_source : linea_metal_finite_pair_source,
-        accumulate ? sizeof(linea_metal_finite_accumulate_source) - 1 : sizeof(linea_metal_finite_pair_source) - 1,
-        UINT32_C(0x04030201)};
-    long result = native_dispatch_selected(a, b, c, kernel, entry,
-        accumulate ? "linea_finite_accumulate" : "linea_finite_pair",
-        push, sizeof push, lanes, 0, prior, saved);
-    if (result >= 0) {
-        submission_release(prior);
-        submission_release(saved);
-    }
-    return result;
-}
-
-int linea_gpu_finite_pair_available(unsigned long left, unsigned long right,
-        unsigned long count, unsigned long lanes) {
-    return finite_pair_available(left, right, count, lanes, 0);
-}
-
-int linea_gpu_finite_accumulate_available(unsigned long left, unsigned long right,
-        unsigned long count, unsigned long lanes) {
-    return finite_pair_available(left, right, count, lanes, 1);
-}
-
-long linea_gpu_finite_pair_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output,
-        unsigned long count, unsigned long lanes) {
-    return finite_pair_retained(predecessor, right_predecessor, input, right, output, count, lanes, 0);
-}
-
-long linea_gpu_finite_accumulate_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output,
-        unsigned long count, unsigned long lanes) {
-    return finite_pair_retained(predecessor, right_predecessor, input, right, output, count, lanes, 1);
-}
-
-/* A group is a bounded set of independent read-only pairs writing the
- * same monotone flag. Every source generation is retained and checked in
- * the ordinary attachment path. No host waits are needed before encoding;
- * the completion worker observes all producers after the shared command
- * reaches a terminal state. */
-enum { finite_group_limit = LINEA_GPU_PIPELINE_BATCH_LIMIT / 2 };
-
-long linea_gpu_finite_accumulate_group(unsigned long flag, unsigned long descriptors_at, unsigned long pairs) {
-    struct gpu_buffer *output = (struct gpu_buffer *)(uintptr_t)flag;
-    if (!output || !descriptors_at || !pairs || pairs > finite_group_limit ||
-            output->bytes != 4 || output->offset % 4) return -EINVAL;
-    const uint64_t *descriptors = (const uint64_t *)(uintptr_t)descriptors_at;
-    struct gpu_device *d = output->device;
-    struct gpu_buffer *buffers[finite_group_limit][2];
-    struct gpu_submission *producers[finite_group_limit][2];
-    uint32_t pushes[finite_group_limit][3];
-    for (unsigned i = 0; i < pairs; ++i) {
-        const uint64_t *pair = descriptors + i * 6;
-        for (unsigned j = 0; j < 2; ++j) {
-            producers[i][j] = (struct gpu_submission *)(uintptr_t)pair[j];
-            buffers[i][j] = (struct gpu_buffer *)(uintptr_t)pair[j + 2];
-            if (!producers[i][j] || !buffers[i][j] || producers[i][j]->device != d ||
-                    buffers[i][j]->device != d || buffer_overlap(buffers[i][j], output)) return -EINVAL;
-        }
-        if (!finite_pair_geometry(buffers[i][0], buffers[i][1], pair[4], pair[5])) return -ENODEV;
-        pushes[i][0] = (uint32_t)pair[4];
-        pushes[i][1] = (uint32_t)pair[5];
-        pushes[i][2] = buffers[i][0] == buffers[i][1];
-    }
-    const struct profile_source source = d->profile_enabled ? profile_source_capture() : (struct profile_source){0};
-    const unsigned long queued = d->profile_enabled ? profile_clock() : 0;
-    struct profile_credit_observation credit = {0};
-    long reserved = submission_begin(d, NULL, d->profile_enabled ? &credit : NULL);
-    if (reserved < 0) return reserved;
-    struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
-    s->batch = calloc(1, sizeof(*s->batch));
-    if (!s->batch) { submission_discard_unattached(s); return -ENOMEM; }
-    s->batch->count = (unsigned)pairs;
-    submission_retain(producers[0][0]);
-    submission_retain(producers[0][1]);
-    s->saved_left = producers[0][0];
-    s->right_predecessor = producers[0][1];
-    for (unsigned i = 1; i < pairs; ++i) {
-        for (unsigned j = 0; j < 2; ++j) {
-            const unsigned slot = s->batch->right_count++;
-            s->batch->rights[slot] = buffers[i][j];
-            submission_retain(producers[i][j]);
-            s->batch->retained_rights[slot] = producers[i][j];
-        }
-    }
-    long error = submission_attach(s, buffers[0][0], output, buffers[0][1], gpu_right_read);
-    if (error < 0) { submission_discard_unattached(s); return error; }
-    profile_prepare_submission(s, source, queued, &credit);
-    if (s->profile) {
-        s->profile->recording_started_at = profile_clock();
-        s->recording.profile_identity = profile_identity();
-    }
-    const struct gpu_native_entry entry = {linea_metal_finite_accumulate_source,
-        sizeof(linea_metal_finite_accumulate_source) - 1, UINT32_C(0x04030201)};
-    struct linea_metal_dispatch commands[finite_group_limit] = {0};
-    struct linea_metal_binding bindings[finite_group_limit][3];
-    for (unsigned i = 0; i < pairs; ++i) {
-        VkResult result = acquire_pipeline(d, entry.source, entry.bytes, "linea_finite_accumulate", &s->batch->pipelines[i]);
-        if (result != VK_SUCCESS) { error = gpu_error(result); goto reject; }
-        struct gpu_buffer *operands[] = {buffers[i][0], output, buffers[i][1]};
-        commands[i] = (struct linea_metal_dispatch){
-            .pipeline = s->batch->pipelines[i]->native_pipeline,
-            .bindings = bindings[i], .binding_count = native_bindings(d, &entry, operands, bindings[i]),
-            .push = pushes[i], .push_bytes = sizeof pushes[i], .push_index = 3,
-            .groups = {pushes[i][1], 1, 1}, .width = gpu_workgroup_width,
-        };
-        profile_dispatch_begin(s, s->batch->pipelines[i], pushes[i], sizeof pushes[i], pushes[i][1], 1, gpu_workgroup_width, 0);
-    }
-    char name[128];
-    const char *label = NULL;
-    if (s->profile && profile_command_label(s, s->recording.profile_identity, name, sizeof(name))) {
-        label = name;
-        s->profile->command_named = 1;
-    }
-    const unsigned long preparing = s->profile ? profile_clock() : 0;
-    s->metal_command = linea_metal_batch_prepare(d->metal, commands, (uint32_t)pairs, label);
-    if (s->profile) {
-        s->profile->metal.generated_prepare_ns = profile_clock() - preparing;
-        s->profile->recorded_at = profile_clock();
-    }
-    if (!s->metal_command) { error = -ENOMEM; goto reject; }
-    struct gpu_completion_worker *worker = NULL;
-    const int status = acquire_completion_worker(d, &worker);
-    if (status) { error = -status; goto reject; }
-    const long result = submission_enqueue(s, worker, 0, 1);
-    if (result >= 0) {
-        for (unsigned i = 0; i < pairs; ++i)
-            for (unsigned j = 0; j < 2; ++j) submission_release(producers[i][j]);
-    }
-    return result;
-reject:
-    submission_detach(s, 0, 0);
-    submission_release(s);
-    return error;
-}
-
-static long native_row_softmax_retained(unsigned long predecessor, unsigned long mask_predecessor,
-        unsigned long input, unsigned long mask, unsigned long output, unsigned long kernel, unsigned long width,
-        const char *entry, uint32_t push_bytes, unsigned long explicit_mask) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)mask;
-    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    struct gpu_submission *saved = (struct gpu_submission *)(uintptr_t)mask_predecessor;
-    if (!a || !b || !c || !prior || !saved || !kernel || explicit_mask > 1 || a->device != b->device || a->device != c->device ||
-        a->device != prior->device || a->device != saved->device || a->bytes != b->bytes || a->bytes != c->bytes ||
-        a->offset % 4 || b->offset % 4 || c->offset % 4 || buffer_overlap(a, b) || buffer_overlap(c, b)) return -EINVAL;
-    if (!linea_gpu_row_softmax_available(input, width)) return -ENODEV;
-    struct gpu_kernel_selection image;
-    long status = kernel_image(a->device, kernel, allow_uniform_zip, &image);
-    if (status < 0) return status;
-    struct gpu_native_entry selected;
-    if (!native_entry(image.native_entries, entry, &selected)) return -ENODEV;
-    image.retained_pair = 1;
-    const uint32_t rows = (uint32_t)(a->bytes / (4 * width));
-    const uint32_t push[] = {rows, (uint32_t)width, (uint32_t)explicit_mask, 0};
-    long result = native_dispatch_selected(a, b, c, image, selected, entry, push,
-        push_bytes, ceil_div(rows, 2), 0, prior, saved);
-    if (result >= 0) {
-        submission_release(prior);
-        submission_release(saved);
-    }
-    return result;
-}
-
-long linea_gpu_row_softmax_retained(unsigned long predecessor, unsigned long mask_predecessor,
-        unsigned long input, unsigned long mask, unsigned long output, unsigned long kernel, unsigned long width, unsigned long explicit_mask) {
-    return native_row_softmax_retained(predecessor, mask_predecessor, input, mask, output, kernel, width,
-        "linea_row_softmax", 3 * sizeof(uint32_t), explicit_mask);
-}
-
-long linea_gpu_row_softmax_adjoint_retained(unsigned long predecessor, unsigned long probability_predecessor,
-        unsigned long input, unsigned long probability, unsigned long output, unsigned long kernel, unsigned long width) {
-    return native_row_softmax_retained(predecessor, probability_predecessor, input, probability, output, kernel, width,
-        "linea_softmax_adjoint", 4 * sizeof(uint32_t), 0);
-}
-
-/* Fused row normalization uses the translated inverse callback's private
- * native entries, with a software row fallback inside the shader. The
- * backward reduction writes a checked packed correction and row scale;
- * the apply stage reads the separate saved inverse. */
-static const char *const row_layer_norm_entries[] = {
-    "linea_layer_norm_forward", "linea_layer_norm_backward", "linea_layer_norm_apply"
-};
-
-static int row_layer_norm_geometry(struct gpu_device *d, unsigned long rows, unsigned long width) {
-    return d->native_metal && d->native_guarded && rows && width && width <= 1024 &&
-        rows <= UINT32_MAX / (width + 1) && ceil_div(rows, 2) <= d->properties.limits.maxComputeWorkGroupCount[0];
-}
-
-int linea_gpu_row_layer_norm_available(unsigned long input, unsigned long kernel, unsigned long rows,
-        unsigned long width, unsigned long epsilon) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    if (!a || !kernel || epsilon < UINT32_C(0x2b800000) || epsilon > UINT32_C(0x53800000) ||
-            !row_layer_norm_geometry(a->device, rows, width) || a->bytes != rows * width * 4) return 0;
-    struct gpu_kernel_selection image;
-    if (kernel_image(a->device, kernel, allow_uniform_zip, &image) < 0) return 0;
-    for (unsigned i = 0; i < sizeof row_layer_norm_entries / sizeof *row_layer_norm_entries; ++i) {
-        struct gpu_native_entry entry;
-        struct gpu_pipeline *pipeline = NULL;
-        if (!native_entry(image.native_entries, row_layer_norm_entries[i], &entry) ||
-                acquire_pipeline(a->device, entry.source, entry.bytes, row_layer_norm_entries[i], &pipeline) != VK_SUCCESS) return 0;
-        pipeline_release(a->device, pipeline);
-    }
-    return 1;
-}
-
-long linea_gpu_row_layer_norm_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output, unsigned long kernel,
-        unsigned long rows, unsigned long width, unsigned long scalar, unsigned long stage) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
-    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    struct gpu_submission *saved = (struct gpu_submission *)(uintptr_t)right_predecessor;
-    if (!a || !b || !c || !prior || !kernel || stage >= sizeof row_layer_norm_entries / sizeof *row_layer_norm_entries ||
-            a->device != b->device || a->device != c->device || prior->device != a->device ||
-            (stage == 0 ? saved != NULL : !saved || saved->device != a->device) || scalar > UINT32_MAX ||
-            a->offset % 4 || b->offset % 4 || c->offset % 4 || buffer_overlap(a, b) || buffer_overlap(c, b) ||
-            (stage == 0 && buffer_overlap(a, c))) return -EINVAL;
-    if (!row_layer_norm_geometry(a->device, rows, width)) return -ENODEV;
-    const unsigned long dense = rows * width * 4, stats = rows * 4, packed = dense + stats;
-    if (a->bytes != (stage == 2 ? packed : dense) || b->bytes != (stage == 1 ? packed : dense) ||
-            c->bytes != (stage == 1 ? dense : stats)) return -EINVAL;
-    if (stage == 0 && (scalar < UINT32_C(0x2b800000) || scalar > UINT32_C(0x53800000))) return -ENODEV;
-    struct gpu_kernel_selection image;
-    long status = kernel_image(a->device, kernel, allow_uniform_zip, &image);
-    if (status < 0) return status;
-    struct gpu_native_entry selected;
-    const char *entry = row_layer_norm_entries[stage];
-    if (!native_entry(image.native_entries, entry, &selected)) return -ENODEV;
-    image.right_access = stage == 0 ? gpu_right_publish : gpu_right_read;
-    image.retained_pair = stage != 0;
-    const uint32_t push[] = {(uint32_t)rows, (uint32_t)width, (uint32_t)scalar, 0};
-    /* Forward publishes two outputs from a saved source. Like the generic
-     * retained split map, it has its own credit and observes binding zero
-     * through right_predecessor, without taking the source's advance right. */
-    long result = native_dispatch_selected(a, b, c, image, selected, entry, push, sizeof push, ceil_div(rows, stage == 0 ? gpu_workgroup_width : 2), 0,
-        stage == 0 ? NULL : prior, stage == 0 ? prior : saved);
-    if (result >= 0) {
-        submission_release(prior);
-        if (saved) submission_release(saved);
-    }
-    return result;
-}
-
 long linea_gpu_map_split_retained(unsigned long predecessor, unsigned long input,
                                   unsigned long output, unsigned long second,
                                   unsigned long kernel, unsigned long count) {
@@ -4802,15 +4428,8 @@ long linea_gpu_map_split_retained(unsigned long predecessor, unsigned long input
         count > c->bytes / 4) return -EINVAL;
     image.right_access = gpu_right_publish;
     const uint32_t push = (uint32_t)count;
-    struct gpu_native_entry semantic;
-    const int native_gelu = a->device->native_metal &&
-        native_entry(image.native_entries, "linea_gelu_pair", &semantic);
-    long result = gpu_dispatch(input, second, output, image,
-        native_gelu ? "linea_gelu_pair" : "linea_map_split", &push, 4,
+    long result = gpu_dispatch(input, second, output, image, "linea_map_split", &push, 4,
         ceil_div(count, gpu_workgroup_width), 0, NULL, prior);
-    if (native_gelu && result == -ENODEV)
-        result = gpu_dispatch(input, second, output, image, "linea_map_split", &push, 4,
-            ceil_div(count, gpu_workgroup_width), 0, NULL, prior);
     if (result >= 0) submission_release(prior);
     return result;
 }
@@ -6477,39 +6096,6 @@ static const unsigned char broadcast_metal_image[] = {
 };
 #endif
 
-/* The ordinary copy admits both native algorithms after its full shape and
- * source-range validation. Unsupported geometry or a missing native pipeline
- * uses the translated image; allocation and execution errors propagate. */
-static long native_copy_strided(unsigned long input, unsigned long output,
-                                struct gpu_kernel_selection image, const uint64_t *dimensions,
-                                const uint64_t *strides, unsigned long rank, unsigned long words,
-                                unsigned long first, struct gpu_submission *prior, struct gpu_submission *saved) {
-    const struct gpu_buffer *source = (const struct gpu_buffer *)(uintptr_t)input;
-    const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
-    if (!source->device->native_metal || words < 16384 || !rank || rank > 4) return -ENODEV;
-    if (rank == 2 && dimensions[0] >= 32 && dimensions[1] >= 32 &&
-            strides[0] == 1 && strides[1] == dimensions[0]) {
-        const uint32_t push[4] = {(uint32_t)dimensions[1], (uint32_t)dimensions[0], (uint32_t)first, 0};
-        return gpu_dispatch(input, input, output, image, "linea_transpose_tile", push, sizeof(push),
-            ceil_div(dimensions[0], 32), (uint32_t)ceil_div(dimensions[1], 32), prior, saved);
-    }
-    if (source->offset % 16 || target->offset % 16 || dimensions[rank - 1] % 4 ||
-            strides[rank - 1] > UINT32_MAX / 4) return -ENODEV;
-    uint32_t axes[12];
-    for (unsigned long axis = 0; axis < rank; ++axis) {
-        const unsigned long original = rank - 1 - axis;
-        const uint32_t extent = (uint32_t)dimensions[original] / (axis == 0 ? 4u : 1u);
-        axes[axis * 3] = extent;
-        axes[axis * 3 + 1] = (uint32_t)strides[original] * (axis == 0 ? 4u : 1u);
-        /* floor(2^32 / extent) gives a quotient at most one below the
-         * exact quotient; a remainder comparison supplies the correction. */
-        axes[axis * 3 + 2] = extent > 1 ? (uint32_t)(UINT64_C(0x100000000) / extent) : 0;
-    }
-    const uint32_t push[4] = {(uint32_t)(words / 4), (uint32_t)rank, (uint32_t)strides[rank - 1], (uint32_t)first};
-    return dispatch_with_geometry(input, output, image, "linea_copy_four", push,
-        ceil_div(words / 4, gpu_workgroup_width), axes, rank * 3 * sizeof(uint32_t), prior, saved);
-}
-
 static long submit_copy_strided(unsigned long input, unsigned long output, unsigned long shape_at,
                                  unsigned long strides_at, unsigned long rank, unsigned long element_bytes,
                                  unsigned long first, struct gpu_submission *prior, struct gpu_submission *saved) {
@@ -6550,12 +6136,6 @@ static long submit_copy_strided(unsigned long input, unsigned long output, unsig
     if (count != target_count) return -EINVAL;
     if (!rank)
         return gpu_dispatch(input, input, output, image, "linea_broadcast", push, sizeof(push), groups, 0, prior, saved);
-    if (element_bytes == 4) {
-        long specialized = native_copy_strided(input, output, image, dimensions, strides, rank,
-            output_words, first, prior, saved);
-        if (specialized != -ENODEV) return specialized;
-    }
-
     const unsigned long bytes = rank * 2 * sizeof(uint32_t);
     if (bytes > source->device->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
     uint32_t *axes = calloc(rank * 2, sizeof(*axes));
@@ -6723,15 +6303,6 @@ static long submit_reduce_axes(unsigned long input, unsigned long output, unsign
         // A contiguous interval of reduced axes is one strided line. Its
         // elements occur in the same row-major fold order as the general case.
         push[1] = (uint32_t)regular_stride;
-        struct gpu_native_entry semantic;
-        const char *sum_entry = mode == AXIS_REDUCTION_ORDERED ? "linea_ordered_sum" : "linea_compensated_sum";
-        if (source->device->native_metal && source->device->native_guarded &&
-                native_entry(image.native_entries, sum_entry, &semantic)) {
-            long result = native_dispatch_selected((struct gpu_buffer *)(uintptr_t)input,
-                (struct gpu_buffer *)(uintptr_t)output, (struct gpu_buffer *)(uintptr_t)input,
-                image, semantic, sum_entry, push, sizeof(push), groups, 0, prior, saved);
-            if (result != -ENODEV) return result;
-        }
         return gpu_dispatch(input, input, output, image, "linea_axis_reduce_regular", push, sizeof(push), groups, 0, prior, saved);
     }
 

@@ -506,7 +506,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.gpu completion without a result preserves both queued consumers
   GPU   gpu.gpu completion without a result settles an unconsumed operation
   GPU   gpu.grouped gradient means preserve order shape and independently rounded values
-  GPU   gpu.layer normalization backward preserves the original operands on native refusal
+  GPU   gpu.layer normalization backward preserves subnormal upstream values across independently prepared states
   GPU   gpu.learning rate uses completed resident Adam steps without downloading moments
   GPU   gpu.managed attention cache prefill append reset and retained publication
   GPU   gpu.masked pending softmax omits excluded compensation terms and preserves visible zero weights
@@ -1728,7 +1728,6 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.load traps at a misaligned offset
   ok    mem.load traps past the end
   ok    mem.load_byte traps past the end
-  ok    mem.native CPU matrix provider initializes only a complete admitted vector
   ok    mem.one handle serves more than one allocation
   ok    mem.open policies have the runtime's codes
   ok    mem.open records into the backing the caller chooses
@@ -2326,7 +2325,6 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU concat validates each source length independently
   ok    tensor.CPU constructors infer matrices and copy slices without borrowing their data
   ok    tensor.CPU forward plan accepts an unused output-shaped seed and retains input output
-  ok    tensor.CPU forward plan admits a shared transposed operand and refuses exceptional input
   ok    tensor.CPU forward plan applies broadcast strides without changing operand order
   ok    tensor.CPU forward plan copies irregular grouped rows and slices without reordering elements
   ok    tensor.CPU forward plan fills parallel dropout masks with the exact keyed stream
@@ -2334,13 +2332,14 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU forward plan parallel GELU adjoints retain scalar bits and reject broadcast
   ok    tensor.CPU forward plan parallel GELU and masked rows preserve scalar bits
   ok    tensor.CPU forward plan parallel softmax adjoints preserve exclusions and reduction order
+  ok    tensor.CPU forward plan preserves ordered shared products and exceptional inputs
   ok    tensor.CPU forward plan preserves packed products and shape operations
   ok    tensor.CPU forward plan reads exclusive row-group slices and preserves retained layouts
   ok    tensor.CPU forward plan refuses adjoint programs
   ok    tensor.CPU forward plan replays exact means and empty groups
   ok    tensor.CPU forward plan retains exceptional masked probabilities and nontrailing loss
   ok    tensor.CPU indexed forward snapshots bindings and leaves invalid samples retryable
-  ok    tensor.CPU matrix default admits normal inputs and preserves exceptional strict fallback
+  ok    tensor.CPU matrix policies preserve normal and subnormal products
   ok    tensor.CPU multihead attention reuses the same packed projection layout
   ok    tensor.CPU multihead cache refuses empty and overflowing packed layouts
   ok    tensor.CPU outputs preserve allocator refusal and can outlive the input vector
@@ -2960,4 +2959,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2727 passed, 0 failed
+  non-GPU: 2726 passed, 0 failed

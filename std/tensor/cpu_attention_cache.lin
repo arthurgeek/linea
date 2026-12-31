@@ -80,8 +80,8 @@ impl CpuAttentionCache {
         .Ok(())
     }
 
-    /// Reuse the shared matrix provider and compensated normalization. The
-    /// ordered fallback visits the same visible rows and scalar products.
+    /// Use ordered products and compensated normalization. Each
+    /// contraction visits the visible rows in order.
     pub fn advance(inout self: Self, query: mem.Slice[Float32], keys: mem.Slice[Float32], values: mem.Slice[Float32], scale: Float32, arithmetic: MatrixArithmetic = .Accelerated) -> Result[(), GradientError] {
         let rows = self.validate_rows(keys, values) else {
             return .Err(.Shape)
@@ -96,10 +96,9 @@ impl CpuAttentionCache {
         let key_prefix = self.keys.as_slice().subspan(0, visible * width).unwrap()
         let value_prefix = self.values.as_slice().subspan(0, visible * value_width).unwrap()
         &self.scores.clear()
-        if arithmetic != .Accelerated || !Float32.cpu_accelerated_product(&self.scores, query, key_prefix, 1, 1, width, visible, 2) {
-            for row in UInt64(0)..visible {
-                &self.scores.push(product_cell(query, key_prefix, 0, row * width, width, 1)).unwrap()
-            }
+        let _ = arithmetic
+        for row in UInt64(0)..visible {
+            &self.scores.push(product_cell(query, key_prefix, 0, row * width, width, 1)).unwrap()
         }
         for index in UInt64(0)..visible {
             self.scores[index] = self.scores[index] * scale
@@ -113,11 +112,7 @@ impl CpuAttentionCache {
         &self.weights.split(0, &normalize)
         let probabilities = self.weights.as_slice().subspan(0, visible).unwrap()
         &self.result.clear()
-        if arithmetic != .Accelerated || !Float32.cpu_accelerated_product(&self.result, probabilities, value_prefix, 1, 1, visible, value_width, 0) {
-            // Traverse contiguous feature blocks while preserving the order
-            // of every dot product. The cache already owns the reserved row.
-            append_ordered_cpu_product(&self.result, probabilities, value_prefix, value_width, 1, visible, value_width, cpu_identity[Float32])
-        }
+        append_ordered_cpu_product(&self.result, probabilities, value_prefix, value_width, 1, visible, value_width, cpu_identity[Float32])
         self.visible = visible
         self.ready = true
         .Ok(())

@@ -436,9 +436,9 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
                 \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json"
                 \\export LINEA_PROFILE_CAPACITY=16384 LINEA_PROFILE_TIMESTAMPS=1
                 \\"$1" --require-device --native-fixtures || exit 1
-                \\"$2" --matrix-provider-fixture "$LINEA_PROFILE_RUNTIME_TRACE" metal "$3" packed || exit 1
+                \\"$2" --matrix-provider-fixture "$LINEA_PROFILE_RUNTIME_TRACE" metal "$3" || exit 1
                 \\jq '([.traceEvents[] | select(.cat=="gpu.metal.command") | .args.submission_id] | first) as $first | .traceEvents |= map(if .cat=="gpu.metal.command" then .args.device_id = (if .args.submission_id==$first then 2 else 1 end) else . end)' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/mixed.json" || exit 1
-                \\if "$2" --matrix-provider-fixture "$directory/mixed.json" metal "$3" packed; then exit 1; fi
+                \\if "$2" --matrix-provider-fixture "$directory/mixed.json" metal "$3"; then exit 1; fi
                 ,
                 "native-matrix",
             });
@@ -470,69 +470,41 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         medium_verify.addFileArg(provider_binary);
         medium_verify.has_side_effects = true;
         native_matrix.dependOn(&medium_verify.step);
-        const native_strided_copy = b.step("test-gpu-native-metal-strided-copy", "Require specialized native strided-copy execution and portable fallback");
+        const native_strided_copy = b.step("test-gpu-native-metal-strided-copy", "Check strided copies on Metal");
         const strided_verify = b.addSystemCommand(&.{
             "/bin/sh",             "-c",
             \\directory=$(mktemp -d) || exit 1
             \\trap 'rm -f "$directory/trace.json" "$directory/test.log"; rmdir "$directory"' EXIT
             \\export LINEA_RUNTIME="$2" LINEA_GPU_BACKEND=metal
             \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json" LINEA_PROFILE_CAPACITY=16384 LINEA_PROFILE_TIMESTAMPS=1
-            \\"$1" test "$4" --deny-skips --filter "resident strided copy preserves large tiled packed and fallback layouts" > "$directory/test.log" || exit 1
+            \\"$1" test "$3" --deny-skips --filter "resident strided copy preserves large tiled packed and fallback layouts" > "$directory/test.log" || exit 1
             \\grep -Fxq 'ok    gpu.resident strided copy preserves large tiled packed and fallback layouts' "$directory/test.log" || exit 1
-            \\"$3" --strided-copy-fixture "$LINEA_PROFILE_RUNTIME_TRACE" || exit 1
             ,
             "native-strided-copy",
         });
         strided_verify.addFileArg(compiler);
         strided_verify.addFileArg(runtime);
-        strided_verify.addFileArg(provider_binary);
         strided_verify.addFileArg(b.path("std/gpu"));
         strided_verify.has_side_effects = true;
         native_strided_copy.dependOn(&strided_verify.step);
         native_tensors.dependOn(native_strided_copy);
-        const native_finite = b.step("test-gpu-native-metal-finite", "Require native paired finite reduction and complete provider evidence");
+        const native_finite = b.step("test-gpu-native-metal-finite", "Verify finite pairs and collections on Metal");
         const finite_build = command(b, compiler, runtime, "build", "tests/tensor/finite_pair_gpu.lin");
         finite_build.addArgs(&.{ "-O3", "-o" });
         const finite_binary = finite_build.addOutputFileArg("native-finite-pair");
-        const finite_verify = b.addSystemCommand(&.{
-            "/bin/sh",            "-c",
-            \\directory=$(mktemp -d) || exit 1
-            \\trap 'rm -f "$directory/trace.json" "$directory/missing.json"; rmdir "$directory"' EXIT
-            \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json" LINEA_PROFILE_CAPACITY=16384
-            \\"$1" --require-device || exit 1
-            \\"$2" --finite-pair-fixture "$LINEA_PROFILE_RUNTIME_TRACE" || exit 1
-            \\jq '(.traceEvents | map(.name=="linea_finite_pair") | index(true)) as $i | del(.traceEvents[$i])' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/missing.json" || exit 1
-            \\if "$2" --finite-pair-fixture "$directory/missing.json"; then exit 1; fi
-            ,
-            "native-finite-pair",
-        });
+        const finite_verify = std.Build.Step.Run.create(b, "check paired finite reductions on Metal");
         finite_verify.setEnvironmentVariable("LINEA_GPU_BACKEND", "metal");
-        finite_verify.setEnvironmentVariable("LINEA_GPU_MATRIX_PROVIDER", "mps");
         finite_verify.addFileArg(finite_binary);
-        finite_verify.addFileArg(provider_binary);
+        finite_verify.addArg("--require-device");
         finite_verify.has_side_effects = true;
         native_finite.dependOn(&finite_verify.step);
         const collection_build = command(b, compiler, runtime, "build", "tests/tensor/finite_collection_gpu.lin");
         collection_build.addArgs(&.{ "-O3", "-o" });
         const collection_binary = collection_build.addOutputFileArg("native-finite-collection");
-        const collection_verify = b.addSystemCommand(&.{
-            "/bin/sh",                  "-c",
-            \\directory=$(mktemp -d) || exit 1
-            \\trap 'rm -f "$directory/trace.json" "$directory/missing.json" "$directory/forged.json"; rmdir "$directory"' EXIT
-            \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json" LINEA_PROFILE_CAPACITY=16384
-            \\"$1" --require-device || exit 1
-            \\"$2" --finite-collection-fixture "$LINEA_PROFILE_RUNTIME_TRACE" || exit 1
-            \\jq '(.traceEvents | map(.name=="linea_finite_accumulate") | index(true)) as $i | del(.traceEvents[$i])' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/missing.json" || exit 1
-            \\if "$2" --finite-collection-fixture "$directory/missing.json"; then exit 1; fi
-            \\jq '(.traceEvents | map(.name=="linea_finite_accumulate") | index(true)) as $i | .traceEvents[$i].args.shader_hash="abcdef0123456789"' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/forged.json" || exit 1
-            \\if "$2" --finite-collection-fixture "$directory/forged.json"; then exit 1; fi
-            ,
-            "native-finite-collection",
-        });
+        const collection_verify = std.Build.Step.Run.create(b, "check finite collections on Metal");
         collection_verify.setEnvironmentVariable("LINEA_GPU_BACKEND", "metal");
-        collection_verify.setEnvironmentVariable("LINEA_GPU_MATRIX_PROVIDER", "mps");
         collection_verify.addFileArg(collection_binary);
-        collection_verify.addFileArg(provider_binary);
+        collection_verify.addArg("--require-device");
         collection_verify.has_side_effects = true;
         native_finite.dependOn(&collection_verify.step);
         const collection_portable = std.Build.Step.Run.create(b, "check the portable finite collection");
@@ -544,28 +516,14 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         native_finite.dependOn(&collection_portable.step);
         native_tensors.dependOn(native_finite);
 
-        const ordered_sum = b.step("test-gpu-native-metal-ordered-sum", "Require the ordered native Float32 sum and both physical outputs");
+        const ordered_sum = b.step("test-gpu-native-metal-ordered-sum", "Check ordered Float32 sums on Metal and Vulkan");
         const ordered_sum_build = command(b, compiler, runtime, "build", "tests/tensor/ordered_axis_sum_gpu.lin");
         ordered_sum_build.addArgs(&.{ "-O3", "-o" });
         const ordered_sum_binary = ordered_sum_build.addOutputFileArg("native-ordered-axis-sum");
-        const ordered_sum_verify = b.addSystemCommand(&.{
-            "/bin/sh",                 "-c",
-            \\directory=$(mktemp -d) || exit 1
-            \\trap 'rm -f "$directory/trace.json" "$directory/missing.json" "$directory/forged.json"; rmdir "$directory"' EXIT
-            \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json" LINEA_PROFILE_CAPACITY=16384
-            \\"$1" --require-device || exit 1
-            \\"$2" --ordered-sum-fixture "$LINEA_PROFILE_RUNTIME_TRACE" || exit 1
-            \\jq '(.traceEvents | map(.name=="linea_ordered_sum") | index(true)) as $i | del(.traceEvents[$i])' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/missing.json" || exit 1
-            \\if "$2" --ordered-sum-fixture "$directory/missing.json"; then exit 1; fi
-            \\jq '(.traceEvents | map(.name=="linea_ordered_sum") | index(true)) as $i | .traceEvents[$i].args.shader_hash="abcdef0123456789"' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/forged.json" || exit 1
-            \\if "$2" --ordered-sum-fixture "$directory/forged.json"; then exit 1; fi
-            ,
-            "native-ordered-axis-sum",
-        });
-        ordered_sum_verify.setEnvironmentVariable("LINEA_GPU_BACKEND", "metal");
-        ordered_sum_verify.setEnvironmentVariable("LINEA_GPU_MATRIX_PROVIDER", "mps");
+        const ordered_sum_verify = std.Build.Step.Run.create(b, "check the Metal ordered axis sum");
         ordered_sum_verify.addFileArg(ordered_sum_binary);
-        ordered_sum_verify.addFileArg(provider_binary);
+        ordered_sum_verify.addArg("--require-device");
+        ordered_sum_verify.setEnvironmentVariable("LINEA_GPU_BACKEND", "metal");
         ordered_sum_verify.has_side_effects = true;
         ordered_sum.dependOn(&ordered_sum_verify.step);
         const ordered_sum_portable = std.Build.Step.Run.create(b, "check the portable ordered axis sum");
@@ -688,29 +646,14 @@ fn hardwareTests(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build
 /// Keep the historical native row gate attached to gpu-runtime, but run the
 /// actual compiler-generated shader through the resident API and trace verifier.
 pub fn addNativeRowSoftmax(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
-    const step = b.step("test-native-row-softmax", "Qualify generated native Metal masked row softmax against ordered rows");
+    const step = b.step("test-native-row-softmax", "Check Metal masked softmax against independent row results");
     const build_fixture = command(b, compiler, runtime, "build", "runtime/tests/gpu_runtime/native_row_softmax.lin");
     build_fixture.addArgs(&.{ "-O3", "-o" });
     const fixture = build_fixture.addOutputFileArg("native-row-softmax");
-    const build_verifier = command(b, compiler, runtime, "build", "build/qualification/numerical-bench-summary.lin");
-    build_verifier.addArgs(&.{ "-O3", "-o" });
-    const verifier = build_verifier.addOutputFileArg("numerical-bench-summary");
-    const run = b.addSystemCommand(&.{
-        "/bin/sh",            "-c",
-        \\directory=$(mktemp -d) || exit 1
-        \\trap 'rm -f "$directory/trace.json" "$directory/missing.json" "$directory/fallback.json"; rmdir "$directory"' EXIT
-        \\export LINEA_GPU_BACKEND=metal LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json" LINEA_PROFILE_CAPACITY=4096
-        \\"$1" --require-device || exit 1
-        \\"$2" --native-row-softmax-fixture "$LINEA_PROFILE_RUNTIME_TRACE" || exit 1
-        \\jq '(.traceEvents | map(.name=="linea_row_softmax") | index(true)) as $i | del(.traceEvents[$i])' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/missing.json" || exit 1
-        \\if "$2" --native-row-softmax-fixture "$directory/missing.json"; then exit 1; fi
-        \\jq '(.traceEvents | map(.name=="linea_row_softmax") | index(true)) as $i | .traceEvents[$i].name="linea_zip"' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/fallback.json" || exit 1
-        \\if "$2" --native-row-softmax-fixture "$directory/fallback.json"; then exit 1; fi
-        ,
-        "native-row-softmax",
-    });
+    const run = std.Build.Step.Run.create(b, "check Metal masked softmax against independent rows");
     run.addFileArg(fixture);
-    run.addFileArg(verifier);
+    run.addArg("--require-device");
+    run.setEnvironmentVariable("LINEA_GPU_BACKEND", "metal");
     run.has_side_effects = true;
     step.dependOn(&run.step);
     return step;

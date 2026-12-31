@@ -45,25 +45,3 @@ internal fn float32_to_bits(value: Float32) -> UInt32 {
 internal fn float32_from_bits(bits: UInt32) -> Float32 {
     linea_float32_from_bits(bits)
 }
-
-extern fn linea_cpu_squared_sum_f32(at: UInt64, count: UInt64, inout total: UInt64, inout correction: UInt64) -> Int32
-
-// Some(true) publishes both state words, Some(false) rejects a nonfinite
-// input, and None preserves the generic scalar path for exceptional state.
-internal fn cpu_squared_sum(values: Slice[Float32], inout total: Float64, inout correction: Float64) -> Option[Bool] where carries() {
-    if values.length() == 0 {
-        return .Some(true)
-    }
-    var sum_bits = total.to_bits()
-    var lost_bits = correction.to_bits()
-    let status = linea_cpu_squared_sum_f32(address.raw(slice_address(values)), values.length(), &sum_bits, &lost_bits)
-    if status == 1 {
-        total = Float64.from_bits(sum_bits)
-        correction = Float64.from_bits(lost_bits)
-        return .Some(true)
-    }
-    if status == 0 {
-        return .Some(false)
-    }
-    .None
-}

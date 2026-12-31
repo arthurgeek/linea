@@ -201,15 +201,6 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
     (void)uniform_bits;
     return -ENODEV;
 }
-int linea_gpu_row_softmax_available(unsigned long input, unsigned long width) {
-    (void)input; (void)width;
-    return 0;
-}
-long linea_gpu_row_softmax_retained(unsigned long predecessor, unsigned long mask_predecessor,
-                                  unsigned long input, unsigned long mask, unsigned long output, unsigned long kernel, unsigned long width, unsigned long explicit_mask) {
-    (void)predecessor; (void)mask_predecessor; (void)input; (void)mask; (void)output; (void)kernel; (void)width; (void)explicit_mask;
-    return -ENODEV;
-}
 long linea_gpu_uniform_zip_program(unsigned long inputs_at, unsigned long input_count,
         unsigned long destinations_at, unsigned long destination_count,
         unsigned long stages_at, unsigned long stage_count) {
@@ -223,56 +214,6 @@ long linea_gpu_uniform_map_group(unsigned long descriptors_at, unsigned long cou
     return -ENODEV;
 }
 
-long linea_gpu_finite_accumulate_group(unsigned long flag, unsigned long descriptors_at, unsigned long pairs) {
-    (void)flag; (void)descriptors_at; (void)pairs;
-    return -ENODEV;
-}
-
-long linea_gpu_row_softmax_adjoint_retained(unsigned long predecessor, unsigned long probability_predecessor,
-        unsigned long input, unsigned long probability, unsigned long output, unsigned long kernel, unsigned long width) {
-    (void)predecessor; (void)probability_predecessor; (void)input; (void)probability;
-    (void)output; (void)kernel; (void)width;
-    return -ENODEV;
-}
-int linea_gpu_finite_pair_available(unsigned long left, unsigned long right, unsigned long count, unsigned long lanes) {
-    (void)left; (void)right; (void)count; (void)lanes;
-    return 0;
-}
-int linea_gpu_finite_accumulate_available(unsigned long left, unsigned long right, unsigned long count, unsigned long lanes) {
-    (void)left; (void)right; (void)count; (void)lanes;
-    return 0;
-}
-long linea_gpu_finite_pair_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output, unsigned long count, unsigned long lanes) {
-    (void)predecessor; (void)right_predecessor; (void)input; (void)right; (void)output; (void)count; (void)lanes;
-    return -ENODEV;
-}
-long linea_gpu_finite_accumulate_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output, unsigned long count, unsigned long lanes) {
-    (void)predecessor; (void)right_predecessor; (void)input; (void)right; (void)output; (void)count; (void)lanes;
-    return -ENODEV;
-}
-int linea_gpu_gradient_peak_available(unsigned long input, unsigned long count, unsigned long columns) {
-    (void)input; (void)count; (void)columns;
-    return 0;
-}
-long linea_gpu_gradient_peak_retained(unsigned long predecessor, unsigned long input, unsigned long output,
-        unsigned long count, unsigned long columns, unsigned long stage) {
-    (void)predecessor; (void)input; (void)output; (void)count; (void)columns; (void)stage;
-    return -ENODEV;
-}
-int linea_gpu_row_layer_norm_available(unsigned long input, unsigned long kernel,
-                                      unsigned long rows, unsigned long width, unsigned long epsilon) {
-    (void)input; (void)kernel; (void)rows; (void)width; (void)epsilon;
-    return 0;
-}
-long linea_gpu_row_layer_norm_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output, unsigned long kernel,
-        unsigned long rows, unsigned long width, unsigned long scalar, unsigned long stage) {
-    (void)predecessor; (void)right_predecessor; (void)input; (void)right; (void)output; (void)kernel;
-    (void)rows; (void)width; (void)scalar; (void)stage;
-    return -ENODEV;
-}
 long linea_gpu_map_split_retained(unsigned long predecessor, unsigned long input,
                                   unsigned long output, unsigned long second,
                                   unsigned long kernel, unsigned long count) {

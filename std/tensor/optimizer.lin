@@ -98,15 +98,6 @@ impl GradientNorm {
     pub fn include(inout self: Self, values: mem.Slice[Float32]) -> Result[(), OptimizerError] {
         var total = self.total
         var correction = self.correction
-        match mem.cpu_squared_sum(values, &total, &correction) {
-            Some(true) => {
-                self.total = total
-                self.correction = correction
-                return .Ok(())
-            },
-            Some(false) => return .Err(.NonFiniteGradient),
-            None => (),
-        }
         for i in UInt64(0)..values.length() {
             if !values[i].is_finite() {
                 return .Err(.NonFiniteGradient)

@@ -532,16 +532,13 @@ and optional raw result write are outside the measured interval.
 ```fish
 linea build -O3 tools/numerical-gpu-bench.lin -o numerical-bench
 ./numerical-bench grad-mm-2048-384-1536 1 2 --cpu gradients.bin 127
-$torch_python tools/reference/numerical_gpu_bench.py grad-mm-2048-384-1536 1 2 --device cpu --divisor 127 --raw-output reference-gradients.bin
 ```
 
-Set `$torch_python` to the Python executable in the pinned independent
-reference environment. Both raw output files must be new paths.
+Choose a new path for the raw output file.
 
 The geometry is M, K, N. Raw data contains M×K left gradient values
 followed by K×N right gradient values, as little-endian Float32 bits.
-The independent PyTorch adapter retains the same forward graph and
-passes the same upstream values. Input fixtures are deterministic.
+Input fixtures are deterministic.
 `mm-M-K-N` retains the existing forward timing mode.
 
 To aggregate selected host scopes, including standard-library calls:

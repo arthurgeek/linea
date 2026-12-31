@@ -131,7 +131,7 @@ BEGIN {
     gpu["gpu.gpu completion keeps arena storage live until settlement"] = 1
     gpu["gpu.gpu completion without a result preserves both queued consumers"] = 1
     gpu["gpu.gpu completion without a result settles an unconsumed operation"] = 1
-    gpu["gpu.layer normalization backward preserves the original operands on native refusal"] = 1
+    gpu["gpu.layer normalization backward preserves subnormal upstream values across independently prepared states"] = 1
     gpu["gpu.matrix program warmup deduplicates shapes and includes reverse products"] = 1
     gpu["gpu.prepared matrix transposes are reused only for the exact source storage"] = 1
     gpu["gpu.queued blocked matrix sums preserve retained producers and grouping"] = 1

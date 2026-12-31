@@ -256,14 +256,6 @@ int linea_metal_buffer_read(struct linea_metal_device *d, void *buffer,
     return native_transfer(d, buffer, offset, data, NULL, bytes, 0);
 }
 
-static int metal_pipeline_compatible(struct metal_api *a, metal_object pipeline, const char *entry) {
-    if (strcmp(entry, "linea_matmul_rows") && strcmp(entry, "linea_row_softmax") &&
-            strcmp(entry, "linea_softmax_adjoint") && strncmp(entry, "linea_layer_norm_", 17) &&
-            strncmp(entry, "linea_gradient_peak_", 20)) return 1;
-    return a->number(pipeline, a->selector("threadExecutionWidth")) == 32 &&
-        a->number(pipeline, a->selector("maxTotalThreadsPerThreadgroup")) >= 64;
-}
-
 void *linea_metal_pipeline_new(struct linea_metal_device *d, const char *source,
         uint64_t source_bytes, const char *entry, int *failure) {
     *failure = -EINVAL;
@@ -283,11 +275,6 @@ void *linea_metal_pipeline_new(struct linea_metal_device *d, const char *source,
     metal_object pipeline = function ? a->pipeline(d->native_device,
         a->selector("newComputePipelineStateWithFunction:error:"), function, NULL) : NULL;
     *failure = !text || !name || !options ? -ENOMEM : -EIO;
-    if (pipeline && !metal_pipeline_compatible(a, pipeline, entry)) {
-        metal_release(d, pipeline);
-        pipeline = NULL;
-        *failure = -ENODEV;
-    }
     metal_release(d, function);
     metal_release(d, library);
     metal_release(d, options);

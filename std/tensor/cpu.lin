@@ -10,26 +10,11 @@ pub enum CpuError {
     Allocation(mem.Oom),
 }
 
-/// Number of completed native CPU matrix products in this process.
-pub fn cpu_matrix_admissions() -> UInt64 {
-    mem.cpu_matrix_admissions()
-}
-
-/// Completed direct SIMD row projections, included in cpu_matrix_admissions.
-/// Compare deltas across a quiescent interval to distinguish providers.
-pub fn cpu_direct_row_admissions() -> UInt64 {
-    mem.cpu_direct_row_admissions()
-}
-
 internal trait CpuArithmetic: Copyable + Release {
     fn cpu_bytes() -> UInt64
 
     // Only interleave independent reductions when arithmetic cannot trap.
     fn cpu_interleave_products() -> Bool
-
-    fn cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Bool
-
-    fn cpu_accelerated_product[A: Allocator](inout output: mem.Vec[Self, A], left: mem.Slice[Self], right: mem.Slice[Self], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Bool where carries()
 
     fn cpu_zero() -> Self
 
@@ -87,14 +72,6 @@ impl CpuArithmetic for Float32 {
         4
     }
 
-    fn cpu_matrix_available(batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Bool {
-        mem.cpu_matrix_available(batches, rows, inner, columns)
-    }
-
-    fn cpu_accelerated_product[A: Allocator](inout output: mem.Vec[Float32, A], left: mem.Slice[Float32], right: mem.Slice[Float32], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Bool where carries() {
-        &output.try_accelerated_matrix(left, right, batches, rows, inner, columns, flags)
-    }
-
     fn cpu_zero() -> Self {
         0.0
     }
@@ -119,14 +96,6 @@ impl CpuArithmetic for Float64 {
 
     fn cpu_bytes() -> UInt64 {
         8
-    }
-
-    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
-        false
-    }
-
-    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[Float64, A], _left: mem.Slice[Float64], _right: mem.Slice[Float64], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
-        false
     }
 
     fn cpu_zero() -> Self {
@@ -155,14 +124,6 @@ impl CpuArithmetic for Int32 {
         4
     }
 
-    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
-        false
-    }
-
-    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[Int32, A], _left: mem.Slice[Int32], _right: mem.Slice[Int32], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
-        false
-    }
-
     fn cpu_zero() -> Self {
         0
     }
@@ -187,14 +148,6 @@ impl CpuArithmetic for UInt32 {
 
     fn cpu_bytes() -> UInt64 {
         4
-    }
-
-    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
-        false
-    }
-
-    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[UInt32, A], _left: mem.Slice[UInt32], _right: mem.Slice[UInt32], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
-        false
     }
 
     fn cpu_zero() -> Self {
@@ -223,14 +176,6 @@ impl CpuArithmetic for Int64 {
         8
     }
 
-    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
-        false
-    }
-
-    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[Int64, A], _left: mem.Slice[Int64], _right: mem.Slice[Int64], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
-        false
-    }
-
     fn cpu_zero() -> Self {
         0
     }
@@ -257,14 +202,6 @@ impl CpuArithmetic for UInt64 {
         8
     }
 
-    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
-        false
-    }
-
-    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[UInt64, A], _left: mem.Slice[UInt64], _right: mem.Slice[UInt64], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
-        false
-    }
-
     fn cpu_zero() -> Self {
         0
     }
@@ -289,14 +226,6 @@ impl CpuArithmetic for Bool {
 
     fn cpu_bytes() -> UInt64 {
         1
-    }
-
-    fn cpu_matrix_available(_batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Bool {
-        false
-    }
-
-    fn cpu_accelerated_product[A: Allocator](inout _output: mem.Vec[Bool, A], _left: mem.Slice[Bool], _right: mem.Slice[Bool], _batches: UInt64, _rows: UInt64, _inner: UInt64, _columns: UInt64, _flags: UInt64) -> Bool where carries() {
-        false
     }
 
     fn cpu_zero() -> Self {
@@ -885,13 +814,15 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
     }
 
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: MatrixArithmetic) -> Result[Self, CpuError] {
-        matmul_cpu_product(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), 1, rows, inner, columns, policy)
+        let _ = policy
+        matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), 1, rows, inner, columns, cpu_identity[T])
     }
 }
 
 impl[A: Allocator, T: CpuArithmetic + Owned] BatchedMatmulStorage[T] for Cpu[A, T] {
     fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: MatrixArithmetic) -> Result[Self, CpuError] {
-        matmul_cpu_product(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), batches, rows, inner, columns, policy)
+        let _ = policy
+        matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), batches, rows, inner, columns, cpu_identity[T])
     }
 }
 
@@ -1009,15 +940,6 @@ fn append_ordered_cpu_product[A: Allocator, I: CpuArithmetic + Owned, T: CpuArit
     }
 }
 
-fn matmul_cpu_product[A: Allocator, T: CpuArithmetic + Owned](allocator: A, left: mem.Slice[T], right: mem.Slice[T], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, arithmetic: MatrixArithmetic) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
-    let output_count = checked_product_count[T, T](left, right, batches, rows, inner, columns)?
-    var values: mem.Vec[T, A] = allocate_in(allocator, output_count)?
-    if arithmetic != .Accelerated || !T.cpu_accelerated_product(&values, left, right, batches, rows, inner, columns, 0) {
-        append_ordered_cpu_product(&values, left, right, output_count, rows, inner, columns, cpu_identity[T])
-    }
-    .Ok(.{ values })
-}
-
 // A row worker owns its output and starts each ordered dot at the live
 // adjoint. Both source slices must be independent of that writable view.
 fn seeded_product_rows[T: CpuArithmetic + Owned, let fixed_left_stride: UInt64](inout output: mem.View[T], left: mem.Slice[T], right: mem.Slice[T], first: UInt64, inner: UInt64, columns: UInt64, left_row_stride: UInt64, left_stride: UInt64) {
@@ -1099,33 +1021,25 @@ impl[let rank: UInt64] Tensor[Float32, rank, Cpu[mem.SystemAllocator]] {
 // Plain floating products have no effectful epilogue and independent rows.
 // Keep small products and trapping integer operations on the caller. The
 // task combinator falls back to the caller if worker preparation is refused.
-fn matmul_cpu_plain[A: Allocator, T: CpuArithmetic + Owned + Shareable](allocator: A, left: mem.Slice[T], right: mem.Slice[T], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: task.Policy, arithmetic: MatrixArithmetic) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+fn matmul_cpu_plain[A: Allocator, T: CpuArithmetic + Owned + Shareable](allocator: A, left: mem.Slice[T], right: mem.Slice[T], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: task.Policy) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
     let output_count = checked_product_count[T, T](left, right, batches, rows, inner, columns)?
     let workers = policy.worker_limit()
     if workers == 0 {
         panic("tensor.batched_matmul_with_policy: worker limit must be positive")
     }
-    let accelerated = arithmetic == .Accelerated && T.cpu_matrix_available(batches, rows, inner, columns)
-    if !accelerated && (output_count == 0 || !T.cpu_interleave_products() || inner == 0 || workers == 1) {
+    if output_count == 0 || !T.cpu_interleave_products() || inner == 0 || workers == 1 {
         return matmul_cpu_storage(allocator, left, right, batches, rows, inner, columns, cpu_identity[T])
     }
     let output_rows = output_count / columns
     let minimum = product_minimum_rows(policy, inner, columns)
     let parallel = workers > 1 && output_rows / minimum >= 2
-    if !accelerated && !parallel {
+    if !parallel {
         return matmul_cpu_storage(allocator, left, right, batches, rows, inner, columns, cpu_identity[T])
     }
     let allocated: Result[mem.Vec[T, A], mem.Oom] = mem.Vec.allocate(allocator, output_count)
     var values = match allocated {
         Ok(value) => value,
         Err(reason) => return .Err(.Allocation(reason)),
-    }
-    if accelerated && T.cpu_accelerated_product(&values, left, right, batches, rows, inner, columns, 0) {
-        return .Ok(.{ values })
-    }
-    if !parallel {
-        append_ordered_cpu_product(&values, left, right, output_count, rows, inner, columns, cpu_identity[T])
-        return .Ok(.{ values })
     }
     for _ in UInt64(0)..output_count {
         &values.push(T.cpu_zero()).unwrap()
@@ -1767,13 +1681,14 @@ fn sort_cpu_lines[A: Allocator, T: CpuArithmetic + Owned, F: inout fn(read left:
 
 impl[T: CpuArithmetic + Owned + Shareable, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
     /// Contract the last two axes with an explicit host worker policy.
-    /// A qualified accelerated provider schedules the native operation.
-    /// The host worker policy applies to independent portable output rows.
+    /// Both numerical policies use ordered contractions on the CPU.
+    /// Workers own independent output rows.
     pub fn batched_matmul_with_policy[R: CpuValues[T]](self: Self, right: Tensor[T, rank, R], policy: task.Policy = .Automatic, arithmetic: MatrixArithmetic = .Accelerated) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
         let product = batched_product(self.dimensions(), right.dimensions()) else {
             return .Err(.Shape)
         }
-        let storage = matmul_cpu_plain(self.data.cpu_allocator(), self.data.cpu_values(), right.data.cpu_values(), product.batches, product.rows, product.inner, product.columns, policy, arithmetic)?
+        let _ = arithmetic
+        let storage = matmul_cpu_plain(self.data.cpu_allocator(), self.data.cpu_values(), right.data.cpu_values(), product.batches, product.rows, product.inner, product.columns, policy)?
         Tensor.from_storage(storage, product.shape)
     }
 }
@@ -2361,13 +2276,8 @@ test "CPU column-block products preserve the ordered scalar result across batche
     .Ok(())
 }
 
-test "CPU matrix default admits normal inputs and preserves exceptional strict fallback" {
-    let available = Float32.cpu_matrix_available(1, 256, 256, 256)
-    let width = if available {
-        UInt64(256)
-    } else {
-        UInt64(4)
-    }
+test "CPU matrix policies preserve normal and subnormal products" {
+    let width = UInt64(256)
     let count = width * width
     defer var values = mem.Vec.from_fn(count, |i| Float32.from_bits(1065353217 + UInt32(i % 31))).unwrap()
     defer let identity = mem.Vec.from_fn(
@@ -2380,28 +2290,16 @@ test "CPU matrix default admits normal inputs and preserves exceptional strict f
     ).unwrap()
     defer let a = from_slice(values.as_slice(), [width, width]).unwrap()
     defer let b = from_slice(identity.as_slice(), [width, width]).unwrap()
-    let before = cpu_matrix_admissions()
     defer let product = a.matmul(b).unwrap()
     defer let batch = a.batched_matmul(b).unwrap()
     testing.assert_eq(product.values(), values.as_slice(), "ordinary product lost precision")?
     testing.assert_eq(batch.values(), values.as_slice(), "batched product lost precision")?
-    testing.assert_eq(
-        cpu_matrix_admissions() - before,
-        if available {
-            UInt64(2)
-        } else {
-            0
-        },
-        "ordinary products did not use the available provider",
-    )?
-    let strict_before = cpu_matrix_admissions()
     defer let strict = a.matmul(b, .Strict).unwrap()
     testing.assert_eq(strict.values(), values.as_slice(), "strict identity product")?
     values[0] = Float32.from_bits(1)
     defer let exceptional = from_slice(values.as_slice(), [width, width]).unwrap()
     defer let fallback = exceptional.matmul(b).unwrap()
     testing.assert_eq(fallback.values()[0].to_bits(), UInt32(1), "subnormal input did not retain the strict result")?
-    testing.assert_eq(cpu_matrix_admissions(), strict_before, "strict or exceptional input reached the native provider")
 }
 
 test "ordinary CPU matrix products retain independently ordered rows under automatic scheduling" {

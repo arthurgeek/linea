@@ -316,36 +316,11 @@ fn host_stacked_transpose(source: HostMatrix, planes: UInt64, workers: task.Poli
     cpu_matrix_from_vec(values, result).map_err(gradient_error)
 }
 
-fn host_product(left: HostMatrix, right: HostMatrix, planes: UInt64, arithmetic: MatrixArithmetic, workers: task.Policy, shared_source: Bool, transpose_left: Bool, transpose_right: Bool) -> Result[HostMatrix, GradientError] {
+fn host_product(left: HostMatrix, right: HostMatrix, planes: UInt64, workers: task.Policy, transpose_left: Bool, transpose_right: Bool) -> Result[HostMatrix, GradientError] {
     let plan = stacked_product(left.dimensions(), right.dimensions(), planes, transpose_left: transpose_left, transpose_right: transpose_right) else {
         return .Err(.Shape)
     }
     if transpose_left || transpose_right {
-        let flags = (if transpose_left {
-            UInt64(1)
-        } else {
-            0
-        }) + (if transpose_right {
-            UInt64(2)
-        } else {
-            0
-        })
-        if mem.cpu_matrix_available(planes, plan.rows, plan.inner, plan.columns, flags) {
-            defer var output: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), plan.count).map_err(gradient_oom)?
-            // A self-product with opposite orientations can select a much slower
-            // native kernel when both input pointers coincide. Keep the layout
-            // and stage one contiguous operand only for that aliasing case.
-            defer let staged: Option[Cpu[mem.SystemAllocator]] = if shared_source && transpose_left != transpose_right {
-                .Some(copy_cpu_slice(mem.system(), right.values()).map_err(gradient_error)?)
-            } else {
-                .None
-            }
-            let rhs = match read staged { Some(value) => value.values.as_slice(), None => right.values() }
-            if Float32.cpu_accelerated_product(&output, left.values(), rhs, planes, plan.rows, plan.inner, plan.columns, flags) {
-                return cpu_matrix_from_vec(output, plan.shape).map_err(gradient_error)
-            }
-        }
-        // Refused operands must retain the ordinary ordered contraction.
         defer let a: Option[HostMatrix] = if transpose_left {
             .Some(host_stacked_transpose(left, planes, workers)?)
         } else {
@@ -358,10 +333,10 @@ fn host_product(left: HostMatrix, right: HostMatrix, planes: UInt64, arithmetic:
         }
         let lhs = match read a { Some(value) => value.values(), None => left.values() }
         let rhs = match read b { Some(value) => value.values(), None => right.values() }
-        let data = matmul_cpu_plain(mem.system(), lhs, rhs, planes, plan.rows, plan.inner, plan.columns, workers, .Strict).map_err(gradient_error)?
+        let data = matmul_cpu_plain(mem.system(), lhs, rhs, planes, plan.rows, plan.inner, plan.columns, workers).map_err(gradient_error)?
         return Tensor.from_storage(data, plan.shape).map_err(gradient_error)
     }
-    let data = matmul_cpu_plain(mem.system(), left.values(), right.values(), plan.batches, plan.rows, plan.inner, plan.columns, workers, arithmetic).map_err(gradient_error)?
+    let data = matmul_cpu_plain(mem.system(), left.values(), right.values(), plan.batches, plan.rows, plan.inner, plan.columns, workers).map_err(gradient_error)?
     Tensor.from_storage(data, plan.shape).map_err(gradient_error)
 }
 
@@ -748,28 +723,17 @@ fn host_gelu_values(input: @simd mem.Slice[Float32], inout output: @simd mem.Vie
 
 // Prepared execution has no eager tape to allocate both activation and
 // slope. Partition only the output, retaining the scalar GELU contract.
-fn host_gelu(input: HostMatrix, workers: task.Policy, accelerated: Bool = false) -> Result[HostMatrix, GradientError] {
+fn host_gelu(input: HostMatrix, workers: task.Policy) -> Result[HostMatrix, GradientError] {
     let source = input.values()
     let partition = cpu_gelu.resolve(source.length(), 1, workers)
     if !partition.parallel() {
         return input.map(gelu).map_err(gradient_error)
     }
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), source.length()).map_err(gradient_oom)?
-    var fill = inout [source, partition, accelerated] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
-        let work = [source, accelerated] |inout part: mem.View[Float32], first: UInt64| {
+    var fill = inout [source, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let work = [source] |inout part: mem.View[Float32], first: UInt64| {
             let input = source.subspan(first, part.length()).unwrap()
-            let used = if accelerated {
-                &part.gelu_prefix(input)
-            } else {
-                UInt64(0)
-            }
-            if used == 0 {
-                host_gelu_values(input, &part)
-            } else {
-                for i in used..part.length() {
-                    part[i] = gelu(input[i])
-                }
-            }
+            host_gelu_values(input, &part)
         }
         let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         .Ok(())
@@ -857,8 +821,8 @@ fn normalize_host_axis(line: AxisScanPlan, source: mem.Slice[Float32], mask: Opt
                 let width = line.width()
                 let scores = source.subspan(start, line.length()).unwrap()
                 let masks = excluded.subspan(start, line.length()).unwrap()
-                let completed = &output.softmax_rows(scores, masks, width, factor)
-                for row in completed..line.length() / width {
+
+                for row in UInt64(0)..line.length() / width {
                     let first = row * width
                     let values = scores.subspan(first, width).unwrap()
                     let mask_row = masks.subspan(first, width).unwrap()
@@ -866,7 +830,7 @@ fn normalize_host_axis(line: AxisScanPlan, source: mem.Slice[Float32], mask: Opt
                         if factor == 1.0 {
                             host_softmax_prefix(values, mask_row, &part)
                         } else {
-                            // A refused row still needs the original product.
+                            // Apply the recorded scalar product before normalization.
                             let axis = AxisScanPlan { count = part.length(), axis_width = part.length(), axis_stride = 1 }
                             normalize_cpu_axis(axis, false, [values, factor] |i: UInt64| values[i] * factor, [mask_row] |i: UInt64| mask_row[i] != 0.0, &part)
                         }

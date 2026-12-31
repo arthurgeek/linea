@@ -46,14 +46,6 @@ import std.testing
 // The runtime computes these through the platform math library.
 extern fn linea_math_sqrt(value: Float64) -> Float64
 
-extern fn linea_math_floor(value: Float64) -> Float64
-
-extern fn linea_math_ceil(value: Float64) -> Float64
-
-extern fn linea_math_trunc(value: Float64) -> Float64
-
-extern fn linea_math_round(value: Float64) -> Float64
-
 extern fn linea_math_pow(value: Float64, exponent: Float64) -> Float64
 
 extern fn linea_math_sin(value: Float64) -> Float64
@@ -63,6 +55,54 @@ extern fn linea_math_cos(value: Float64) -> Float64
 extern fn linea_math_ln(value: Float64) -> Float64
 
 extern fn linea_math_exp(value: Float64) -> Float64
+
+@(copyable, derive(Equatable))
+enum IntegralRounding {
+    Down,
+    Up,
+    TowardZero,
+    NearestEven,
+}
+
+// The low significand bits encode the fraction. Adding one integral unit
+// to the cleared magnitude also handles a carry into the next exponent.
+fn integral(value: Float64, mode: IntegralRounding) -> Float64 {
+    let bits = value.to_bits()
+    let sign = bits & (UInt64(1) << 63)
+    let magnitude = bits ^ sign
+    let exponent = magnitude >> 52
+    if magnitude > 9218868437227405312 {
+        return Float64.from_bits(9221120237041090560)
+    }
+    if magnitude == 0 || exponent >= 1075 {
+        return value
+    }
+    let directed = (mode == .Down && sign != 0) || (mode == .Up && sign == 0)
+    if exponent < 1023 {
+        let increase = directed || (mode == .NearestEven && magnitude > Float64.to_bits(0.5))
+        return Float64.from_bits(
+            sign | (if increase {
+                Float64.to_bits(1.0)
+            } else {
+                UInt64(0)
+            }),
+        )
+    }
+    let unit = UInt64(1) << (1075 - exponent)
+    let fraction = magnitude & (unit - 1)
+    if fraction == 0 {
+        return value
+    }
+    let half = unit >> 1
+    let nearest = fraction > half || (fraction == half && (magnitude & unit) != 0)
+    let whole = magnitude - fraction
+    let result = if directed || (mode == .NearestEven && nearest) {
+        whole + unit
+    } else {
+        whole
+    }
+    Float64.from_bits(sign | result)
+}
 
 impl Float64 {
     // Return the square root, correctly rounded to nearest even. A negative
@@ -85,7 +125,7 @@ impl Float64 {
 
     // Return the largest integral Float64 no greater than self.
     pub fn floor(self: Self) -> Float64 {
-        linea_math_floor(self)
+        integral(self, .Down)
     }
 
     test "floor rounds down and keeps zero infinity and nan" {
@@ -101,7 +141,7 @@ impl Float64 {
     // Return the smallest integral Float64 no less than self. A negative value
     // above -1.0 rounds to -0.0.
     pub fn ceil(self: Self) -> Float64 {
-        linea_math_ceil(self)
+        integral(self, .Up)
     }
 
     test "ceil rounds up and keeps the sign of a negative fraction" {
@@ -116,7 +156,7 @@ impl Float64 {
     // Drop the fractional part, rounding toward zero and preserving the sign of
     // a zero result.
     pub fn trunc(self: Self) -> Float64 {
-        linea_math_trunc(self)
+        integral(self, .TowardZero)
     }
 
     test "trunc rounds toward zero and keeps the sign" {
@@ -130,7 +170,7 @@ impl Float64 {
 
     // Return the nearest integral Float64, with halfway values rounded to even.
     pub fn round(self: Self) -> Float64 {
-        linea_math_round(self)
+        integral(self, .NearestEven)
     }
 
     test "round takes halfway values to even" {
@@ -140,6 +180,9 @@ impl Float64 {
         testing.assert_eq(Float64.round(-2.5), -2.0, "negative tie to upper even")?
         testing.assert_eq(Float64.round(-3.5), -4.0, "negative tie to lower even")?
         testing.assert(1.0 / Float64.round(-0.5) < 0.0, "round keeps negative zero")?
+        testing.assert_eq(Float64.from_bits(13826050856027422721).round(), -1.0, "immediately below negative half")?
+        testing.assert_eq(Float64.from_bits(4841369599423283201).round().to_bits(), UInt64(4841369599423283201), "odd integer at unit spacing")?
+        testing.assert_eq(Float64.from_bits(18442240474082181121).round().to_bits(), UInt64(9221120237041090560), "canonical NaN")?
         testing.assert_eq(infinity.round(), infinity, "round preserves infinity")?
         testing.assert((0.0 / 0.0).round().is_nan(), "round preserves NaN")?
         .Ok(())
@@ -149,7 +192,47 @@ impl Float64 {
     // exponent, or the result is NaN; a zero exponent or a base of one gives
     // 1.0 even with a NaN operand.
     pub fn pow(self: Self, exponent: Float64) -> Float64 {
-        linea_math_pow(self, exponent)
+        if exponent == 0.0 || self == 1.0 {
+            return 1.0
+        }
+        if self.is_nan() || exponent.is_nan() {
+            return Float64.from_bits(9221120237041090560)
+        }
+        let magnitude = self.abs()
+        let infinity = Float64.from_bits(9218868437227405312)
+        if !exponent.is_finite() {
+            if magnitude == 1.0 {
+                return 1.0
+            }
+            return if (magnitude > 1.0) == (exponent > 0.0) {
+                infinity
+            } else {
+                0.0
+            }
+        }
+        let whole = exponent.trunc() == exponent
+        // At and above 2^53 all representable integers are even. Only
+        // convert in the range where the low bit can distinguish parity.
+        let odd = whole && exponent.abs() < 9007199254740992.0 && UInt64(exponent.abs()) % 2 == 1
+        let negative = (self.to_bits() >> 63) != 0 && odd
+        let result = if magnitude == 0.0 || magnitude == infinity {
+            if (magnitude == infinity) == (exponent > 0.0) {
+                infinity
+            } else {
+                0.0
+            }
+        } else if self < 0.0 && !whole {
+            return Float64.from_bits(9221120237041090560)
+        } else if magnitude == 1.0 {
+            1.0
+        } else {
+            linea_math_pow(magnitude, exponent)
+        }
+        if negative {
+            -result
+        } else {
+            result
+        }
     }
 
     test "powers prioritize identities and preserve odd signs" {
@@ -160,6 +243,14 @@ impl Float64 {
         testing.assert_eq(Float64.pow(1.0, nan), 1.0, "unit base precedes NaN")?
         testing.assert_eq(Float64.pow(-1.0, infinity), 1.0, "negative unit at infinite exponent")?
         testing.assert_eq(Float64.pow(-2.0, 3.0), -8.0, "negative base odd exponent")?
+        testing.assert_eq(Float64.pow(-1.0, 9007199254740991.0), -1.0, "last odd exponent")?
+        testing.assert_eq(Float64.pow(-1.0, 9007199254740992.0), 1.0, "first exponent above odd spacing")?
+        testing.assert_eq(Float64.pow(-1.0, 1e300), 1.0, "nonconvertible exponent")?
+        testing.assert_eq(Float64.pow(-0.0, 0.5).to_bits(), UInt64(0), "fractional power clears negative zero")?
+        testing.assert_eq(Float64.pow(-infinity, 0.5), infinity, "fractional power of negative infinity")?
+        let signaling = Float64.from_bits(9218868437227405313)
+        testing.assert_eq(signaling.pow(0.0), 1.0, "zero exponent precedes signaling NaN")?
+        testing.assert_eq(Float64.pow(1.0, signaling), 1.0, "unit base precedes signaling NaN")?
         testing.assert(Float64.pow(-2.0, 0.5).is_nan(), "negative base fractional exponent")?
         testing.assert(1.0 / Float64.pow(-0.0, 3.0) < 0.0, "negative zero odd power")?
         testing.assert_eq(Float64.pow(-0.0, -3.0), -infinity, "negative zero odd reciprocal")?
@@ -177,6 +268,12 @@ impl Float64 {
     // Return the sine of an angle in radians. Finite precision follows the
     // platform math library; an infinite angle produces NaN.
     pub fn sin(self: Self) -> Float64 {
+        if !self.is_finite() {
+            return Float64.from_bits(9221120237041090560)
+        }
+        if self == 0.0 {
+            return self
+        }
         linea_math_sin(self)
     }
 
@@ -193,6 +290,12 @@ impl Float64 {
     // Return the cosine of an angle in radians. Finite precision follows the
     // platform math library; an infinite angle produces NaN.
     pub fn cos(self: Self) -> Float64 {
+        if !self.is_finite() {
+            return Float64.from_bits(9221120237041090560)
+        }
+        if self == 0.0 {
+            return 1.0
+        }
         linea_math_cos(self)
     }
 
@@ -208,6 +311,18 @@ impl Float64 {
     // Return the natural logarithm. Zero produces negative infinity; negative
     // inputs produce NaN.
     pub fn ln(self: Self) -> Float64 {
+        if self == 0.0 {
+            return Float64.from_bits(18442240474082181120)
+        }
+        if self.is_nan() || self < 0.0 {
+            return Float64.from_bits(9221120237041090560)
+        }
+        if self == 1.0 {
+            return 0.0
+        }
+        if !self.is_finite() {
+            return self
+        }
         linea_math_ln(self)
     }
 
@@ -225,6 +340,19 @@ impl Float64 {
     // Return e raised to self. Finite precision follows the platform math
     // library; a result past the largest finite value is infinity.
     pub fn exp(self: Self) -> Float64 {
+        if self.is_nan() {
+            return Float64.from_bits(9221120237041090560)
+        }
+        if self == 0.0 {
+            return 1.0
+        }
+        if !self.is_finite() {
+            return if self < 0.0 {
+                0.0
+            } else {
+                self
+            }
+        }
         linea_math_exp(self)
     }
 

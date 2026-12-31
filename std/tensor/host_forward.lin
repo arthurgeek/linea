@@ -27,7 +27,6 @@ struct CpuMatrixForwardPlan {
     ready: Bool,
     training: Bool,
     label_offsets: mem.Vec[UInt64],
-    arithmetic: MatrixArithmetic,
     workers: task.Policy,
 }
 
@@ -169,8 +168,7 @@ impl CpuMatrixForwardPlan {
             &label_offsets.push(offset).unwrap()
             offset += count
         }
-        let arithmetic = program.arithmetic()
-        .Ok(.{ program, values, last, omitted, row_group_slices, joins, join_sources, gelu_pairs, retained = selected, mutable_inputs = editable, ready = false, training, label_offsets, arithmetic, workers = copy(workers) })
+        .Ok(.{ program, values, last, omitted, row_group_slices, joins, join_sources, gelu_pairs, retained = selected, mutable_inputs = editable, ready = false, training, label_offsets, workers = copy(workers) })
     }
 
     pub fn output_shape(self: Self) -> [UInt64; 2] {
@@ -492,7 +490,7 @@ impl CpuMatrixForwardPlan {
     fn product(self: Self, pair: [UInt64; 2], planes: UInt64) -> Result[HostMatrix, GradientError] {
         let left = self.product_source(pair[0])
         let right = self.product_source(pair[1])
-        host_product(*self.matrix_at(left), *self.matrix_at(right), planes, self.arithmetic, self.workers, shared_source: left == right, transpose_left: left != pair[0], transpose_right: right != pair[1])
+        host_product(*self.matrix_at(left), *self.matrix_at(right), planes, self.workers, transpose_left: left != pair[0], transpose_right: right != pair[1])
     }
 
     fn evaluate(self: Self, step: MatrixStep, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[HostMatrix, GradientError] {
@@ -565,7 +563,7 @@ impl CpuMatrixForwardPlan {
                 match kind {
                     Relu => input.map(relu).map_err(gradient_error),
                     Gelu => host_gelu(*input, self.workers),
-                    GeluAccelerated => host_gelu(*input, self.workers, accelerated: true),
+                    GeluAccelerated => host_gelu(*input, self.workers),
                 }
             },
             Softmax((source, axis, mask)) => {
@@ -1093,23 +1091,12 @@ test "CPU training replay preserves resident nonfinite class loss refusal" {
     testing.assert(plan.output_at(output).unwrap().values()[0].is_finite(), "replayed finite input remained invalid")
 }
 
-test "CPU forward plan admits a shared transposed operand and refuses exceptional input" {
+test "CPU forward plan preserves ordered shared products and exceptional inputs" {
     let width = UInt64(256)
     defer var values = mem.Vec.from_fn(width * width, |i| Float32(i % 17) - 8.0).unwrap()
     defer let input = from_slice(values.as_slice(), [width, width]).unwrap()
-    let available = Float32.cpu_matrix_available(1, width, width, width)
     for transpose_left in [true, false] {
-        let before = cpu_matrix_admissions()
-        defer let result = host_product(input, input, 1, .Accelerated, .Sequential, shared_source: true, transpose_left: transpose_left, transpose_right: !transpose_left).unwrap()
-        testing.assert_eq(
-            cpu_matrix_admissions() - before,
-            if available {
-                UInt64(1)
-            } else {
-                0
-            },
-            "shared operands bypassed the available provider",
-        )?
+        defer let result = host_product(input, input, 1, .Sequential, transpose_left: transpose_left, transpose_right: !transpose_left).unwrap()
         for row in UInt64(0)..width {
             let offset = if transpose_left {
                 row
@@ -1131,12 +1118,10 @@ test "CPU forward plan admits a shared transposed operand and refuses exceptiona
     }
     values[0] = Float32.from_bits(1)
     defer let exceptional = from_slice(values.as_slice(), [width, width]).unwrap()
-    let before = cpu_matrix_admissions()
-    defer let result = host_product(exceptional, exceptional, 1, .Accelerated, .Sequential, shared_source: true, transpose_left: false, transpose_right: true).unwrap()
-    testing.assert_eq(cpu_matrix_admissions(), before, "subnormal self-product incorrectly admitted")?
+    defer let result = host_product(exceptional, exceptional, 1, .Sequential, transpose_left: false, transpose_right: true).unwrap()
     defer let transposed = exceptional.permute_axes([UInt64(1), 0]).unwrap()
     defer let reference = exceptional.matmul(transposed, .Strict).unwrap()
-    testing.assert_eq(result.values(), reference.values(), "self-product refusal changed strict fallback")?
+    testing.assert_eq(result.values(), reference.values(), "subnormal self-product changed the ordered result")?
 
     // A cached decoder projects one row against transposed weights. The
     // ordinary layout of the same small product stays on the blocked path.
@@ -1145,31 +1130,10 @@ test "CPU forward plan admits a shared transposed operand and refuses exceptiona
     defer let row = from_slice(values.as_slice().subspan(width, width).unwrap(), [UInt64(1), width]).unwrap()
     defer let weights = from_slice(values.as_slice().subspan(width, words).unwrap(), [columns, width]).unwrap()
     defer let right = weights.permute_axes([UInt64(1), 0]).unwrap()
-    let start = cpu_matrix_admissions()
-    let direct = cpu_direct_row_admissions()
     defer let expected = row.matmul(right, .Strict).unwrap()
     defer let ordinary = row.matmul(right).unwrap()
-    testing.assert_eq(cpu_matrix_admissions(), start, "ordinary single-row product reached the provider")?
     testing.assert_eq(ordinary.values(), expected.values(), "ordinary row changed the contraction")?
-    defer let projected = host_product(row, weights, 1, .Accelerated, .Sequential, shared_source: false, transpose_left: false, transpose_right: true).unwrap()
-    testing.assert_eq(
-        cpu_matrix_admissions() - start,
-        if available {
-            UInt64(1)
-        } else {
-            0
-        },
-        "transposed row provider selection",
-    )?
-    testing.assert_eq(
-        cpu_direct_row_admissions() - direct,
-        if available {
-            UInt64(1)
-        } else {
-            0
-        },
-        "single-row projection did not reach the direct SIMD provider",
-    )?
+    defer let projected = host_product(row, weights, 1, .Sequential, transpose_left: false, transpose_right: true).unwrap()
     testing.assert_eq(projected.values(), expected.values(), "single-row projection changed the contraction")?
 }
 
@@ -1893,7 +1857,7 @@ test "CPU replay preserves GELU activation and slope across worker tails" {
         defer let source = mem.Vec.from_fn(count, [patterns] |i| patterns[i % patterns.length()]).unwrap()
         for workers in [task.Policy.Sequential, .Threads(3)] {
             defer var input = from_slice(source.as_slice(), [UInt64(1), count]).unwrap()
-            defer let standalone = host_gelu(input, workers, accelerated: true).unwrap()
+            defer let standalone = host_gelu(input, workers).unwrap()
             defer let result = host_gelu_pair(&input, workers).unwrap()
             for i in UInt64(0)..count {
                 let (activation, slope) = gelu_with_derivative(source[i])

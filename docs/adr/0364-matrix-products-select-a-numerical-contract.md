@@ -7,6 +7,8 @@ and the ordinary scalar arithmetic contract. Extended by
 [0381](0381-pending-operations-and-selections-own-execution.md). Extended by
 [0452](0452-strict-recorded-contractions-preserve-live-adjoint-seeds.md)
 for seeded ordered contractions.
+The Apple CPU provider and independently contracted CPU adjoints are
+superseded by [0482](0482-linea-owns-computational-algorithms.md).
 
 ## Context
 

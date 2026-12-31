@@ -461,7 +461,7 @@ ones most likely to be superseded as the compiler grows.
 | [0360](0360-softmax-compensates-axis-weight-sums.md) | Softmax compensates axis weight sums | Accepted. Extends 0339 |
 | [0362](0362-matrix-programs-can-select-input-adjoints.md) | Matrix programs can select input adjoints | Accepted |
 | [0363](0363-selected-matrix-replay-can-read-right-transposes-directly.md) | Selected matrix replay can read right transposes directly | Accepted. Extends 0342. Extended by 0366, 0399 and 0406. Leading-binding exception superseded by 0407 |
-| [0364](0364-matrix-products-select-a-numerical-contract.md) | Matrix products select a numerical contract | Accepted. Extends 0342. Extended by 0381, 0406 and 0452 |
+| [0364](0364-matrix-products-select-a-numerical-contract.md) | Matrix products select a numerical contract | Accepted. Extends 0342. Extended by 0381, 0406 and 0452. CPU provider and independent CPU adjoints superseded by 0482 |
 | [0365](0365-blocked-matrix-sums-specify-their-order.md) | Blocked matrix sums specify their order | Accepted. Extends 0339 |
 | [0366](0366-selected-matrix-replay-reads-row-group-windows-directly.md) | Selected matrix replay reads row-group windows directly | Accepted. Extends 0363 |
 | [0367](0367-device-helpers-admit-homogeneous-records.md) | Device helpers admit homogeneous records | Accepted. Extends 0316 |
@@ -469,13 +469,13 @@ ones most likely to be superseded as the compiler grows.
 | [0369](0369-gpu-execution-selects-a-device-provider.md) | GPU execution selects a device provider | Proposed; extended by 0392, 0393, 0474 and 0478 |
 | [0370](0370-selected-matrix-replay-joins-disjoint-slice-adjoints.md) | Selected matrix replay joins disjoint slice adjoints | Accepted |
 | [0371](0371-device-maps-return-two-resident-results.md) | Device maps return two resident results | Accepted |
-| [0372](0372-recorded-gelu-admits-a-qualified-gaussian-cdf-algorithm.md) | Recorded GELU admits a qualified Gaussian-CDF algorithm | Accepted |
-| [0373](0373-recorded-causal-softmax-admits-qualified-row-algorithms.md) | Recorded causal softmax admits qualified row algorithms | Accepted; extended by 0476 |
-| [0374](0374-recorded-layer-normalization-admits-qualified-row-algorithms.md) | Recorded layer normalization admits qualified row algorithms | Accepted; extended by 0475 |
+| [0372](0372-recorded-gelu-admits-a-qualified-gaussian-cdf-algorithm.md) | Recorded GELU admits a qualified Gaussian-CDF algorithm | Accepted; handwritten specialization superseded by 0482 |
+| [0373](0373-recorded-causal-softmax-admits-qualified-row-algorithms.md) | Recorded causal softmax admits qualified row algorithms | Accepted; extended by 0476; handwritten specialization superseded by 0482 |
+| [0374](0374-recorded-layer-normalization-admits-qualified-row-algorithms.md) | Recorded layer normalization admits qualified row algorithms | Accepted; extended by 0475; handwritten specialization superseded by 0482 |
 | [0375](0375-native-gradient-peaks-preserve-folded-binary32-results.md) | Native gradient peaks preserve folded binary32 results | Accepted |
 | [0376](0376-accelerated-softmax-adjoints-use-qualified-row-dots.md) | Accelerated softmax adjoints use qualified row dots | Accepted. Extended by 0404 |
-| [0377](0377-native-compensated-sums-preserve-ordered-prefixes.md) | Native compensated sums preserve ordered prefixes | Accepted; extended by 0397 |
-| [0378](0378-native-philox-uses-explicit-checked-entry-sources.md) | Native Philox uses explicit checked entry sources | Accepted |
+| [0377](0377-native-compensated-sums-preserve-ordered-prefixes.md) | Native compensated sums preserve ordered prefixes | Accepted; extended by 0397; handwritten specialization superseded by 0482 |
+| [0378](0378-native-philox-uses-explicit-checked-entry-sources.md) | Native Philox uses explicit checked entry sources | Accepted; handwritten specialization superseded by 0482 |
 | [0381](0381-pending-operations-and-selections-own-execution.md) | Pending operations and selections own execution | Accepted; extends 0342 and 0364; extended by 0385 and 0394 |
 | [0382](0382-model-parameters-outlive-graph-recordings.md) | Model parameters outlive graph recordings | Accepted; extends 0309; extended by 0383, 0384, 0387, 0391, 0477 and 0454 |
 | [0383](0383-feed-forward-weights-use-output-major-layout.md) | Feed-forward weights use output-major layout | Accepted; extends 0342 and 0382 |
@@ -492,14 +492,14 @@ ones most likely to be superseded as the compiler grows.
 | [0394](0394-device-zips-carry-bounded-uniform-scalars.md) | Device zips carry bounded uniform scalars | Accepted; extends 0310 and 0381; extended by 0395 |
 | [0395](0395-resident-adamw-fuses-rounded-intermediates.md) | Resident AdamW fuses rounded intermediates | Accepted; extends 0394 |
 | [0396](0396-accumulate-resident-finite-failures-in-one-flag.md) | Accumulate resident finite failures in one flag | Accepted; extends 0392 |
-| [0397](0397-native-ordered-sums-preserve-scalar-prefixes.md) | Native ordered sums preserve scalar prefixes | Accepted; extends 0377; extended by 0398 |
-| [0398](0398-native-ordered-sum-prefixes-group-loads.md) | Native ordered sum prefixes group loads | Accepted; extends 0397 |
+| [0397](0397-native-ordered-sums-preserve-scalar-prefixes.md) | Native ordered sums preserve scalar prefixes | Accepted; extends 0377; extended by 0398; handwritten specialization superseded by 0482 |
+| [0398](0398-native-ordered-sum-prefixes-group-loads.md) | Native ordered sum prefixes group loads | Accepted; extends 0397; handwritten specialization superseded by 0482 |
 | [0399](0399-selected-replay-fuses-exclusive-relu-bias-and-pullback.md) | Selected replay fuses exclusive ReLU bias and pullback | Accepted; extends 0363 |
 | [0400](0400-group-native-finite-pair-submissions.md) | Group native finite pair submissions | Accepted. Extended by 0403 |
 | [0401](0401-shared-input-zips-retain-independent-results.md) | Shared-input zips retain independent results | Accepted. Extended by 0402 |
 | [0402](0402-dependent-zips-share-a-command-with-private-scratch.md) | Dependent zips share a command with private scratch | Accepted. Extends 0401. Extended by 0403 and 0405 |
 | [0403](0403-native-uniform-map-groups-publish-independent-results.md) | Native uniform map groups publish independent results | Accepted. Extends 0400 and 0402. Extended by 0405 |
-| [0404](0404-ordered-softmax-adjoint-fallback-parallelizes-rounded-products.md) | Ordered softmax adjoint fallback parallelizes rounded products | Accepted. Extends 0376 |
+| [0404](0404-ordered-softmax-adjoint-fallback-parallelizes-rounded-products.md) | Ordered softmax adjoint fallback parallelizes rounded products | Accepted. Extends 0376; handwritten specialization superseded by 0482 |
 | [0405](0405-native-uniform-zip-programs-publish-selected-destinations.md) | Native uniform zip programs publish selected destinations | Accepted. Extends 0402 and 0403 |
 | [0406](0406-selected-matrix-products-consume-both-transposed-layouts.md) | Selected matrix products consume both transposed layouts | Accepted. Extends 0363 and 0364. Leading-binding exception superseded by 0407. Extended by 0408 |
 | [0407](0407-exclusive-binding-transposes-are-selected-directly.md) | Exclusive binding transposes are selected directly | Accepted. Partially supersedes 0363 and 0406. Extended by 0408 |
@@ -507,9 +507,9 @@ ones most likely to be superseded as the compiler grows.
 | [0409](0409-graph-numerics-inherit-a-shared-policy.md) | Graph numerics inherit a shared policy | Accepted; extended by 0477 |
 | [0473](0473-typed-elementwise-operations-share-storage-polymorphic-entry-points.md) | Typed elementwise operations share storage-polymorphic entry points | Accepted; extends 0309, 0310, 0329 and 0390; extended by 0435 |
 | [0474](0474-execution-device-requests-select-a-backend-per-instance.md) | Execution device requests select a backend per instance | Accepted; extends 0369; extended by 0435 |
-| [0475](0475-native-layer-normalization-preserves-ordered-forward-statistics.md) | Native layer normalization preserves ordered forward statistics | Accepted; extends 0374 |
-| [0476](0476-native-softmax-preserves-ordered-probability-statistics.md) | Native softmax preserves ordered probability statistics | Accepted; extends 0373; extended by 0458 |
-| [0458](0458-excluded-softmax-weights-do-not-advance-compensation.md) | Excluded softmax weights do not advance compensation | Accepted; extends 0476 |
+| [0475](0475-native-layer-normalization-preserves-ordered-forward-statistics.md) | Native layer normalization preserves ordered forward statistics | Accepted; extends 0374; handwritten specialization superseded by 0482 |
+| [0476](0476-native-softmax-preserves-ordered-probability-statistics.md) | Native softmax preserves ordered probability statistics | Accepted; extends 0373; extended by 0458; handwritten specialization superseded by 0482 |
+| [0458](0458-excluded-softmax-weights-do-not-advance-compensation.md) | Excluded softmax weights do not advance compensation | Accepted; extends 0476; handwritten specialization superseded by 0482 |
 | [0477](0477-module-specifications-build-owned-trainers.md) | Module specifications build owned trainers | Accepted; extends 0382, 0387 and 0409; extended by 0480 and 0454 |
 | [0454](0454-structural-models-derive-canonical-parameter-paths.md) | Structural models derive canonical parameter paths | Accepted; extends 0382, 0477 and 0449; extended by 0457 |
 | [0457](0457-reuse-structural-parameter-name-storage.md) | Reuse structural parameter name storage | Accepted; extends 0454 |
@@ -519,6 +519,7 @@ ones most likely to be superseded as the compiler grows.
 | [0435](0435-execution-contexts-reuse-ordinary-numerical-functions.md) | Execution contexts reuse ordinary numerical functions | Accepted; extends 0473 and 0474; extended by 0436, 0481 and 0439 |
 | [0436](0436-function-gradients-select-recorded-inputs.md) | Function gradients select recorded inputs | Accepted; extends 0435; extended by 0438 |
 | [0481](0481-shape-aware-matrices-share-execution-storage.md) | Shape-aware matrices share execution storage | Accepted; extends 0435 |
+| [0482](0482-linea-owns-computational-algorithms.md) | Linea owns computational algorithms | Accepted; supersedes the CPU provider and independent CPU adjoints in 0364 |
 | [0438](0438-scalar-recording-uses-verified-mir-and-the-gradient-tape.md) | Scalar recording uses verified MIR and the gradient tape | Accepted; extends 0436 |
 | [0439](0439-indexed-forward-plans-snapshot-authoritative-model-values.md) | Indexed forward plans snapshot authoritative model values | Accepted; extends 0435; extended by 0440, 0445, 0446 and 0448 |
 | [0440](0440-resident-row-stores-preserve-exclusive-destinations.md) | Resident row stores preserve exclusive destinations | Accepted; extends 0439; extended by 0441 |

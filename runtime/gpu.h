@@ -92,20 +92,6 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
 long linea_gpu_map_retained(unsigned long predecessor, unsigned long input, unsigned long output,
                          unsigned long kernel, unsigned long count, unsigned long uniform_count,
                          unsigned long uniform_bits);
-int linea_gpu_row_softmax_available(unsigned long input, unsigned long width);
-long linea_gpu_row_softmax_retained(unsigned long predecessor, unsigned long mask_predecessor,
-                                  unsigned long input, unsigned long mask, unsigned long output, unsigned long kernel, unsigned long width, unsigned long explicit_mask);
-long linea_gpu_row_softmax_adjoint_retained(unsigned long predecessor, unsigned long probability_predecessor,
-        unsigned long input, unsigned long probability, unsigned long output, unsigned long kernel, unsigned long width);
-int linea_gpu_finite_pair_available(unsigned long left, unsigned long right, unsigned long count, unsigned long lanes);
-int linea_gpu_finite_accumulate_available(unsigned long left, unsigned long right, unsigned long count, unsigned long lanes);
-long linea_gpu_finite_pair_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output, unsigned long count, unsigned long lanes);
-long linea_gpu_finite_accumulate_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output, unsigned long count, unsigned long lanes);
-/* Each descriptor contains two retained submission handles, two buffers,
- * count and lanes. Success consumes the input submission references;
- * rejection leaves every caller-owned input available for settlement. */
 /* Each descriptor is producer, input, destination, kernel, count, scalar bits.
  * Success returns one result reference per descriptor to the same submission. */
 long linea_gpu_uniform_map_group(unsigned long descriptors_at, unsigned long count);
@@ -116,17 +102,6 @@ long linea_gpu_uniform_map_group(unsigned long descriptors_at, unsigned long cou
 long linea_gpu_uniform_zip_program(unsigned long inputs_at, unsigned long input_count,
         unsigned long destinations_at, unsigned long destination_count,
         unsigned long stages_at, unsigned long stage_count);
-long linea_gpu_finite_accumulate_group(unsigned long flag, unsigned long descriptors_at, unsigned long pairs);
-int linea_gpu_gradient_peak_available(unsigned long input, unsigned long count, unsigned long columns);
-long linea_gpu_gradient_peak_retained(unsigned long predecessor, unsigned long input, unsigned long output,
-        unsigned long count, unsigned long columns, unsigned long stage);
-int linea_gpu_row_layer_norm_available(unsigned long input, unsigned long kernel,
-                                      unsigned long rows, unsigned long width, unsigned long epsilon);
-/* Private normalization stages: 0 forward (right is a second output),
- * 1 backward correction and row scale, 2 apply the saved inverse. */
-long linea_gpu_row_layer_norm_retained(unsigned long predecessor, unsigned long right_predecessor,
-        unsigned long input, unsigned long right, unsigned long output, unsigned long kernel,
-        unsigned long rows, unsigned long width, unsigned long scalar, unsigned long stage);
 long linea_gpu_map_split_retained(unsigned long predecessor, unsigned long input,
                                   unsigned long output, unsigned long second,
                                   unsigned long kernel, unsigned long count);

@@ -31,19 +31,14 @@ pub fn main(init: std.process.Init) !void {
         };
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = selected, .data = bytes });
         try run(gpa, io, &.{ "spirv-val", "--target-env", "vulkan1.1", selected });
-        const source = (try metal.philoxSource(gpa, name)) orelse translated_source: {
-            const argv = metal.converterArgs(selected, translated);
-            try run(gpa, io, &argv);
-            break :translated_source try std.Io.Dir.cwd().readFileAlloc(io, translated, gpa, .limited(64 << 20));
-        };
+        const argv = metal.converterArgs(selected, translated);
+        try run(gpa, io, &argv);
+        const source = try std.Io.Dir.cwd().readFileAlloc(io, translated, gpa, .limited(64 << 20));
         const layout = (try metal.bindingLayout(bytes, source, name)) orelse {
             std.debug.print("{s}: unsupported native binding layout\n", .{name});
             return error.InvalidNativeBinding;
         };
         try (metal.Entry{ .name = name, .source = source, .bindings = layout }).append(gpa, &blob);
-        if (std.mem.eql(u8, name, "linea_broadcast")) {
-            for (metal.strided_copy_entries) |entry| try entry.append(gpa, &blob);
-        }
     }
     if (blob.items.len == 0) return error.NoNativeEntries;
     var output: std.Io.Writer.Allocating = .init(gpa);

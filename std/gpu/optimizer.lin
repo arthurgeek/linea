@@ -572,78 +572,16 @@ fn merge_finite_lanes(sink narrow: Pending[mem.GpuBuffer, Float32, 2], sink wide
     .Ok(merged.reshape([UInt64(1), lanes]).unwrap())
 }
 
-// The first native pair initializes a scalar on the device. All later
-// contributions atomically set that flag on failure. Its owner preserves
-// every completion, including the initialization, until observation.
-@(opaque, linear, derive(Release))
-struct NativeFiniteCheck {
-    flag: mem.GpuBuffer,
-    pending: mem.Vec[mem.GpuCompletion[mem.GpuBuffer]],
-    queued: mem.Vec[mem.GpuFinitePair],
-}
-
-impl NativeFiniteCheck {
-    fn new(sink first: mem.GpuJob[mem.GpuBuffer]) -> Result[Self, GpuError] {
-        defer var pending: mem.Vec[mem.GpuCompletion[mem.GpuBuffer]] = mem.Vec.new()
-        defer let initial = first
-        &pending.reserve(1).map_err(|sink _| GpuError.Allocation)?
-        defer var queued: mem.Vec[mem.GpuFinitePair] = mem.Vec.new()
-        &queued.reserve(mem.gpu_finite_group_limit).map_err(|sink _| GpuError.Allocation)?
-        let (flag, completion) = initial.split_completion()
-        &pending.push(completion).unwrap()
-        .Ok(.{ flag, pending, queued })
-    }
-
-    fn append(sink self: Self, sink left: mem.GpuJob[mem.GpuBuffer], sink right: mem.GpuJob[mem.GpuBuffer], count: UInt64, lanes: UInt64) -> Result[Self, GpuError] {
-        defer var current = self
-        &current.queued.push(mem.GpuFinitePair.new(left, right, count, lanes)).unwrap()
-        if current.queued.length() == mem.gpu_finite_group_limit {
-            &current.flush()?
-        }
-        .Ok(current)
-    }
-
-    fn flush(inout self: Self) -> Result[(), GpuError] {
-        let count = self.queued.length()
-        if count == 0 {
-            return .Ok(())
-        }
-        &self.pending.reserve(count).map_err(|sink _| GpuError.Allocation)?
-        match mem.submit_gpu_finite_group(&self.queued, self.flag) {
-            Ok(completion) => &self.pending.push(completion).unwrap(),
-            Err(-19) => {
-                while self.queued.length() > 0 {
-                    let pair = &self.queued.pop().unwrap()
-                    let completion = pair.submit_one(self.flag).map_err(|sink code| runtime_error(code))?
-                    &self.pending.push(completion).unwrap()
-                }
-            },
-            Err(code) => return .Err(runtime_error(code)),
-        }
-        .Ok(())
-    }
-
-    fn wait(sink self: Self) -> Result[Bool, GpuError] {
-        defer var current = self
-        while current.pending.length() > 0 {
-            (&current.pending.pop()).unwrap().wait().map_err(|sink code| runtime_error(code))?
-        }
-        defer let result: mem.Vec[Float32] = mem.Vec.gpu_download(current.flag).map_err(|sink code| runtime_error(code))?
-        .Ok(result[0] == 0.0)
-    }
-}
-
 /// Collect finiteness checks on independent resident results. Only wait
 /// reads a scalar. The original chains remain available to their owners.
 @(opaque, linear, derive(Release))
 struct FiniteCheck {
     peaks: Option[Pending[mem.GpuBuffer, Float32, 2]],
-    native: Option[NativeFiniteCheck],
 }
 
 impl FiniteCheck {
     pub fn new() -> Self {
-        .{ peaks = .None, native = .None }
+        .{ peaks = .None }
     }
 
     pub fn including[let rank: UInt64](sink self: Self, values: Pending[mem.GpuBuffer, Float32, rank]) -> Result[Self, GpuError] {
@@ -674,9 +612,7 @@ impl FiniteCheck {
         current.merge_peak(next)
     }
 
-    /// Check two same-shaped retained values together when the device has
-    /// an exact bitwise pair reduction. Refusal leaves both ordinary checks
-    /// available. Neither producer is advanced or observed by the host.
+    /// Check two retained values without advancing either original producer.
     pub fn including_pair[let rank: UInt64](sink self: Self, sink first: PendingInput[mem.GpuBuffer, Float32, rank], sink second: PendingInput[mem.GpuBuffer, Float32, rank]) -> Result[Self, GpuError] {
         defer let current = self
         defer let left = first
@@ -690,104 +626,33 @@ impl FiniteCheck {
         if count == 0 {
             return .Ok(current)
         }
-        let lanes = if count < 4096 {
-            UInt64(1)
-        } else {
-            UInt64(64)
-        }
-        // Keep a collection on its initial execution strategy. A new
-        // resident flag requires both the initialization and update kernels.
-        let native_available = left.job.finite_accumulate_available(right.job, count, lanes)
-        if current.peaks.is_none() && native_available {
-            let FiniteCheck { peaks, native } = current
-            peaks.release()
-            let PendingInput { job: a, shape: left_shape, inputs: left_inputs } = left
-            let PendingInput { job: b, shape: right_shape, inputs: right_inputs } = right
-            let updated = match native {
-                Some(flag) => flag.append(a, b, count, lanes)?,
-                None => {
-                    let (job, fallback) = a.finite_pair_or_original(b, count, 1).map_err(|sink code| runtime_error(code))?
-                    match fallback {
-                        Some(other) => {
-                            let first: PendingInput[mem.GpuBuffer, Float32, rank] = .{ job, shape = left_shape, inputs = left_inputs }
-                            defer let second: PendingInput[mem.GpuBuffer, Float32, rank] = .{ job = other, shape = right_shape, inputs = right_inputs }
-                            return FiniteCheck.new().including_input(first, count)?.including_input(second, count)
-                        },
-                        None => NativeFiniteCheck.new(job)?,
-                    }
-                },
-            }
-            return .Ok(.{ peaks = .None, native = .Some(updated) })
-        }
-        let PendingInput { job: a, shape: left_shape, inputs: left_inputs } = left
-        let PendingInput { job: b, shape: right_shape, inputs: right_inputs } = right
-        let (job, fallback) = a.finite_pair_or_original(b, count, lanes).map_err(|sink code| runtime_error(code))?
-        match fallback {
-            Some(other) => {
-                let first: PendingInput[mem.GpuBuffer, Float32, rank] = .{ job, shape = left_shape, inputs = left_inputs }
-                defer let second: PendingInput[mem.GpuBuffer, Float32, rank] = .{ job = other, shape = right_shape, inputs = right_inputs }
-                current.including_input(first, count)?.including_input(second, count)
-            },
-            None => {
-                let next: Pending[mem.GpuBuffer, Float32, 2] = .{ job, shape = [UInt64(1), lanes], inputs = left_inputs }
-                current.merge_peak(next)
-            },
-        }
+        current.including_input(left, count)?.including_input(right, count)
     }
 
     fn merge_peak(sink self: Self, sink next: Pending[mem.GpuBuffer, Float32, 2]) -> Result[Self, GpuError] {
         let incoming = next
         let lanes = incoming.dimensions()[1]
-        let FiniteCheck { peaks, native } = self
-        match native {
-            Some(flag) => {
-                defer let active = flag
-                peaks.release()
-                defer let source = incoming
-                defer let first = source.retain_output()?
-                let second = source.retain_output()?
-                let PendingInput { job: a, shape: _, inputs: _ } = first
-                let PendingInput { job: b, shape: _, inputs: _ } = second
-                let count = lanes
-                let groups = if count < 4096 {
-                    UInt64(1)
-                } else {
-                    UInt64(64)
-                }
-                let updated = active.append(a, b, count, groups)?
-                return .Ok(.{ peaks = .None, native = .Some(updated) })
-            },
-            None => (),
-        }
+        let FiniteCheck { peaks } = self
         let prior = peaks else {
-            return .Ok(.{ peaks = .Some(incoming), native = .None })
+            return .Ok(.{ peaks = .Some(incoming) })
         }
         let merged = if prior.dimensions()[1] <= lanes {
             merge_finite_lanes(prior, incoming)?
         } else {
             merge_finite_lanes(incoming, prior)?
         }
-        .Ok(.{ peaks = .Some(merged), native = .None })
+        .Ok(.{ peaks = .Some(merged) })
     }
 
     /// Queue the final reduction now so independent work can follow it
     /// before the caller reads the result.
     pub fn submit(sink self: Self) -> Result[PendingFiniteCheck, GpuError] {
-        let FiniteCheck { peaks, native } = self
-        defer let deferred_peaks = peaks
-        defer let active: Option[NativeFiniteCheck] = match native {
-            Some(group) => {
-                defer var current = group
-                &current.flush()?
-                .Some(current)
-            },
-            None => .None,
-        }
-        let pending = deferred_peaks else {
-            return .Ok(.{ scalar = .None, native = active })
+        let FiniteCheck { peaks } = self
+        let pending = peaks else {
+            return .Ok(.{ scalar = .None })
         }
         let scalar = pending.then_reduce_axes_keep_dims([UInt64(1)], 0.0, finite_sentinel)?
-        .Ok(.{ scalar = .Some(scalar), native = active })
+        .Ok(.{ scalar = .Some(scalar) })
     }
 
     pub fn wait(sink self: Self) -> Result[Bool, GpuError] {
@@ -826,19 +691,11 @@ test "paired finite checks preserve both retained inputs and reject exceptional 
 @(opaque, linear, derive(Release))
 struct PendingFiniteCheck {
     scalar: Option[Pending[mem.GpuBuffer, Float32, 2]],
-    native: Option[NativeFiniteCheck],
 }
 
 impl PendingFiniteCheck {
     pub fn wait(sink self: Self) -> Result[Bool, GpuError] {
-        let PendingFiniteCheck { scalar, native } = self
-        match native {
-            Some(flag) => {
-                scalar.release()
-                return flag.wait()
-            },
-            None => (),
-        }
+        let PendingFiniteCheck { scalar } = self
         let pending = scalar else {
             return .Ok(true)
         }
@@ -934,21 +791,13 @@ fn gradient_tree[R: mem.GpuResidentBuffer, let rank: UInt64](gradients: mem.Slic
         defer let flat: PendingInput[R, Float32, 1] = .{ job, shape = [size], inputs }
         if maximum == 0.0 && peak.is_none() {
             let PendingInput { job: source, shape: _, inputs: carried } = flat
-            let (result, fused) = match source.gradient_peak_or_original(size, lanes) {
-                Ok(pair) => pair,
-                Err(code) => return .Err(runtime_error(code)),
-            }
-            if fused {
-                let scalar: Pending[R, Float32, 1] = .{ job = result, shape = [UInt64(1)], inputs = carried }
-                return .Ok(.Some(scalar))
-            }
             if lanes > 1 {
-                let grid: PendingInput[R, Float32, 2] = .{ job = result, shape = [size / lanes, lanes], inputs = carried }
+                let grid: PendingInput[R, Float32, 2] = .{ job = source, shape = [size / lanes, lanes], inputs = carried }
                 let columns = grid.reduce_axes_keep_dims([UInt64(0)], 0.0, gradient_maximum)?
                 let scalar = columns.reduce_pending_axes([UInt64(1)], 0.0, gradient_maximum, compensated: false)?
                 return .Ok(.Some(scalar.reshape([UInt64(1)]).unwrap()))
             }
-            let ordered: PendingInput[R, Float32, 1] = .{ job = result, shape = [size], inputs = carried }
+            let ordered: PendingInput[R, Float32, 1] = .{ job = source, shape = [size], inputs = carried }
             return .Ok(.Some(ordered.reduce_axes_keep_dims([UInt64(0)], 0.0, gradient_maximum)?))
         }
         let squares = match read peak {

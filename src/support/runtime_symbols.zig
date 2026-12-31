@@ -412,14 +412,6 @@ pub const math_functions = math: {
     break :math table;
 };
 
-pub const math_sqrt_packet_signature: Signature = .{
-    .symbol = "linea_math_sqrt_packet",
-    .parameters = &.{ p(.ptr), p(.ptr), p(.u64) },
-    .result = .unit,
-    .declared_by = .compiler,
-    .migration_contract = .neutral,
-};
-
 /// Both start paths publish the same body, release callback and typed storage.
 pub const task_start_signature: Signature = .{
     .symbol = "linea_task_start",
@@ -449,7 +441,6 @@ pub const profile_finish_runtime_signature: Signature = .{ .symbol = "linea_prof
 pub const profile_close_signature: Signature = .{ .symbol = "linea_profile_close", .declared_by = .compiler, .parameters = &.{}, .result = .i32 };
 
 pub const internal_functions = [_]Signature{
-    math_sqrt_packet_signature,
     profile_open_signature,
     profile_begin_signature,
     profile_end_signature,
@@ -616,13 +607,6 @@ pub const runtime_functions = [_]Signature{
     .{ .symbol = "linea_profile_enabled", .parameters = &.{}, .result = .u64, .declared_by = heldBy("profile", "`profile.enabled`"), .profile_only = true, .migration_contract = .neutral },
     .{ .symbol = "linea_profile_capture_origin", .parameters = &.{}, .result = .u64, .declared_by = heldBy("profile", "`profile.capture`"), .profile_only = true, .migration_contract = .neutral },
     .{ .symbol = "linea_profile_link_origin", .parameters = &.{p(.u64)}, .result = .u64, .declared_by = heldBy("profile", "`profile.link`"), .profile_only = true, .migration_contract = .neutral },
-    .{ .symbol = "linea_cpu_squared_sum_f32", .parameters = &.{ typed_bytes, p(.u64), written, written }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "ordered compensated CPU squared sum" } }, .migration_contract = .neutral },
-    .{ .symbol = "linea_cpu_matrix_admissions", .parameters = &.{}, .result = .u64, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "CPU matrix provider evidence" } } },
-    .{ .symbol = "linea_cpu_direct_row_admissions", .parameters = &.{}, .result = .u64, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "CPU direct row provider evidence" } } },
-    .{ .symbol = "linea_cpu_gelu_f32", .parameters = &.{ typed_bytes, typed_bytes, p(.u64) }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "CPU GELU" } }, .migration_contract = .neutral },
-    .{ .symbol = "linea_cpu_softmax_rows_f32", .parameters = &.{ typed_bytes, typed_bytes, typed_bytes, p(.u64), p(.u64), p(.u32) }, .result = .u64, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "CPU masked softmax" } }, .migration_contract = .neutral },
-    .{ .symbol = "linea_cpu_matrix_available", .parameters = &.{ p(.u64), p(.u64), p(.u64), p(.u64), p(.u64) }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "CPU matrix multiplication" } }, .migration_contract = .neutral },
-    .{ .symbol = "linea_cpu_matmul_f32", .parameters = &.{ typed_bytes, p(.u64), typed_bytes, p(.u64), typed_bytes, p(.u64), p(.u64), p(.u64), p(.u64), p(.u64), p(.u64) }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "CPU matrix multiplication" } }, .migration_contract = .neutral },
     .{ .symbol = "linea_gpu_ready", .parameters = &.{gpu_object}, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "published device tensor dependencies" } } },
     .{ .symbol = "linea_gpu_wait", .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the GPU tensor operations" } }, .parameters = &.{gpu_object}, .result = .i64 },
     .{ .symbol = "linea_gpu_submission_retain_output", .parameters = &.{ gpu_object, gpu_object }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the dependent GPU tensor operations" } } },
@@ -664,20 +648,8 @@ pub const runtime_functions = [_]Signature{
     .{ .symbol = "linea_gpu_download_bool_owned", .parameters = &.{ gpu_object, p(.u64) }, .result = .i64, .answers = .allocation, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "Boolean tensor download" } } },
     .{ .symbol = "linea_gpu_map", .parameters = &.{ gpu_object, gpu_object, gpu_object, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor map" } } },
     .{ .symbol = "linea_gpu_map_after", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the dependent GPU tensor operations" } } },
-    .{ .symbol = "linea_gpu_row_softmax_available", .parameters = &.{ gpu_object, p(.u64) }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "accelerated row normalization" } } },
-    .{ .symbol = "linea_gpu_row_softmax_retained", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "accelerated row normalization" } } },
-    .{ .symbol = "linea_gpu_row_softmax_adjoint_retained", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "accelerated softmax adjoint" } } },
-    .{ .symbol = "linea_gpu_finite_pair_available", .parameters = &.{ gpu_object, gpu_object, p(.u64), p(.u64) }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident finite checks" } } },
-    .{ .symbol = "linea_gpu_finite_accumulate_available", .parameters = &.{ gpu_object, gpu_object, p(.u64), p(.u64) }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident finite checks" } } },
-    .{ .symbol = "linea_gpu_finite_pair_retained", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident finite checks" } } },
-    .{ .symbol = "linea_gpu_finite_accumulate_retained", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident finite checks" } } },
     .{ .symbol = "linea_gpu_uniform_map_group", .parameters = &.{ bytes_at, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident uniform map groups" } } },
     .{ .symbol = "linea_gpu_uniform_zip_program", .parameters = &.{ bytes_at, p(.u64), bytes_at, p(.u64), bytes_at, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident uniform zip programs" } } },
-    .{ .symbol = "linea_gpu_finite_accumulate_group", .parameters = &.{ gpu_object, bytes_at, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident finite checks" } } },
-    .{ .symbol = "linea_gpu_gradient_peak_available", .parameters = &.{ gpu_object, p(.u64), p(.u64) }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident gradient clipping" } } },
-    .{ .symbol = "linea_gpu_gradient_peak_retained", .parameters = &.{ gpu_object, gpu_object, gpu_object, p(.u64), p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "resident gradient clipping" } } },
-    .{ .symbol = "linea_gpu_row_layer_norm_available", .parameters = &.{ gpu_object, gpu_object, p(.u64), p(.u64), p(.u64) }, .result = .i32, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "accelerated layer normalization" } } },
-    .{ .symbol = "linea_gpu_row_layer_norm_retained", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64), p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "accelerated layer normalization" } } },
     .{ .symbol = "linea_gpu_map_split_retained", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the dependent GPU tensor operations" } } },
     .{ .symbol = "linea_gpu_map_retained", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the dependent GPU tensor operations" } } },
     .{ .symbol = "linea_gpu_pipeline_batch", .parameters = &.{ gpu_object, gpu_object, gpu_output, .{ .scalar = .u64, .passing = .inout }, bytes_at, .{ .scalar = .u64, .passing = .inout }, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "deferred GPU tensor operations" } } },
@@ -1100,9 +1072,7 @@ test "an allocation, a descriptor and an address of bytes are confined to the mo
 
 test "unclassified native boundaries have unknown migration behavior" {
     for (internal_functions) |signature| {
-        if (std.mem.eql(u8, signature.symbol, task_start_migratable_signature.symbol) or
-            std.mem.eql(u8, signature.symbol, math_sqrt_packet_signature.symbol))
-        {
+        if (std.mem.eql(u8, signature.symbol, task_start_migratable_signature.symbol)) {
             try testing.expectEqual(MigrationContract.neutral, signature.migration_contract);
         } else try testing.expectEqual(MigrationContract.unknown, signature.migration_contract);
     }

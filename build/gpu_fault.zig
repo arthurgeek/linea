@@ -24,8 +24,6 @@ pub fn add(
         "runtime/gpu.c",
         "runtime/gpu.h",
         "runtime/gpu_metal.h",
-        "runtime/gpu_metal_peak.h",
-        "runtime/gpu_metal_finite.h",
         "runtime/profile.h",
         "runtime/park.h",
         "runtime/fiber.h",

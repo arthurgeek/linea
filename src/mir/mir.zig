@@ -923,16 +923,6 @@ pub const Module = struct {
     scalar_recording_decl: node.DeclId = .none,
     gpu_unary_typed_decl: node.DeclId = .none,
     gpu_map_split_typed_decl: node.DeclId = .none,
-    /// Resolved private standard-library semantic activation body.
-    gpu_gelu_pair: FunctionId = .none,
-    /// Resolved inverse-deviation callback shared by portable and fused row normalization.
-    gpu_layer_norm_inverse: FunctionId = .none,
-    /// Resolved private softmax Jacobian element callback.
-    gpu_softmax_adjoint: FunctionId = .none,
-    /// Resolved scalar operations for the fused ordered softmax row.
-    gpu_softmax_forward: FunctionId = .none,
-    /// Resolved ordinary Float32 addition used for compensated axis sums.
-    gpu_add_elements: FunctionId = .none,
     gpu_binary_typed_decl: node.DeclId = .none,
     gpu_matmul_map_typed_decl: node.DeclId = .none,
     gpu_map_reduce_typed_decl: node.DeclId = .none,

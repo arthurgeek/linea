@@ -1,10 +1,6 @@
 /// The checked scalar math boundary shared by typing, MIR and code emission.
 pub const Operation = enum {
     sqrt,
-    floor,
-    ceil,
-    trunc,
-    round,
     pow,
     sin,
     cos,
