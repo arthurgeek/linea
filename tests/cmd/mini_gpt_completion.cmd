@@ -15,7 +15,7 @@ and generation. The corpus is long enough for both regions at context 4.
   vocabulary bytes (256 symbols)
   context 4 layers 2 width 4 heads 2 feed 8 tied true
   $ ./demo train corpus auto --vocabulary auto --steps 0 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --device cpu > auto.log
-  $ ./demo describe auto | head -1
+  $ ./demo describe auto | sed -n '1p'
   vocabulary alphabet (52 symbols)
   $ ./demo evaluate auto corpus --device cpu --split 10 > initial.log
   $ ./demo evaluate auto corpus --device cpu --split 10 --training-probe corpus > refusal 2>&1
