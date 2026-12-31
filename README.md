@@ -224,10 +224,12 @@ that application. Shell startup never triggers a compiler build.
 `linea --build-info --json` reports the embedded revision, checkout and
 source identities, optimization level, GPU support, tracing, target, runtime
 ABI, arithmetic default and executable digest. The launcher checks the
-current inputs, including untracked source files, and rejects stale builds
-and symlinks. It verifies both runtime archives and checks that the target
-planner on PATH matches the installed copy. Qualification also verifies explicit compiler paths and
-records the build information alongside the results.
+compiler, runtime, bundled library and build inputs, including untracked
+sources. It rejects changed inputs and symlinks, verifies both runtime archives
+and checks that the target planner on PATH matches the installed copy.
+An unrelated documentation commit can move HEAD without invalidating a
+development launch. Qualification also requires the exact recorded revision,
+verifies explicit compiler paths and records build information with results.
 If this checkout has no release compiler, `linea` tells you to run
 `linea-update` and exits. This also applies to noninteractive commands
 with another installation later on `PATH`.

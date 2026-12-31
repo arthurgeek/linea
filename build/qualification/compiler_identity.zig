@@ -145,15 +145,15 @@ fn plannerHash(init: std.process.Init, bin: Bytes) !Digest {
     return error.MissingPlanner;
 }
 
-fn verify(init: std.process.Init, compiler: Bytes, expected: ?Inputs, gpu: bool, digest: Digest) !Bytes {
+fn verify(init: std.process.Init, compiler: Bytes, source: Inputs, launching: bool, gpu: bool, digest: Digest) !Bytes {
     const gpa = init.arena.allocator();
     const actual = try run(init, &.{ compiler, "--build-info", "--json" });
     const info = try std.json.parseFromSliceLeaky(Build, gpa, actual, .{});
-    if (expected) |source| {
-        try checkField("revision", info.revision, source.revision);
-        try checkField("source_sha256", &info.source_sha256, &source.source_sha256);
-    }
-    try checkField("checkout", &info.checkout, &try checkoutDigest(init));
+    // A documentation-only commit can move HEAD without changing the build.
+    // Qualification and installation additionally require the exact revision.
+    if (!launching) try checkField("revision", info.revision, source.revision);
+    try checkField("source_sha256", &info.source_sha256, &source.source_sha256);
+    try checkField("checkout", &info.checkout, &source.checkout);
     try checkField("executable_sha256", &info.executable_sha256, &digest);
     try checkField("optimize", info.optimize, "ReleaseFast");
     try checkField("arch", info.arch, @tagName(builtin.cpu.arch));
@@ -194,9 +194,8 @@ fn execute(init: std.process.Init) !void {
     const gpu = std.mem.eql(u8, args[3], "true");
     if (!gpu and !std.mem.eql(u8, args[3], "false")) return error.InvalidGpuSelection;
     const receipt = try std.mem.concat(gpa, u8, &.{ compiler, ".build.json" });
-    const required = if (launching) null else try inputs(init);
+    const source = try inputs(init);
     if (building) {
-        const source = required.?;
         const prefix = std.fs.path.dirname(std.fs.path.dirname(compiler).?).?;
         const command = [_]Bytes{
             "zig",                                                                      "build",                                                                        "-Drelease",                                                                 try std.mem.concat(gpa, u8, &.{ "-Dgpu=", args[3] }),
@@ -219,7 +218,7 @@ fn execute(init: std.process.Init) !void {
         const expected = saved.executable_sha256 orelse return error.MissingCompilerDigest;
         try checkField("digest", &digest, &expected);
     }
-    const actual = try verify(init, compiler, required, gpu, digest);
+    const actual = try verify(init, compiler, source, launching, gpu, digest);
     if (building) {
         var file = try cwd.createFileAtomic(init.io, receipt, .{ .replace = true });
         defer file.deinit(init.io);

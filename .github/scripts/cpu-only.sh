@@ -112,8 +112,13 @@ probe=src/ci-stale-compiler-probe.zig
 (set -C; echo '// provenance fixture' > "$probe")
 trap 'rm -f "$probe"' EXIT
 reject 'source_sha256 differs'
-"$identity" launch "$compiler" false >/dev/null
+if "$identity" launch "$compiler" false > "$cpu_scratch/identity.log" 2>&1 ||
+   ! grep -Fq 'source_sha256 differs' "$cpu_scratch/identity.log"; then
+  cat "$cpu_scratch/identity.log" >&2
+  exit 1
+fi
 rm "$probe"
+"$identity" launch "$compiler" false >/dev/null
 ln -s "$cpu_scratch/graph.log" "$probe"
 reject SymlinkedSource
 rm "$probe"
