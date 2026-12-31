@@ -1,0 +1,321 @@
+import std.mem
+import std.text
+import std.testing
+
+// Discovery runs before a task loop can exist. Read bounded control files
+// through the descriptor primitives, closing both descriptors on every path.
+fn read_control(directory: Str, name: Str, limit: UInt64) -> Option[text.String[mem.SystemAllocator]] where carries() {
+    defer let path = mem.terminated(mem.system(), directory.as_bytes()) else |_| {
+        return .None
+    }
+    defer let file = mem.terminated(mem.system(), name.as_bytes()) else |_| {
+        return .None
+    }
+    let parent = mem.open_parent_fd(path)
+    if parent < 0 {
+        return .None
+    }
+    let fd = mem.open_at_fd(file, Int32(parent), .ReadExisting, 0)
+    let _ = mem.close_fd(Int32(parent))
+    if fd < 0 {
+        return .None
+    }
+    let bytes = read_control_bytes(Int32(fd), limit)
+    let _ = mem.close_fd(Int32(fd))
+    let contents = bytes else {
+        return .None
+    }
+    let decoded = text.String.from_bytes(contents).settled() else |_| {
+        return .None
+    }
+    .Some(decoded)
+}
+
+fn read_control_bytes(fd: Int32, limit: UInt64) -> Option[mem.Vec[UInt8]] where carries() {
+    defer var block = mem.system().acquire(4096) else |_| {
+        return .None
+    }
+    defer var bytes: mem.Vec[UInt8] = mem.Vec.new()
+    loop {
+        let count = mem.read_fd(&block, fd, 0, 4096)
+        if count == 0 {
+            return .Some(bytes)
+        }
+        if count < 0 || UInt64(count) > limit - bytes.length() {
+            return .None
+        }
+        let _ = &bytes.append_slice(block.as_slice().subspan(start: 0, count: UInt64(count)).unwrap()) else |_| {
+            return .None
+        }
+    }
+}
+
+struct ControlFields {
+    remaining: Str,
+}
+
+impl ControlFields {
+    fn next(inout self: Self) -> Str where carries(self.remaining) {
+        let line = self.remaining.trim_ascii()
+        let bytes = line.as_bytes()
+        var end: UInt64 = 0
+        for value in bytes {
+            let byte = *value
+            if byte == 32 || (byte >= 9 && byte <= 13) {
+                break
+            }
+            end += 1
+        }
+        self.remaining = line.slice(end, line.length()).unwrap()
+        line.slice(0, end).unwrap()
+    }
+}
+
+fn quota_bound(input: Str) -> UInt64 {
+    var fields = ControlFields { remaining = copy(input) }
+    let quota = &fields.next()
+    let period = &fields.next()
+    if quota.starts_with("+") || period.starts_with("+") || &fields.next() != "" {
+        return 0
+    }
+    let amount = quota.parse[UInt64]() else |_| {
+        return 0
+    }
+    let duration = period.parse[UInt64]() else |_| {
+        return 0
+    }
+    if duration == 0 {
+        return 0
+    }
+    // Round up without adding duration - 1 to an untrusted amount.
+    amount / duration + (if amount % duration == 0 {
+        UInt64(0)
+    } else {
+        UInt64(1)
+    })
+}
+
+fn absolute_control_path(path: Str) -> Bool {
+    if !path.starts_with("/") || path.length() >= 4096 {
+        return false
+    }
+    for component in path.split("/").unwrap() {
+        if component == "." || component == ".." {
+            return false
+        }
+    }
+    true
+}
+
+fn unescape_mount(raw: Str) -> Option[text.String[mem.SystemAllocator]] where carries() {
+    defer var path = text.String.new()
+    var remaining = copy(raw)
+    loop {
+        let (start, tail) = remaining.split_once("\\") else {
+            let _ = &path.append(remaining) else |_| {
+                return .None
+            }
+            break
+        }
+        if tail.length() < 3 {
+            return .None
+        }
+        let code = tail.slice(0, 3) else {
+            return .None
+        }
+        let decoded = if code == "040" {
+            " "
+        } else if code == "011" {
+            "\t"
+        } else if code == "012" {
+            "\n"
+        } else if code == "134" {
+            "\\"
+        } else {
+            return .None
+        }
+        let _ = &path.append(start) else |_| {
+            return .None
+        }
+        let _ = &path.append(decoded) else |_| {
+            return .None
+        }
+        remaining = tail.slice(3, tail.length()).unwrap()
+    }
+    if !absolute_control_path(path.view()) {
+        return .None
+    }
+    .Some(path)
+}
+
+@derive(Release)
+struct ControlMount {
+    directory: text.String[mem.SystemAllocator],
+    boundary: UInt64,
+    root_length: UInt64,
+}
+
+fn control_mount(group: Str, line: Str) -> Option[ControlMount] where carries() {
+    if line.length() >= 12287 {
+        return .None
+    }
+    var fields = ControlFields { remaining = copy(line) }
+    for _index in UInt64(0)..3 {
+        if &fields.next() == "" {
+            return .None
+        }
+    }
+    let root_field = &fields.next()
+    let point = &fields.next()
+    if &fields.next() == "" {
+        return .None
+    }
+    loop {
+        let field = &fields.next()
+        if field == "" {
+            return .None
+        }
+        if field == "-" {
+            break
+        }
+    }
+    if &fields.next() != "cgroup2" || &fields.next() == "" || &fields.next() == "" {
+        return .None
+    }
+    defer let root = unescape_mount(root_field) else {
+        return .None
+    }
+    let n = root.length()
+    if n > 1 && (!group.starts_with(root.view()) || (group.length() > n && group.byte(n).unwrap() != 47)) {
+        return .None
+    }
+    defer var directory = unescape_mount(point) else {
+        return .None
+    }
+    if directory.length() > 1 && directory.view().ends_with("/") {
+        let length = directory.length() - 1
+        let _ = &directory.truncate(length)
+    }
+    let boundary = directory.length()
+    let suffix = group.slice(
+        if n == 1 {
+            UInt64(0)
+        } else {
+            n
+        },
+        group.length(),
+    ).unwrap()
+    if suffix != "" && suffix != "/" {
+        let start = if boundary == 1 {
+            UInt64(1)
+        } else {
+            UInt64(0)
+        }
+        if boundary + suffix.length() - start >= 4096 {
+            return .None
+        }
+        let _ = &directory.append(suffix.slice(start, suffix.length()).unwrap()) else |_| {
+            return .None
+        }
+    }
+    .Some(.{ directory, boundary, root_length = n })
+}
+
+fn resolve_control_mount(groups: Str, mounts: Str) -> Option[ControlMount] where carries() {
+    var group: Str = ""
+    for line in groups.lines() {
+        if line.starts_with("0::") {
+            group = line.slice(3, line.length()).unwrap()
+            break
+        }
+    }
+    if !absolute_control_path(group) {
+        return .None
+    }
+    var best: Option[ControlMount] = .None
+    var shortest = UInt64.max
+    for line in mounts.lines() {
+        defer let candidate = control_mount(group, line) else {
+            continue
+        }
+        if candidate.root_length >= shortest {
+            continue
+        }
+        shortest = candidate.root_length
+        mem.replace(&best, .Some(candidate)).release()
+    }
+    best
+}
+
+internal fn quota_count(groups: Str, mounts: Str, capacity: UInt64) -> UInt64 {
+    defer var mount = resolve_control_mount(groups, mounts) else {
+        return capacity
+    }
+    var count = capacity
+    loop {
+        let limit = read_control(mount.directory.view(), "cpu.max", 128)
+        let bound = match limit {
+            Some(file) => {
+                defer let observed = file
+                quota_bound(observed.view())
+            },
+            None => UInt64(0),
+        }
+        if bound > 0 && bound < count {
+            count = bound
+        }
+        // The broadest visible mount exposes every applicable ancestor.
+        if mount.directory.length() <= mount.boundary {
+            return count
+        }
+        let bytes = mount.directory.view().as_bytes()
+        var end = bytes.length() - 1
+        while end > mount.boundary && bytes[end] != 47 {
+            end -= 1
+        }
+        let _ = &mount.directory.truncate(end)
+    }
+}
+
+test "CPU quotas round up and reject invalid control records" {
+    testing.assert_eq(quota_bound("max 100000\n"), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("1 100000\n"), UInt64(1), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("200001 100000\n"), UInt64(3), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("200000 100000\n"), UInt64(2), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("0 100000\n"), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("100000 0\n"), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("-1 100000\n"), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("100000 -1\n"), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("18446744073709551615 2\n"), UInt64.max / 2 + 1, "wrong CPU limit")?
+    testing.assert_eq(quota_bound("18446744073709551616 1\n"), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("100000 100000 extra\n"), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound("maximal 100000\n"), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound(""), UInt64(0), "wrong CPU limit")?
+    testing.assert_eq(quota_bound(" +2 1"), UInt64(0), "an explicit sign was accepted")?
+    testing.assert_eq(quota_bound(" \t3\t 2\n"), UInt64(2), "whitespace changed the limit")?
+}
+
+fn check_mount(groups: Str, mounts: Str, directory: Str, root: Str) -> Result[(), testing.Failure] where carries() {
+    defer let mount = resolve_control_mount(groups, mounts) else {
+        return testing.assert(directory == "", "missing cgroup mount")
+    }
+    testing.assert_eq(mount.directory.view(), directory, "wrong cgroup directory")?
+    testing.assert_eq(mount.directory.view().slice(0, mount.boundary).unwrap(), root, "wrong mount boundary")
+}
+
+test "CPU quota discovery resolves visible cgroup mounts" {
+    check_mount("0::/team/job\n", "21 20 0:27 / /custom/cpus rw - cgroup2 cgroup rw\n", "/custom/cpus/team/job", "/custom/cpus")?
+    check_mount("0::/tenant\n", "21 20 0:27 /tenant /container/cpus rw - cgroup2 cgroup rw\n", "/container/cpus", "/container/cpus")?
+    check_mount("0::/tenant/job\n", "21 20 0:27 /tenant /container/cpus rw - cgroup2 cgroup rw\n", "/container/cpus/job", "/container/cpus")?
+    check_mount("0::/\n", "21 20 0:27 / /container/cpus rw - cgroup2 cgroup rw\n", "/container/cpus", "/container/cpus")?
+    check_mount("0::/team space/job\n", "21 20 0:27 /team\\040space /cpu\\040space\\134root rw - cgroup2 cgroup rw\n", "/cpu space\\root/job", "/cpu space\\root")?
+    check_mount("0::/tenant-other/job\n", "21 20 0:27 /tenant /cpus rw - cgroup2 cgroup rw\n", "", "")?
+    check_mount("0::/team/../job\n", "21 20 0:27 / /cpus rw - cgroup2 cgroup rw\n", "", "")?
+    check_mount("0::relative\n", "21 20 0:27 / /cpus rw - cgroup2 cgroup rw\n", "", "")?
+    check_mount("0::/team\n", "21 20 0:27 / /bad\\999path rw - cgroup2 cgroup rw\n", "", "")?
+    check_mount("0::/team\n", "21 20 0:27 / /cpus rw - ext4 disk rw\n", "", "")?
+    check_mount("0::/team\n", "broken mountinfo\n", "", "")?
+    check_mount("1:cpu:/team\n", "21 20 0:27 / /cpus rw - cgroup2 cgroup rw\n", "", "")?
+    check_mount("0::/tenant/job\n", "1 2 0:1 /tenant /private rw - cgroup2 x rw\n2 3 0:2 / /all rw shared:1 - cgroup2 x rw\n", "/all/tenant/job", "/all")?
+    check_mount("0::/job\n", "1 2 0:1 / / rw - cgroup2 x rw\n", "/job", "/")?
+}

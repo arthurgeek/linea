@@ -12,7 +12,7 @@ tables. Generated artifacts, test oracles and third-party libraries are outside
 the production index.
 
 The feature revision contained 21,088 lines of production runtime C. This
-working tree contains 19,926 across the same 24 files, excluding tests and
+working tree contains 19,759 across the same 24 files, excluding tests and
 headers. All 16 standalone Metal files and four embedded shader entries
 were removed. The remaining embedded entry is `linea_matrix_product`.
 The C count excludes the embedded shaders and the handwritten device
@@ -131,10 +131,10 @@ values or reference tolerances are independent of production dispatch.
   Retain window and texture lifetime checks, scaled coordinates and repaint
   behavior. The LLVM interface in `tools/target-plan/main.cpp` can be narrowed
   after migrating request validation. Preserve the protocol and target identity.
-- Move Linux quota and mount parsing out of `runtime/parallelism.c` before
-  changing scheduler initialization. Keep affinity and platform discovery
-  separate from policy. Test malformed paths, escaped fields, competing
-  quotas and missing controllers. Move deterministic simulation draws and
+- `std/env/parallelism.lin` now resolves Linux cgroup mounts and reads the
+  visible ancestor quotas using descriptor operations before scheduler startup.
+  Fixtures cover malformed paths, escaped fields, competing quotas and missing
+  controllers. Move deterministic simulation draws and
   fingerprints out of `runtime/sim.c` before the event queue. Move trace
   formatting out of `runtime/profile.c` before the publication boundary.
 
@@ -328,9 +328,10 @@ Bind sockets and resolve addresses. Linea surface or reference in `std/net`. Pre
 
 ### `runtime/parallelism.c` · Stage 3
 
-Discover available execution capacity. Linea surface or reference in `std/env`, `std/task`. Preserve platform affinity and quota queries.
+Query Linux affinity or Darwin active processor count. `std/env` applies
+cgroup limits. The remaining boundary uses platform CPU masks and sysctl.
 
-`quota_bound` (20), `absolute_path` (39), `unescape_mount` (54), `mount_field` (75), `resolve_cgroup_mount` (86), `read_quota` (139), `quota_count_from` (151), `affinity_count` (172), `quota_count` (189), `linea_available_parallelism` (200).
+`affinity_count` (14), `linea_available_parallelism` (33).
 
 ### `runtime/park.c` · Stage 4
 
