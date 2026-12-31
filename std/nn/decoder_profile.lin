@@ -134,6 +134,7 @@ pub struct ResidualPercentiles {
 @(copyable, derive(Release))
 struct ResidualProfile {
     rows: UInt64,
+    full_readback: Bool,
     summary: num.PairedRowSummary,
     variance: Option[ResidualPercentiles],
 }
@@ -145,7 +146,7 @@ fn host_residual_profile(left: ProfileMatrix, right: ProfileMatrix, details: Boo
     } else {
         .None
     }
-    .Ok(.{ rows = left.dimensions()[0], summary, variance })
+    .Ok(.{ rows = left.dimensions()[0], summary, variance, full_readback = false })
 }
 
 @(copyable, derive(Release))
@@ -162,6 +163,8 @@ pub struct DecoderLayerDetail {
     summary: DecoderLayerProfile,
     input_variance: ResidualPercentiles,
     after_attention_variance: ResidualPercentiles,
+    /// Full device transfers for the attention and feed-forward residual pairs.
+    full_residual_readbacks: [Bool; 2],
     heads: mem.Vec[DecoderHeadProfile, mem.SystemAllocator],
 }
 
@@ -468,7 +471,9 @@ fn download_residual_profile(left: ResidentMatrix, right: ResidentMatrix, detail
     let shape = left.dimensions()
     defer let x = tensor.cpu_matrix_from_vec(gpu.download(left)?, shape)?
     defer let y = tensor.cpu_matrix_from_vec(gpu.download(right)?, shape)?
-    host_residual_profile(x.view(), y.view(), details)
+    var observed = host_residual_profile(x.view(), y.view(), details)?
+    observed.full_readback = true
+    .Ok(observed)
 }
 
 // Subtract the first element before reducing each row. Correct the
@@ -571,7 +576,7 @@ fn resident_residual_profile(left: ResidentMatrix, right: ResidentMatrix, detail
     } else {
         .None
     }
-    .Ok(.{ rows, summary, variance })
+    .Ok(.{ rows, summary, variance, full_readback = false })
 }
 
 // Six compact columns replace the probability matrix on the host. Keep
@@ -726,7 +731,8 @@ impl CausalDecoder {
                 let summary = summarize_decoder_layer(branches, activation)?
                 let input_variance = copy(branches[0].variance).unwrap()
                 let after_attention_variance = copy(branches[1].variance).unwrap()
-                .Ok(.{ summary, input_variance, after_attention_variance, heads })
+                let full_residual_readbacks = [branches[0].full_readback, branches[1].full_readback]
+                .Ok(.{ summary, input_variance, after_attention_variance, heads, full_residual_readbacks })
             },
             attention_queries: attention_queries,
         )
@@ -878,6 +884,7 @@ test "decoder profile resident activation reductions count signed zeros and reje
     testing.assert_eq(copy(paired.variance).unwrap().p99, Float64(1.0), "row variance percentile")?
     defer let extreme = device.matrix([[Float32(1e20), -1e20], [1e-25, -1e-25]]).unwrap()
     let wide_energy = resident_residual_profile(extreme, branch, true).unwrap()
+    testing.assert(wide_energy.full_readback, "full residual readback was not reported")?
     testing.assert(wide_energy.summary.left_rms > 1e19, "overflow in residual energy")?
     let tiny = copy(wide_energy.variance).unwrap().p50
     testing.assert(tiny > 0.0 && tiny < 1e-48, "underflow in row variance")?
@@ -890,6 +897,7 @@ test "decoder profile resident activation reductions count signed zeros and reje
     defer let partial = device.matrix([[Float32(1e8), 1.0, -1.0, 0.0], [1.0, 3.0, 1.0, 3.0]]).unwrap()
     defer let updates = device.matrix([[Float32(0.0), 1.0, -1.0, 0.0], [0.0, 2.0, 0.0, 2.0]]).unwrap()
     let combined = resident_residual_profile(partial, updates, true).unwrap()
+    testing.assert(!combined.full_readback, "one uncertain row forced a full readback")?
     testing.assert_close(combined.summary.covariance, 0.75, .Absolute(0.00000001), "selective residual covariance")?
     testing.assert_eq(copy(combined.variance).unwrap().p50, Float64(1.0), "selective row variance")?
     defer let cancelling = device.matrix([[Float32(0.0), 1e8, 1.0, -1e8]]).unwrap()

@@ -203,6 +203,38 @@ impl[let steps: UInt64, let channels: UInt64, let outputs: UInt64, M: Module] Mo
     }
 }
 
+/// Apply a shared projection to adjacent differences, then sum its
+/// rectified responses over the sequence. Each sample stays independent.
+@(opaque, derive(Release))
+struct ChangePool[phantom let steps: UInt64, let channels: UInt64, let outputs: UInt64] {
+    filter: Dense[channels, outputs],
+}
+
+impl[let steps: UInt64, let channels: UInt64, let outputs: UInt64] Module for ChangePool[steps, channels, outputs] {
+    type Input = Sequence[steps, channels]
+    type Output = Features[outputs]
+
+    fn record[A: mem.Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        if steps < 2 {
+            return .Err(.Shape)
+        }
+        let rows = graph.shape(input)?[0]
+        let count = rows / steps
+        let ordered = &graph.swap_row_groups(input, count, steps)?
+        let before = &graph.slice(ordered, [UInt64(0), 0], [rows - count, channels])?
+        let after = &graph.slice(ordered, [count, 0], [rows - count, channels])?
+        let difference = &graph.subtract(after, before)?
+        let projected = self.filter.forward(&graph, bindings, difference)?
+        let responses = &graph.activation(projected, .Relu)?
+        var pooled = &graph.slice(responses, [UInt64(0), 0], [count, outputs])?
+        for step in UInt64(1)..(steps - 1) {
+            let next = &graph.slice(responses, [step * count, 0], [count, outputs])?
+            pooled = &graph.add(pooled, next)?
+        }
+        .Ok(pooled)
+    }
+}
+
 /// Select the final step of each sequence, preserving the batch dimension.
 @derive(Release)
 pub struct LastStep[phantom let steps: UInt64, phantom let channels: UInt64] {}

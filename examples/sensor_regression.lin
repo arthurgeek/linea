@@ -47,17 +47,6 @@ fn readings[let rows: UInt64](inout random: num.XorShift64) -> ([[Float32; 3]; r
     (inputs, targets)
 }
 
-fn score[let rows: UInt64](inout predictor: nn.Predictor[nn.Features[3], nn.Features[2], rows], inputs: [[Float32; 3]; rows], targets: [[Float32; 2]; rows], means: [Float64; 2], inout baseline: Float64) -> Result[nn.RegressionMetrics, nn.TrainingError] {
-    let metrics = &predictor.evaluate_regression_batch(nn.features(inputs)?, nn.features(targets)?)?
-    for row in UInt64(0)..rows {
-        for column in UInt64(0)..2 {
-            let residual = Float64(targets[row][column]) - means[column]
-            baseline += residual * residual
-        }
-    }
-    .Ok(metrics)
-}
-
 fn main() -> Result[UInt8, Error] {
     defer let schema = cli.argument_schema[Options]() else |error| {
         io.eprintln("error: {error}")
@@ -87,17 +76,16 @@ fn main() -> Result[UInt8, Error] {
     let means = [totals[0] / count, totals[1] / count]
     // A separate stream supplies the 37 held-out observations.
     var held = num.XorShift64.new(1729).unwrap()
-    let (first, first_targets) = readings[16](&held)
-    let (second, second_targets) = readings[16](&held)
-    let (tail, tail_targets) = readings[5](&held)
+    let (validation, expected) = readings[37](&held)
+    let metrics = trained.evaluate_regression(validation, expected)?
     var baseline = Float64(0.0)
-    defer var predictor = trained.batch_predictor[16]()?
-    let a = score(&predictor, first, first_targets, means, &baseline)?
-    let b = score(&predictor, second, second_targets, means, &baseline)?
-    defer var remainder = trained.batch_predictor[5]()?
-    let c = score(&remainder, tail, tail_targets, means, &baseline)?
-    let metrics = a.combine(b)?.combine(c)?
-    defer let output = trained.forward(nn.features([copy(first[0])])?)?
+    for row in UInt64(0)..expected.length() {
+        for column in UInt64(0)..2 {
+            let residual = Float64(expected[row][column]) - means[column]
+            baseline += residual * residual
+        }
+    }
+    defer let output = trained.forward(nn.features([copy(validation[0])])?)?
     let prediction = output.rows()?
     io.println("Training-mean MSE: {baseline / Float64(metrics.count):.4}")?
     io.println("Held-out MAE: {metrics.mae:.4} MSE: {metrics.mse:.4} RMSE: {metrics.rmse:.4}")?
@@ -115,13 +103,11 @@ test "uneven sensor batches agree with a single held-out evaluation" {
     let (a, ta) = readings[16](&random)
     let (b, tb) = readings[16](&random)
     let (c, tc) = readings[5](&random)
-    var baseline = Float64(0.0)
-    let means = [Float64(0.0), 0.0]
     defer var full = model.batch_predictor[16]().unwrap()
     defer var tail = model.batch_predictor[5]().unwrap()
-    let first = score(&full, a, ta, means, &baseline).unwrap()
-    let second = score(&full, b, tb, means, &baseline).unwrap()
-    let last = score(&tail, c, tc, means, &baseline).unwrap()
+    let first = (&full.evaluate_regression_batch(nn.features(a).unwrap(), nn.features(ta).unwrap())).unwrap()
+    let second = (&full.evaluate_regression_batch(nn.features(b).unwrap(), nn.features(tb).unwrap())).unwrap()
+    let last = (&tail.evaluate_regression_batch(nn.features(c).unwrap(), nn.features(tc).unwrap())).unwrap()
     let combined = first.combine(second).unwrap().combine(last).unwrap()
     testing.assert_eq(combined.count, UInt64(74), "lost held-out targets")?
     testing.assert_close(combined.mae, whole.mae, .Absolute(0.000000000001), "uneven MAE")?

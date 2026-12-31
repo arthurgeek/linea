@@ -106,6 +106,10 @@ in bits per byte. Both accepted encodings map exactly one byte to each token.
 The receipt identifies the archive kind and schema, source and evaluation
 execution, physical and effective batches, validation geometry, token identity
 and probe seed. It also records the most recent numerical continuation.
+GPU profiling reports when cancellation or overflow requires full host
+verification of a residual and its branch. Otherwise the profiler reads
+compact row statistics and, where needed, individual uncertain rows.
+
 Use `--profile` to observe the first validation window, or add
 `--profile-windows N` to pool the first N selected windows, up to the
 physical batch size. Scoring still uses the entire requested selection.

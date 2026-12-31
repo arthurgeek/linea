@@ -1145,6 +1145,10 @@ Use `&predictor.forward(batch)` for the corresponding scores.
 The optimizer counts samples, even when the input uses several physical
 rows per sample. For mean squared error, pass a target batch with the model output shape.
 A custom loss passed to `fit_objective_batch` can use a different target shape.
+For a sequence of three two-channel readings, `nn.ChangePoolSpec[3, 2, 4] {}`
+projects adjacent differences with shared weights and sums the rectified
+responses into four features per example. It requires at least two steps.
+
 Use `nn.stepwise[2, 1, 1, nn.DenseRows[1, 1]](layer)` to apply the same
 feature module at both time steps. For such a model, `predictor.output_shape()`
 gives the physical row and channel counts. `&predictor.forward(batch)`

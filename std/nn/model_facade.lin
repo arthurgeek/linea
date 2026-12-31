@@ -203,6 +203,23 @@ impl[let steps: UInt64, let channels: UInt64, let outputs: UInt64, S: ModuleSpec
     }
 }
 
+/// Learn one projection shared across all adjacent changes in a sequence.
+@derive(Release)
+pub struct ChangePoolSpec[phantom let steps: UInt64, phantom let channels: UInt64, phantom let outputs: UInt64] {}
+
+impl[let steps: UInt64, let channels: UInt64, let outputs: UInt64] ModuleSpec for ChangePoolSpec[steps, channels, outputs] {
+    type Built = ChangePool[steps, channels, outputs]
+
+    fn build(self: Self, inout parameters: ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        let _ = borrow self
+        if steps < 2 {
+            return .Err(.InvalidState)
+        }
+        let filter = &parameters.build(seeded_dense[channels, outputs]("change"), group, key, &stream)?
+        .Ok(.{ filter })
+    }
+}
+
 @derive(Release)
 pub struct LastStepSpec[phantom let steps: UInt64, phantom let channels: UInt64] {}
 

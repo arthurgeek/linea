@@ -11,7 +11,6 @@ import std.safetensors
 import std.tensor
 import std.testing
 
-use nn.Module
 use nn.ModuleSpec
 
 @derive(Display, Release)
@@ -29,43 +28,6 @@ struct Options {
     /// Number of training updates
     @cli.option("--steps", short: "-n", min: 1)
     steps: UInt64 = 120,
-}
-
-// A shared learned filter reads both changes before pooling their responses.
-@derive(Release)
-struct Changes {
-    filter: nn.Dense[2, 4],
-}
-
-impl nn.Module for Changes {
-    type Input = nn.Sequence[3, 2]
-    type Output = nn.Features[4]
-
-    fn record[A: mem.Allocator](self: Self, inout graph: nn.Graph, bindings: nn.ParameterBindings[A], input: nn.Value) -> Result[nn.Value, tensor.GradientError] where carries(graph), carries(.Ok: graph) {
-        let count = graph.shape(input)?[0] / 3
-        let ordered = &graph.swap_row_groups(input, count, 3)?
-        let before = &graph.slice(ordered, [UInt64(0), 0], [count * 2, 2])?
-        let after = &graph.slice(ordered, [count, 0], [count * 2, 2])?
-        let difference = &graph.subtract(after, before)?
-        let projected = self.filter.forward(&graph, bindings, difference)?
-        let responses = &graph.activation(projected, .Relu)?
-        let first = &graph.slice(responses, [UInt64(0), 0], [count, 4])?
-        let second = &graph.slice(responses, [count, 0], [count, 4])?
-        &graph.add(first, second)
-    }
-}
-
-@derive(Release)
-struct ChangeSpec {}
-
-impl nn.ModuleSpec for ChangeSpec {
-    type Built = Changes
-
-    fn build(self: Self, inout parameters: nn.ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Changes, nn.TrainingError] where carries() {
-        let _ = borrow self
-        let filter = &parameters.build(nn.seeded_dense[2, 4]("change"), group, key, &stream)?
-        .Ok(.{ filter })
-    }
 }
 
 fn data(seed: UInt64) -> ([[[Float32; 2]; 3]; 32], [UInt32; 32]) {
@@ -114,7 +76,7 @@ fn main() -> Result[UInt8, Error] {
     let (held, expected) = data(1729)
     let training = nn.sequences(train)?
     let validation = nn.sequences(held)?
-    let model = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
+    let model = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
     let trainer = nn.train_model(model, optimizer, device: device)?
     defer let learned = trainer.fit_batch(training, nn.class_labels(labels), updates: options.steps)?
     let baseline = nn.LastStepSpec[3, 2] {}.then(nn.seeded_dense[2, 2]())
@@ -124,8 +86,7 @@ fn main() -> Result[UInt8, Error] {
     let reference = last.evaluate_batch[32, 2](validation, expected)?
     let reordered = shuffled(held)
     let control_scores = learned.evaluate_batch[32, 2](nn.sequences(reordered)?, expected)?
-    defer var predictor = learned.batch_predictor[1]()?
-    defer let logits = &predictor.forward(nn.sequences([copy(held[0])])?)?
+    defer let logits = learned.forward(nn.sequences([copy(held[0])])?)?
     let prediction = logits.rows()?
     io.println("Last step: {reference.accuracy() * 100.0:.1}%")?
     io.println("Temporal accuracy: {scores.accuracy() * 100.0:.1}%")?
@@ -145,7 +106,7 @@ test "temporal classification uses disjoint sequences and depends on their order
         testing.assert(expected[i] != expected[i ^ 1], "matched readings need opposite labels")?
     }
     let optimizer = nn.adamw(learning_rate: 0.03).unwrap()
-    let model = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
+    let model = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
     let trainer = nn.train_model(model, optimizer).unwrap()
     defer let learned = trainer.fit_batch(nn.sequences(train).unwrap(), nn.class_labels(labels), updates: 120).unwrap()
     let report = learned.evaluate_batch[32, 2](nn.sequences(held).unwrap(), expected).unwrap()
@@ -179,7 +140,7 @@ enum SampleError {
     Sampling(num.EpochError),
 }
 
-alias TemporalModel = nn.Sequential[Changes, nn.Dense[4, 2]]
+alias TemporalModel = nn.Sequential[nn.ChangePool[3, 2, 4], nn.Dense[4, 2]]
 
 fn train_sampled(sink trainer: nn.ModuleTrainer[TemporalModel], inout sampler: num.EpochSampler, updates: UInt64) -> Result[nn.ModuleTrainer[TemporalModel], SampleError] {
     let (train, labels) = data(37)
@@ -197,18 +158,18 @@ fn check_continuation(source: gpu.DeviceRequest, destination: gpu.DeviceRequest)
     let (held, expected) = data(1729)
     let validation = nn.sequences(held).unwrap()
     let optimizer = nn.adamw(learning_rate: 0.03).unwrap()
-    let spec = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
+    let spec = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
     let initial = nn.train_model(spec, optimizer, device: source).unwrap()
     defer var sampler = num.EpochSampler.new(32, 37).unwrap()
     defer let first = train_sampled(initial, &sampler, 60).unwrap()
     let digest = hash.sha256("temporal-pairs-v1-seed-37-count-32".as_bytes()).unwrap()
     defer let bytes = first.checkpoint(sampler, digest, batch_size: 32).unwrap().into_bytes().unwrap()
     defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
-    let resumed_spec = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
+    let resumed_spec = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
     let (resumed, cursor) = nn.restore_model(resumed_spec, optimizer, archive, digest, sample_count: 32, batch_size: 32, device: destination).unwrap()
     defer var restored = cursor
     defer let result = train_sampled(resumed, &restored, 60).unwrap()
-    let control_spec = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
+    let control_spec = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
     let control = nn.train_model(control_spec, optimizer, device: source).unwrap()
     defer var uninterrupted = num.EpochSampler.new(32, 37).unwrap()
     defer let direct = train_sampled(control, &uninterrupted, 120).unwrap()

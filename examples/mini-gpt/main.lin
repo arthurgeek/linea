@@ -453,6 +453,12 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         for layer in UInt64(0)..profiles.length() {
             let detail = profiles.as_slice().get(layer).unwrap()
             let row = copy(detail.summary)
+            if detail.full_residual_readbacks[0] {
+                io.println("layer {layer} attention residuals required full host verification")?
+            }
+            if detail.full_residual_readbacks[1] {
+                io.println("layer {layer} feed residuals required full host verification")?
+            }
             io.println("layer {layer} activation RMS {row.activation_rms:.6} zeros {row.activation_zeros} of {row.activation_count}")?
             for (name, branch) in [("attention", copy(row.attention)), ("feed", copy(row.feed_forward))] {
                 io.println("{name} residual RMS {branch.left_rms:.6} variance {branch.left_variance:.6} branch RMS {branch.right_rms:.6} variance {branch.right_variance:.6} covariance {branch.covariance:.6}")?
