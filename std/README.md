@@ -1169,13 +1169,17 @@ sample. A `UInt32` label selects cross-entropy for feature outputs. A
 continuous target matching the output shape selects mean squared error.
 For a named custom loss, use
 `trainer.fit_sampled_with(&sampler, &sample, &loss, updates: n, identity: name)`
-as in `examples/sensor_regression.lin`. The returned pair contains the trainer and an optional
-batch error. If a batch fails, retry with that trainer and the same sampler.
-Only a successful update advances the permutation, cursor and random state.
-An error preparing the plan or recovering committed state fails the outer
-result. For custom loops, wrap materialization and the prepared step in
-`&sampler.with_next(&consume)`. Arbitrary callback side effects remain
-the caller's responsibility.
+as in `examples/sensor_regression.lin`. The result contains a
+`TrainingOutcome`. `Complete(model)` returns the trained model.
+`Interrupted(model, error)` returns the committed model and the rejected
+batch error. Retry with that model and the same sampler. Only a successful
+update advances the permutation, cursor and random state. If state recovery
+fails, `Unavailable(error, progress)` reports the last committed update and
+sample counts. Restore a model and its sampler together from a checkpoint.
+Preparation failures use the outer `TrainingError`. Applications that stop
+on any failure can call `.into_model()`. For custom loops, wrap
+materialization and the prepared step in `&sampler.with_next(&consume)`.
+Arbitrary callback side effects remain the caller's responsibility.
 For changing logical inputs, open one plan with `trainer.with_training_batch`
 or `trainer.with_regression_batch`. The callback can call `&session.step()`
 on the most recently bound batch or `&session.step_classification(batch, labels)` and
@@ -1224,11 +1228,11 @@ before replacing the current weights and optimizer with fresh moments.
 A failed weight import leaves both unchanged; full checkpoint restoration
 retains the saved optimizer and clock. Training segments reuse their resident execution plan and CPU workspaces through the
 existing supervised trainer. A separate fit constructs a new segment.
-`fit_batches_recoverable(&sample, updates: n)` returns the trainer and an
-optional sampling error. A failed sample ends the segment at its last
-completed update, including its optimizer moments and clock. A failure on
-the first sample returns the original trainer. Preparation, execution and
-publication errors use the outer `TrainingError` result. The callback index
+`fit_batches_recoverable(&sample, updates: n)` returns the same outcome.
+A sampling failure returns the last committed trainer in `Interrupted`,
+including its optimizer moments and clock. A failure on the first sample
+returns the original trainer. Execution or publication failures that prevent
+recovery report `Unavailable` with the most recent committed clock. The callback index
 starts at zero for each segment. Callers that maintain an external sampling
 cursor should commit its advance only after a successful optimizer update.
 For an epoch sampler, use `&sampler.with_next(&consume)` inside a scoped

@@ -189,13 +189,7 @@ fn train_sampled(sink trainer: nn.ModuleTrainer[TemporalModel], inout sampler: n
         }
         .Ok(())
     }
-    let (trained, refused) = trainer.fit_sampled(&sampler, &sample, updates: updates)?
-    defer let result = trained
-    match refused {
-        Some(error) => return .Err(error),
-        None => (),
-    }
-    .Ok(result)
+    trainer.fit_sampled(&sampler, &sample, updates: updates)?.into_model()
 }
 
 fn check_continuation(source: gpu.DeviceRequest, destination: gpu.DeviceRequest) -> Result[(), testing.Failure] {

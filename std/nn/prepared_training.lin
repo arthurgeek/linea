@@ -637,10 +637,70 @@ impl[M: Module, let rows: UInt64] ModuleTrainingSession[M, rows] {
     }
 }
 
+/// Global counters at the most recent committed optimizer update.
+@(copyable, derive(Release))
+pub struct TrainingProgress {
+    updates: UInt64,
+    samples: UInt64,
+}
+
+/// Recovery returns the committed model even when a proposed batch fails.
+/// If a device cannot return its state, the sampler may already reflect
+/// successful updates. Restore a checkpoint and its sampler together.
+@derive(Release)
+pub enum TrainingOutcome[M: Release, E: Owned + Release] {
+    Complete(M),
+    Interrupted(M, E),
+    Unavailable(TrainingError, TrainingProgress),
+}
+
+impl[M: Release, E: Owned + Release + From[TrainingError]] TrainingOutcome[M, E] {
+    /// For callers that abort the application on any failed step.
+    pub fn into_model(sink self: Self) -> Result[M, E] where carries(.Ok: self), carries(.Err: self) {
+        match self {
+            Complete(model) => .Ok(model),
+            Interrupted(model, error) => {
+                model.release()
+                .Err(error)
+            },
+            Unavailable(error, _) => .Err(E.from(error)),
+        }
+    }
+}
+
+impl[M: Module] ModuleTrainer[M] {
+    fn progress(self: Self) -> TrainingProgress {
+        .{ updates = self.session.optimizer.states()[0].steps(), samples = self.session.optimizer.samples_seen() }
+    }
+}
+
+impl[M: Module, let rows: UInt64] ModuleTrainingSession[M, rows] {
+    fn progress(self: Self) -> TrainingProgress {
+        .{ updates = self.training.completed, samples = self.training.session.optimizer.samples_seen() }
+    }
+}
+
+fn training_outcome[M: Release, E: Owned + Release](sink result: Result[(M, Option[E]), FixedStepError], progress: TrainingProgress, started: Bool) -> Result[TrainingOutcome[M, E], TrainingError] where carries(.Ok: result) {
+    match result {
+        Ok(outcome) => {
+            let (model, refusal) = outcome
+            match refusal {
+                None => .Ok(.Complete(model)),
+                Some(error) => .Ok(.Interrupted(model, error)),
+            }
+        },
+        Err(Training(error)) => if started {
+            .Ok(.Unavailable(error, copy(progress)))
+        } else {
+            .Err(error)
+        },
+    }
+}
+
 impl[M: Module] ModuleTrainer[M] {
     /// Fill one fixed array per input and target. The row types determine
     /// the model geometry and the target selects cross-entropy or squared error.
-    pub fn fit_sampled[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output], E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E]](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, updates: UInt64) -> Result[(Self, Option[E]), TrainingError] where carries(.Ok: self) {
+    pub fn fit_sampled[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output], E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E]](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, updates: UInt64) -> Result[TrainingOutcome[Self, E], TrainingError] where carries(.Ok: self) {
         var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             mean_squared_error(&graph, prediction, target)
         }
@@ -649,7 +709,7 @@ impl[M: Module] ModuleTrainer[M] {
 
     /// Use a named scalar objective with a continuous target of the model's
     /// output shape. The identity is part of the checkpoint contract.
-    pub fn fit_sampled_with[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output], E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, inout loss: F, updates: UInt64, identity: Str) -> Result[(Self, Option[E]), TrainingError] where carries(.Ok: self) {
+    pub fn fit_sampled_with[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output], E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, inout loss: F, updates: UInt64, identity: Str) -> Result[TrainingOutcome[Self, E], TrainingError] where carries(.Ok: self) {
         defer let trainer = self
         let contract = TrainingObjective.custom(identity) else {
             return .Err(.InvalidState)
@@ -662,10 +722,10 @@ impl[M: Module] ModuleTrainer[M] {
 
     /// Commit each proposed batch only after its update succeeds. A rejected
     /// batch returns the last completed trainer and the refusal.
-    fn fit_sampled_impl[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output], E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, inout loss: F, updates: UInt64, contract: TrainingObjective) -> Result[(Self, Option[E]), TrainingError] where carries(.Ok: self) {
+    fn fit_sampled_impl[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output], E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, inout loss: F, updates: UInt64, contract: TrainingObjective) -> Result[TrainingOutcome[Self, E], TrainingError] where carries(.Ok: self) {
         defer let trainer = self
         if updates == 0 {
-            return .Ok((trainer, .None))
+            return .Ok(.Complete(trainer))
         }
         if (T.objective() != .Classification && T.objective() != .MeanSquaredError) || !trainer.accepts_objective(contract) || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
             return .Err(.InvalidState)
@@ -673,13 +733,17 @@ impl[M: Module] ModuleTrainer[M] {
         let inputs: [I; rows] = mem.filled(I.zero())
         let targets: [T; rows] = mem.filled(T.empty())
         let initial: Batch[M.Input, rows] = Batch.from_slice(I.flat(inputs.as_slice()))?
-        var run = inout [inout sampler, inout sample, updates, inputs, targets] |inout session: ModuleTrainingSession[M, rows]| -> Result[Option[E], FixedStepError] {
+        var progress = trainer.progress()
+        var started = false
+        var run = inout [inout progress, inout started, inout sampler, inout sample, updates, inputs, targets] |inout session: ModuleTrainingSession[M, rows]| -> Result[Option[E], FixedStepError] {
+            started = true
             var features = copy(inputs)
             var expected = copy(targets)
-            var consume = inout [inout session, inout sample, inout features, inout expected] |indices: [UInt64; rows]| -> Result[(), E] {
+            var consume = inout [inout progress, inout session, inout sample, inout features, inout expected] |indices: [UInt64; rows]| -> Result[(), E] {
                 &sample(indices, &features, &expected)?
                 let batch: Result[Batch[M.Input, rows], TrainingError] = Batch.from_slice(I.flat(features.as_slice()))
                 let _ = &session.step_bound(batch.map_err(|sink error| E.from(error))?, T.binding(expected)).map_err(|sink error| E.from(error))?
+                progress = session.progress()
                 .Ok(())
             }
             for _ in UInt64(0)..updates {
@@ -705,18 +769,15 @@ impl[M: Module] ModuleTrainer[M] {
                 trainer.with_continuous_batch(initial, target, &loss, &run, contract)
             },
         }
-        match result {
-            Ok(outcome) => .Ok(outcome),
-            Err(Training(error)) => .Err(error),
-        }
+        training_outcome(result, progress, started)
     }
 
     /// Train one prepared segment. If sampling fails, return the trainer at
     /// the last completed update together with the input error. Preparation,
     /// execution and publication failures still end the segment.
-    pub fn fit_batches_recoverable[let rows: UInt64, let columns: UInt64, E: Owned + Release, B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[(Self, Option[E]), TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
+    pub fn fit_batches_recoverable[let rows: UInt64, let columns: UInt64, E: Owned + Release, B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[TrainingOutcome[Self, E], TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
         if updates == 0 {
-            return .Ok((self, .None))
+            return .Ok(.Complete(self))
         }
         if columns == 0 || !self.accepts_objective(.Classification) || !self.session.optimizer.admits_updates(self.session.model, rows, updates) {
             self.release()
@@ -725,14 +786,18 @@ impl[M: Module] ModuleTrainer[M] {
         var inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
         var labels: [UInt32; rows] = mem.filled(0)
         match &sample(0, &inputs, &labels) {
-            Err(error) => return .Ok((self, .Some(error))),
+            Err(error) => return .Ok(.Interrupted(self, error)),
             Ok(_) => (),
         }
+        var progress = self.progress()
+        var started = false
         let result = self.with_training(
             inputs,
             labels,
-            inout [inout sample, updates, inputs] |inout session| -> Result[Option[E], FixedStepError] {
+            inout [inout progress, inout started, inout sample, updates, inputs] |inout session| -> Result[Option[E], FixedStepError] {
+                started = true
                 let _ = &session.step()?
+                progress = session.progress()
                 var next_inputs = copy(inputs)
                 for index in UInt64(1)..updates {
                     var next_labels = copy(session.labels).unwrap()
@@ -741,14 +806,12 @@ impl[M: Module] ModuleTrainer[M] {
                         Ok(_) => (),
                     }
                     let _ = &session.step_batch(next_inputs, next_labels)?
+                    progress = session.progress()
                 }
                 .Ok(.None)
             },
         )
-        match result {
-            Ok(outcome) => .Ok(outcome),
-            Err(Training(error)) => .Err(error),
-        }
+        training_outcome(result, progress, started)
     }
 
     /// Drive repeated supervised steps in one identity scope. The callback
@@ -825,6 +888,22 @@ impl[M: Module] ModuleTrainer[M] {
     }
 }
 
+test "failed recovery reports the last committed clock separately from preparation" {
+    let progress = TrainingProgress { updates = 7, samples = 19 }
+    let failure: Result[(UInt64, Option[UInt64]), FixedStepError] = .Err(.Training(.InvalidState))
+    defer let stopped = training_outcome(failure, progress, true)
+    match read stopped {
+        Ok(Unavailable(InvalidState, clock)) => {
+            testing.assert_eq(clock.updates, UInt64(7), "lost the committed update count")?
+            testing.assert_eq(clock.samples, UInt64(19), "lost the sample count")?
+        },
+        _ => return testing.assert(false, "failed recovery returned a trainer"),
+    }
+    let preparation: Result[(UInt64, Option[UInt64]), FixedStepError] = .Err(.Training(.InvalidState))
+    defer let refused = training_outcome(preparation, progress, false)
+    testing.assert(match read refused { Err(InvalidState) => true, _ => false }, "preparation was reported as committed progress")
+}
+
 test "scoped module steps preserve one training plan and canonical optimizer clock" {
     let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
     let inputs = [[Float32(0.0), 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
@@ -861,7 +940,7 @@ enum SampledStepError {
 
 fn check_sampled_training(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
     let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
-    let model = train_model(seeded_dense[1, 2](), optimizer, device: device).unwrap()
+    let model = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer, device: device).unwrap()
     defer var sampler = num.EpochSampler.new(3, 42).unwrap()
     var calls = UInt64(0)
     var sample = inout [inout calls] |indices: [UInt64; 2], inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), SampledStepError] {
@@ -876,26 +955,64 @@ fn check_sampled_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
         if calls == 3 {
             labels[1] = 2
         }
+        if calls == 4 {
+            inputs = [[Float32(-1e25)], [1e25]]
+            labels = [UInt32(0), 1]
+        }
         .Ok(())
     }
-    let (started, failure) = model.fit_sampled(&sampler, &sample, updates: 3).unwrap()
-    defer let first = started
-    defer failure.release()
-    testing.assert(match read failure { Some(Sampler(InvalidState)) => true, _ => false }, "expected failed materialization")?
-    let (rejected, invalid) = first.fit_sampled(&sampler, &sample, updates: 2).unwrap()
-    defer let pending = rejected
-    defer invalid.release()
-    testing.assert(match read invalid { Some(Training(InvalidState)) => true, _ => false }, "expected invalid label")?
-    let (retried, error) = pending.fit_sampled(&sampler, &sample, updates: 2).unwrap()
-    defer let trained = retried
-    defer error.release()
-    testing.assert(error.is_none(), "retry failed")?
-    let control = train_model(seeded_dense[1, 2](), optimizer, device: device).unwrap()
+    let first = match model.fit_sampled(&sampler, &sample, updates: 3).unwrap() {
+        Interrupted(model, error) => {
+            defer let recovered = model
+            defer error.release()
+            testing.assert(match read error { Sampler(InvalidState) => true, _ => false }, "expected failed materialization")?
+            recovered
+        },
+        Complete(model) => {
+            model.release()
+            return testing.assert(false, "materialization did not return a recoverable trainer")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "committed state could not be recovered")
+        },
+    }
+    let pending = match first.fit_sampled(&sampler, &sample, updates: 2).unwrap() {
+        Interrupted(model, error) => {
+            defer let recovered = model
+            defer error.release()
+            testing.assert(match read error { Training(InvalidState) => true, _ => false }, "expected invalid label")?
+            recovered
+        },
+        Complete(model) => {
+            model.release()
+            return testing.assert(false, "invalid labels did not return a recoverable trainer")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "committed state could not be recovered")
+        },
+    }
+    let retry = match pending.fit_sampled(&sampler, &sample, updates: 2).unwrap() {
+        Interrupted(model, error) => {
+            defer let recovered = model
+            defer error.release()
+            testing.assert(match read error { Training(_) => true, _ => false }, "optimizer failure was hidden")?
+            recovered
+        },
+        Complete(model) => {
+            model.release()
+            return testing.assert(false, "optimizer failure did not return the committed trainer")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "committed state could not be recovered")
+        },
+    }
+    defer let trained = retry.fit_sampled(&sampler, &sample, updates: 2).unwrap().into_model().unwrap()
+    let control = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer, device: device).unwrap()
     defer var uninterrupted = num.EpochSampler.new(3, 42).unwrap()
-    let (reference, unexpected) = control.fit_sampled(&uninterrupted, &sample, updates: 3).unwrap()
-    defer let direct = reference
-    defer unexpected.release()
-    testing.assert(unexpected.is_none(), "control failed")?
+    defer let direct = control.fit_sampled(&uninterrupted, &sample, updates: 3).unwrap().into_model().unwrap()
     let digest: [UInt8; 32] = mem.filled(3)
     defer let actual = trained.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
     defer let expected = direct.checkpoint(uninterrupted, digest, batch_size: 2).unwrap().into_bytes().unwrap()
@@ -1056,9 +1173,21 @@ test "recoverable supervised sampling preserves the last completed update" {
         }
         .Ok(())
     }
-    let (trained, failure) = model.fit_batches_recoverable(&sample, updates: 5).unwrap()
-    defer let recovered = trained
-    testing.assert_eq(failure.unwrap(), UInt64(2), "sampler failure index")?
+    let recovered = match model.fit_batches_recoverable(&sample, updates: 5).unwrap() {
+        Interrupted(model, failure) => {
+            defer let recovered = model
+            testing.assert_eq(failure, UInt64(2), "sampler failure index")?
+            recovered
+        },
+        Complete(model) => {
+            model.release()
+            return testing.assert(false, "sampling did not return the last completed trainer")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "committed state could not be recovered")
+        },
+    }
     let (network, session, device) = recovered.into_parts()
     network.release()
     device.release()

@@ -11,7 +11,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   >     }
   >     cat shard >> out || exit 1
   > done
-  $ awk -v parts=48 -v expected=2957 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=48 -v expected=2958 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1936,6 +1936,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.empty module stack is an identity with no parameters or random streams
   ok    nn.evaluation windows reject invalid geometry and keep sampled starts
   ok    nn.exact GELU differentiates biased negative input and zero
+  ok    nn.failed recovery reports the last committed clock separately from preparation
   ok    nn.four sixteen-channel heads retain separate causal probabilities and gradients
   ok    nn.gradient profile distinguishes incomplete intervals and actual clipping
   ok    nn.gradient profile window stops requesting reductions after the selected updates
@@ -2969,4 +2970,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2736 passed, 0 failed
+  non-GPU: 2737 passed, 0 failed

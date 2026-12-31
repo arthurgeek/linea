@@ -1077,10 +1077,7 @@ test "scalar sampled regression agrees with fixed and streamed targets" {
         y = copy(targets)
         .Ok(())
     }
-    let (model, error) = train_model(seeded_dense[1, 1]("output"), group).unwrap().fit_sampled(&sampler, &sample, updates: 1).unwrap()
-    defer let sampled = model
-    defer error.release()
-    testing.assert(error.is_none(), "scalar target was rejected")?
+    defer let sampled = train_model(seeded_dense[1, 1]("output"), group).unwrap().fit_sampled(&sampler, &sample, updates: 1).unwrap().into_model().unwrap()
     let digest: [UInt8; 32] = mem.filled(3)
     defer let direct = fixed.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
     defer let stream = streamed.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()

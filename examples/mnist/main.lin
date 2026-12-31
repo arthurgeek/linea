@@ -130,12 +130,7 @@ fn main() -> Result[UInt8, MnistError] {
         data.fill_batch(indices, &inputs, &labels)?
         .Ok(())
     }
-    let (finished, refused) = trainer.fit_sampled(&sampler, &sample, updates: updates)?
-    defer let trained = finished
-    match refused {
-        Some(error) => return .Err(error),
-        None => (),
-    }
+    defer let trained = trainer.fit_sampled(&sampler, &sample, updates: updates)?.into_model()?
     let final = report(trained, held_out, eval_batches)?
     io.println("Held-out loss: {initial.loss:.4} -> {final.loss:.4}")?
     io.println("Held-out accuracy: {initial.accuracy() * 100.0:.2}% -> {final.accuracy() * 100.0:.2}% ({final.samples} images)")?

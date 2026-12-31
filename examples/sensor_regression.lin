@@ -157,13 +157,7 @@ fn sampled(sink trainer: nn.ModuleTrainer[nn.Dense[3, 2]], inout sampler: num.Ep
         }
         .Ok(())
     }
-    let (trained, refused) = trainer.fit_sampled_with(&sampler, &sample, &loss, updates: updates, identity: "mean-fourth-power-v1")?
-    defer let result = trained
-    match refused {
-        Some(error) => return .Err(error),
-        None => (),
-    }
-    .Ok(result)
+    trainer.fit_sampled_with(&sampler, &sample, &loss, updates: updates, identity: "mean-fourth-power-v1")?.into_model()
 }
 
 fn check_continuation(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {

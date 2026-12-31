@@ -481,10 +481,7 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
         }
         .Ok(())
     }
-    let (result, sequence_refusal) = sampled.fit_sampled(&order, &supply, updates: 2).unwrap()
-    defer let trained_sequence = result
-    defer sequence_refusal.release()
-    testing.assert(sequence_refusal.is_none(), "sampled sequence target refused")?
+    defer let trained_sequence = sampled.fit_sampled(&order, &supply, updates: 2).unwrap().into_model().unwrap()
     let control = train_model(stepwise[2, 1, 1, DenseRows[1, 1]](dense_rows("shared", [[Float32(2.0)]], [Float32(0.0)])), group, device: device).unwrap()
     defer let expected_sequence = control.fit_regression_batch(batch, targets, updates: 2).unwrap()
     testing.assert_eq(trained_sequence.parameters().values(0).unwrap(), expected_sequence.parameters().values(0).unwrap(), "sampled sequence gradient")?
@@ -552,10 +549,7 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
         }
         .Ok(())
     }
-    let (image_result, image_refusal) = sampled_images.fit_sampled(&image_order, &sample_images, updates: 2).unwrap()
-    defer let sampled_model = image_result
-    defer image_refusal.release()
-    testing.assert(image_refusal.is_none(), "sampled image refused")?
+    defer let sampled_model = sampled_images.fit_sampled(&image_order, &sample_images, updates: 2).unwrap().into_model().unwrap()
     testing.assert_eq(sampled_model.parameters().values(0).unwrap(), image_trained.parameters().values(0).unwrap(), "sampled image gradient")?
     testing.assert_eq(image_trained.parameters().values(1).unwrap(), trained.parameters().values(1).unwrap(), "image bias update")
 }
