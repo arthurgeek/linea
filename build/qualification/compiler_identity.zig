@@ -73,9 +73,9 @@ fn inputs(init: std.process.Init, cached: ?Receipt) !Inputs {
     const gpa = init.arena.allocator();
     const io = init.io;
     const listing = try run(init, &.{
-        "git",       "ls-files",      "-z",    "--cached", "--others", "--exclude-standard",      "--",
-        "build.zig", "build.zig.zon", "build", "src",      "runtime",  "docs/linea-semantics.md", "tests/fuzz/corpus.zig",
-        "flake.nix", "flake.lock",
+        "git",       "ls-files",      "-z",                "--cached", "--others", "--exclude-standard",      "--",
+        "build.zig", "build.zig.zon", "build",             "src",      "runtime",  "docs/linea-semantics.md", "tests/fuzz/corpus.zig",
+        "flake.nix", "flake.lock",    "tools/target-plan",
     });
     var paths: std.StringHashMapUnmanaged(void) = .empty;
     var names = std.mem.tokenizeScalar(u8, listing, 0);

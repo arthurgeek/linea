@@ -28,6 +28,7 @@
         "examples",
         "packages",
         "bench",
+        "tools",
         "editor-support",
         ".github",
         ".helix",
