@@ -33,6 +33,16 @@ impl[Output: FeatureShape, let rows: UInt64] Prediction[Output, rows] {
     }
 }
 
+impl[let columns: UInt64, let rows: UInt64] Prediction[Features[columns], rows] {
+    /// Materialize one fixed feature row per sample using the output shape.
+    pub fn rows(self: Self) -> Result[[[Float32; columns]; rows], TrainingError] {
+        let matrix = tensor.fixed_matrix[rows, columns, Float32](self.values.as_slice()) else {
+            return .Err(.Graph(.Shape))
+        }
+        .Ok(matrix)
+    }
+}
+
 /// Class predictions retained on the selected device. Checked download
 /// rejects the whole batch when any output row is nonfinite.
 @(opaque, derive(Release))
@@ -163,11 +173,11 @@ impl[Input: FeatureShape, Output: FeatureShape, let rows: UInt64] Predictor[Inpu
 
     /// Read the complete output in sample order. A one-row-per-example
     /// model can use forward_batch to return a fixed array instead.
-    pub fn forward_typed(inout self: Self, batch: Batch[Input, rows]) -> Result[Prediction[Output, rows], TrainingError] {
+    pub fn forward(inout self: Self, batch: Batch[Input, rows]) -> Result[Prediction[Output, rows], TrainingError] {
         .Ok(.{ values = &self.forward_values(batch)? })
     }
 
-    pub fn forward_values(inout self: Self, batch: Batch[Input, rows]) -> Result[mem.Vec[Float32, mem.SystemAllocator], TrainingError] {
+    fn forward_values(inout self: Self, batch: Batch[Input, rows]) -> Result[mem.Vec[Float32, mem.SystemAllocator], TrainingError] {
         &self.observe(
             batch.values,
             [] |values: mem.Slice[Float32]| -> Result[mem.Vec[Float32], TrainingError] {
@@ -176,28 +186,6 @@ impl[Input: FeatureShape, Output: FeatureShape, let rows: UInt64] Predictor[Inpu
                 }
                 defer var output: mem.Vec[Float32] = mem.Vec.new()
                 &output.append_slice(values)?
-                .Ok(output)
-            },
-        )
-    }
-
-    pub fn forward_batch[let outputs: UInt64](inout self: Self, batch: Batch[Input, rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
-        &self.forward_features[outputs](batch.values)
-    }
-
-    fn forward_features[let outputs: UInt64](inout self: Self, features: mem.Slice[Float32]) -> Result[[[Float32; outputs]; rows], TrainingError] {
-        if self.inference.output_shape() != [rows, outputs] {
-            return .Err(.Graph(.Shape))
-        }
-        &self.observe(
-            features,
-            [] |values: mem.Slice[Float32]| -> Result[[[Float32; outputs]; rows], TrainingError] {
-                if !state_dict_finite(values) {
-                    return .Err(.Nonfinite)
-                }
-                let output = tensor.fixed_matrix[rows, outputs, Float32](values) else {
-                    return .Err(.Graph(.Shape))
-                }
                 .Ok(output)
             },
         )
@@ -242,18 +230,7 @@ impl[Input: FeatureShape, Output: FeatureShape, let rows: UInt64] Predictor[Inpu
     }
 }
 
-impl[let steps: UInt64, let channels: UInt64, Output: FeatureShape, let rows: UInt64] Predictor[Sequence[steps, channels], Output, rows] {
-    pub fn forward_sequences[let outputs: UInt64](inout self: Self, inputs: [[[Float32; channels]; steps]; rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
-        &self.forward_features[outputs](inputs.as_slice().flatten().flatten())
-    }
-}
-
 impl[let columns: UInt64, Output: FeatureShape, let rows: UInt64] Predictor[Features[columns], Output, rows] {
-    /// Read unclassified outputs from the prepared snapshot.
-    pub fn forward[let outputs: UInt64](inout self: Self, inputs: [[Float32; columns]; rows]) -> Result[[[Float32; outputs]; rows], TrainingError] {
-        &self.forward_features[outputs](inputs.as_slice().flatten())
-    }
-
     /// Return classes to the host. A checked, reusable download of the logits
     /// avoids another device dispatch on small and unified-memory workloads.
     pub fn predict_batch(inout self: Self, inputs: [[Float32; columns]; rows], ties: ClassificationTie = .First) -> Result[[UInt32; rows], TrainingError] {
@@ -391,12 +368,14 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     let projection_to_sequence = Dense.from_rows(&one_step_parameters, "sequence", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0], group).unwrap()
     defer let one_step = ModuleTrainer.open(one_step_parameters, projection_to_sequence.then(SingleStepOutput {}), device: device).unwrap()
     let features = [[Float32(3.0)], [4.0]]
+    let features_batch: Batch[Features[1], 2] = Batch.from_slice(features.as_slice().flatten()).unwrap()
     {
         defer var prepared = one_step.batch_predictor[2]().unwrap()
         testing.assert((&prepared.predict_batch(features)).is_err(), "classified a single-step sequence")?
         defer let resident = &prepared.predict_resident(features)
         testing.assert(resident.is_err(), "classified a resident sequence")?
-        testing.assert_eq((&prepared.forward[2](features)).unwrap(), [[Float32(3.0), -3.0], [4.0, -4.0]], "sequence forward after rejection")?
+        defer let sequence_output = (&prepared.forward(features_batch)).unwrap()
+        testing.assert_eq(sequence_output.batch().values, [Float32(3.0), -3.0, 4.0, -4.0].as_slice(), "sequence forward after rejection")?
     }
     defer let refused_labels = one_step.fit(features, [UInt32(0), 1], updates: 1)
     testing.assert(refused_labels.is_err(), "trained a sequence output with class labels")?
@@ -405,7 +384,8 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     defer let trained = classifier.fit_batch(batch, [UInt32(0), 1], updates: 2).unwrap()
     testing.assert_eq(trained.session.optimizer.samples_seen(), UInt64(4), "used time steps as samples")?
     defer var inference = trained.batch_predictor[2]().unwrap()
-    let scores = (&inference.forward_sequences[2](sequence)).unwrap()
+    defer let output = (&inference.forward(batch)).unwrap()
+    let scores = output.rows().unwrap()
     let report = trained.evaluate_batch[2, 2](batch, [UInt32(0), 1]).unwrap()
     testing.assert_eq(report.logits, scores, "sequence evaluation and prediction disagree")?
     testing.assert(scores[0][0] != 1.0 && scores[1][0] != 4.0, "sequence parameters were not updated")?
@@ -490,13 +470,12 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     testing.assert(fitted.evaluate_regression_batch(batch, targets).unwrap().mse < initial.mse, "sequence loss did not improve")?
     defer var values = fitted.batch_predictor[2]().unwrap()
     testing.assert_eq(values.output_shape(), [UInt64(4), 1], "output contains every time step")?
-    defer let typed = (&values.forward_typed(batch)).unwrap()
+    defer let typed = (&values.forward(batch)).unwrap()
     let output: Batch[Sequence[2, 1], 2] = typed.batch()
     testing.assert_eq(output.values.length(), UInt64(4), "typed sequence positions")?
     defer let predicted = typed.into_values()
     testing.assert_eq(predicted.length(), UInt64(4), "output row count")?
     testing.assert(predicted[2] > predicted[3] && predicted[0] > predicted[1], "output sample order")?
-    testing.assert((&values.forward_batch[1](batch)).is_err(), "multiple output positions accepted as one")?
     let shared = dense_rows("shared", [[Float32(2.0)]], [Float32(0.0)])
     let stream = train_model(stepwise[2, 1, 1, DenseRows[1, 1]](shared), group, device: device).unwrap()
     let (updated, _) = stream.with_regression_batch(
@@ -536,7 +515,8 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     let images_batch = images(pictures).unwrap()
     defer let image_trained = image_model.fit_batch(images_batch, [UInt32(0), 1], updates: 2).unwrap()
     defer var image_inference = image_trained.batch_predictor[2]().unwrap()
-    testing.assert_eq((&image_inference.forward_batch[2](images_batch)).unwrap(), scores, "image and sequence predictions disagree")?
+    defer let image_output = (&image_inference.forward(images_batch)).unwrap()
+    testing.assert_eq(image_output.rows().unwrap(), scores, "image and sequence predictions disagree")?
     testing.assert_eq(image_trained.parameters().values(0).unwrap(), trained.parameters().values(0).unwrap(), "image sample grouping")?
     var image_parameters = Parameters.new()
     let sampled_head = Dense.from_rows(&image_parameters, "head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0], group).unwrap()
@@ -566,10 +546,11 @@ test "logical module shapes replay sequence batches through a prepared predictor
     defer let model = ModuleTrainer.open(parameters, select.then(projection)).unwrap()
     defer var predictor = model.batch_predictor[2]().unwrap()
     let inputs = [[[Float32(3.0)], [1.0]], [[5.0], [4.0]]]
-    testing.assert_eq((&predictor.forward_sequences[1](inputs)).unwrap(), [[Float32(2.0)], [8.0]], "one prediction per sequence")?
-    testing.assert((&predictor.forward_sequences[2](inputs)).is_err(), "incorrect output width admitted")?
+    defer let first = (&predictor.forward(sequences(inputs).unwrap())).unwrap()
+    testing.assert_eq(first.rows().unwrap(), [[Float32(2.0)], [8.0]], "one prediction per sequence")?
     let next = [[[Float32(3.0)], [2.0]], [[5.0], [1.0]]]
-    testing.assert_eq((&predictor.forward_sequences[1](next)).unwrap(), [[Float32(4.0)], [2.0]], "replayed sequence inputs")
+    defer let second = (&predictor.forward(sequences(next).unwrap())).unwrap()
+    testing.assert_eq(second.rows().unwrap(), [[Float32(4.0)], [2.0]], "replayed sequence inputs")
 }
 
 test "prepared predictors reuse one model snapshot for individual and batched queries" {
@@ -642,9 +623,11 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
         testing.assert_eq(log.outstanding(), UInt64(1), "resident logits lost their backing")?
     }
     let inputs = [[Float32(-3.0), 0.5], [2.0, -1.0]]
-    testing.assert((&batch.forward[1](inputs)).is_err(), "wrong output width accepted")?
-    testing.assert_eq((&batch.forward[2](inputs)).unwrap(), inputs, "prepared raw outputs")?
-    testing.assert_eq(model.forward[2, 2, 2](inputs).unwrap(), inputs, "unclassified model output")?
+    let feature_batch = features(inputs).unwrap()
+    defer let prepared = (&batch.forward(feature_batch)).unwrap()
+    defer let direct = model.forward(feature_batch).unwrap()
+    testing.assert_eq(prepared.rows().unwrap(), inputs, "prepared raw outputs")?
+    testing.assert_eq(direct.rows().unwrap(), inputs, "unclassified model output")?
     testing.assert_eq((&batch.predict_batch([copy(a), copy(b)])).unwrap(), [UInt32(0), 1], "batched predictions")?
     testing.assert_eq((&batch.predict_batch([copy(b), copy(a)])).unwrap(), [UInt32(1), 0], "replayed batch")?
     let tied = [Float32(1.0), 1.0]

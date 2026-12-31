@@ -25,7 +25,7 @@ enum Error {
 @cli.command(name: "temporal_classifier", about: "Classify the direction of a signal using its two successive changes.")
 struct Options {
     @cli.flatten
-    device: nn.DeviceOptions,
+    device: gpu.DeviceOptions,
     /// Number of training updates
     @cli.option("--steps", short: "-n", min: 1)
     steps: UInt64 = 120,
@@ -108,9 +108,7 @@ fn main() -> Result[UInt8, Error] {
     defer let options = schema.parse_process(env.args()) else |status| {
         return .Ok(status)
     }
-    let device = options.device.request() else |error| {
-        return .Ok(schema.report(env.args(), error))
-    }
+    let device = options.device.request()
     let optimizer = nn.adamw(learning_rate: 0.03)?
     let (train, labels) = data(37)
     let (held, expected) = data(1729)
@@ -127,7 +125,8 @@ fn main() -> Result[UInt8, Error] {
     let reordered = shuffled(held)
     let control_scores = learned.evaluate_batch[32, 2](nn.sequences(reordered)?, expected)?
     defer var predictor = learned.batch_predictor[1]()?
-    let prediction = &predictor.forward_sequences[2]([copy(held[0])])?
+    defer let logits = &predictor.forward(nn.sequences([copy(held[0])])?)?
+    let prediction = logits.rows()?
     io.println("Last step: {reference.accuracy() * 100.0:.1}%")?
     io.println("Temporal accuracy: {scores.accuracy() * 100.0:.1}%")?
     io.println("Shuffled time: {control_scores.accuracy() * 100.0:.1}%")?
@@ -167,8 +166,10 @@ test "temporal classification uses disjoint sequences and depends on their order
     defer var predictor = learned.batch_predictor[1]().unwrap()
     let original = copy(held[0])
     let reversed = [copy(original[2]), copy(original[1]), copy(original[0])]
-    let rising = (&predictor.forward_sequences[2]([original])).unwrap()
-    let falling = (&predictor.forward_sequences[2]([reversed])).unwrap()
+    defer let rising_output = (&predictor.forward(nn.sequences([original]).unwrap())).unwrap()
+    let rising = rising_output.rows().unwrap()
+    defer let falling_output = (&predictor.forward(nn.sequences([reversed]).unwrap())).unwrap()
+    let falling = falling_output.rows().unwrap()
     testing.assert(rising[0][0] > rising[0][1] && falling[0][0] < falling[0][1], "the classifier ignored temporal order")
 }
 
@@ -216,8 +217,10 @@ fn check_continuation(source: gpu.DeviceRequest, destination: gpu.DeviceRequest)
     testing.assert_eq(metrics.accuracy(), Float64(1.0), "continued classifier accuracy")?
     defer var actual = result.batch_predictor[32]().unwrap()
     defer var reference = direct.batch_predictor[32]().unwrap()
-    let scores = (&actual.forward_sequences[2](held)).unwrap()
-    let baseline = (&reference.forward_sequences[2](held)).unwrap()
+    defer let scores_output = (&actual.forward(validation)).unwrap()
+    defer let baseline_output = (&reference.forward(validation)).unwrap()
+    let scores = scores_output.rows().unwrap()
+    let baseline = baseline_output.rows().unwrap()
     for sample in UInt64(0)..32 {
         for label in UInt64(0)..2 {
             testing.assert_close(scores[sample][label], baseline[sample][label], .Absolute(0.00001), "resumed logits")?

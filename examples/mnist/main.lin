@@ -73,7 +73,7 @@ struct Options {
     @cli.positional("dataset")
     directory: String,
     @cli.flatten
-    device: nn.DeviceOptions,
+    device: gpu.DeviceOptions,
     /// Number of 100-image training updates
     @cli.option("--updates")
     updates: Positive = Positive(1800),
@@ -100,10 +100,7 @@ fn main() -> Result[UInt8, MnistError] {
     let Positive(updates) = copy(options.updates)
     let Positive(seed) = copy(options.seed)
     let EvaluationBatches(eval_batches) = copy(options.eval_batches)
-    let request = options.device.request() else |error| {
-        io.eprintln("error: {error}")
-        return .Ok(64)
-    }
+    let request = options.device.request()
     defer let training = open_split(directory, "train", 60000)?
     defer let held_out = open_split(directory, "t10k", 10000)?
     let optimizer = nn.adamw(learning_rate: 0.001)?

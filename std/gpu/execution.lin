@@ -1,7 +1,31 @@
+import std.cli
 import std.fmt
 import std.mem
 import std.testing
 import std.text
+
+/// Flatten these options into a CLI command to select an execution device.
+@derive(Release, cli.Arguments)
+pub struct DeviceOptions {
+    /// Run on the CPU (default)
+    @cli.option("--cpu", conflicts: gpu)
+    cpu: Bool,
+    /// Run on the GPU
+    @cli.option("--gpu", conflicts: device)
+    gpu: Bool,
+    /// Select cpu, gpu, metal, vulkan or auto
+    @cli.option("--device", conflicts: cpu)
+    device: Option[DeviceRequest],
+}
+
+impl DeviceOptions {
+    pub fn request(self: Self) -> DeviceRequest {
+        if self.gpu {
+            return .Gpu
+        }
+        copy(self.device).unwrap_or(.Cpu)
+    }
+}
 
 /// Select execution independently of the algorithm. The CPU choice never
 /// opens a GPU. Explicit GPU choices report unavailable devices; only Auto

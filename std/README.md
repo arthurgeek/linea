@@ -1075,8 +1075,8 @@ width. `Features[n]` uses one matrix row per sample, and `Scalar` is
 with contiguous channels. For example, `LastStep[24, 8]` selects the final
 row of each 24-step sequence and produces `Features[8]` for a dense layer.
 For a model with sequence input and one feature row per sample, use
-`batch_predictor[batch]()` and pass `[batch][steps][channels]` data to
-`forward_sequences[outputs]`.
+`batch_predictor[batch]()` and pass `nn.sequences(inputs)?` to
+`&predictor.forward(batch)`.
 These layouts apply to module recording. The fixed-array supervised helpers
 take one feature row per example.
 
@@ -1112,7 +1112,7 @@ compile time. `nn.train_model(specification, optimizer, seed:, device:, numerics
 returns a `ModuleTrainer` that owns the built module, canonical parameters,
 optimizer and selected execution device. `device:` is a `gpu.DeviceRequest`;
 explicit unavailable GPU requests fail, and only Auto allows CPU fallback.
-For command-line programs, flatten an `nn.DeviceOptions` field into your
+For command-line programs, flatten an `gpu.DeviceOptions` field into your
 arguments with `@cli.flatten`. Call `options.device.request()` to resolve
 `--cpu`, `--gpu` or `--device` to one request. The default is CPU and
 conflicting selections return a CLI error before training starts.
@@ -1138,15 +1138,17 @@ a checked `Batch` whose type records the input geometry and sample count.
 For example, compose `nn.LastStepSpec[2, 1] {}` with a dense specification,
 train with `trainer.fit_batch(batch, labels, updates: n)` and score with
 `trainer.evaluate_batch[2, 2](batch, labels)` for two samples and two classes.
-Use `&predictor.forward_batch[2](batch)` for the corresponding raw scores.
+Use `&predictor.forward(batch)` for the corresponding scores.
 The optimizer counts samples, even when the input uses several physical
 rows per sample. For continuous targets, `fit_regression_batch` and
 `fit_objective_batch` accept a second batch with the model's output shape.
 Use `nn.stepwise[2, 1, 1, nn.DenseRows[1, 1]](layer)` to apply the same
 feature module at both time steps. For such a model, `predictor.output_shape()`
-gives the physical row and channel counts. `&predictor.forward_typed(batch)`
+gives the physical row and channel counts. `&predictor.forward(batch)`
 returns an owned prediction whose `batch()` borrows the model's output shape.
-Use `into_values()` to take the flat values in sample order.
+For feature outputs, `prediction.rows()` returns a fixed matrix with the
+width inferred from the model. Use `into_values()` to take the flat values
+in sample order.
 `trainer.evaluate_regression_batch`
 compares every position with the corresponding target. For repeated scoring,
 prepare `trainer.batch_predictor[rows]()` once and call
@@ -1208,11 +1210,10 @@ Use `trainer.evaluate_regression(inputs, targets)` to compute mean absolute
 error, mean squared error and root mean squared error, exposed as `mae`,
 `mse` and `rmse`. The model runs on the selected device. The metrics use
 Float64 residuals over all target entries and reject nonfinite values.
-Use `model.forward(inputs)` for the finite output matrix before classification.
-The input and output widths must match the module. For repeated batches of
-the same shape, prepare `model.batch_predictor[rows]()` once and call
-`&predictor.forward[outputs](inputs)`. Both operations return independent
-row-major arrays of scores, embeddings or continuous values.
+Use `model.forward(batch)` for the finite outputs before classification.
+For repeated batches of the same shape, prepare `model.batch_predictor[rows]()`
+once and call `&predictor.forward(batch)`. Both operations return independent
+predictions whose logical shape comes from the model.
 For repeated classification, prepare `model.predictor()` once and call
 `&predictor.predict(input)` with a new feature row. Use
 `model.batch_predictor[rows]()` and `&predictor.predict_batch(inputs)` for

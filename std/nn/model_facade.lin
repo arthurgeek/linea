@@ -1,4 +1,3 @@
-import std.cli
 import std.fs
 import std.fmt
 import std.hash
@@ -13,35 +12,6 @@ import std.testing
 
 pub use tensor.ParameterGroup
 pub use tensor.RandomKey
-
-/// Flatten into an application's CLI options to share the execution policy.
-@derive(Release, cli.Arguments)
-pub struct DeviceOptions {
-    /// Train on the CPU (default)
-    @cli.option("--cpu")
-    cpu: Bool,
-    /// Train on the GPU
-    @cli.option("--gpu")
-    gpu: Bool,
-    /// Select cpu, gpu, metal, vulkan or auto
-    @cli.option("--device")
-    device: Option[gpu.DeviceRequest],
-}
-
-impl DeviceOptions {
-    pub fn request(self: Self) -> Result[gpu.DeviceRequest, cli.CliError] {
-        if self.cpu && self.gpu {
-            return .Err(.InvalidValue("Select either --cpu or --gpu."))
-        }
-        if self.device.is_some() && (self.gpu || self.cpu) {
-            return .Err(.InvalidValue("--device conflicts with --cpu and --gpu."))
-        }
-        if self.gpu {
-            return .Ok(.Gpu)
-        }
-        .Ok(copy(self.device).unwrap_or(.Cpu))
-    }
-}
 
 /// A model declaration has no optimizer state or device resources. Building
 /// it registers canonical parameters in the supplied model registry.
@@ -821,9 +791,9 @@ impl[M: Module] ModuleTrainer[M] {
 
     /// Return the finite model outputs without applying a classification
     /// rule. Use a batch predictor to reuse the plan for repeated inputs.
-    pub fn forward[let rows: UInt64, let columns: UInt64, let outputs: UInt64](self: Self, inputs: [[Float32; columns]; rows]) -> Result[[[Float32; outputs]; rows], TrainingError] where M.Input == Features[columns], M.Output == Features[outputs] {
+    pub fn forward[let rows: UInt64](self: Self, inputs: Batch[M.Input, rows]) -> Result[Prediction[M.Output, rows], TrainingError] {
         defer var predictor = self.batch_predictor[rows]()?
-        &predictor.forward[outputs](inputs)
+        &predictor.forward(inputs)
     }
 
     /// Forward one input through the trained model and select its finite

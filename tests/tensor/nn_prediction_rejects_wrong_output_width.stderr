@@ -1,0 +1,6 @@
+error[T-Mismatch]: expected `[[Float32; 2]; 1]`, found `[[Float32; 3]; 1]`
+ --> tests/tensor/nn_prediction_rejects_wrong_output_width.lin:8:37
+  |
+8 |     let scores: [[Float32; 2]; 1] = prediction.rows().unwrap()
+  |                 ----------------- expected because of this annotation
+  |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `[[Float32; 2]; 1]`, found `[[Float32; 3]; 1]`

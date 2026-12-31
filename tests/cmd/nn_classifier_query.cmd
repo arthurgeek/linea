@@ -18,15 +18,20 @@ covers the loss, the truth table and both class scores.
   $ test ! -s out && grep -Fq "invalid value '2' for argument 'A'" err
   $ ./xor 0 > out 2> err
   [64]
-  $ test ! -s out && grep -Fq 'Supply either zero or two binary inputs.' err
+  $ test ! -s out && grep -Fq "fields 'A' and 'B' must be supplied together" err
   $ ./xor --cpu --gpu > out 2> err
   [64]
-  $ test ! -s out && grep -Fq 'Select either --cpu or --gpu.' err
+  $ test ! -s out && grep -Fq "fields '--cpu' and '--gpu' cannot be supplied together" err
   $ ./xor --device cpu --gpu > out 2> err
   [64]
-  $ test ! -s out && grep -Fq -- '--device conflicts with --cpu and --gpu.' err
+  $ test ! -s out && grep -Fq "fields '--gpu' and '--device' cannot be supplied together" err
+  $ ./xor --device cpu --cpu > out 2> err
+  [64]
+  $ test ! -s out && grep -Fq "fields '--device' and '--cpu' cannot be supplied together" err
   $ ./xor --device invalid > out 2> err
   [64]
   $ test ! -s out && grep -Fq "invalid value 'invalid' for option '--device'" err
   $ ./xor --help > help
+  $ grep -Fq 'A and B must be supplied together' help
+  $ grep -Fq -- '--gpu and --device cannot be supplied together' help
   $ grep -q -- '--steps' help && grep -q -- '--gpu' help && grep -q -- '--device' help

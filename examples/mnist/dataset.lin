@@ -239,7 +239,9 @@ test "MNIST checkpoint identity covers every image and label byte" {
     defer let resumed = restored
     defer var next = cursor
     testing.assert_eq((&next.next[2]()).unwrap(), (&sampler.next[2]()).unwrap(), "rejected restore changed sampler order")?
-    let expected: [[Float32; 10]; 2] = trained.forward(inputs).unwrap()
-    let predicted: [[Float32; 10]; 2] = resumed.forward(inputs).unwrap()
+    defer let expected_output = trained.forward(nn.features(inputs).unwrap()).unwrap()
+    let expected = expected_output.rows().unwrap()
+    defer let predicted_output = resumed.forward(nn.features(inputs).unwrap()).unwrap()
+    let predicted = predicted_output.rows().unwrap()
     testing.assert_eq(predicted, expected, "rejected restore changed checkpoint weights")
 }

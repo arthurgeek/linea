@@ -63,12 +63,12 @@ fn classifier(device: gpu.DeviceRequest) -> Result[nn.ModuleTrainer[XorSpec.Buil
 @cli.command(name: "nn_classifier", about: "Train a neural network to learn XOR.")
 struct Options {
     @cli.flatten
-    device: nn.DeviceOptions,
+    device: gpu.DeviceOptions,
     /// Number of training updates
     @cli.option("--steps", short: "-n")
     steps: Steps = Steps(150),
     /// First binary input (0 or 1)
-    @cli.positional("A")
+    @cli.positional("A", together_with: b)
     a: Option[Bit],
     /// Second binary input (0 or 1)
     @cli.positional("B")
@@ -80,14 +80,7 @@ fn main() -> Result[UInt8, ClassifierError] {
         Run(values) => values,
         Exit(status) => return .Ok(status),
     }
-    let request = options.device.request() else |error| {
-        io.eprintln("error: {error}")
-        return .Ok(64)
-    }
-    if options.a.is_some() != options.b.is_some() {
-        io.eprintln("error: Supply either zero or two binary inputs.")
-        return .Ok(64)
-    }
+    let request = options.device.request()
     let Steps(steps) = copy(options.steps)
     defer let session = classifier(request)?
     let initial = session.evaluate(examples(), classes, ties: .Last)?

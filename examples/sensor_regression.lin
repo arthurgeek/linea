@@ -22,7 +22,7 @@ enum Error {
 @cli.command(name: "sensor_regression", about: "Fit two continuous targets and score independent sensor readings.")
 struct Options {
     @cli.flatten
-    device: nn.DeviceOptions,
+    device: gpu.DeviceOptions,
     /// Number of training batches
     @cli.option("--steps", short: "-n", min: 1)
     steps: UInt64 = 200,
@@ -67,9 +67,7 @@ fn main() -> Result[UInt8, Error] {
         return .Ok(status)
     }
     let optimizer = nn.adamw(learning_rate: 0.03)?
-    let request = options.device.request() else |error| {
-        return .Ok(schema.report(env.args(), error))
-    }
+    let request = options.device.request()
     let trainer = nn.train_model(nn.seeded_dense[3, 2](), optimizer, device: request)?
     var random = num.XorShift64.new(41).unwrap()
     var totals = [Float64(0.0), 0.0]
@@ -99,7 +97,8 @@ fn main() -> Result[UInt8, Error] {
     defer var remainder = trained.batch_predictor[5]()?
     let c = score(&remainder, tail, tail_targets, means, &baseline)?
     let metrics = a.combine(b)?.combine(c)?
-    let prediction: [[Float32; 2]; 1] = trained.forward([copy(first[0])])?
+    defer let output = trained.forward(nn.features([copy(first[0])])?)?
+    let prediction = output.rows()?
     io.println("Training-mean MSE: {baseline / Float64(metrics.count):.4}")?
     io.println("Held-out MAE: {metrics.mae:.4} MSE: {metrics.mse:.4} RMSE: {metrics.rmse:.4}")?
     io.println("First prediction: {prediction[0][0]:.3} {prediction[0][1]:.3}")?
@@ -184,8 +183,10 @@ fn check_continuation(device: gpu.DeviceRequest) -> Result[(), testing.Failure] 
     (&imported.load_weights(weights.as_slice())).unwrap()
     var held = num.XorShift64.new(1729).unwrap()
     let (inputs, _) = readings[5](&held)
-    let expected: [[Float32; 2]; 5] = result.forward(inputs).unwrap()
-    let predictions: [[Float32; 2]; 5] = imported.forward(inputs).unwrap()
+    defer let expected_output = result.forward(nn.features(inputs).unwrap()).unwrap()
+    let expected = expected_output.rows().unwrap()
+    defer let predictions_output = imported.forward(nn.features(inputs).unwrap()).unwrap()
+    let predictions = predictions_output.rows().unwrap()
     for row in UInt64(0)..5 {
         for column in UInt64(0)..2 {
             testing.assert_close(predictions[row][column], expected[row][column], .Absolute(0.00001), "portable sensor weights")?
