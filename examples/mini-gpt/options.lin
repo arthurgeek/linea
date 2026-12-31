@@ -306,27 +306,35 @@ struct GenerationInvocation {
 }
 
 impl GenerationInvocation {
-    fn decode(values: GenerationArguments, vocabulary: DecoderVocabulary) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
+    fn decode(values: GenerationArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
         let prompt = values.prompt.view()
         let count = values.tokens
         let seed = values.seed
         let requested_k = values.top_k
         let top_p = values.top_p
         let temperature = values.temperature
-        GenerationInvocation.new(prompt, count, seed, requested_k, top_p, temperature, vocabulary, values.buffered)
-    }
-
-    fn new(prompt: Str, count: UInt64, seed: UInt64, requested_k: UInt64, top_p: Float32, temperature: Float32, vocabulary: DecoderVocabulary, buffered: Bool) -> Result[Self, cli.CliError] where carries(.Ok: prompt) {
-        let top_k = if requested_k > vocabulary.size() {
-            vocabulary.size()
+        let top_k = if requested_k > 256 {
+            UInt64(256)
         } else {
             requested_k
         }
         let sampling = nn.GenerationSampling[256] { top_k, top_p, temperature }
-        if !sampling.valid(vocabulary.size()) {
+        if !sampling.valid(256) {
             return .Err(.InvalidValue("invalid generation sampling policy"))
         }
-        .Ok(.{ prompt = copy(prompt), count, seed, sampling, buffered })
+        if prompt.length() == 0 {
+            return .Err(.InvalidValue("prompt must contain at least one token"))
+        }
+        .Ok(.{ prompt, count, seed, sampling, buffered = values.buffered })
+    }
+
+    // Clamp the valid request to the vocabulary recorded by the archive.
+    fn for_vocabulary(sink self: Self, vocabulary: DecoderVocabulary) -> Self where carries(self) {
+        var selected = self
+        if selected.sampling.top_k > vocabulary.size() {
+            selected.sampling.top_k = vocabulary.size()
+        }
+        selected
     }
 }
 

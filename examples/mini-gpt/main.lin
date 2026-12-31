@@ -10,6 +10,7 @@ import std.json
 import std.mem
 import std.nn
 import std.safetensors
+import std.session
 import std.task
 import std.tensor
 import std.text
@@ -697,18 +698,27 @@ fn report_command(schema: cli.ArgumentSchema[DecoderArguments], args: env.Args, 
     }
 }
 
-fn main() -> Result[UInt8, AppError] {
+fn execute[F: Shareable + Discardable + sink fn() -> Result[UInt8, AppError]](sink action: F) -> Result[UInt8, AppError] {
     // One loop for the command. Repeated numerical traversals reuse its
     // carriers while each operation still observes its own worker limit.
     let carriers = env.available_parallelism()
     if carriers <= 1 {
-        return run_command()
+        return action()
     }
-    let execution = io.Loop.open(carriers: carriers)?
-    task.run_on(execution, sink [] || run_command())?
+    let execution = io.Loop.open(carriers: carriers) else |error| {
+        let _ = action
+        return .Err(.Output(error))
+    }
+    let body = sink [sink action] |sink channel: session.Chan[session.Send[Result[UInt8, AppError], session.End]]| {
+        channel.send(action()).close()
+    }
+    let handle = task.start(body, on: execution)?
+    let (result, done) = handle.recv()
+    done.close()
+    result
 }
 
-fn run_command() -> Result[UInt8, AppError] {
+fn main() -> Result[UInt8, AppError] {
     let args = env.args()
     defer let schema = cli.argument_schema[DecoderArguments]() else |error| {
         io.eprintln("error: {error}")
@@ -734,25 +744,27 @@ fn run_command() -> Result[UInt8, AppError] {
             let invocation = TrainingInvocation.decode(values) else |error| {
                 return .Ok(schema.report(args, error))
             }
-            .Ok(report_command(schema, args, train_command(invocation, policy)?))
+            execute(sink [sink invocation, policy, read schema, args] || .Ok(report_command(schema, args, train_command(invocation, policy)?)))
         },
         Evaluate(values) => {
-            defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?
-            defer let archive = safetensors.Archive.open(bytes.as_slice())?
-            defer let info = inspect_model(archive, verify_values: false)?
             let invocation = EvaluationInvocation.decode(values) else |error| {
                 return .Ok(schema.report(args, error))
             }
-            evaluate_command(invocation, policy, archive, info, bytes.as_slice())
-        },
-        Generate(values) => {
             defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?
             defer let archive = safetensors.Archive.open(bytes.as_slice())?
             defer let info = inspect_model(archive, verify_values: false)?
-            let invocation = GenerationInvocation.decode(values, info.config.geometry.vocabulary) else |error| {
+            execute(sink [sink invocation, policy, read archive, read info, read bytes] || evaluate_command(invocation, policy, archive, info, bytes.as_slice()))
+        },
+        Generate(values) => {
+            let invocation = GenerationInvocation.decode(values) else |error| {
                 return .Ok(schema.report(args, error))
             }
-            .Ok(report_command(schema, args, generate_command(invocation, policy, archive, info, values.execution_receipt)?))
+            defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?
+            defer let archive = safetensors.Archive.open(bytes.as_slice())?
+            defer let info = inspect_model(archive, verify_values: false)?
+            let selected = invocation.for_vocabulary(info.config.geometry.vocabulary)
+            let receipt = values.execution_receipt
+            execute(sink [sink selected, policy, read archive, read info, receipt, read schema, args] || .Ok(report_command(schema, args, generate_command(selected, policy, archive, info, receipt)?)))
         },
         Describe(values) => {
             defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?

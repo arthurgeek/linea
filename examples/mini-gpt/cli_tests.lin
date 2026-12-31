@@ -188,15 +188,15 @@ test "canonical CLI resolves evaluation and generation requests" {
     let generate = ["generate", "model", "prompt", "--top-k", "200"]
     defer let gen_matches = parse_cli_test(generate.as_slice())
     let child = derived_generation(gen_matches)
-    let characters = GenerationInvocation.decode(*child, test_vocabulary()).unwrap()
-    let bytes = GenerationInvocation.decode(*child, byte_vocabulary).unwrap()
+    let characters = GenerationInvocation.decode(*child).unwrap().for_vocabulary(test_vocabulary())
+    let bytes = GenerationInvocation.decode(*child).unwrap()
     testing.assert(characters.sampling.top_k == test_vocabulary().size() && bytes.sampling.top_k == 200, "sampling must respect the archive vocabulary")?
     testing.assert(bytes.sampling.top_p == 1.0 && bytes.sampling.temperature == 0.8, "sampling defaults changed")?
     testing.assert(bytes.count == 500 && bytes.seed == 1337 && bytes.prompt == "prompt", "generation defaults changed")?
     testing.assert(!characters.buffered && !bytes.buffered, "generation should stream by default")?
     let buffered = ["generate", "model", "prompt", "--buffered"]
     defer let buffered_matches = parse_cli_test(buffered.as_slice())
-    let request = GenerationInvocation.decode(*derived_generation(buffered_matches), test_vocabulary()).unwrap()
+    let request = GenerationInvocation.decode(*derived_generation(buffered_matches)).unwrap()
     testing.assert(request.buffered, "buffered generation was ignored")
 }
 
@@ -210,7 +210,7 @@ test "canonical CLI rejects invalid command relationships and sampling" {
     for (flag, value) in [("--top-k", "0"), ("--temperature", "0"), ("--top-p", "1.1")] {
         let words = ["generate", "model", "prompt", flag, value]
         defer let matches = parse_cli_test(words.as_slice())
-        let result = GenerationInvocation.decode(*derived_generation(matches), test_vocabulary())
+        let result = GenerationInvocation.decode(*derived_generation(matches))
         testing.assert(match result { Err(InvalidValue(text)) => text == "invalid generation sampling policy", _ => false }, "invalid sampling accepted")?
     }
     let evaluate = ["evaluate", "model", "corpus", "--training-seed", "5"]

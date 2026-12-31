@@ -5,6 +5,16 @@ and generation. The corpus is long enough for both regions at context 4.
   $ linea build -O2 "$LINEA_ROOT"/examples/mini-gpt -o demo
   $ ./demo --help > usage
   $ cmp usage "$LINEA_ROOT"/tests/examples/mini-gpt.out
+  $ ./demo --device gpu --help > gpu-usage
+  $ cmp usage gpu-usage
+  $ ./demo evaluate missing-model missing-corpus --profile-windows 1 > refusal 2>&1
+  [64]
+  $ grep -c -- '--profile-windows requires --profile' refusal
+  1
+  $ ./demo generate missing-model prompt --temperature 0 > refusal 2>&1
+  [64]
+  $ grep -c 'invalid generation sampling policy' refusal
+  1
   $ printf 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' > corpus
   $ ./demo train corpus first --device cpu --steps 1 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --export weights > first.log
   $ grep '^saved ' first.log
