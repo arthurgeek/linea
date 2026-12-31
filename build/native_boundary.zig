@@ -63,7 +63,12 @@ fn checkCompiler(path: Bytes, source: [:0]const u8) !void {
         if (token.tag == .eof) return;
         const prior = previous;
         previous = token.tag;
-        if (token.tag != .identifier or !std.mem.eql(u8, spelling(source, token), "libraryDeclIn")) continue;
+        if (token.tag != .identifier) continue;
+        const identifier = spelling(source, token);
+        if (std.mem.startsWith(u8, identifier, "@\"") and
+            (std.mem.indexOfScalar(u8, identifier, '\\') != null or std.mem.eql(u8, identifier, "@\"libraryDeclIn\"")))
+            return error.IndirectLibraryRecognition;
+        if (!std.mem.eql(u8, identifier, "libraryDeclIn")) continue;
         if (prior == .keyword_fn and std.mem.startsWith(u8, path, "src/syntax/")) continue;
         if (tokens.next().tag != .l_paren) return error.IndirectLibraryRecognition;
         const module = tokens.next();
@@ -77,12 +82,19 @@ fn checkCompiler(path: Bytes, source: [:0]const u8) !void {
         }
         if (tokens.next().tag != .comma) return error.IndirectLibraryRecognition;
         const name = spelling(source, module);
+        // Require canonical spellings. Escapes can otherwise hide an
+        // identical declaration name from the literal comparison below.
+        if (std.mem.indexOfScalar(u8, name, '\\') != null) return error.IndirectLibraryRecognition;
         if (std.mem.eql(u8, name, "\"nn\"") or std.mem.eql(u8, name, "\"tensor\""))
             return error.UnreviewedLibraryRecognition;
         if (!std.mem.eql(u8, name, "\"gpu\"")) continue;
         const target = tokens.next();
         if (target.tag != .string_literal) return error.IndirectLibraryRecognition;
         const quoted = spelling(source, target);
+        if (std.mem.indexOfScalar(u8, quoted, '\\') != null) return error.IndirectLibraryRecognition;
+        const next = tokens.next().tag;
+        if (next != .r_paren and !(next == .comma and tokens.next().tag == .r_paren))
+            return error.IndirectLibraryRecognition;
         const member = quoted[1 .. quoted.len - 1];
         for (adapters) |adapter| {
             if (std.mem.eql(u8, member, adapter)) break;
@@ -98,6 +110,24 @@ test "compiler recognition is checked across lines and through aliases" {
     try testing.expectError(error.UnreviewedLibraryRecognition, checkCompiler("src/example.zig", "program.libraryDeclIn(\n  \"tensor\",\n  \"custom\");"));
     try testing.expectError(error.IndirectLibraryRecognition, checkCompiler("src/example.zig", "const indirect = Program.libraryDeclIn;"));
     try testing.expectError(error.IndirectLibraryRecognition, checkCompiler("src/example.zig", "program.libraryDeclIn(module, name);"));
+}
+
+test "compiler recognition rejects alternate spellings and computed members" {
+    const inputs = [_]Bytes{
+        "program.libraryDeclIn(\"t\\x65nsor\", \"custom\");",
+        "program.libraryDeclIn(\"\\u{6e}n\", \"custom\");",
+        "program.libraryDeclIn(\"g\\x70u\", \"custom\");",
+        "program.libraryDeclIn(\"gpu\", \"submit\\x5frows\");",
+        "program.libraryDeclIn(\"gpu\", \"submit_rows\" ++ suffix);",
+        "program.libraryDeclIn(\"t\" ++ \"ensor\", \"custom\");",
+        "program.@\"libraryDeclIn\"(\"tensor\", \"custom\");",
+        "program.@\"libraryDecl\\x49n\"(\"tensor\", \"custom\");",
+    };
+    for (inputs) |input| {
+        const source = try testing.allocator.dupeZ(u8, input);
+        defer testing.allocator.free(source);
+        try testing.expectError(error.IndirectLibraryRecognition, checkCompiler("src/example.zig", source));
+    }
 }
 
 // Skip build products, local tooling state and other independent checkouts.
