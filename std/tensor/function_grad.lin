@@ -18,6 +18,12 @@ internal fn value_and_grad_with[T: GradientFloat + Owned + Shareable, let rank: 
     for i in UInt64(0)..count {
         nodes[i] = &tape.input(*inputs[i])?
     }
+    evaluate_scalar_objective(&tape, nodes, wrt, objective)
+}
+
+// Evaluate an already bound host tape. Geometry adapters share the same
+// scalar and recording checks as the storage-parametric public interface.
+internal fn evaluate_scalar_objective[T: GradientFloat + Owned + Shareable, let rank: UInt64, let count: UInt64, F: fn(inout tape: GradientTape[T, rank], inputs: [UInt64; count]) -> Result[UInt64, GradientError]](inout tape: GradientTape[T, rank], nodes: [UInt64; count], wrt: UInt64, objective: F) -> Result[(T, Tensor[T, rank, Cpu[mem.SystemAllocator, T]]), GradientError] {
     let root = record_scalar_objective(&tape, nodes, objective)?
     let value = copy(tape.value_slice(root, [])?[0])
     defer let gradients = tape.backward(root)?

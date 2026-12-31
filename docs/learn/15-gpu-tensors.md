@@ -1872,6 +1872,13 @@ Matrix products and recorded differentiation inherit the context's
 Accelerated numerical policy unless `numerics: .Strict` was requested at
 construction. Use `arithmetic: .Some(.Strict)` to override only matrices.
 
+Use `context.differentiate` to record a scalar loss with graph-bound values.
+For a batch shaped `[batch, steps, features]`, the graph sees one row per
+step and one column per feature. Row indices count across the batch in
+order. The returned gradient has the original three dimensions. A vector
+is one row, and a scalar is one cell. Outside rank two, inputs must agree
+on every dimension. Matrix inputs keep their usual broadcast rules.
+
 Two axes can also describe a grid. Define the calculation for one point,
 then apply it to every pair with `context.outer_map`. The result has one row
 per value of the second axis and one column per value of the first axis.
