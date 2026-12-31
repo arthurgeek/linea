@@ -16,6 +16,48 @@ struct Summary {
     maximum_ns: UInt64,
 }
 
+test "matrix evidence ignores unrelated events and rejects malformed GPU records" {
+    let prefix = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":["#
+    let valid = r#"{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":-1,"push":[4,2,2,2]}}"#
+    let metadata = r#"{"cat":"metadata"},{"cat":"other","name":"linea_batched_matmul"}"#
+    defer let trace = fmt.render_owned("{prefix}{metadata},{valid}]}}").unwrap()
+    defer let document = json.parse(trace.view()).unwrap()
+    defer var fixture = matrix_fixture()
+    let evidence = inspect_provider_events(borrow document, false, &fixture, collect: true).unwrap()
+    testing.assert_eq(evidence.products, UInt64(1), "unrelated event counted")?
+    testing.assert_eq(fixture.generated.length(), UInt64(1), "unrelated event entered fixture")?
+    for malformed in [
+        r#"{"cat":"gpu.dispatch"}"#,
+        r#"{"cat":"gpu.dispatch","name":1,"args":{}}"#,
+        r#"{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":false}"#,
+        r#"{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":0,"command_id":3,"stage":0,"classifier_outcome":-1,"push":[4,2,2,2]}}"#,
+        r#"{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":3,"command_id":4,"stage":0,"classifier_outcome":false,"push":[4,2,2,2]}}"#,
+        r#"{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":3,"command_id":4,"stage":0,"classifier_outcome":-1}}"#,
+        copy(valid),
+    ] {
+        defer let invalid = fmt.render_owned("{prefix}{valid},{malformed}]}}").unwrap()
+        defer let parsed = json.parse(invalid.view()).unwrap()
+        defer var observations = matrix_fixture()
+        testing.assert(inspect_provider_events(borrow parsed, false, &observations, collect: true).is_none(), "malformed GPU record accepted")?
+    }
+    .Ok(())
+}
+
+fn compatible_matrix_provider(backend: Str, request: Str) -> Bool {
+    (backend == "metal" || backend == "vulkan") && (request == "auto" || request == "mps" || (backend == "metal" && request == "generated") || (backend == "vulkan" && request == "vulkan"))
+}
+
+test "matrix provider requests match their backend" {
+    for backend in ["metal", "vulkan"] {
+        testing.assert(compatible_matrix_provider(backend, "auto"), "auto")?
+        testing.assert(compatible_matrix_provider(backend, "mps"), "MPS")?
+        testing.assert_eq(compatible_matrix_provider(backend, "generated"), backend == "metal", "generated provider")?
+        testing.assert_eq(compatible_matrix_provider(backend, "vulkan"), backend == "vulkan", "Vulkan provider")?
+        testing.assert(!compatible_matrix_provider(backend, "unknown"), "unknown provider")?
+    }
+    testing.assert(!compatible_matrix_provider("unknown", "auto"), "unknown backend")
+}
+
 @(copyable, derive(Equatable, Release))
 enum TimingField {
     Elapsed,
@@ -656,13 +698,7 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
         Some(field) => field.as_str()?,
         None => "vulkan",
     }
-    if backend != "vulkan" && backend != "metal" {
-        return .None
-    }
-    if request == "generated" && backend != "metal" {
-        return .None
-    }
-    if purpose != expected_purpose || (request != "auto" && request != "vulkan" && request != "mps" && request != "generated") {
+    if purpose != expected_purpose || !compatible_matrix_provider(backend, request) {
         return .None
     }
     if purpose == "strict-control" {
@@ -1151,7 +1187,24 @@ fn runtime_provider_evidence(trace: Str, runtime_only: Bool = true) -> Option[Pr
     runtime_provider_document_evidence(borrow document, runtime_only)
 }
 
+@(derive(Release))
+struct MatrixFixture {
+    generated: mem.Vec[FixtureProduct],
+    products: mem.Vec[FixtureProduct],
+    irregular_fallback: UInt64,
+    classifier_scans: UInt64,
+}
+
+fn matrix_fixture() -> MatrixFixture {
+    .{ generated = mem.Vec.new(), products = mem.Vec.new(), irregular_fallback = 0, classifier_scans = 0 }
+}
+
 fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only: Bool = true) -> Option[ProviderEvidence] {
+    defer var fixture = matrix_fixture()
+    inspect_provider_events(document, runtime_only, &fixture, collect: false)
+}
+
+fn inspect_provider_events(document: borrow json.Value, runtime_only: Bool, inout fixture: MatrixFixture, collect: Bool) -> Option[ProviderEvidence] {
     let footer = document.get("linea")?
     if manifest_value(footer, "schema") != .Some(UInt64(2)) || (runtime_only && footer.get("runtime_gpu_only")?.as_bool() != .Some(true)) || footer.get("gpu_requested")?.as_bool() != .Some(true) || manifest_value(footer, "dropped_events") != .Some(UInt64(0)) || manifest_value(footer, "dropped_gpu_events") != .Some(UInt64(0)) || manifest_value(footer, "dropped_host_events") != .Some(UInt64(0)) {
         return .None
@@ -1176,7 +1229,11 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
         let submission = manifest_value(args, "submission_id")?
         let command = manifest_value(args, "command_id")?
         let stage = manifest_value(args, "stage")?
-        let scope = manifest_value(args, "metal_command_stage_count").unwrap_or(0)
+        let scope = if args.get("metal_command_stage_count").is_some() {
+            manifest_value(args, "metal_command_stage_count")?
+        } else {
+            UInt64(0)
+        }
         if device == 0 || submission == 0 || command == 0 || stage > UInt64(UInt32.max) || scope > 64 {
             return .None
         }
@@ -1221,7 +1278,11 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
         if classifier {
             &classifiers.push(copy(key)).unwrap()
         }
-        &stages.insert(key, .{ outcome, command, scope, classifier, product, hardware, accelerated_classifier, tiled, metal = native, start_ns, end_ns, push = fixture_push(args), layout = provider_stage_layout(name, args, hardware)? }).unwrap().release()
+        let observed = ProviderStage { outcome, command, scope, classifier, product, hardware, accelerated_classifier, tiled, metal = native, start_ns, end_ns, push = fixture_push(args), layout = provider_stage_layout(name, args, hardware)? }
+        if collect {
+            let _ = record_matrix_event(&fixture, submission, observed, name, args)?
+        }
+        &stages.insert(key, observed).unwrap().release()
         if category == "gpu.dispatch" {
             if scope != 0 || hardware {
                 return .None
@@ -1392,26 +1453,54 @@ fn fixture_push(args: borrow json.Value) -> Option[[UInt64; 4]] {
 
 // Generated products retain the original, unpadded shapes. A Vulkan tiled
 // pair has a classifier and two alternatives for the same logical product.
-fn generated_matrix_fixture(events: mem.Slice[json.Value], evidence: ProviderEvidence) -> Bool {
+// Capture the fixture data from the same validated GPU events used to
+// reconstruct submission topology. Unrelated trace events never reach here.
+fn record_matrix_event(inout fixture: MatrixFixture, submission: UInt64, observed: ProviderStage, name: Str, args: borrow json.Value) -> Option[()] {
+    if !observed.product && !observed.hardware && !observed.accelerated_classifier {
+        return .Some(())
+    }
+    let push = copy(observed.push)?
+    let product = FixtureProduct { submission, outcome = observed.outcome, transposed = observed.layout & 1 != 0, left_transposed = observed.layout & 2 != 0, push = copy(push) }
+    if observed.hardware {
+        if args.get("metal_left_transposed").is_none() || args.get("metal_right_transposed").is_none() {
+            return .None
+        }
+        if observed.scope == 0 && observed.outcome == 1 {
+            let _ = metal_interval(args, "metal_gpu_start_ns", "metal_gpu_end_ns")?
+        }
+        let _ = &fixture.products.push(product) else |_| {
+            return .None
+        }
+    } else if observed.metal && observed.accelerated_classifier {
+        if args.get("classifier_algorithm")?.as_str() != .Some("scalar") || manifest_value(args, "elements_per_thread") != .Some(UInt64(1)) {
+            return .None
+        }
+        let x = manifest_value(args, "groups_x")?
+        let y = manifest_value(args, "groups_y")?
+        let scan = if push[0] > push[1] {
+            push[0]
+        } else {
+            push[1]
+        }
+        if x == 0 || y == 0 || x > UInt64(UInt32.max) || y > UInt64(UInt32.max) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || x * y != (scan + 63) / 64 {
+            return .None
+        }
+        fixture.classifier_scans += 1
+    } else if name == "linea_batched_matmul" || name == "linea_batched_matmul_lhs_transposed" || name == "linea_batched_matmul_rhs_transposed" {
+        if observed.metal && name == "linea_batched_matmul_rhs_transposed" && push == [UInt64(3146496), 4097, 65, 384] && observed.outcome == -1 && observed.scope == 1 {
+            fixture.irregular_fallback += 1
+        }
+        let _ = &fixture.generated.push(product) else |_| {
+            return .None
+        }
+    }
+    .Some(())
+}
+
+fn generated_matrix_fixture(products: mem.Slice[FixtureProduct], evidence: ProviderEvidence) -> Bool {
     if evidence.admitted != 0 || evidence.rejected != 0 || evidence.products != 18 {
         return false
     }
-    defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
-    for read event in events {
-        let name = event.get("name").unwrap().as_str().unwrap()
-        let right = name == "linea_batched_matmul_rhs_transposed"
-        let left = name == "linea_batched_matmul_lhs_transposed"
-        if !right && !left && name != "linea_batched_matmul" {
-            continue
-        }
-        let args = event.get("args").unwrap()
-        let push = fixture_push(args) else {
-            return false
-        }
-        let outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2)
-        &products.push(.{ submission = manifest_value(args, "submission_id").unwrap(), outcome, transposed = right, left_transposed = left, push }).unwrap()
-    }
-    &products.sort_by(|a, b| a.submission < b.submission)
     if products.length() != 18 {
         return false
     }
@@ -1443,85 +1532,31 @@ fn matrix_provider_fixture(trace: Str, backend: Str, provider: Str) -> Bool {
         return false
     }
     let native = backend == "metal"
-    let evidence = runtime_provider_evidence(trace, runtime_only: false) else {
+    let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
+    defer let document = json.parse(trace, limits: limits) else |_| {
+        return false
+    }
+    defer var fixture = matrix_fixture()
+    let evidence = inspect_provider_events(borrow document, false, &fixture, collect: true) else {
         return false
     }
     if evidence.native_backend != native {
         return false
     }
-    defer let document = json.parse(trace) else |_| {
-        return false
-    }
-    let events = document.get("traceEvents").unwrap().elements().unwrap()
-    defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
     if provider == "generated" {
-        return generated_matrix_fixture(events, evidence)
+        &fixture.generated.sort_by(|a, b| a.submission < b.submission)
+        return generated_matrix_fixture(fixture.generated.as_slice(), evidence)
     }
-    var irregular_fallback = UInt64(0)
-    var classifier_scans = UInt64(0)
-    for read event in events {
-        if event.get("cat").unwrap().as_str() != .Some("gpu.metal.command") {
-            continue
-        }
-        let args = event.get("args").unwrap()
-        let entry = event.get("name").unwrap().as_str().unwrap()
-        let push = fixture_push(args) else {
-            return false
-        }
-        let outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2)
-        if entry == "linea_metal_barrier" || entry == "linea_mps_matrix_product" {
-            if (native || outcome == 1) && entry != provider {
-                return false
-            }
-            // Interop signals a rejected candidate without encoding a product.
-            if !native && outcome == 1 && metal_interval(args, "metal_gpu_start_ns", "metal_gpu_end_ns").is_none() {
-                return false
-            }
-            let transposed = args.get("metal_right_transposed") else {
-                return false
-            }
-            let right = transposed.as_bool() else {
-                return false
-            }
-            let left_field = args.get("metal_left_transposed") else {
-                return false
-            }
-            let left = left_field.as_bool() else {
-                return false
-            }
-            &products.push(.{ submission = manifest_value(args, "submission_id").unwrap(), outcome, transposed = right, left_transposed = left, push }).unwrap()
-        } else if entry == "linea_batched_matmul_rhs_transposed" && push == [UInt64(3146496), 4097, 65, 384] {
-            if outcome != -1 || manifest_value(args, "metal_command_stage_count") != .Some(UInt64(1)) {
-                return false
-            }
-            irregular_fallback += 1
-        } else if native && entry == "linea_matmul_classify_accelerated" {
-            if args.get("classifier_algorithm").is_none() || args.get("classifier_algorithm").unwrap().as_str() != .Some("scalar") || manifest_value(args, "elements_per_thread") != .Some(UInt64(1)) {
-                return false
-            }
-            let x = manifest_value(args, "groups_x").unwrap_or(0)
-            let y = manifest_value(args, "groups_y").unwrap_or(0)
-            let scan = if push[0] > push[1] {
-                push[0]
-            } else {
-                push[1]
-            }
-            if x == 0 || y == 0 || x > UInt64(UInt32.max) || y > UInt64(UInt32.max) || manifest_value(args, "workgroup_width") != .Some(UInt64(64)) || x * y != (scan + 63) / 64 {
-                return false
-            }
-            classifier_scans += 1
-        }
-    }
-    &products.sort_by(|a, b| a.submission < b.submission)
+    &fixture.products.sort_by(|a, b| a.submission < b.submission)
     let total = if native {
         UInt64(13)
     } else {
         10
     }
-    if (native && irregular_fallback != 1) || (native && classifier_scans != total) {
+    if native && (fixture.irregular_fallback != 1 || fixture.classifier_scans != total) {
         return false
     }
-    matrix_fixture_products_match(products.as_slice(), native)
+    matrix_fixture_products_match(fixture.products.as_slice(), native)
 }
 
 fn matrix_fixture_products_match(products: mem.Slice[FixtureProduct], native: Bool) -> Bool {
@@ -1645,45 +1680,15 @@ fn medium_matrix_provider_fixture(trace: Str) -> Bool {
     defer let document = json.parse(trace) else |_| {
         return false
     }
-    let evidence = runtime_provider_document_evidence(borrow document, runtime_only: true) else {
+    defer var fixture = matrix_fixture()
+    let evidence = inspect_provider_events(borrow document, true, &fixture, collect: true) else {
         return false
     }
     if !evidence.native_backend || evidence.admitted != 28 || evidence.rejected != 14 || evidence.mps != 28 {
         return false
     }
-    let events = document.get("traceEvents").unwrap().elements().unwrap()
-    defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
-    for read event in events {
-        if event.get("cat").unwrap().as_str() != .Some("gpu.metal.command") {
-            continue
-        }
-        let entry = event.get("name").unwrap().as_str().unwrap()
-        if entry == "linea_metal_barrier" {
-            return false
-        }
-        if entry != "linea_mps_matrix_product" {
-            continue
-        }
-        let args = event.get("args").unwrap()
-        let push = fixture_push(args) else {
-            return false
-        }
-        let transposed = args.get("metal_right_transposed") else {
-            return false
-        }
-        let right = transposed.as_bool() else {
-            return false
-        }
-        let left_field = args.get("metal_left_transposed") else {
-            return false
-        }
-        let left = left_field.as_bool() else {
-            return false
-        }
-        &products.push(.{ submission = manifest_value(args, "submission_id").unwrap(), outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2), transposed = right, left_transposed = left, push }).unwrap()
-    }
-    &products.sort_by(|a, b| a.submission < b.submission)
-    medium_matrix_products_match(products.as_slice())
+    &fixture.products.sort_by(|a, b| a.submission < b.submission)
+    medium_matrix_products_match(fixture.products.as_slice())
 }
 
 // Compact provider evidence is useful for checkpoint provenance. It carries
@@ -1791,7 +1796,7 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     let mps_observed = admitted + rejected
     let requested = device.get("requested_matrix_provider")?.as_str()?
     let float_mode = device.get("float32_mode")?.as_str()?
-    if (requested != "auto" && requested != "mps" && requested != "vulkan" && requested != "generated") || (float_mode != "software" && float_mode != "guarded" && float_mode != "native") {
+    if !compatible_matrix_provider(backend, requested) || (float_mode != "software" && float_mode != "guarded" && float_mode != "native") {
         return .None
     }
     if requested == "generated" && (backend != "metal" || mps_observed != 0) || requested == "vulkan" && (mps_observed != 0) {
@@ -1800,22 +1805,10 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     match device.get("resolved_matrix_provider") {
         Some(resolution) => {
             let resolved = resolution.as_str()?
-            if requested != "auto" && requested != resolved {
+            if !compatible_matrix_provider(backend, resolved) || resolved == "auto" || (requested != "auto" && requested != resolved) {
                 return .None
             }
-            if resolved == "auto" {
-                if backend != "vulkan" || mps_observed != 0 {
-                    return .None
-                }
-            } else if resolved == "generated" {
-                if backend != "metal" || mps_observed != 0 {
-                    return .None
-                }
-            } else if resolved == "vulkan" {
-                if mps_observed != 0 {
-                    return .None
-                }
-            } else if resolved != "mps" {
+            if resolved != "mps" && mps_observed != 0 {
                 return .None
             }
         },
@@ -2323,7 +2316,7 @@ fn runtime_configuration_matches(document: borrow json.Value, workload: borrow j
     let requested_float = workload.get("requested_float32_mode")?.as_str()?
     let resolved_float = workload.get("resolved_float32_mode")?.as_str()?
     let backend = workload.get("gpu_backend")?.as_str()?
-    .Some((request == "auto" || request == "mps" || request == "vulkan" || (request == "generated" && backend == "metal")) && (requested_float == "auto" || requested_float == "software" || requested_float == "guarded") && (resolved_float == "software" || resolved_float == "guarded" || resolved_float == "native") && (backend == "vulkan" || (backend == "metal" && resolved_float != "native" && (requested_float == "auto" || requested_float == resolved_float))) && device.get("backend")?.as_str() == .Some(backend) && device.get("requested_matrix_provider")?.as_str() == .Some(request) && device.get("requested_float32_mode")?.as_str() == .Some(requested_float) && device.get("float32_mode")?.as_str() == .Some(resolved_float))
+    .Some(compatible_matrix_provider(backend, request) && (requested_float == "auto" || requested_float == "software" || requested_float == "guarded") && (resolved_float == "software" || resolved_float == "guarded" || resolved_float == "native") && (backend == "vulkan" || (backend == "metal" && resolved_float != "native" && (requested_float == "auto" || requested_float == resolved_float))) && device.get("backend")?.as_str() == .Some(backend) && device.get("requested_matrix_provider")?.as_str() == .Some(request) && device.get("requested_float32_mode")?.as_str() == .Some(requested_float) && device.get("float32_mode")?.as_str() == .Some(resolved_float))
 }
 
 test "classifier evidence records the actual algorithm and rejects inference from geometry" {
@@ -2795,6 +2788,7 @@ fn main() -> UInt8 {
             return 1
         }
         if !matrix_provider_fixture(trace.view(), backend, args.at(4).unwrap()) {
+            io.eprintln("invalid GPU trace or matrix provider evidence for {backend}")
             return 1
         }
         io.println("true").unwrap()
@@ -2805,6 +2799,7 @@ fn main() -> UInt8 {
             return 1
         }
         if !medium_matrix_provider_fixture(trace.view()) {
+            io.eprintln("invalid GPU trace or medium matrix provider evidence")
             return 1
         }
         io.println("true").unwrap()

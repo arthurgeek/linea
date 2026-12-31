@@ -1123,8 +1123,11 @@ static void native_automatic_matrix_provider(void) {
         clean();
     }
     reset();
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "vulkan", 1) == 0);
+    REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL) == -EINVAL);
     REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "generated", 1) == 0);
     REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN) == -EINVAL);
+    REQUIRE(!state.loader_calls && !state.metal_committed);
     long d = linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL);
     REQUIRE(d > 0);
     REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 1) == 3);

@@ -2,7 +2,7 @@
 # Require an explicit backend and provider so a fallback cannot satisfy an
 # admission check. Run from the checkout root in the Nix development shell.
 if test (count $argv) -ne 4
-    echo 'usage: qualify-matrix-provider.fish LINEA NEW_RUN_DIRECTORY (metal|vulkan) (mps|generated|auto)' >&2
+    echo 'usage: qualify-matrix-provider.fish LINEA NEW_RUN_DIRECTORY (metal|vulkan) (mps|generated|vulkan|auto)' >&2
     exit 2
 end
 set -l backend "$argv[3]"
@@ -14,7 +14,7 @@ switch "$backend:$request"
         set expected generated
     case vulkan:mps
         set expected linea_mps_matrix_product
-    case vulkan:auto
+    case vulkan:auto vulkan:vulkan
         set expected generated
     case '*'
         echo 'Unsupported backend and matrix provider combination.' >&2

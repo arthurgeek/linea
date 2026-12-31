@@ -12,7 +12,7 @@ set compiler (qualification_compiler "$argv[1]" "$out"); or exit 2
 set fixture tests/tensor/native_map_gpu.lin
 env LINEA_GPU_BACKEND=metal "$compiler" build -O3 --keep "$fixture" -o "$out/fixture" > "$out/build.log" 2>&1; or exit 1
 for backend in metal vulkan
-    env LINEA_GPU_BACKEND=$backend LINEA_GPU_MATRIX_PROVIDER=vulkan LINEA_PROFILE_CAPACITY=128 LINEA_PROFILE_TIMESTAMPS=1 LINEA_PROFILE_RUNTIME_TRACE="$out/$backend.json" "$out/fixture" --require-device > "$out/$backend.log" 2>&1; or exit 1
+    env LINEA_GPU_BACKEND=$backend LINEA_GPU_MATRIX_PROVIDER=auto LINEA_PROFILE_CAPACITY=128 LINEA_PROFILE_TIMESTAMPS=1 LINEA_PROFILE_RUNTIME_TRACE="$out/$backend.json" "$out/fixture" --require-device > "$out/$backend.log" 2>&1; or exit 1
     set category gpu.dispatch
     if test "$backend" = metal
         set category gpu.metal.command

@@ -638,7 +638,6 @@ long linea_gpu_open_backend(unsigned long request) {
         case LINEA_GPU_BACKEND_VULKAN: backend = "vulkan"; break;
         default: return -EINVAL;
     }
-    if (profile_runtime_gpu_open() != 0) return -EIO;
     if (backend && strcmp(backend, "vulkan") && strcmp(backend, "metal")) return -EINVAL;
     const char *float_profile = getenv("LINEA_GPU_NATIVE_FLOAT_MODE");
     if (float_profile && strcmp(float_profile, "auto") && strcmp(float_profile, "software") && strcmp(float_profile, "guarded")) return -EINVAL;
@@ -648,8 +647,10 @@ long linea_gpu_open_backend(unsigned long request) {
         strcmp(matrix_provider, "mps") && strcmp(matrix_provider, "generated")) return -EINVAL;
     const int requested_matrix_provider = !matrix_provider || !strcmp(matrix_provider, "auto") ? 0 :
         !strcmp(matrix_provider, "mps") ? 1 : !strcmp(matrix_provider, "vulkan") ? 2 : 3;
-    /* The generated matrix override explicitly selects the native Metal path. */
-    if (requested_matrix_provider == 3 && (!backend || strcmp(backend, "metal"))) return -EINVAL;
+    const int native = backend && !strcmp(backend, "metal");
+    if ((native && requested_matrix_provider == 2) || (!native && requested_matrix_provider == 3))
+        return -EINVAL;
+    if (profile_runtime_gpu_open() != 0) return -EIO;
     struct gpu_device *d = calloc(1, sizeof(*d));
     if (!d) return -ENOMEM;
     d->requested_float32_mode = requested_float32_mode;
@@ -696,7 +697,7 @@ long linea_gpu_open_backend(unsigned long request) {
     long error = -ENODEV;
     VkExtensionProperties *extensions = NULL;
     VkPhysicalDevice *devices = NULL;
-    if (backend && !strcmp(backend, "metal")) {
+    if (native) {
         d->native_metal = 1;
         int failure;
         d->metal = linea_metal_open_default(&failure);
