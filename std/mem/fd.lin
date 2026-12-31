@@ -170,6 +170,32 @@ extern fn linea_open_at(parent: Int32, at: UInt64, extent: UInt64, policy: UInt8
 
 extern fn linea_mode_at(parent: Int32, at: UInt64, extent: UInt64) -> Int64
 
+extern fn linea_duplicate_fd(fd: Int32) -> Int64
+
+extern fn linea_same_file_at(fd: Int32, parent: Int32, at: UInt64, extent: UInt64) -> Int64
+
+extern fn linea_sync_fd(fd: Int32) -> Int64
+
+extern fn linea_sync_directory(parent: Int32) -> Int64
+
+internal fn duplicate_fd(fd: Int32) -> Int64 {
+    linea_duplicate_fd(fd)
+}
+
+internal fn sync_fd(fd: Int32) -> Int64 {
+    linea_sync_fd(fd)
+}
+
+internal fn sync_directory(parent: Int32) -> Int64 {
+    linea_sync_directory(parent)
+}
+
+impl[A: Allocator] Buffer[A] {
+    internal fn same_file_at(self: Self, fd: Int32, parent: Int32) -> Int64 {
+        linea_same_file_at(fd, parent, address.raw(bytes_in(self, 0)), self.length())
+    }
+}
+
 extern fn linea_publish_at(parent: Int32, from: UInt64, from_extent: UInt64, to: UInt64, to_extent: UInt64, replace: UInt8) -> Int64
 
 extern fn linea_unlink_at(parent: Int32, at: UInt64, extent: UInt64) -> Int64

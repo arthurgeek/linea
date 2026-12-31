@@ -55,6 +55,10 @@ long linea_open_parent(unsigned long at, unsigned long extent);
 long linea_open_at(int parent, unsigned long at, unsigned long extent,
                    uint8_t policy, unsigned long mode);
 long linea_mode_at(int parent, unsigned long at, unsigned long extent);
+long linea_duplicate_fd(int fd);
+long linea_same_file_at(int fd, int parent, unsigned long at, unsigned long extent);
+long linea_sync_fd(int fd);
+long linea_sync_directory(int parent);
 long linea_set_mode(int fd, unsigned long mode);
 /* replace=0 refuses any existing destination atomically; replace=1 renames. */
 long linea_publish_at(int parent, unsigned long from, unsigned long from_extent,

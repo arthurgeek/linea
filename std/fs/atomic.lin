@@ -162,12 +162,17 @@ pub fn check_numbered_files[F: fn(index: UInt64) -> Bool](prefix: Path, suffix: 
 /// A recoverable file in the destination's directory. Each successful write
 /// atomically replaces this writer's previous version. Closing without
 /// publication preserves the latest complete version for recovery.
+/// The writer holds the staged inode open and checks its name at each
+/// operation. Callers must exclude concurrent changes to that private name
+/// or its contents during an operation. A competing destination is always
+/// protected by the final no-replace rename. A synchronization failure after
+/// a rename reports published and retains the new version.
 @opaque
 struct StagedFile {
     target: Target[mem.SystemAllocator],
     destination: OwnedPath,
     private_name: mem.Buffer[mem.SystemAllocator],
-    ready: Bool,
+    descriptor: Option[Int32],
 }
 
 impl StagedFile {
@@ -177,10 +182,14 @@ impl StagedFile {
         let existing = mem.exchange(&pending, .None)
         if existing.is_none() {
             existing.release()
-            defer var fresh = StagedFile.new(path)?
-            &fresh.write(parts)?
-            mem.exchange(&pending, .Some(fresh)).release()
-            return .Ok(())
+            var fresh = StagedFile.new(path)?
+            let result = &fresh.write(parts)
+            if fresh.descriptor.is_some() {
+                mem.exchange(&pending, .Some(fresh)).release()
+            } else {
+                fresh.release()
+            }
+            return result
         }
         var file = existing.unwrap()
         if file.destination.view().as_bytes() != path.as_bytes() {
@@ -203,7 +212,7 @@ impl StagedFile {
             complete(target, FsFailure.new(.Io(copy(error))))?
             return .Err(FsFailure.new(.Io(error)))
         }
-        .Ok(.{ target, destination, private_name, ready = false })
+        .Ok(.{ target, destination, private_name, descriptor = .None })
     }
 
     /// The recovery name is relative to the original destination's parent.
@@ -212,47 +221,109 @@ impl StagedFile {
     }
 
     pub fn write(inout self: Self, parts: mem.Slice[mem.Slice[UInt8]]) -> Result[(), FsFailure] {
-        let policy: WritePolicy = if self.ready {
-            .Replace
-        } else {
-            .CreateNew
+        &self.write_with(mem.system(), parts)
+    }
+
+    fn write_with[A: mem.Allocator](inout self: Self, allocator: A, parts: mem.Slice[mem.Slice[UInt8]]) -> Result[(), FsFailure] {
+        let policy: WritePolicy = match read self.descriptor {
+            Some(fd) => {
+                self.confirm(fd)?
+                .Replace
+            },
+            None => .CreateNew,
         }
-        save_atomic_at(mem.system(), self.target.parent, self.private_name, parts, policy, .Exact(384))?
-        self.ready = true
+        var next: Option[Int32] = .None
+        let result = save_atomic_at(allocator, self.target.parent, self.private_name, parts, policy, .Exact(384), true, &next)
+        let held = next else {
+            return result
+        }
+        let old = mem.replace(&self.descriptor, .Some(held))
+        var failure = match result {
+            Ok(_) => FsFailure { published = true, ..FsFailure.empty() },
+            Err(reason) => reason,
+        }
+        match read old {
+            Some(fd) => failure.close = close_descriptor(fd),
+            None => {},
+        }
+        failure.result()
+    }
+
+    fn confirm(self: Self, fd: Int32) -> Result[(), FsFailure] {
+        let answer = self.private_name.same_file_at(fd, self.target.parent)
+        if answer < 0 {
+            return .Err(FsFailure.new(.Io(io.IoError.from_os(.Metadata, Int32(-answer)))))
+        }
+        if answer != 1 {
+            let error = io.IoError { operation = .Publish, category = .InvalidInput, code = .None, progress = 0 }
+            return .Err(FsFailure.new(.Io(error)))
+        }
         .Ok(())
     }
 
     /// Install the staged version once, without replacing a competing writer.
     pub fn publish(sink self: Self) -> Result[(), FsFailure] {
-        let StagedFile { target, destination, private_name, ready } = self
+        let ownership = match read self.descriptor {
+            Some(fd) => self.confirm(fd),
+            None => .Err(FsFailure.new(.Io(io.IoError { operation = .Publish, category = .InvalidInput, code = .None, progress = 0 }))),
+        }
+        let StagedFile { target, destination, private_name, descriptor } = self
         destination.release()
         defer let name = private_name
-        if !ready {
-            let error = io.IoError { operation = .Publish, category = .InvalidInput, code = .None, progress = 0 }
-            return complete(target, FsFailure.new(.Io(error)))
+        var failure = match ownership {
+            Ok(_) => {
+                let answer = mem.publish_at_fd(name, target.name, target.parent, 0)
+                if answer < 0 {
+                    FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-answer))))
+                } else {
+                    synchronized_publication(target.parent, 0)
+                }
+            },
+            Err(reason) => reason,
         }
-        let answer = mem.publish_at_fd(name, target.name, target.parent, 0)
-        if answer < 0 {
-            return complete(target, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-answer)))))
+        match read descriptor {
+            Some(fd) => failure.close = close_descriptor(fd),
+            None => {},
         }
-        complete(target, FsFailure { published = true, ..FsFailure.empty() })
+        complete(target, failure)
     }
 }
 
 impl Release for StagedFile {
     fn release(sink self: Self) {
-        let StagedFile { target, destination, private_name, ready: _ } = self
+        let StagedFile { target, destination, private_name, descriptor } = self
         destination.release()
         private_name.release()
+        match read descriptor {
+            Some(fd) => close_descriptor(fd).release(),
+            None => {},
+        }
         complete(target, FsFailure.empty()).release()
     }
+}
+
+fn synchronized_publication(parent: Int32, written: UInt64) -> FsFailure {
+    var result = FsFailure { published = true, written, ..FsFailure.empty() }
+    let synced = mem.sync_directory(parent)
+    if synced < 0 {
+        result.primary = .Some(.Io(io.IoError.from_os(.Flush, Int32(-synced))))
+    }
+    result
+}
+
+test "a directory synchronization failure reports a published file" {
+    let failure = synchronized_publication(-1, 9)
+    testing.assert(failure.published, "lost the publication result")?
+    testing.assert_eq(failure.written, UInt64(9), "lost the byte count")?
+    testing.assert(failure.result().is_err(), "accepted a failed directory synchronization")
 }
 
 /// Publish the concatenation of borrowed byte slices in order. Scratch
 /// allocation is independent of payload size. Failure progress spans parts.
 pub fn save_atomic_parts_in[A: Allocator](allocator: A, path: Path, parts: mem.Slice[mem.Slice[UInt8]], policy: WritePolicy, permissions: SavePermissions = .Preserve) -> Result[(), FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let result = save_atomic_at(allocator, target.parent, target.name, parts, policy, permissions)
+    var unused: Option[Int32] = .None
+    let result = save_atomic_at(allocator, target.parent, target.name, parts, policy, permissions, false, &unused)
     match result {
         Ok(_) => {
             var total = UInt64(0)
@@ -265,7 +336,7 @@ pub fn save_atomic_parts_in[A: Allocator](allocator: A, path: Path, parts: mem.S
     }
 }
 
-fn save_atomic_at[A: Allocator](allocator: A, parent: Int32, name: mem.Buffer[A], parts: mem.Slice[mem.Slice[UInt8]], policy: WritePolicy, permissions: SavePermissions) -> Result[(), FsFailure] where carries() {
+fn save_atomic_at[A: Allocator, B: Allocator](allocator: A, parent: Int32, name: mem.Buffer[B], parts: mem.Slice[mem.Slice[UInt8]], policy: WritePolicy, permissions: SavePermissions, staging: Bool, inout retained: Option[Int32]) -> Result[(), FsFailure] where carries() {
     match read permissions {
         Exact(mode) => if mode > permission_bits {
             return .Err(FsFailure.new(.InvalidPermissions))
@@ -347,16 +418,33 @@ fn save_atomic_at[A: Allocator](allocator: A, parent: Int32, name: mem.Buffer[A]
             },
             None => {},
         }
+        var held: Option[Int32] = .None
+        if staging {
+            let synced = mem.sync_fd(fd)
+            if synced < 0 {
+                return finish_temporary(parent, temporary, .Some(fd), true, FsFailure.new(.Io(io.IoError.from_os(.Flush, Int32(-synced))), written: total))
+            }
+            let duplicate = mem.duplicate_fd(fd)
+            if duplicate < 0 {
+                return finish_temporary(parent, temporary, .Some(fd), true, FsFailure.new(.Io(io.IoError.from_os(.Open, Int32(-duplicate))), written: total))
+            }
+            held = .Some(Int32(duplicate))
+        }
         match close_descriptor(fd) {
-            Some(reason) => return finish_temporary(parent, temporary, .None, true, FsFailure.new(.Io(reason), written: total)),
+            Some(reason) => return finish_temporary(parent, temporary, held, true, FsFailure.new(.Io(reason), written: total)),
             None => {},
         }
         let replace: UInt8 = match read policy { CreateNew => 0, Replace => 1 }
         let published = mem.publish_at_fd(temporary, name, parent, replace)
         if published < 0 {
-            return finish_temporary(parent, temporary, .None, true, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-published))), written: total))
+            return finish_temporary(parent, temporary, held, true, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-published))), written: total))
         }
-        let success = FsFailure { published = true, written = total, ..FsFailure.empty() }
+        retained = held
+        let success = if staging {
+            synchronized_publication(parent, total)
+        } else {
+            FsFailure { published = true, written = total, ..FsFailure.empty() }
+        }
         return finish_temporary(parent, temporary, .None, true, success)
     }
     finish_temporary(parent, temporary, .None, false, FsFailure.new(.Io(last_error)))
@@ -681,9 +769,9 @@ fn finish_temporary[A: Allocator](parent: Int32, sink temporary: mem.Buffer[A], 
 }
 
 fn finish_atomic[A: Allocator](sink target: Target[A], sink temporary: mem.Buffer[A], descriptor: Option[Int32], created: Bool, sink failure: FsFailure) -> Result[(), FsFailure] where carries(.Err: failure) {
-    let result = finish_temporary(target.parent, temporary, descriptor, created, failure)
+    let result = finish_temporary(target.parent, temporary, descriptor, created, copy(failure))
     match result {
-        Ok(_) => complete(target, FsFailure.empty()),
+        Ok(_) => complete(target, failure),
         Err(reason) => complete(target, reason),
     }
 }
@@ -781,6 +869,48 @@ test "staged files preserve the last complete version on a publication conflict"
     defer let public = read_file(path, max_bytes: 8).settled().unwrap()
     testing.assert_eq(preserved.as_slice(), "last".as_bytes(), "lost recovery version")?
     testing.assert_eq(public.as_slice(), "other".as_bytes(), "replaced competing contents")
+}
+
+test "staged files reject a removed or substituted recovery entry" {
+    defer let owned = scratch_path()
+    let path = Path.from_str(owned.view()).unwrap()
+    defer remove_scratch(path)
+    var file = StagedFile.new(path).unwrap()
+    defer var recovery = "/tmp/".to_owned().unwrap()
+    &recovery.append(file.recovery_name()).unwrap()
+    let private = Path.from_str(recovery.view()).unwrap()
+    defer remove_scratch(private)
+    &file.write(["original".as_bytes()].as_slice()).unwrap()
+    remove_file(private).unwrap()
+    let removed = &file.write(["next".as_bytes()].as_slice()).is_err()
+    let _ = write_file(private, "foreign".as_bytes(), .CreateNew).unwrap()
+    let replaced = &file.write(["next".as_bytes()].as_slice()).is_err()
+    let rejected = file.publish().is_err()
+    testing.assert(removed, "recreated a missing staging entry")?
+    testing.assert(replaced, "replaced a different writer's file")?
+    testing.assert(rejected, "published a substituted file")?
+    testing.assert(check_new_files(path).is_ok(), "the destination was created")?
+    defer let preserved = read_file(private, max_bytes: 8).settled().unwrap()
+    testing.assert_eq(preserved.as_slice(), "foreign".as_bytes(), "modified unrelated content")
+}
+
+test "a failed staged replacement retains its committed version" {
+    defer let owned = scratch_path()
+    let path = Path.from_str(owned.view()).unwrap()
+    defer remove_scratch(path)
+    var file = StagedFile.new(path).unwrap()
+    defer var recovery = "/tmp/".to_owned().unwrap()
+    &recovery.append(file.recovery_name()).unwrap()
+    let private = Path.from_str(recovery.view()).unwrap()
+    defer remove_scratch(private)
+    &file.write(["original".as_bytes()].as_slice()).unwrap()
+    defer let arena = mem.Arena.open(mem.system(), 0)
+    let refusal = &file.write_with(arena.handle(), ["next".as_bytes()].as_slice())
+    let failed = refusal.is_err()
+    file.publish().unwrap()
+    testing.assert(failed, "replacement ignored an allocation failure")?
+    defer let saved = read_file(path, max_bytes: 8).settled().unwrap()
+    testing.assert_eq(saved.as_slice(), "original".as_bytes(), "failed replacement lost the committed file")
 }
 
 test "numbered preflight matches canonical names at the clock limit" {

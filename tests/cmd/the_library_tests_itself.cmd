@@ -11,7 +11,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   >     }
   >     cat shard >> out || exit 1
   > done
-  $ awk -v parts=48 -v expected=2952 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=48 -v expected=2955 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -378,6 +378,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.a direct file write takes its path scratch from an arena
   ok    fs.a directory changed during a walk is reported once, by its own path
   ok    fs.a directory swapped for a link during a walk is not followed
+  ok    fs.a directory synchronization failure reports a published file
+  ok    fs.a failed staged replacement retains its committed version
   ok    fs.a file close failure returns all successfully read bytes
   ok    fs.a file open failure has no partial allocation
   ok    fs.a file read failure and close failure are both retained
@@ -463,6 +465,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.settling a failed file read keeps the read and close errors
   ok    fs.skipping a directory's children leaves them out
   ok    fs.staged files preserve the last complete version on a publication conflict
+  ok    fs.staged files reject a removed or substituted recovery entry
   ok    fs.temporary names have a fixed ascii extent and a single terminator
   ok    fs.writing a file reports the bytes written
   ok    gpu.AdamW denominator separates invalid variance from finite bias correction overflow
@@ -2964,4 +2967,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2731 passed, 0 failed
+  non-GPU: 2734 passed, 0 failed

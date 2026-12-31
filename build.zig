@@ -1971,6 +1971,7 @@ pub fn build(b: *std.Build) void {
         "-Dread=linea_test_read",
         "-Dwrite=linea_test_write",
         "-Dclose=linea_test_close",
+        "-Dfsync=linea_test_fsync",
         "-Dgetentropy=linea_test_getentropy",
         "-DLINEA_READDIR=linea_test_readdir",
         "-DLINEA_STATX=linea_test_statx",

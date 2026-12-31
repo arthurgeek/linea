@@ -16,6 +16,7 @@
 static int interrupt_read = 1;
 static int interrupt_readdir = 1;
 static int interrupt_write = 1;
+static int interrupt_sync = 1;
 static int recycled_fd = -1;
 static unsigned long checked_at = 0;
 static unsigned long checked_len = 0;
@@ -78,6 +79,13 @@ int linea_test_statx(int dirfd, const char *path, int flags, unsigned int mask, 
 }
 #endif
 
+int linea_test_fsync(int fd) {
+    (void)fd;
+    errno = interrupt_sync ? EINTR : EIO;
+    interrupt_sync = 0;
+    return -1;
+}
+
 int linea_test_close(int fd) {
     const int result = close(fd);
     if (result != 0) return result;
@@ -127,6 +135,8 @@ int main(void) {
     char file[sizeof(directory) + 8];
     assert(snprintf(file, sizeof(file), "%s/entry", directory) > 0);
     const int created = open(file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(created >= 0);
+    assert(linea_sync_fd(created) == -EIO && interrupt_sync == 0);
     assert(created >= 0 && close(created) == 0);
     unsigned long stream = 0;
     assert(linea_dir_open((unsigned long)(uintptr_t)directory, strlen(directory) + 1, 1, &stream) == 0);

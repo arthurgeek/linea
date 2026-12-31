@@ -12,7 +12,7 @@ tables. Generated artifacts, test oracles and third-party libraries are outside
 the production index.
 
 The feature revision contained 21,088 lines of production runtime C. This
-working tree contains 19,764 across the same 24 files, excluding tests and
+working tree contains 19,800 across the same 24 files, excluding tests and
 headers. All 16 standalone Metal files and four embedded shader entries
 were removed. The remaining embedded entry is `linea_matrix_product`.
 The C count excludes the embedded shaders and the handwritten device
@@ -300,7 +300,9 @@ Issue fresh object identities. Linea surface or reference in `std/mem`. Preserve
 
 Bind file descriptors and perform I/O. Linea surface or reference in `std/io`, `std/fs`. Preserve borrowed memory, descriptor lifetime and platform error conversion.
 
-`linea_io_category` (51), `linea_errno` (82), `linea_io_byte_range` (93), `linea_read_some` (101), `linea_write_some` (112), `linea_read_at` (171), `linea_write_at` (183), `linea_close` (195), `linea_random_bytes` (203), `linea_random_words` (217), `path_bytes` (231), `linea_open_parent` (242), `linea_open_at` (260), `linea_mode_at` (279), `linea_set_mode` (293), `linea_publish_at` (302), `linea_unlink_at` (330), `linea_make_dir_at` (337), `linea_remove_dir_at` (346), `linea_symlink_at` (352), `open_stream` (362), `linea_dir_open` (380), `linea_dir_open_at` (386), `entry_kind` (394), `listed_kind` (401), `linea_dir_next` (410), `single_component` (458), `linea_dir_reopen` (462), `linea_dir_open_up` (531), `linea_dir_case_insensitive` (537), `linea_dir_identity` (547), `linea_dir_close` (587), `linea_raise_open_files` (598).
+`std.fs.StagedFile` owns all publication decisions. Its descriptor primitives expose POSIX operations that need native flags, layout-dependent `stat` fields and descriptor lifetimes. The retained handle prevents inode reuse. The directory-relative comparison rejects substituted entries between calls. Synchronization reports file and directory errors separately from the rename result.
+
+`linea_io_category` (51), `linea_errno` (82), `linea_io_byte_range` (93), `linea_read_some` (101), `linea_write_some` (112), `linea_read_at` (171), `linea_write_at` (183), `linea_close` (195), `linea_random_bytes` (203), `linea_random_words` (217), `path_bytes` (231), `linea_open_parent` (242), `linea_open_at` (260), `linea_mode_at` (279), `linea_duplicate_fd` (293), `linea_same_file_at` (301), `linea_sync_fd` (311), `linea_sync_directory` (321), `linea_set_mode` (329), `linea_publish_at` (338), `linea_unlink_at` (366), `linea_make_dir_at` (373), `linea_remove_dir_at` (382), `linea_symlink_at` (388), `open_stream` (398), `linea_dir_open` (416), `linea_dir_open_at` (422), `entry_kind` (430), `listed_kind` (437), `linea_dir_next` (446), `single_component` (494), `linea_dir_reopen` (498), `linea_dir_open_up` (567), `linea_dir_case_insensitive` (573), `linea_dir_identity` (583), `linea_dir_close` (623), `linea_raise_open_files` (634).
 
 ### `runtime/linea_rt.c` · Stage 5
 

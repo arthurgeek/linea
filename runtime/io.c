@@ -290,6 +290,42 @@ long linea_mode_at(int parent, unsigned long at, unsigned long extent) {
     return (long)(info.st_mode & 0777);
 }
 
+long linea_duplicate_fd(int fd) {
+    int copy;
+    do {
+        copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    } while (copy < 0 && errno == EINTR);
+    return copy < 0 ? -(long)errno : copy;
+}
+
+long linea_same_file_at(int fd, int parent, unsigned long at, unsigned long extent) {
+    const int invalid = path_bytes(at, extent, 1);
+    if (invalid != 0) return -(long)invalid;
+    struct stat held, entry;
+    if (fstat(fd, &held) != 0) return -(long)errno;
+    if (fstatat(parent, (const char *)(uintptr_t)at, &entry, AT_SYMLINK_NOFOLLOW) != 0)
+        return -(long)errno;
+    return S_ISREG(entry.st_mode) && held.st_dev == entry.st_dev && held.st_ino == entry.st_ino;
+}
+
+long linea_sync_fd(int fd) {
+    int result;
+    do {
+        result = fsync(fd);
+    } while (result < 0 && errno == EINTR);
+    return result < 0 ? -(long)errno : 0;
+}
+
+/* Directory anchors may have search access only. Synchronization requires a
+ * descriptor opened for reading the same directory, without resolving its path again. */
+long linea_sync_directory(int parent) {
+    const int fd = openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -(long)errno;
+    const long result = linea_sync_fd(fd);
+    if (close(fd) != 0 && result == 0) return -(long)errno;
+    return result;
+}
+
 long linea_set_mode(int fd, unsigned long mode) {
     if (mode > 0777) return -EINVAL;
     int result;
