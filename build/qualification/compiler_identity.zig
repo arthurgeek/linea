@@ -12,6 +12,13 @@ const Inputs = struct {
     revision: Bytes,
     checkout: Digest,
     source_sha256: Digest,
+    source_stamp: Digest,
+};
+
+const Receipt = struct {
+    executable_sha256: ?Digest = null,
+    source_sha256: ?Digest = null,
+    source_stamp: ?Digest = null,
 };
 
 const Build = struct {
@@ -62,7 +69,7 @@ fn checkoutDigest(init: std.process.Init) !Digest {
     return std.fmt.bytesToHex(checkout, .lower);
 }
 
-fn inputs(init: std.process.Init) !Inputs {
+fn inputs(init: std.process.Init, cached: ?Receipt) !Inputs {
     const gpa = init.arena.allocator();
     const io = init.io;
     const listing = try run(init, &.{
@@ -97,26 +104,56 @@ fn inputs(init: std.process.Init) !Inputs {
             return std.mem.lessThan(u8, a, b);
         }
     }.less);
-    var hash = Sha256.init(.{});
+    var stamp = Sha256.init(.{});
     for (sorted) |path| {
-        hash.update(path);
-        hash.update("\x00");
+        stamp.update(path);
+        stamp.update("\x00");
         const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => {
-                hash.update("-");
+                stamp.update("-");
                 continue;
             },
             else => return err,
         };
         if (stat.kind == .sym_link) return error.SymlinkedSource;
         if (stat.kind != .file) return error.InvalidSource;
+        stamp.update("F");
+        stamp.update(std.mem.asBytes(&stat.inode));
+        stamp.update(std.mem.asBytes(&stat.size));
+        stamp.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+        stamp.update(std.mem.asBytes(&stat.ctime.nanoseconds));
+    }
+    const source_stamp = std.fmt.bytesToHex(stamp.finalResult(), .lower);
+    const checkout = try checkoutDigest(init);
+    // Only ordinary launches may reuse the installed source digest. Recheck
+    // membership and change times even when size and mtime have been restored.
+    if (cached) |saved| {
+        if (saved.source_stamp) |previous| {
+            if (std.mem.eql(u8, &previous, &source_stamp)) {
+                return .{ .revision = "", .checkout = checkout, .source_sha256 = saved.source_sha256 orelse return error.InvalidReceipt, .source_stamp = source_stamp };
+            }
+        }
+    }
+
+    var hash = Sha256.init(.{});
+    for (sorted) |path| {
+        hash.update(path);
+        hash.update("\x00");
+        const bytes = fileHash(io, path) catch |err| switch (err) {
+            error.FileNotFound => {
+                hash.update("-");
+                continue;
+            },
+            else => return err,
+        };
         hash.update("F");
-        hash.update(&try fileHash(io, path));
+        hash.update(&bytes);
     }
     return .{
-        .revision = std.mem.trim(u8, try run(init, &.{ "git", "rev-parse", "--verify", "HEAD" }), "\r\n"),
-        .checkout = try checkoutDigest(init),
+        .revision = if (cached != null) "" else std.mem.trim(u8, try run(init, &.{ "git", "rev-parse", "--verify", "HEAD" }), "\r\n"),
+        .checkout = checkout,
         .source_sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower),
+        .source_stamp = source_stamp,
     };
 }
 
@@ -145,7 +182,7 @@ fn plannerHash(init: std.process.Init, bin: Bytes) !Digest {
     return error.MissingPlanner;
 }
 
-fn verify(init: std.process.Init, compiler: Bytes, source: Inputs, launching: bool, gpu: bool, digest: Digest) !Bytes {
+fn verify(init: std.process.Init, compiler: Bytes, source: Inputs, launching: bool, gpu: bool, digest: Digest, stamp: Digest) !Bytes {
     const gpa = init.arena.allocator();
     const actual = try run(init, &.{ compiler, "--build-info", "--json" });
     const info = try std.json.parseFromSliceLeaky(Build, gpa, actual, .{});
@@ -166,6 +203,7 @@ fn verify(init: std.process.Init, compiler: Bytes, source: Inputs, launching: bo
         .revision = info.revision,
         .checkout = info.checkout,
         .source_sha256 = info.source_sha256,
+        .source_stamp = stamp,
         .optimize = info.optimize,
         .gpu = info.gpu,
         .tracy = info.tracy,
@@ -194,7 +232,15 @@ fn execute(init: std.process.Init) !void {
     const gpu = std.mem.eql(u8, args[3], "true");
     if (!gpu and !std.mem.eql(u8, args[3], "false")) return error.InvalidGpuSelection;
     const receipt = try std.mem.concat(gpa, u8, &.{ compiler, ".build.json" });
-    const source = try inputs(init);
+    var recorded: Bytes = "";
+    var saved: Receipt = .{};
+    if (!building) {
+        if ((try cwd.statFile(init.io, receipt, .{ .follow_symlinks = false })).kind != .file) return error.InvalidReceipt;
+        recorded = try cwd.readFileAlloc(init.io, receipt, gpa, .limited(16384));
+        saved = try std.json.parseFromSliceLeaky(Receipt, gpa, recorded, .{ .ignore_unknown_fields = true });
+        if (saved.executable_sha256 == null) return error.MissingCompilerDigest;
+    }
+    const source = try inputs(init, if (launching) saved else null);
     if (building) {
         const prefix = std.fs.path.dirname(std.fs.path.dirname(compiler).?).?;
         const command = [_]Bytes{
@@ -203,22 +249,16 @@ fn execute(init: std.process.Init) !void {
             prefix,
         };
         _ = try run(init, try std.mem.concat(gpa, Bytes, &.{ &command, args[4..] }));
-        const now = try inputs(init);
+        const now = try inputs(init, null);
         try checkField("revision", now.revision, source.revision);
         try checkField("checkout", &now.checkout, &source.checkout);
         try checkField("source_sha256", &now.source_sha256, &source.source_sha256);
     }
     const digest = try regular(init.io, compiler);
     try cwd.access(init.io, compiler, .{ .execute = true });
-    var recorded: Bytes = "";
-    if (!building) {
-        if ((try cwd.statFile(init.io, receipt, .{ .follow_symlinks = false })).kind != .file) return error.InvalidReceipt;
-        recorded = try cwd.readFileAlloc(init.io, receipt, gpa, .limited(16384));
-        const saved = try std.json.parseFromSliceLeaky(struct { executable_sha256: ?Digest = null }, gpa, recorded, .{ .ignore_unknown_fields = true });
-        const expected = saved.executable_sha256 orelse return error.MissingCompilerDigest;
-        try checkField("digest", &digest, &expected);
-    }
-    const actual = try verify(init, compiler, source, launching, gpu, digest);
+    if (!building) try checkField("digest", &digest, &saved.executable_sha256.?);
+    const stamp = if (building) source.source_stamp else saved.source_stamp orelse return error.InvalidReceipt;
+    const actual = try verify(init, compiler, source, launching, gpu, digest, stamp);
     if (building) {
         var file = try cwd.createFileAtomic(init.io, receipt, .{ .replace = true });
         defer file.deinit(init.io);

@@ -228,8 +228,10 @@ compiler, runtime, bundled library and build inputs, including untracked
 sources. It rejects changed inputs and symlinks, verifies both runtime archives
 and checks that the target planner on PATH matches the installed copy.
 An unrelated documentation commit can move HEAD without invalidating a
-development launch. Qualification also requires the exact recorded revision,
-verifies explicit compiler paths and records build information with results.
+development launch. Ordinary launches compare the source list and file
+identities, sizes and change times with the build receipt. A difference
+triggers a full content check. Qualification always hashes the source inputs,
+requires the exact revision and records the verified compiler and runtime.
 If this checkout has no release compiler, `linea` tells you to run
 `linea-update` and exits. This also applies to noninteractive commands
 with another installation later on `PATH`.

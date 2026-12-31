@@ -74,6 +74,9 @@ echo 'Building and exercising the CPU-only compiler and runtimes'
 identity="$cpu_scratch/linea-identity"
 compiler="$cpu_scratch/install/bin/linea"
 zig build-exe build/qualification/compiler_identity.zig -O ReleaseSmall -femit-bin="$identity"
+probe=build/ci-stale-compiler-probe.txt
+(set -C; echo '// provenance fixture A' > "$probe")
+trap 'rm -f "$probe"' EXIT
 "$identity" build "$compiler" false -j1 --cache-dir "$cpu_scratch/cache" test-cpu-only install
 
 verify() {
@@ -88,7 +91,24 @@ reject() {
   fi
 }
 
+reject_launch() {
+  if "$identity" launch "$compiler" false > "$cpu_scratch/identity.log" 2>&1 ||
+     ! grep -Fq 'source_sha256 differs' "$cpu_scratch/identity.log"; then
+    cat "$cpu_scratch/identity.log" >&2
+    exit 1
+  fi
+}
+
 verify
+# A same-length edit with the original mtime must invalidate the launch
+# shortcut. Restoring the bytes must allow launch even with a new ctime.
+cp -p "$probe" "$cpu_scratch/probe.saved"
+echo '// provenance fixture B' > "$probe"
+touch -r "$cpu_scratch/probe.saved" "$probe"
+reject 'source_sha256 differs'
+reject_launch
+cp -p "$cpu_scratch/probe.saved" "$probe"
+"$identity" launch "$compiler" false >/dev/null
 receipt="$cpu_scratch/install/bin/linea.build.json"
 mv "$receipt" "$receipt.saved"
 echo '{}' > "$receipt"
@@ -108,26 +128,23 @@ reject 'build information differs'
 mv "$runtime.saved" "$runtime"
 
 # A newly added untracked source must invalidate the installed compiler.
-probe=src/ci-stale-compiler-probe.zig
-(set -C; echo '// provenance fixture' > "$probe")
-trap 'rm -f "$probe"' EXIT
+extra=src/ci-new-compiler-probe.zig
+(set -C; echo '// provenance fixture' > "$extra")
+trap 'rm -f "$probe" "$extra"' EXIT
 reject 'source_sha256 differs'
-if "$identity" launch "$compiler" false > "$cpu_scratch/identity.log" 2>&1 ||
-   ! grep -Fq 'source_sha256 differs' "$cpu_scratch/identity.log"; then
-  cat "$cpu_scratch/identity.log" >&2
-  exit 1
-fi
-rm "$probe"
+reject_launch
+rm "$extra"
 "$identity" launch "$compiler" false >/dev/null
-ln -s "$cpu_scratch/graph.log" "$probe"
+ln -s "$cpu_scratch/graph.log" "$extra"
 reject SymlinkedSource
-rm "$probe"
-probe=std/ci-stale-compiler-probe
-ln -s "$cpu_scratch" "$probe"
+rm "$extra"
+ln -s "$cpu_scratch" std/ci-stale-compiler-probe
+extra=std/ci-stale-compiler-probe
 reject SymlinkedSource
+rm "$extra"
+verify
 rm "$probe"
 trap - EXIT
-verify
 if test -n "$gpu_control_compiler"; then
   echo 'Checking provider selection across compiler and runtime variants'
   for variant in 0 1; do
