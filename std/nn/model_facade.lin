@@ -418,7 +418,23 @@ impl[M: Module] ModuleTrainer[M] {
         var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             &graph.cross_entropy(prediction, classes.as_slice())
         }
-        self.for_objective(.Classification, updates)?.fit_fixed(inputs, .Some(copy(labels)), .None, &objective, updates)
+        defer let trainer = self.for_objective(.Classification, updates)?
+        if inputs.values.length() == 0 || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
+            return .Err(.InvalidState)
+        }
+        if updates == 0 {
+            return .Ok(trainer)
+        }
+        let result = trainer.with_objective(
+            inputs,
+            .Some(copy(labels)),
+            .None,
+            &objective,
+            inout [updates] |inout training| -> Result[(), FixedStepError] {
+                &training.repeat_bound(updates)
+            },
+        )
+        ModuleTrainer.fixed_result(result)
     }
 
     /// Train against continuous targets with a mean over all rows and outputs.
@@ -462,28 +478,19 @@ impl[M: Module] ModuleTrainer[M] {
         var inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
         var targets: [[Float32; outputs]; rows] = mem.filled(mem.filled[Float32, outputs](0.0))
         &sample(0, &inputs, &targets)?
-        if !state_dict_finite(targets.as_slice().flatten()) {
-            return .Err(E.from(TrainingError.Nonfinite))
-        }
-        var objective = inout [inout loss] |inout graph: Graph, prediction: Value, bound: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            let result = &loss(&graph, prediction, copy(bound).unwrap())?
-            .Ok(graph.wrap(graph.node_id(result)?))
-        }
-        let (trained, _) = trainer.with_objective(
+        let (trained, _) = trainer.with_bound_target(
             Batch[M.Input, rows] { values = inputs.as_slice().flatten() },
-            .None,
-            .Some(targets.as_slice().flatten()),
-            &objective,
+            Batch[M.Output, rows] { values = targets.as_slice().flatten() },
+            &loss,
             inout [inout sample, updates] |inout training| -> Result[(), E] {
                 var next_inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
                 var next_targets: [[Float32; outputs]; rows] = mem.filled(mem.filled[Float32, outputs](0.0))
                 let _ = &training.step().map_err(|sink err| E.from(err))?
                 for index in UInt64(1)..updates {
                     &sample(index, &next_inputs, &next_targets)?
-                    if !state_dict_finite(next_targets.as_slice().flatten()) {
-                        return .Err(E.from(TrainingError.Nonfinite))
-                    }
-                    let _ = &training.step_impl(.Some(next_inputs.as_slice().flatten()), continuous: .Some(next_targets.as_slice().flatten())).map_err(|sink err| E.from(err))?
+                    let next = Batch[M.Input, rows] { values = next_inputs.as_slice().flatten() }
+                    let expected = Batch[M.Output, rows] { values = next_targets.as_slice().flatten() }
+                    let _ = &training.step_continuous(next, expected).map_err(|sink err| E.from(err))?
                 }
                 .Ok(())
             },
@@ -513,40 +520,27 @@ impl[M: Module] ModuleTrainer[M] {
 
     fn fit_continuous[let rows: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], inout loss: F, updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
         defer let trainer = self
-        if rows == 0 || targets.values.length() == 0 {
-            return .Err(.InvalidState)
-        }
-        if !state_dict_finite(targets.values) {
-            return .Err(.Nonfinite)
-        }
-        var objective = inout [inout loss] |inout graph: Graph, prediction: Value, bound: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            let target = copy(bound).unwrap()
-            let result = &loss(&graph, prediction, target)?
-            .Ok(graph.wrap(graph.node_id(result)?))
-        }
-        trainer.fit_fixed(inputs, .None, .Some(copy(targets.values)), &objective, updates)
-    }
-
-    fn fit_fixed[let rows: UInt64, F: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: Batch[M.Input, rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: F, updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
-        defer let trainer = self
-        if inputs.values.length() == 0 || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
+        if inputs.values.length() == 0 || targets.values.length() == 0 || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
             return .Err(.InvalidState)
         }
         if updates == 0 {
+            if !state_dict_finite(targets.values) {
+                return .Err(.Nonfinite)
+            }
             return .Ok(trainer)
         }
-        let result = trainer.with_objective(
+        let result = trainer.with_bound_target(
             inputs,
-            labels,
-            continuous,
-            &objective,
+            targets,
+            &loss,
             inout [updates] |inout training| -> Result[(), FixedStepError] {
-                for _ in UInt64(0)..updates {
-                    let _ = &training.step()?
-                }
-                .Ok(())
+                &training.repeat_bound(updates)
             },
         )
+        ModuleTrainer.fixed_result(result)
+    }
+
+    fn fixed_result(sink result: Result[(Self, ()), FixedStepError]) -> Result[Self, TrainingError] where carries(.Ok: result) {
         match result {
             Ok((trained, _)) => .Ok(trained),
             Err(Training(error)) => .Err(error),
@@ -807,6 +801,15 @@ test "regression CPU averages over rows and outputs and rejects nonscalar object
 fn check_regression_targets(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
     let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
     let inputs = [[Float32(1.0)]]
+    var recordings = UInt64(0)
+    var loss = inout [inout recordings] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        recordings += 1
+        mean_squared_error(&graph, prediction, target)
+    }
+    let initial = train_model(seeded_dense[1, 1]("output"), optimizer, device: device).unwrap()
+    defer let idle = initial.fit_objective(inputs, inputs, &loss, updates: 0, identity: "idle").unwrap()
+    testing.assert(idle.objective.is_none(), "zero updates selected an objective")?
+    testing.assert_eq(idle.session.optimizer_state().states()[0].steps(), UInt64(0), "zero updates advanced the clock")?
     for value in [Float32.from_bits(2143289344), Float32.from_bits(2139095040), Float32.from_bits(4286578688)] {
         let model = dense_rows("output", [[Float32(0.0)]], [Float32(0.0)])
         defer let trainer = train_model(model, optimizer, device: device).unwrap()
@@ -815,7 +818,11 @@ fn check_regression_targets(device: gpu.DeviceRequest) -> Result[(), testing.Fai
         testing.assert(match read evaluation { Err(Nonfinite) => true, _ => false }, "evaluation target error")?
         defer let training = trainer.fit_regression(inputs, targets, updates: 1)
         testing.assert(match read training { Err(Nonfinite) => true, _ => false }, "training target error")?
+        let fresh = train_model(seeded_dense[1, 1]("output"), optimizer, device: device).unwrap()
+        defer let invalid = fresh.fit_objective(inputs, targets, &loss, updates: 0, identity: "idle")
+        testing.assert(match read invalid { Err(Nonfinite) => true, _ => false }, "zero updates accepted a nonfinite target")?
     }
+    testing.assert_eq(recordings, UInt64(0), "zero updates recorded a loss")?
     let empty: [[Float32; 1]; 0] = []
     defer let trainer = train_model(dense_rows("output", [[Float32(0.0)]], [Float32(0.0)]), optimizer, device: device).unwrap()
     defer let evaluation = trainer.evaluate_regression(empty, empty)

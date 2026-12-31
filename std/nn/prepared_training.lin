@@ -504,6 +504,13 @@ impl[M: Module, let rows: UInt64] ModuleTrainingSession[M, rows] {
         &self.step_impl(.None)
     }
 
+    fn repeat_bound(inout self: Self, updates: UInt64) -> Result[(), FixedStepError] {
+        for _ in UInt64(0)..updates {
+            let _ = &self.step()?
+        }
+        .Ok(())
+    }
+
     /// Complete one update with new features and labels of the same dimensions.
     pub fn step_batch[let columns: UInt64](inout self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows]) -> Result[Float32, TrainingError] where M.Input == Features[columns], retains(self: self) {
         &self.step_classification(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, labels)
@@ -687,22 +694,26 @@ impl[M: Module] ModuleTrainer[M] {
     }
 
     fn with_continuous_batch[let rows: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], inout loss: O, inout body: F, contract: TrainingObjective) -> Result[(Self, R), E] where carries(.Ok: self) {
-        defer let trainer = self
-        if !state_dict_finite(targets.values) {
-            return .Err(E.from(TrainingError.Nonfinite))
-        }
-        let initial = copy(trainer.objective)
-        var objective = inout [inout loss] |inout graph: Graph, prediction: Value, target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            let result = &loss(&graph, prediction, copy(target).unwrap())?
-            .Ok(graph.wrap(graph.node_id(result)?))
-        }
-        let session = trainer.for_objective(contract).map_err(|sink err| E.from(err))?
-        let (published, outcome) = session.with_objective(inputs, .None, .Some(copy(targets.values)), &objective, &body)?
+        let initial = copy(self.objective)
+        let session = self.for_objective(contract).map_err(|sink err| E.from(err))?
+        let (published, outcome) = session.with_bound_target(inputs, targets, &loss, &body)?
         var trained = published
         if trained.session.optimizer.states()[0].steps() == 0 {
             trained.objective = initial
         }
         .Ok((trained, outcome))
+    }
+
+    fn with_bound_target[let rows: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], inout loss: O, inout body: F) -> Result[(Self, R), E] where carries(.Ok: self) {
+        defer let trainer = self
+        if !state_dict_finite(targets.values) {
+            return .Err(E.from(TrainingError.Nonfinite))
+        }
+        var objective = inout [inout loss] |inout graph: Graph, prediction: Value, target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            let result = &loss(&graph, prediction, copy(target).unwrap())?
+            .Ok(graph.wrap(graph.node_id(result)?))
+        }
+        trainer.with_objective(inputs, .None, .Some(copy(targets.values)), &objective, &body)
     }
 
     fn with_objective[let rows: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], labels: Option[[UInt32; rows]], continuous: Option[mem.Slice[Float32]], inout objective: O, inout body: F) -> Result[(Self, R), E] where carries(.Ok: self) {
