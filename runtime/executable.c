@@ -8,7 +8,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <libproc.h>
-#include <mach-o/dyld.h>
+#include <mach-o/ldsyms.h>
 #include <sys/proc_info.h>
 #endif
 
@@ -20,7 +20,8 @@ static struct stat executable_at_start;
 static int executable_start_error = ENOTSUP;
 
 static int mapped_executable(struct proc_regionwithpathinfo *region) {
-    const uint64_t address = (uint64_t)(uintptr_t)_dyld_get_image_header(0);
+    /* An inserted library can precede the executable in dyld image order. */
+    const uint64_t address = (uint64_t)(uintptr_t)&_mh_execute_header;
     if (!address || proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address, region, sizeof(*region)) != sizeof(*region)) return ENOTSUP;
     if (!memchr(region->prp_vip.vip_path, '\0', sizeof(region->prp_vip.vip_path))) return ENOTSUP;
     return 0;
