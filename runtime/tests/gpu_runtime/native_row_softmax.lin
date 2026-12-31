@@ -82,11 +82,13 @@ fn reference_matches(input: mem.Slice[Float32], mask: mem.Slice[Float32], output
         let base = row * width
         var maximum = negative_infinity
         var invalid = false
+        var visible = false
         for column in UInt64(0)..width {
             let index = base + column
             if excluded(mask[index]) {
                 continue
             }
+            visible = true
             let word = input[index].to_bits()
             if word & 2147483647 > 2139095040 || word == 2139095040 {
                 invalid = true
@@ -97,8 +99,9 @@ fn reference_matches(input: mem.Slice[Float32], mask: mem.Slice[Float32], output
                 }
             }
         }
+        invalid = invalid || (visible && maximum == negative_infinity)
         var sum = Float64(0.0)
-        if !invalid && maximum != negative_infinity {
+        if !invalid {
             for column in UInt64(0)..width {
                 let index = base + column
                 if !excluded(mask[index]) {
@@ -109,13 +112,19 @@ fn reference_matches(input: mem.Slice[Float32], mask: mem.Slice[Float32], output
         for column in UInt64(0)..width {
             let index = base + column
             let actual = output[index].to_bits()
+            if excluded(mask[index]) {
+                if actual != 0 {
+                    return false
+                }
+                continue
+            }
             if invalid {
                 if actual != 2143289344 {
                     return false
                 }
                 continue
             }
-            if sum == 0.0 || excluded(mask[index]) || input[index].to_bits() == 4286578688 {
+            if input[index].to_bits() == 4286578688 {
                 if actual != 0 {
                     return false
                 }
