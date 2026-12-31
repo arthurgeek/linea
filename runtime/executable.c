@@ -8,8 +8,10 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <libproc.h>
-#include <mach-o/ldsyms.h>
 #include <sys/proc_info.h>
+/* The Darwin linker defines this symbol at the main image header. The
+ * cross-compilation headers need only its address, not the header layout. */
+extern const struct mach_header _mh_execute_header;
 #endif
 
 #if defined(__APPLE__)
