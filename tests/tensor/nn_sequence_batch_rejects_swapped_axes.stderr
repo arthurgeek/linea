@@ -1,8 +1,8 @@
 error[T-Mismatch]: expected `nn.Batch[nn.Sequence[3, 2], 1]`, found `nn.Batch[nn.Sequence[2, 3], 1]`
    --> tests/tensor/nn_sequence_batch_rejects_swapped_axes.lin:10:43
     |
-10  |     defer let trained = trainer.fit_batch(batch, [UInt32(0)], updates: 1).unwrap()
+10  |     defer let trained = trainer.fit_batch(batch, nn.class_labels([UInt32(0)]), updates: 1).unwrap()
     |                                           ^^^^^ expected `nn.Batch[nn.Sequence[3, 2], 1]`, found `nn.Batch[nn.Sequence[2, 3], 1]`
    ::: std/nn/model_facade.lin
-492 |     pub fn fit_batch[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], updates: U ...
-    |                                                         ------ expected because of this parameter
+573 |     pub fn fit_batch[let rows: UInt64, T: StreamTarget[M.Output, StreamBinding[rows]]](sink self: Self, inputs: Batch[M. ...
+    |                                                                                                         ------ expected because of this parameter

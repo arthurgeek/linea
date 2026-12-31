@@ -377,11 +377,9 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
         defer let sequence_output = (&prepared.forward(features_batch)).unwrap()
         testing.assert_eq(sequence_output.batch().values, [Float32(3.0), -3.0, 4.0, -4.0].as_slice(), "sequence forward after rejection")?
     }
-    defer let refused_labels = one_step.fit(features, [UInt32(0), 1], updates: 1)
-    testing.assert(refused_labels.is_err(), "trained a sequence output with class labels")?
     let head = dense_rows("head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0])
     let classifier = train_model(LastStepSpec[2, 1] {}.then(head), group, device: device).unwrap()
-    defer let trained = classifier.fit_batch(batch, [UInt32(0), 1], updates: 2).unwrap()
+    defer let trained = classifier.fit_batch(batch, class_labels([UInt32(0), 1]), updates: 2).unwrap()
     testing.assert_eq(trained.session.optimizer.samples_seen(), UInt64(4), "used time steps as samples")?
     defer var inference = trained.batch_predictor[2]().unwrap()
     defer let output = (&inference.forward(batch)).unwrap()
@@ -410,8 +408,8 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     defer let replay = changed
     let reference_head = dense_rows("head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0])
     let reference = train_model(LastStepSpec[2, 1] {}.then(reference_head), group, device: device).unwrap()
-    let first = reference.fit_batch(batch, [UInt32(0), 1], updates: 1).unwrap()
-    defer let second = first.fit_batch(next, [UInt32(1), 0], updates: 1).unwrap()
+    let first = reference.fit_batch(batch, class_labels([UInt32(0), 1]), updates: 1).unwrap()
+    defer let second = first.fit_batch(next, class_labels([UInt32(1), 0]), updates: 1).unwrap()
     testing.assert_eq(replay.parameters().values(0).unwrap(), second.parameters().values(0).unwrap(), "streamed classification disagrees")?
     let stream_head = dense_rows("head", [[Float32(1.0)], [-1.0]], [Float32(0.0), 0.0])
     let from_source = train_model(LastStepSpec[2, 1] {}.then(stream_head), group, device: device).unwrap()
@@ -429,8 +427,8 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     let zeros = [[[Float32(0.0)], [0.0]], [[0.0], [0.0]]]
     let targets = sequences(zeros).unwrap()
     let initial = model.evaluate_regression_batch(batch, targets).unwrap()
-    let first_fit = model.fit_regression_batch(batch, targets, updates: 1).unwrap()
-    defer let fitted = first_fit.fit_regression_batch(next, batch, updates: 1).unwrap()
+    let first_fit = model.fit_batch(batch, targets, updates: 1).unwrap()
+    defer let fitted = first_fit.fit_batch(next, batch, updates: 1).unwrap()
     let repeated = dense_rows("shared", [[Float32(2.0)]], [Float32(0.0)])
     defer let streamed = train_model(stepwise[2, 1, 1, DenseRows[1, 1]](repeated), group, device: device).unwrap()
     let rejected_layer = dense_rows("shared", [[Float32(2.0)]], [Float32(0.0)])
@@ -463,7 +461,7 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     }
     defer let trained_sequence = sampled.fit_sampled(&order, &supply, updates: 2).unwrap().into_model().unwrap()
     let control = train_model(stepwise[2, 1, 1, DenseRows[1, 1]](dense_rows("shared", [[Float32(2.0)]], [Float32(0.0)])), group, device: device).unwrap()
-    defer let expected_sequence = control.fit_regression_batch(batch, targets, updates: 2).unwrap()
+    defer let expected_sequence = control.fit_batch(batch, targets, updates: 2).unwrap()
     testing.assert_eq(trained_sequence.parameters().values(0).unwrap(), expected_sequence.parameters().values(0).unwrap(), "sampled sequence gradient")?
     testing.assert_eq(trained_sequence.session.optimizer.samples_seen(), UInt64(4), "sampled sequence clock")?
     testing.assert_eq(initial.mse, Float64(51.0), "mean over all four positions")?
@@ -513,7 +511,7 @@ fn check_logical_training(device: gpu.DeviceRequest) -> Result[(), testing.Failu
     let image_model = ModuleTrainer.open(pixels, PixelReadout {}.then(image_head), device: device).unwrap()
     let pictures = [[[[Float32(3.0)], [1.0]]], [[[5.0], [4.0]]]]
     let images_batch = images(pictures).unwrap()
-    defer let image_trained = image_model.fit_batch(images_batch, [UInt32(0), 1], updates: 2).unwrap()
+    defer let image_trained = image_model.fit_batch(images_batch, class_labels([UInt32(0), 1]), updates: 2).unwrap()
     defer var image_inference = image_trained.batch_predictor[2]().unwrap()
     defer let image_output = (&image_inference.forward(images_batch)).unwrap()
     testing.assert_eq(image_output.rows().unwrap(), scores, "image and sequence predictions disagree")?

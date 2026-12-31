@@ -116,10 +116,10 @@ fn main() -> Result[UInt8, Error] {
     let validation = nn.sequences(held)?
     let model = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
     let trainer = nn.train_model(model, optimizer, device: device)?
-    defer let learned = trainer.fit_batch(training, labels, updates: options.steps)?
+    defer let learned = trainer.fit_batch(training, nn.class_labels(labels), updates: options.steps)?
     let baseline = nn.LastStepSpec[3, 2] {}.then(nn.seeded_dense[2, 2]())
     let control = nn.train_model(baseline, optimizer, device: device)?
-    defer let last = control.fit_batch(training, labels, updates: options.steps)?
+    defer let last = control.fit_batch(training, nn.class_labels(labels), updates: options.steps)?
     let scores = learned.evaluate_batch[32, 2](validation, expected)?
     let reference = last.evaluate_batch[32, 2](validation, expected)?
     let reordered = shuffled(held)
@@ -147,7 +147,7 @@ test "temporal classification uses disjoint sequences and depends on their order
     let optimizer = nn.adamw(learning_rate: 0.03).unwrap()
     let model = ChangeSpec {}.then(nn.seeded_dense[4, 2]())
     let trainer = nn.train_model(model, optimizer).unwrap()
-    defer let learned = trainer.fit_batch(nn.sequences(train).unwrap(), labels, updates: 120).unwrap()
+    defer let learned = trainer.fit_batch(nn.sequences(train).unwrap(), nn.class_labels(labels), updates: 120).unwrap()
     let report = learned.evaluate_batch[32, 2](nn.sequences(held).unwrap(), expected).unwrap()
     testing.assert_eq(report.accuracy(), Float64(1.0), "held-out direction")?
     let rearranged = shuffled(held)

@@ -82,7 +82,7 @@ fn main() -> Result[UInt8, Error] {
         }
         .Ok(())
     }
-    defer let trained = trainer.fit_regression_batches(&sample, updates: options.steps)?
+    defer let trained = trainer.fit_batches(&sample, updates: options.steps)?
     let count = Float64(options.steps) * 16.0
     let means = [totals[0] / count, totals[1] / count]
     // A separate stream supplies the 37 held-out observations.
@@ -156,7 +156,7 @@ fn sampled(sink trainer: nn.ModuleTrainer[nn.Dense[3, 2]], inout sampler: num.Ep
         }
         .Ok(())
     }
-    trainer.fit_sampled_with(&sampler, &sample, &loss, updates: updates, identity: "mean-fourth-power-v1")?.into_model()
+    trainer.fit_sampled_with(&sampler, &sample, &loss, updates: updates, identity: "mean-fourth-power-v1", target: nn.Features[2] {})?.into_model()
 }
 
 fn check_continuation(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {

@@ -1121,7 +1121,7 @@ returns the typed classification report and `evaluate_batches` returns
 aggregate metrics using the existing inference paths. The report's row count
 and class count are inferred from its inputs and the module's output shape.
 For a fixed batch of continuous targets, use
-`trainer.fit_regression(inputs, targets, updates: n)`. Targets have the same
+`trainer.fit(inputs, targets, updates: n)`. Targets have the same
 row count as the inputs and the module's output width. The loss is the mean
 of squared residuals across all rows and output columns. Use
 `first.combine(last)` on two regression reports to weight each by its
@@ -1136,12 +1136,12 @@ and feature count. For sequences, `nn.sequences` borrows a batch in sample, step
 order. `nn.images` uses sample, height, width, channel order. Each returns
 a checked `Batch` whose type records the input geometry and sample count.
 For example, compose `nn.LastStepSpec[2, 1] {}` with a dense specification,
-train with `trainer.fit_batch(batch, labels, updates: n)` and score with
+train with `trainer.fit_batch(batch, nn.class_labels(labels), updates: n)` and score with
 `trainer.evaluate_batch[2, 2](batch, labels)` for two samples and two classes.
 Use `&predictor.forward(batch)` for the corresponding scores.
 The optimizer counts samples, even when the input uses several physical
-rows per sample. For continuous targets, `fit_regression_batch` and
-`fit_objective_batch` accept a second batch with the model's output shape.
+rows per sample. For mean squared error, pass a target batch with the model output shape.
+A custom loss passed to `fit_objective_batch` can use a different target shape.
 Use `nn.stepwise[2, 1, 1, nn.DenseRows[1, 1]](layer)` to apply the same
 feature module at both time steps. For such a model, `predictor.output_shape()`
 gives the physical row and channel counts. `&predictor.forward(batch)`
@@ -1170,7 +1170,7 @@ for the proposed indices. Use one feature vector, sequence or image per
 sample. A `UInt32` label selects cross-entropy for feature outputs. A
 continuous target matching the output shape selects mean squared error.
 For a named custom loss, use
-`trainer.fit_sampled_with(&sampler, &sample, &loss, updates: n, identity: name)`
+`trainer.fit_sampled_with(&sampler, &sample, &loss, updates: n, identity: name, target: nn.Features[2] {})`
 as in `examples/sensor_regression.lin`. The result contains a
 `TrainingOutcome`. `Complete(model)` returns the trained model.
 `Interrupted(model, error)` returns the committed model and the rejected
@@ -1190,8 +1190,9 @@ For a custom scalar loss on sequence or image batches, use
 `trainer.with_objective_batch(inputs, targets, &loss, &body, identity: name)`.
 In the body, `&session.step_continuous(inputs, targets)` binds a new batch with
 the same logical shapes. The trainer records the loss once for the whole scope.
-For changing feature matrices, use `trainer.fit_regression_batches(&sample, updates: n)`
-or `trainer.fit_objective_batches(&sample, &loss, updates: n, identity: name)`.
+For changing batches, use `trainer.fit_batches(&sample, updates: n)`.
+The callback fills sample rows and either labels or continuous targets.
+A custom objective can use a borrowed source with `fit_stream`.
 The sampler receives the update index and mutable input and target matrices.
 Fill both matrices on every call. The trainer records the objective once,
 validates each target batch and refreshes both bindings before the update.

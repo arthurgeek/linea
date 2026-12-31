@@ -561,11 +561,34 @@ impl[M: Module] ModuleTrainer[M] {
         .Ok(trainer)
     }
 
-    pub fn fit[let rows: UInt64, let columns: UInt64](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns] {
-        self.fit_batch(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, labels, updates)
+    /// Train directly from sample rows. Their types select the built-in
+    /// objective and establish compatibility with the model's geometry.
+    pub fn fit[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output]](sink self: Self, inputs: [I; rows], targets: [T; rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
+        defer let trainer = self
+        let batch: Batch[M.Input, rows] = Batch.from_slice(I.flat(inputs.as_slice()))?
+        trainer.fit_bound(batch, T.binding(targets), updates)
     }
 
-    pub fn fit_batch[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
+    /// Train a checked logical batch using class labels or a target batch.
+    pub fn fit_batch[let rows: UInt64, T: StreamTarget[M.Output, StreamBinding[rows]]](sink self: Self, inputs: Batch[M.Input, rows], targets: T, updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
+        self.fit_bound(inputs, targets.binding(), updates)
+    }
+
+    fn fit_bound[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], targets: StreamBinding[rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
+        defer let trainer = self
+        match copy(targets) {
+            Classes(labels) => trainer.fit_classes(inputs, labels, updates),
+            Values(values) => {
+                let batch: Batch[M.Output, rows] = Batch.from_slice(values)?
+                var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+                    mean_squared_error(&graph, prediction, target)
+                }
+                trainer.for_objective(.MeanSquaredError, updates)?.fit_continuous(inputs, batch, &loss, updates)
+            },
+        }
+    }
+
+    fn fit_classes[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
         let classes = copy(labels)
         var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             &graph.cross_entropy(prediction, classes.as_slice())
@@ -588,18 +611,6 @@ impl[M: Module] ModuleTrainer[M] {
             },
         )
         ModuleTrainer.fixed_result(result)
-    }
-
-    /// Train against continuous targets with a mean over all rows and outputs.
-    pub fn fit_regression[let rows: UInt64, let columns: UInt64, let outputs: UInt64](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], updates: UInt64) -> Result[Self, TrainingError] where M.Input == Features[columns], M.Output == Features[outputs] {
-        self.fit_regression_batch(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, Batch[M.Output, rows] { values = targets.as_slice().flatten() }, updates)
-    }
-
-    pub fn fit_regression_batch[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
-        var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            mean_squared_error(&graph, prediction, target)
-        }
-        self.for_objective(.MeanSquaredError, updates)?.fit_continuous(inputs, targets, &loss, updates)
     }
 
     /// Select the built-in loss from the source's typed targets.
@@ -645,10 +656,6 @@ impl[M: Module] ModuleTrainer[M] {
         )
     }
 
-    pub fn fit_regression_stream[let rows: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64) -> Result[(Batch[M.Input, rows], Batch[M.Output, rows]), E]](sink self: Self, inout source: B, updates: UInt64) -> Result[Self, E] where carries(.Ok: self) {
-        self.fit_source(&source, updates)
-    }
-
     fn fit_stream_with[let rows: UInt64, T: Copyable + Release, G: fn(value: T) -> StreamBinding[rows] where carries(value), E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64) -> Result[(Batch[M.Input, rows], T), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout source: B, inout loss: F, updates: UInt64, contract: TrainingObjective, bind: G, shape: [UInt64; 2]) -> Result[Self, E] where carries(.Ok: self) {
         defer let trainer = self.for_objective(contract, updates).map_err(|sink err| E.from(err))?
         if !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
@@ -666,7 +673,12 @@ impl[M: Module] ModuleTrainer[M] {
             }
             .Ok(())
         }
-        let (trained, _) = match bind(targets) {
+        trainer.fit_changing(inputs, bind(targets), &loss, &run, contract, shape)
+    }
+
+    fn fit_changing[let rows: UInt64, E: Owned + Release + From[TrainingError], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), B: inout fn(inout training: ModuleTrainingSession[M, rows]) -> Result[(), E]](sink self: Self, inputs: Batch[M.Input, rows], targets: StreamBinding[rows], inout loss: F, inout run: B, contract: TrainingObjective, shape: [UInt64; 2]) -> Result[Self, E] where carries(.Ok: self) {
+        defer let trainer = self
+        let (trained, _) = match copy(targets) {
             Classes(labels) => {
                 if contract != .Classification {
                     return .Err(E.from(TrainingError.InvalidState))
@@ -683,57 +695,42 @@ impl[M: Module] ModuleTrainer[M] {
         .Ok(trained)
     }
 
-    /// A single recording, with distinct mutable input and target bindings.
-    /// The sampler fills one complete batch per update. Validation precedes
-    /// either binding refresh, including on resident execution.
-    pub fn fit_regression_batches[let rows: UInt64, let columns: UInt64, let outputs: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout targets: [[Float32; outputs]; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[Self, E] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
-        var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            mean_squared_error(&graph, prediction, target)
-        }
-        self.fit_continuous_batches(&sample, &loss, updates, .MeanSquaredError)
-    }
-
-    pub fn fit_objective_batches[let rows: UInt64, let columns: UInt64, let outputs: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout targets: [[Float32; outputs]; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sample: B, inout loss: F, updates: UInt64, identity: Str) -> Result[Self, E] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
-        defer let trainer = self
-        let contract = TrainingObjective.custom(identity) else {
-            return .Err(E.from(TrainingError.InvalidState))
-        }
-        trainer.fit_continuous_batches(&sample, &loss, updates, contract)
-    }
-
-    fn fit_continuous_batches[let rows: UInt64, let columns: UInt64, let outputs: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout targets: [[Float32; outputs]; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sample: B, inout loss: F, updates: UInt64, contract: TrainingObjective) -> Result[Self, E] where M.Input == Features[columns], M.Output == Features[outputs], carries(.Ok: self) {
+    /// Fill logical sample rows for each update. The first batch prepares
+    /// the same checked bindings as a borrowed source.
+    pub fn fit_batches[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output], E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[Self, E] where carries(.Ok: self) {
+        let contract = T.objective()
         defer let trainer = self.for_objective(contract, updates).map_err(|sink err| E.from(err))?
-        if outputs == 0 || columns == 0 || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
+        if !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
             return .Err(E.from(TrainingError.InvalidState))
         }
         if updates == 0 {
             return .Ok(trainer)
         }
-        var inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
-        var targets: [[Float32; outputs]; rows] = mem.filled(mem.filled[Float32, outputs](0.0))
+        var inputs: [I; rows] = mem.filled(I.zero())
+        var targets: [T; rows] = mem.filled(T.empty())
         &sample(0, &inputs, &targets)?
-        let (trained, _) = trainer.with_bound_target(
-            Batch[M.Input, rows] { values = inputs.as_slice().flatten() },
-            Batch[M.Output, rows] { values = targets.as_slice().flatten() },
-            &loss,
-            inout [inout sample, updates] |inout training| -> Result[(), E] {
-                var next_inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
-                var next_targets: [[Float32; outputs]; rows] = mem.filled(mem.filled[Float32, outputs](0.0))
-                let _ = &training.step().map_err(|sink err| E.from(err))?
-                for index in UInt64(1)..updates {
-                    &sample(index, &next_inputs, &next_targets)?
-                    let next = Batch[M.Input, rows] { values = next_inputs.as_slice().flatten() }
-                    let expected = Batch[M.Output, rows] { values = next_targets.as_slice().flatten() }
-                    let _ = &training.step_continuous(next, expected).map_err(|sink err| E.from(err))?
-                }
-                .Ok(())
-            },
-        )?
-        .Ok(trained)
+        let batch: Result[Batch[M.Input, rows], TrainingError] = Batch.from_slice(I.flat(inputs.as_slice()))
+        var run = inout [inout sample, updates, inputs, targets] |inout training: ModuleTrainingSession[M, rows]| -> Result[(), E] {
+            var next_inputs = copy(inputs)
+            var next_targets = copy(targets)
+            let _ = &training.step().map_err(|sink error| E.from(error))?
+            for index in UInt64(1)..updates {
+                &sample(index, &next_inputs, &next_targets)?
+                let next: Result[Batch[M.Input, rows], TrainingError] = Batch.from_slice(I.flat(next_inputs.as_slice()))
+                let _ = &training.step_bound(next.map_err(|sink error| E.from(error))?, T.binding(next_targets)).map_err(|sink error| E.from(error))?
+            }
+            .Ok(())
+        }
+        var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            mean_squared_error(&graph, prediction, target)
+        }
+        let shape = batch_shape[M.Output](rows).map_err(|sink error| E.from(error))?
+        let checked = batch.map_err(|sink error| E.from(error))?
+        trainer.fit_changing(checked, T.binding(targets), &loss, &run, contract, shape)
     }
 
     /// Record a scalar objective once for a fixed batch on either device.
-    /// The target shape must match the module's output. Both values belong
+    /// The target geometry is independent of the output. Both values belong
     /// to the same recording and are valid only within the callback.
     pub fn fit_objective[let rows: UInt64, let columns: UInt64, let outputs: UInt64, F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inputs: [[Float32; columns]; rows], targets: [[Float32; outputs]; rows], inout loss: F, updates: UInt64, identity: Str = "") -> Result[Self, TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
         self.fit_objective_batch(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, Batch[Features[outputs], rows] { values = targets.as_slice().flatten() }, &loss, updates, identity)
@@ -835,15 +832,6 @@ impl[M: Module] ModuleTrainer[M] {
         mem.replace(&self.session.optimizer, fresh).release()
         self.objective = .None
         .Ok(())
-    }
-
-    pub fn fit_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[Self, E] where M.Input == Features[columns], carries(.Ok: self) {
-        let trainer = self.for_objective(.Classification, updates).map_err(|sink err| E.from(err))?
-        let ModuleTrainer { model, session, device, numerics, workers, clipping, objective } = trainer
-        defer let network = model
-        defer let execution = device
-        let trained = session.fit_batches_module(network, &sample, updates: updates, device: execution, numerics: numerics, workers: workers, clipping: clipping)?
-        .Ok(.{ model = network, session = trained, device = execution, numerics, workers, clipping, objective })
     }
 
     pub fn evaluate_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](self: Self, batches: UInt64, inout sample: B, prepared: Bool = true, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] where M.Input == Features[columns] {
@@ -948,7 +936,7 @@ fn regression_moments(device: gpu.DeviceRequest) -> Result[Bool, TrainingError] 
         rejected && scored.mse == metrics.mse && scored.mae == metrics.mae && again.mae == 0.0
     }
     let merged = metrics.combine(tail)?
-    let trained = trainer.fit_regression(inputs, targets, updates: 1)?
+    let trained = trainer.fit(inputs, targets, updates: 1)?
     let (network, session, execution) = trained.into_parts()
     network.release()
     execution.release()
@@ -997,8 +985,8 @@ fn changing_regression(device: gpu.DeviceRequest) -> Result[(), testing.Failure]
     let next_inputs = [[Float32(-3.0)], [0.5]]
     let next_targets = [[Float32(2.0)], [-1.0]]
     let first = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap()
-    let second = first.fit_regression(inputs, targets, updates: 1).unwrap()
-    defer let expected = second.fit_regression(next_inputs, next_targets, updates: 1).unwrap()
+    let second = first.fit(inputs, targets, updates: 1).unwrap()
+    defer let expected = second.fit(next_inputs, next_targets, updates: 1).unwrap()
     var sample = inout [inputs, targets, next_inputs, next_targets] |index: UInt64, inout x: [[Float32; 1]; 2], inout y: [[Float32; 1]; 2]| -> Result[(), FixedStepError] {
         if index == 0 {
             x = copy(inputs)
@@ -1009,7 +997,13 @@ fn changing_regression(device: gpu.DeviceRequest) -> Result[(), testing.Failure]
         }
         .Ok(())
     }
-    defer let actual = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_regression_batches(&sample, updates: 2).unwrap()
+    defer let actual = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_batches(&sample, updates: 2).unwrap()
+    var source = inout [inputs, targets, next_inputs, next_targets] |index: UInt64| -> Result[(Batch[Features[1], 2], Batch[Features[1], 2]), FixedStepError] where borrows(inputs, targets, next_inputs, next_targets) {
+        if index == 0 {
+            return .Ok((features(inputs)?, features(targets)?))
+        }
+        .Ok((features(next_inputs)?, features(next_targets)?))
+    }
     var recordings = UInt64(0)
     var custom = inout [inout recordings] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
         recordings += 1
@@ -1017,14 +1011,14 @@ fn changing_regression(device: gpu.DeviceRequest) -> Result[(), testing.Failure]
         let square = &graph.multiply(difference, difference)?
         &graph.mean(square)
     }
-    defer let streamed = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_objective_batches(&sample, &custom, updates: 2, identity: "squared-v1").unwrap()
+    defer let streamed = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_stream(&source, &custom, updates: 2, identity: "squared-v1").unwrap()
     testing.assert_eq(recordings, UInt64(1), "objective recorded on every update")?
     testing.assert_eq(streamed.parameters().values(0).unwrap(), expected.parameters().values(0).unwrap(), "custom objective read stale values")?
     var independent = inout [] |inout graph: Graph, prediction: Value, _target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
         &graph.mean(prediction)
     }
     defer let fixed = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_objective(inputs, targets, &independent, updates: 1).unwrap()
-    defer let no_target = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_objective_batches(&sample, &independent, updates: 2, identity: "prediction-mean-v1").unwrap()
+    defer let no_target = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_stream(&source, &independent, updates: 2, identity: "prediction-mean-v1").unwrap()
     testing.assert_eq(no_target.session.optimizer_state().states()[0].steps(), UInt64(2), "pruned target lost updates")?
     testing.assert_eq(fixed.session.optimizer_state().states()[0].steps(), UInt64(1), "pruned fixed target lost update")?
     var calls = UInt64(0)
@@ -1035,9 +1029,9 @@ fn changing_regression(device: gpu.DeviceRequest) -> Result[(), testing.Failure]
         }
         .Ok(())
     }
-    defer let overflow = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_regression_batches(&malformed, updates: UInt64.max)
+    defer let overflow = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_batches(&malformed, updates: UInt64.max)
     testing.assert(overflow.is_err(), "overflow accepted")?
-    defer let refused = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_regression_batches(&malformed, updates: 3)
+    defer let refused = train_model(seeded_dense[1, 1]("output"), group, device: device).unwrap().fit_batches(&malformed, updates: 3)
     testing.assert(match read refused { Err(Training(Nonfinite)) => true, _ => false }, "late nonfinite target accepted")?
     testing.assert_eq(calls, UInt64(2), "overflow consumed a sample or sampling continued after invalid data")?
     testing.assert_eq(actual.parameters().values(0).unwrap(), expected.parameters().values(0).unwrap(), "stale continuous inputs")?
@@ -1070,18 +1064,27 @@ test "custom objectives bind targets independently of prediction geometry" {
     }
     let streamed = train_model(seeded_dense[1, 2]("output"), group).unwrap()
     defer let replayed = streamed.fit_stream(&source, &loss, updates: 2, identity: "mean-residual-v1").unwrap()
-    defer let sampler = num.EpochSampler.new(2, 42).unwrap()
+    defer var sampler = num.EpochSampler.new(2, 42).unwrap()
+    var sample = inout [inputs, targets] |_indices: [UInt64; 2], inout x: [[Float32; 1]; 2], inout y: [Float32; 2]| -> Result[(), SampledStepError] {
+        x = copy(inputs)
+        y = [targets[0][0], targets[1][0]]
+        .Ok(())
+    }
+    let sampled = train_model(seeded_dense[1, 2]("output"), group).unwrap()
+    defer let trained = sampled.fit_sampled_with(&sampler, &sample, &loss, updates: 2, identity: "mean-residual-v1", target: Scalar {}).unwrap().into_model().unwrap()
     let digest: [UInt8; 32] = mem.filled(3)
     defer let direct = fitted.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
     defer let stream = replayed.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
-    testing.assert_eq(direct.as_slice(), stream.as_slice(), "changing targets changed the objective contract")
+    defer let result = trained.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    testing.assert_eq(direct.as_slice(), stream.as_slice(), "changing targets changed the objective contract")?
+    testing.assert_eq(direct.as_slice(), result.as_slice(), "sampled targets changed the objective contract")
 }
 
 test "scalar sampled regression agrees with fixed and streamed targets" {
     let group = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
     let inputs = [[Float32(1.0)], [2.0]]
     let targets = [Float32(0.0), 3.0]
-    defer let fixed = train_model(seeded_dense[1, 1]("output"), group).unwrap().fit_regression(inputs, [[Float32(0.0)], [3.0]], updates: 1).unwrap()
+    defer let fixed = train_model(seeded_dense[1, 1]("output"), group).unwrap().fit(inputs, targets, updates: 1).unwrap()
     let features: Batch[Features[1], 2] = Batch.from_slice(inputs.as_slice().flatten()).unwrap()
     let expected: Batch[Features[1], 2] = Batch.from_slice(targets.as_slice()).unwrap()
     var source = inout [features, expected] |_index: UInt64| -> Result[(Batch[Features[1], 2], Batch[Features[1], 2]), FixedStepError] where borrows(features, expected) {
@@ -1136,7 +1139,7 @@ fn check_regression_targets(device: gpu.DeviceRequest) -> Result[(), testing.Fai
         let targets = [[value]]
         defer let evaluation = trainer.evaluate_regression(inputs, targets)
         testing.assert(match read evaluation { Err(Nonfinite) => true, _ => false }, "evaluation target error")?
-        defer let training = trainer.fit_regression(inputs, targets, updates: 1)
+        defer let training = trainer.fit(inputs, targets, updates: 1)
         testing.assert(match read training { Err(Nonfinite) => true, _ => false }, "training target error")?
         let fresh = train_model(seeded_dense[1, 1]("output"), optimizer, device: device).unwrap()
         defer let invalid = fresh.fit_objective(inputs, targets, &loss, updates: 0, identity: "idle")
@@ -1147,7 +1150,7 @@ fn check_regression_targets(device: gpu.DeviceRequest) -> Result[(), testing.Fai
     defer let trainer = train_model(dense_rows("output", [[Float32(0.0)]], [Float32(0.0)]), optimizer, device: device).unwrap()
     defer let evaluation = trainer.evaluate_regression(empty, empty)
     testing.assert(match read evaluation { Err(InvalidState) => true, _ => false }, "empty evaluation geometry")?
-    defer let training = trainer.fit_regression(empty, empty, updates: 1)
+    defer let training = trainer.fit(empty, empty, updates: 1)
     testing.assert(match read training { Err(InvalidState) => true, _ => false }, "empty training geometry")
 }
 
@@ -1270,9 +1273,9 @@ test "typed trainer file checkpoint restores moments and sampling after bounded 
     defer let initial_archive = safetensors.Archive.open(initial_bytes.as_slice()).unwrap()
     let (new_model, initial_cursor) = restore_model(seeded_dense[1, 2]("output"), group, initial_archive, digest, sample_count: 5, batch_size: 2).unwrap()
     defer let _initial_cursor = initial_cursor
-    defer let first_regression = new_model.fit_regression(inputs, targets, updates: 1).unwrap()
+    defer let first_regression = new_model.fit(inputs, targets, updates: 1).unwrap()
     testing.assert_eq(first_regression.session.optimizer_state().states()[0].steps(), UInt64(1), "zero updates bound an objective")?
-    defer let regression = train_model(seeded_dense[1, 2]("output"), group).unwrap().fit_regression(inputs, targets, updates: 1).unwrap()
+    defer let regression = train_model(seeded_dense[1, 2]("output"), group).unwrap().fit(inputs, targets, updates: 1).unwrap()
     defer let bytes = regression.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
     defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
     testing.assert_eq(archive.metadata("nn.training_checkpoint.objective").unwrap(), "mean-squared-error-v1", "objective contract")?
