@@ -22,7 +22,7 @@ pinned files. New embedded code still requires human review, particularly
 when its source is assembled dynamically.
 
 The feature revision contained 21,088 lines of production runtime C. This
-working tree contains 19,545 across the same 24 files, excluding tests and
+working tree contains 19,548 across the same 24 files, excluding tests and
 headers. All 16 standalone Metal files and all five embedded computational
 shader entries were removed. The hardware capability probe remains.
 The C count excludes the embedded shaders and the handwritten device
