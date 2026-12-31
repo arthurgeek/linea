@@ -68,12 +68,9 @@ int main(void) {
     assert(output_bytes == 21 && offered == 3);
     assert(output == 37);
     assert(linea_gpu_reduce(0, 0, 0, 0, 0) == -ENODEV);
-    assert(linea_gpu_reduce_axes(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
-    assert(linea_gpu_reduce_axes_after(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
-    assert(linea_gpu_reduce_axes_retained(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
-    assert(linea_gpu_sum_softmax_weights(0, 0, 0, 0, 0, 0) == -ENODEV);
-    assert(linea_gpu_sum_softmax_weights_after(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
-    assert(linea_gpu_sum_masked_softmax_weights_after(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_reduce_axes(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_reduce_axes_after(0, 0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_reduce_axes_retained(0, 0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_scan_axis(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_window(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_argmax(0, 0, 0, 0, 0) == -ENODEV);

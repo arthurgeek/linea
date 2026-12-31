@@ -286,21 +286,15 @@ long linea_gpu_broadcast_retained(unsigned long predecessor, unsigned long input
                                unsigned long element_bytes);
 long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned long kernel,
                            unsigned long input_shape_at, unsigned long kept_shape_at,
-                           unsigned long rank, unsigned long initial_bits);
+                           unsigned long rank, unsigned long initial_bits, unsigned long flags);
 /* On success, queued axis reduction consumes its predecessor. */
 long linea_gpu_reduce_axes_after(unsigned long predecessor, unsigned long input, unsigned long output,
                                  unsigned long kernel, unsigned long input_shape_at, unsigned long kept_shape_at,
-                                 unsigned long rank, unsigned long initial_bits);
+                                 unsigned long rank, unsigned long initial_bits, unsigned long flags);
 /* Consumes only the saved reference on success. The producer can still advance. */
 long linea_gpu_reduce_axes_retained(unsigned long predecessor, unsigned long input, unsigned long output,
                                  unsigned long kernel, unsigned long input_shape_at, unsigned long kept_shape_at,
-                                 unsigned long rank, unsigned long initial_bits);
-long linea_gpu_sum_softmax_weights(unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank);
-long linea_gpu_sum_softmax_weights_after(unsigned long predecessor, unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank);
-long linea_gpu_sum_masked_softmax_weights_after(unsigned long predecessor, unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank);
+                                 unsigned long rank, unsigned long initial_bits, unsigned long flags);
 long linea_gpu_compact_pending(unsigned long input, unsigned long mask, unsigned long output,
                                unsigned long count, unsigned long map, unsigned long scan);
 long linea_gpu_compact_words(unsigned long input, unsigned long ranks, unsigned long output);

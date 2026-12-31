@@ -563,7 +563,8 @@ long linea_gpu_broadcast_retained(unsigned long predecessor, unsigned long input
 
 long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned long kernel,
                            unsigned long input_shape_at, unsigned long kept_shape_at,
-                           unsigned long rank, unsigned long initial_bits) {
+                           unsigned long rank, unsigned long initial_bits, unsigned long flags) {
+    (void)flags;
     (void)input;
     (void)output;
     (void)kernel;
@@ -576,31 +577,15 @@ long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned l
 
 long linea_gpu_reduce_axes_after(unsigned long predecessor, unsigned long input, unsigned long output,
                                  unsigned long kernel, unsigned long input_shape_at, unsigned long kept_shape_at,
-                                 unsigned long rank, unsigned long initial_bits) {
+                                 unsigned long rank, unsigned long initial_bits, unsigned long flags) {
     (void)predecessor;
-    return linea_gpu_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits);
+    return linea_gpu_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, flags);
 }
 long linea_gpu_reduce_axes_retained(unsigned long predecessor, unsigned long input, unsigned long output,
                                  unsigned long kernel, unsigned long input_shape_at, unsigned long kept_shape_at,
-                                 unsigned long rank, unsigned long initial_bits) {
+                                 unsigned long rank, unsigned long initial_bits, unsigned long flags) {
     (void)predecessor;
-    return linea_gpu_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits);
-}
-
-long linea_gpu_sum_softmax_weights(unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank) {
-    return linea_gpu_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, 0);
-}
-
-long linea_gpu_sum_softmax_weights_after(unsigned long predecessor, unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank) {
-    (void)predecessor;
-    return linea_gpu_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, 0);
-}
-
-long linea_gpu_sum_masked_softmax_weights_after(unsigned long predecessor, unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank) {
-    return linea_gpu_sum_softmax_weights_after(predecessor, input, output, kernel, input_shape_at, kept_shape_at, rank);
+    return linea_gpu_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, flags);
 }
 
 long linea_gpu_compact_pending(unsigned long input, unsigned long mask, unsigned long output,

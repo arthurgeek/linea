@@ -1059,8 +1059,8 @@ static void native_axis_reduction_selection(void) {
         const long input = linea_gpu_buffer_new((uintptr_t)d, 64), output = linea_gpu_buffer_new((uintptr_t)d, 16);
         REQUIRE(input > 0 && output > 0);
         long job = scenario >= 3
-            ? linea_gpu_reduce_axes((uintptr_t)input, (uintptr_t)output, (uintptr_t)&kernel, (uintptr_t)shape, (uintptr_t)kept, 2, 0)
-            : linea_gpu_sum_softmax_weights((uintptr_t)input, (uintptr_t)output, (uintptr_t)&kernel, (uintptr_t)shape, (uintptr_t)kept, 2);
+            ? linea_gpu_reduce_axes((uintptr_t)input, (uintptr_t)output, (uintptr_t)&kernel, (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0)
+            : linea_gpu_reduce_axes((uintptr_t)input, (uintptr_t)output, (uintptr_t)&kernel, (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0x80000000u);
         REQUIRE(job > 0);
         const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
         REQUIRE(submission->kernel && !strcmp(submission->kernel->entry,
@@ -3602,33 +3602,35 @@ static void axis_reduce_checks_geometry_before_dispatch(void) {
     const uint64_t source[] = {4, 4}, output_shape[] = {4, 1};
     const uint64_t short_source[] = {4, 2}, impossible_output[] = {2, 2}, empty_source[] = {4, 0};
     const unsigned long from = (uintptr_t)source, kept = (uintptr_t)output_shape;
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)short_source, kept, 2, 0) == -EINVAL);
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, (uintptr_t)impossible_output, 2, 0) == -EINVAL);
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)empty_source, kept, 2, 0) == -EINVAL);
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, UINT32_MAX, 0) == -EOVERFLOW);
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, 0, kept, 2, 0) == -EINVAL);
-    REQUIRE(linea_gpu_sum_softmax_weights((unsigned long)input, (unsigned long)output, handle, (uintptr_t)short_source, kept, 2) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)short_source, kept, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, (uintptr_t)impossible_output, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)empty_source, kept, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, UINT32_MAX, 0, 0) == -EOVERFLOW);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, 0, kept, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 1) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 0x100000000ul) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)short_source, kept, 2, 0, 0x80000000u) == -EINVAL);
     state.fail_cpu = state.cpu_calls + 1;
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0) == -ENOMEM);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 0) == -ENOMEM);
     state.fail_cpu = 0;
-    const long folded = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0);
+    const long folded = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 0);
     REQUIRE(folded > 0 && linea_gpu_wait((unsigned long)folded) == 0);
     REQUIRE(state.push_bytes == 16 && state.push_words[1] == 1 && state.push_words[2] == 4);
     linea_gpu_submission_drop((unsigned long)folded);
     const uint64_t columns[] = {1, 4};
-    const long column_fold = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, (uintptr_t)columns, 2, 0);
+    const long column_fold = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, (uintptr_t)columns, 2, 0, 0);
     REQUIRE(column_fold > 0 && linea_gpu_wait((unsigned long)column_fold) == 0);
     REQUIRE(state.push_words[1] == 4 && state.push_words[2] == 4);
     linea_gpu_submission_drop((unsigned long)column_fold);
     const uint64_t plane[] = {2, 2, 4}, middle[] = {1, 2, 1};
     const long irregular_output = linea_gpu_buffer_new((unsigned long)d, 8);
     REQUIRE(irregular_output > 0);
-    const long irregular = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)irregular_output, handle, (uintptr_t)plane, (uintptr_t)middle, 3, 0);
+    const long irregular = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)irregular_output, handle, (uintptr_t)plane, (uintptr_t)middle, 3, 0, 0);
     REQUIRE(irregular > 0 && linea_gpu_wait((unsigned long)irregular) == 0);
     REQUIRE(state.push_words[1] == 3 && state.push_words[2] == 8);
     linea_gpu_submission_drop((unsigned long)irregular);
     linea_gpu_buffer_drop((unsigned long)irregular_output);
-    const long compensated = linea_gpu_sum_softmax_weights((unsigned long)input, (unsigned long)output, handle, from, kept, 2);
+    const long compensated = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 0x80000000u);
     REQUIRE(compensated > 0 && linea_gpu_wait((unsigned long)compensated) == 0);
     REQUIRE(state.push_bytes == 16 && state.push_words[2] == 0x80000004u && state.push_words[3] == 0);
     linea_gpu_submission_drop((unsigned long)compensated);
@@ -4829,7 +4831,7 @@ static void gather_can_follow_a_pending_producer(int retained) {
     }
 }
 
-static void softmax_weight_dispatch_failures(void) {
+static void compensated_axis_dispatch_failures(void) {
     const struct {
         const char *stage;
         unsigned cached;
@@ -4854,8 +4856,8 @@ static void softmax_weight_dispatch_failures(void) {
         const unsigned cpu = state.cpu_live, handles = state.live;
         if (failures[i].stage) inject(failures[i].stage, 1);
         else state.fail_cpu = state.cpu_calls + 1;
-        REQUIRE(linea_gpu_sum_softmax_weights((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel,
-            (uintptr_t)shape, (uintptr_t)kept, 3) == -ENOMEM);
+        REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel,
+            (uintptr_t)shape, (uintptr_t)kept, 3, 0, 0x80000000u) == -ENOMEM);
         dispatch_clean(cpu + failures[i].cached, handles + 3 * failures[i].cached);
         lock_state();
         state.fail_name = NULL;
@@ -4868,8 +4870,8 @@ static void softmax_weight_dispatch_failures(void) {
         REQUIRE(memcmp(observed_input, input_words, sizeof(input_words)) == 0);
         REQUIRE(memcmp(observed_output, output_words, sizeof(output_words)) == 0);
 
-        const long job = linea_gpu_sum_softmax_weights((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel,
-            (uintptr_t)shape, (uintptr_t)kept, 3);
+        const long job = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel,
+            (uintptr_t)shape, (uintptr_t)kept, 3, 0, 0x80000000u);
         REQUIRE(job > 0);
         wait_started();
         const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
@@ -4885,8 +4887,6 @@ static void softmax_weight_dispatch_failures(void) {
 }
 
 static void axis_reduce_can_follow_a_pending_map(int compensation) {
-    long (*sum)(unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long) =
-        compensation == 2 ? linea_gpu_sum_masked_softmax_weights_after : linea_gpu_sum_softmax_weights_after;
     const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
     const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
     const uint64_t source[] = {4, 4}, output_shape[] = {4, 1};
@@ -4899,18 +4899,11 @@ static void axis_reduce_can_follow_a_pending_map(int compensation) {
     REQUIRE(first > 0);
     const unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
     inject("QueueSubmit", 1);
-    if (compensation) {
-        REQUIRE(sum((unsigned long)first, (unsigned long)mapped, (unsigned long)output,
-                    (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)output_shape, 2) == -ENOMEM);
-    } else {
-        REQUIRE(linea_gpu_reduce_axes_after((unsigned long)first, (unsigned long)mapped, (unsigned long)output,
-                (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)output_shape, 2, 0) == -ENOMEM);
-    }
-    const long folded = compensation
-        ? sum((unsigned long)first, (unsigned long)mapped, (unsigned long)output,
-                (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)output_shape, 2)
-        : linea_gpu_reduce_axes_after((unsigned long)first, (unsigned long)mapped, (unsigned long)output,
-                (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)output_shape, 2, 0);
+    const unsigned long flags = compensation == 2 ? 0xc0000000u : compensation == 1 ? 0x80000000u : 0;
+    REQUIRE(linea_gpu_reduce_axes_after((unsigned long)first, (unsigned long)mapped, (unsigned long)output,
+            (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)output_shape, 2, 0, flags) == -ENOMEM);
+    const long folded = linea_gpu_reduce_axes_after((unsigned long)first, (unsigned long)mapped, (unsigned long)output,
+            (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)output_shape, 2, 0, flags);
     REQUIRE(folded > 0);
     REQUIRE(state.push_words[1] == 1 && state.push_words[2] == (compensation == 2 ? 0xc0000004u : compensation == 1 ? 0x80000004u : 4u));
     const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)folded;
@@ -5012,12 +5005,12 @@ static void retained_fold_leaves_the_original_chain_available(int pair) {
     REQUIRE(first > 0);
     REQUIRE(linea_gpu_submission_retain_output((unsigned long)first, (unsigned long)mapped) == 0);
     REQUIRE(linea_gpu_reduce_axes_retained((unsigned long)first, (unsigned long)input, (unsigned long)output, (uintptr_t)&binary,
-            (uintptr_t)shape, (uintptr_t)kept, 2, 0) == -EINVAL);
+            (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0) == -EINVAL);
     inject("QueueSubmit", 1);
     REQUIRE(linea_gpu_reduce_axes_retained((unsigned long)first, (unsigned long)mapped, (unsigned long)output, (uintptr_t)&binary,
-            (uintptr_t)shape, (uintptr_t)kept, 2, 0) == -ENOMEM);
+            (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0) == -ENOMEM);
     const long folded = linea_gpu_reduce_axes_retained((unsigned long)first, (unsigned long)mapped, (unsigned long)output, (uintptr_t)&binary,
-            (uintptr_t)shape, (uintptr_t)kept, 2, 0);
+            (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0);
     REQUIRE(folded > 0);
     const long branch = buffer(d);
     REQUIRE(linea_gpu_submission_retain_output((unsigned long)first, (unsigned long)mapped) == 0);
@@ -5136,7 +5129,7 @@ static void empty_axis_reduce_preserves_pending_failure(int retained) {
         REQUIRE(skipped > 0);
         const uint64_t kept[] = {2, seed_output};
         const long folded = (retained ? linea_gpu_reduce_axes_retained : linea_gpu_reduce_axes_after)((unsigned long)skipped, (unsigned long)empty, (unsigned long)output,
-                (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)kept, 2, 0);
+                (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)kept, 2, 0, 0);
         REQUIRE(folded > 0);
         linea_gpu_buffer_drop((unsigned long)mapped);
         linea_gpu_buffer_drop((unsigned long)empty);
@@ -8211,7 +8204,7 @@ int main(int argc, char **argv) {
         broadcast_preserves_pending_dependencies(1);
         gather_can_follow_a_pending_producer(0);
         gather_can_follow_a_pending_producer(1);
-        softmax_weight_dispatch_failures();
+        compensated_axis_dispatch_failures();
         axis_reduce_can_follow_a_pending_map(0);
         axis_reduce_can_follow_a_pending_map(1);
         axis_reduce_can_follow_a_pending_map(2);

@@ -93,17 +93,11 @@ extern fn linea_gpu_store_scalar_after(predecessor: UInt64, input: UInt64, outpu
 
 extern fn linea_gpu_broadcast_retained(predecessor: UInt64, input: UInt64, output: UInt64, shape_at: UInt64, strides_at: UInt64, rank: UInt64, element_bytes: UInt64) -> Int64
 
-extern fn linea_gpu_reduce_axes(input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64) -> Int64
+extern fn linea_gpu_reduce_axes(input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64, flags: UInt64) -> Int64
 
-extern fn linea_gpu_reduce_axes_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64) -> Int64
+extern fn linea_gpu_reduce_axes_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64, flags: UInt64) -> Int64
 
-extern fn linea_gpu_reduce_axes_retained(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64) -> Int64
-
-extern fn linea_gpu_sum_softmax_weights(input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64) -> Int64
-
-extern fn linea_gpu_sum_softmax_weights_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64) -> Int64
-
-extern fn linea_gpu_sum_masked_softmax_weights_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64) -> Int64
+extern fn linea_gpu_reduce_axes_retained(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64, flags: UInt64) -> Int64
 
 extern fn linea_gpu_scan_axis(input: UInt64, output: UInt64, kernel: UInt64, width: UInt64, stride: UInt64, initial_bits: UInt64, exclusive: UInt64) -> Int64
 
@@ -910,11 +904,14 @@ fn submit_gpu_broadcast_after[B: GpuResidentBuffer, let rank: UInt64](predecesso
 fn submit_gpu_axis_reduce[B: GpuResidentBuffer, let rank: UInt64](input: B, output: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], initial_bits: UInt64, compensated: Bool) -> Int64 {
     let input_at = slice_address(input_shape.as_slice())
     let kept_at = slice_address(kept_shape.as_slice())
-    if compensated {
-        linea_gpu_sum_softmax_weights(gpu_identity(input), gpu_identity(output), kernel.handle, address.raw(input_at), address.raw(kept_at), rank)
-    } else {
-        linea_gpu_reduce_axes(gpu_identity(input), gpu_identity(output), kernel.handle, address.raw(input_at), address.raw(kept_at), rank, initial_bits)
-    }
+    let flags = axis_flags(
+        if compensated {
+            .Compensated
+        } else {
+            .Advance
+        },
+    )
+    linea_gpu_reduce_axes(gpu_identity(input), gpu_identity(output), kernel.handle, address.raw(input_at), address.raw(kept_at), rank, initial_bits, flags)
 }
 
 internal enum IndexedColumns {
@@ -923,37 +920,27 @@ internal enum IndexedColumns {
     Place,
 }
 
+// The low thirty bits carry the extent. Only the device fold interprets
+// its high bits. Filtering negative zero leaves positive zero in the sum.
+fn axis_flags(mode: AxisSubmission) -> UInt64 {
+    match read mode {
+        Advance => 0,
+        Retained => 0,
+        Compensated => 2147483648,
+        CompensatedExceptNegativeZero => 3221225472,
+    }
+}
+
 @derive(Equatable)
 internal enum AxisSubmission {
     Advance,
     Compensated,
-    MaskedCompensated,
+    CompensatedExceptNegativeZero,
     Retained,
 }
 
 fn submit_gpu_axis_reduce_after[B: GpuResidentBuffer, let rank: UInt64](predecessor: UInt64, input: B, output: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], initial_bits: UInt64, mode: AxisSubmission) -> Int64 {
-    if mode == .MaskedCompensated {
-        return linea_gpu_sum_masked_softmax_weights_after(
-            predecessor,
-            gpu_identity(input),
-            gpu_identity(output),
-            kernel.handle,
-            address.raw(slice_address(input_shape.as_slice())),
-            address.raw(slice_address(kept_shape.as_slice())),
-            rank,
-        )
-    }
-    if mode == .Compensated {
-        return linea_gpu_sum_softmax_weights_after(
-            predecessor,
-            gpu_identity(input),
-            gpu_identity(output),
-            kernel.handle,
-            address.raw(slice_address(input_shape.as_slice())),
-            address.raw(slice_address(kept_shape.as_slice())),
-            rank,
-        )
-    }
+    let flags = axis_flags(mode)
     if mode == .Retained {
         return linea_gpu_reduce_axes_retained(
             predecessor,
@@ -964,6 +951,7 @@ fn submit_gpu_axis_reduce_after[B: GpuResidentBuffer, let rank: UInt64](predeces
             address.raw(slice_address(kept_shape.as_slice())),
             rank,
             initial_bits,
+            flags,
         )
     }
     linea_gpu_reduce_axes_after(
@@ -975,6 +963,7 @@ fn submit_gpu_axis_reduce_after[B: GpuResidentBuffer, let rank: UInt64](predeces
         address.raw(slice_address(kept_shape.as_slice())),
         rank,
         initial_bits,
+        flags,
     )
 }
 

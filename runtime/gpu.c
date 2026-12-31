@@ -6242,20 +6242,14 @@ static long axis_regular_stride(const uint64_t *input_shape, const uint64_t *kep
     return regular ? (long)reduction_stride : 0;
 }
 
-enum axis_reduction_mode {
-    AXIS_REDUCTION_ORDERED,
-    AXIS_REDUCTION_COMPENSATED,
-    AXIS_REDUCTION_MASKED_COMPENSATED
-};
-
 static long submit_reduce_axes(unsigned long input, unsigned long output, unsigned long kernel,
                                unsigned long input_shape_at, unsigned long kept_shape_at,
-                               unsigned long rank, unsigned long initial_bits, enum axis_reduction_mode mode, struct gpu_submission *prior,
+                               unsigned long rank, unsigned long initial_bits, unsigned long flags, struct gpu_submission *prior,
                                struct gpu_submission *saved) {
     const struct gpu_buffer *source = (const struct gpu_buffer *)(uintptr_t)input;
     const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
     if (!source || !target || !kernel || source->device != target->device ||
-        source->bytes % 4 || target->bytes % 4 || initial_bits > UINT32_MAX ||
+        source->bytes % 4 || target->bytes % 4 || initial_bits > UINT32_MAX || flags > UINT32_MAX || (flags & 0x3fffffffu) ||
         (rank && (!input_shape_at || !kept_shape_at))) return -EINVAL;
     const unsigned long input_count = source->bytes / 4;
     const unsigned long output_count = target->bytes / 4;
@@ -6267,11 +6261,8 @@ static long submit_reduce_axes(unsigned long input, unsigned long output, unsign
     if (image.input_bytes != 4 || image.right_bytes != 4 || image.output_bytes != 4) return -EINVAL;
     image.linear_grid = 1;
     image.tune_workgroup = 0;
-    // Input count fits in 30 bits. Bit 31 selects compensation; bit 30
-    // additionally admits the private masked-softmax weight marker.
-    uint32_t flags = mode == AXIS_REDUCTION_ORDERED ? 0 : 0x80000000u;
-    if (mode == AXIS_REDUCTION_MASKED_COMPENSATED) flags |= 0x40000000u;
-    uint32_t push[4] = { (uint32_t)output_count, (uint32_t)rank, flags, (uint32_t)initial_bits };
+    // The device program owns the two high bits. The low 30 carry the reduction extent.
+    uint32_t push[4] = { (uint32_t)output_count, (uint32_t)rank, (uint32_t)flags, (uint32_t)initial_bits };
     const uint64_t *input_shape = (const uint64_t *)(uintptr_t)input_shape_at;
     const uint64_t *kept_shape = (const uint64_t *)(uintptr_t)kept_shape_at;
     unsigned long kept_count = 1;
@@ -6327,49 +6318,26 @@ static long submit_reduce_axes(unsigned long input, unsigned long output, unsign
 
 long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned long kernel,
                            unsigned long input_shape_at, unsigned long kept_shape_at,
-                           unsigned long rank, unsigned long initial_bits) {
-    return submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, AXIS_REDUCTION_ORDERED, NULL, NULL);
+                           unsigned long rank, unsigned long initial_bits, unsigned long flags) {
+    return submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, flags, NULL, NULL);
 }
 
 long linea_gpu_reduce_axes_after(unsigned long predecessor, unsigned long input, unsigned long output,
                                  unsigned long kernel, unsigned long input_shape_at, unsigned long kept_shape_at,
-                                 unsigned long rank, unsigned long initial_bits) {
+                                 unsigned long rank, unsigned long initial_bits, unsigned long flags) {
     if (!predecessor) return -EINVAL;
     struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    const long result = submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, AXIS_REDUCTION_ORDERED, prior, NULL);
+    const long result = submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, flags, prior, NULL);
     if (result >= 0) submission_release(prior);
     return result;
 }
 
 long linea_gpu_reduce_axes_retained(unsigned long predecessor, unsigned long input, unsigned long output,
                                  unsigned long kernel, unsigned long input_shape_at, unsigned long kept_shape_at,
-                                 unsigned long rank, unsigned long initial_bits) {
+                                 unsigned long rank, unsigned long initial_bits, unsigned long flags) {
     if (!predecessor) return -EINVAL;
     struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    const long result = submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, AXIS_REDUCTION_ORDERED, NULL, prior);
-    if (result >= 0) submission_release(prior);
-    return result;
-}
-
-long linea_gpu_sum_softmax_weights(unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank) {
-    return submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, 0, AXIS_REDUCTION_COMPENSATED, NULL, NULL);
-}
-
-long linea_gpu_sum_softmax_weights_after(unsigned long predecessor, unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank) {
-    if (!predecessor) return -EINVAL;
-    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    const long result = submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, 0, AXIS_REDUCTION_COMPENSATED, prior, NULL);
-    if (result >= 0) submission_release(prior);
-    return result;
-}
-
-long linea_gpu_sum_masked_softmax_weights_after(unsigned long predecessor, unsigned long input, unsigned long output, unsigned long kernel,
-                                    unsigned long input_shape_at, unsigned long kept_shape_at, unsigned long rank) {
-    if (!predecessor) return -EINVAL;
-    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    const long result = submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, 0, AXIS_REDUCTION_MASKED_COMPENSATED, prior, NULL);
+    const long result = submit_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, flags, NULL, prior);
     if (result >= 0) submission_release(prior);
     return result;
 }

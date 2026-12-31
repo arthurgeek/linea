@@ -152,7 +152,7 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, Float32, rank] 
             let totals = weights.reduce_pending_axes([axis], 0.0, tensor.add_elements, compensated: true)?
             return totals.then_broadcast_zip_retained(retained_weights, normalize_logit)
         }
-        let totals = weights.into_operand().queue_fold([axis], 0.0, tensor.add_elements, .MaskedCompensated)?
+        let totals = weights.into_operand().queue_fold([axis], 0.0, tensor.add_elements, .CompensatedExceptNegativeZero)?
         totals.then_broadcast_zip_retained(retained_weights, normalize_masked_logit)
     }
 

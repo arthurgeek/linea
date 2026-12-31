@@ -8,7 +8,7 @@
     %three = spirv.Constant 3 : i32
     %sign = spirv.Constant -2147483648 : i32
     %count_mask = spirv.Constant 1073741823 : i32
-    %masked_flag = spirv.Constant 1073741824 : i32
+    %skip_negative_zero_flag = spirv.Constant 1073741824 : i32
     %width = spirv.Constant 64 : i32
     %invocation = spirv.mlir.addressof @element_global : !spirv.ptr<vector<3xi32>, Input>
     %ids = spirv.Load "Input" %invocation : vector<3xi32>
@@ -29,8 +29,8 @@
       %initial = spirv.Load "PushConstant" %initial_ptr : i32
       %compensated = spirv.BitwiseAnd %group_flags, %sign : i32
       %use_correction = spirv.INotEqual %compensated, %z : i32
-      %masked = spirv.BitwiseAnd %group_flags, %masked_flag : i32
-      %skip_excluded = spirv.INotEqual %masked, %z : i32
+      %filter = spirv.BitwiseAnd %group_flags, %skip_negative_zero_flag : i32
+      %skip_excluded = spirv.INotEqual %filter, %z : i32
       spirv.Store "Function" %accumulator, %initial : i32
       spirv.Store "Function" %correction, %z : i32
       %nonempty = spirv.INotEqual %group_count, %z : i32
@@ -53,16 +53,16 @@ $local$          %source = spirv.IAdd %base, %local : i32
           spirv.mlir.selection {
             spirv.BranchConditional %use_correction, ^compensate, ^ordered
           ^compensate:
-            // Only the explicitly masked softmax mode uses negative zero
-            // as an exclusion marker. Do not touch either accumulator.
-            %marker = spirv.IEqual %value, %sign : i32
-            %skip = spirv.LogicalAnd %skip_excluded, %marker : i1
+            // An explicit filter excludes negative zero from both accumulators.
+            // Positive zero still participates in the recurrence.
+            %negative_zero = spirv.IEqual %value, %sign : i32
+            %skip = spirv.LogicalAnd %skip_excluded, %negative_zero : i1
             spirv.mlir.selection {
               spirv.BranchConditional %skip, ^excluded, ^accumulate
             ^excluded:
               spirv.Branch ^term_done
             ^accumulate:
-              // Softmax supplies strict Float32 addition as the combine function.
+              // Compensated folds require strict Float32 addition.
               // Negate the right operand for each compensated subtraction.
               %lost = spirv.Load "Function" %correction : i32
               %negative_lost = spirv.BitwiseXor %lost, %sign : i32
