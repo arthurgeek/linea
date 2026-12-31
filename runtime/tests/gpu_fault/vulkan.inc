@@ -243,7 +243,6 @@ static VkResult VKAPI_CALL fake_CreateComputePipelines(VkDevice device, VkPipeli
     unsigned width = 64;
     if (length >= 3 && strcmp(entry + length - 3, "_32") == 0) width = 32;
     if (length >= 4 && strcmp(entry + length - 4, "_128") == 0) width = 128;
-    if (!strcmp(entry, "linea_matmul_tiled64")) width = 128;
     if (width == state.refused_width) {
         ++state.refused_width_attempts;
         r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -253,8 +252,6 @@ static VkResult VKAPI_CALL fake_CreateComputePipelines(VkDevice device, VkPipeli
         struct object *pipeline = &state.objects[ID(*pPipelines)];
         pipeline->local_width = width;
         if (!strcmp(entry, "linea_matmul_tiled")) pipeline->matrix_cells_per_lane = 4;
-        if (!strcmp(entry, "linea_matmul_tiled32")) pipeline->matrix_cells_per_lane = 16;
-        if (!strcmp(entry, "linea_matmul_tiled64")) pipeline->matrix_cells_per_lane = 32;
     }
     return r;
 }

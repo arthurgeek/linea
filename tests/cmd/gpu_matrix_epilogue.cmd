@@ -5,14 +5,13 @@ native addition and request Int64 for bit-preserving negation.
 
   $ linea build -O3 --keep "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin" -o product
   $ for image in product.gpu-*_matmul_map*.spv; do
+  >   case "$image" in *.spv.*.spv) continue;; esac
   >   spirv-dis "$image" > "$image.dis" || exit
   >   case "$image" in
   >     *.guarded.spv|*.guarded-fma.spv)
-  >       entries=5; stores=53; epilogue="%linea_native_entry"
+  >       entries=3; stores=5; epilogue="%linea_native_entry"
   >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_classify"' "$image.dis" || exit
   >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_tiled"' "$image.dis" || exit
-  >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_tiled32"' "$image.dis" || exit
-  >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_tiled64"' "$image.dis" || exit
   >       ;;
   >     *) entries=1; stores=1; epilogue="%(linea_f64_entry|linea_native_entry|linea_dev[0-9]+)" ;;
   >   esac

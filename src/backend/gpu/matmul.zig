@@ -222,37 +222,18 @@ test "accelerated classifier guards the finite matrix envelope independently" {
 pub fn writeClassified(w: *std.Io.Writer, epilogue: ?[]const u8) !void {
     try writeClassifier(w, false);
     if (epilogue == null) try writeClassifier(w, true);
-    try writeTiled(w, epilogue, @embedFile("matmul_tiled.mlir"), .{ .rows = 2, .columns = 2, .lane_rows = 8, .lane_columns = 8 }, .ordinary);
-    try writeTiled(w, epilogue, @embedFile("matmul_cooperative.mlir"), .{ .rows = 4, .columns = 4, .lane_rows = 8, .lane_columns = 8 }, .ordinary);
-    try writeTiled(w, epilogue, @embedFile("matmul_cooperative.mlir"), .{ .rows = 4, .columns = 8, .lane_rows = 16, .lane_columns = 8 }, .ordinary);
+    try writeTiled(w, epilogue, .ordinary);
     try arithmetic.writeModes(w, .guarded, "linea_matmul_classify");
     if (epilogue == null) try arithmetic.writeModes(w, .guarded, "linea_matmul_classify_accelerated");
     try arithmetic.writeModes(w, .guarded, "linea_matmul_tiled");
-    try arithmetic.writeModes(w, .guarded, "linea_matmul_tiled32");
-    try arithmetic.writeModes(w, .guarded, "linea_matmul_tiled64");
 }
 
-fn tiledEntry(extent: usize, layout: Layout) []const u8 {
-    return switch (extent) {
-        16 => switch (layout) {
-            .ordinary => "linea_matmul_tiled",
-            .right => "linea_matmul_tiled_rhs_transposed",
-            .left => "linea_matmul_tiled_lhs_transposed",
-            .both => "linea_matmul_tiled_both_transposed",
-        },
-        32 => switch (layout) {
-            .ordinary => "linea_matmul_tiled32",
-            .right => "linea_matmul_tiled32_rhs_transposed",
-            .left => "linea_matmul_tiled32_lhs_transposed",
-            .both => "linea_matmul_tiled32_both_transposed",
-        },
-        64 => switch (layout) {
-            .ordinary => "linea_matmul_tiled64",
-            .right => "linea_matmul_tiled64_rhs_transposed",
-            .left => "linea_matmul_tiled64_lhs_transposed",
-            .both => "linea_matmul_tiled64_both_transposed",
-        },
-        else => unreachable,
+fn tiledEntry(layout: Layout) []const u8 {
+    return switch (layout) {
+        .ordinary => "linea_matmul_tiled",
+        .right => "linea_matmul_tiled_rhs_transposed",
+        .left => "linea_matmul_tiled_lhs_transposed",
+        .both => "linea_matmul_tiled_both_transposed",
     };
 }
 
@@ -264,8 +245,8 @@ test "matrix layouts select both transposed operand indices" {
     try std.testing.expect(std.mem.indexOf(u8, shader, "@linea_batched_matmul_lhs_transposed") != null);
     try std.testing.expect(std.mem.indexOf(u8, shader, "@linea_batched_matmul_both_transposed") != null);
     try std.testing.expect(std.mem.indexOf(u8, shader, "%left_relative = spirv.IMul %k, %rows : i32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, shader, "@linea_matmul_tiled32_lhs_transposed") != null);
-    try std.testing.expect(std.mem.indexOf(u8, shader, "@linea_matmul_tiled64_both_transposed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shader, "@linea_matmul_tiled_lhs_transposed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shader, "@linea_matmul_tiled_both_transposed") != null);
 }
 
 pub fn writeTransposed(w: *std.Io.Writer, profile: arithmetic.Profile) !void {
@@ -273,63 +254,38 @@ pub fn writeTransposed(w: *std.Io.Writer, profile: arithmetic.Profile) !void {
         try writeProduct(w, profile, Bindings.homogeneous(.narrow), null, true, layout, false);
         if (profile != .software) try arithmetic.writeModes(w, profile, layout.entry());
         if (profile != .guarded) continue;
-        try writeTiled(w, null, @embedFile("matmul_tiled.mlir"), .{ .rows = 2, .columns = 2, .lane_rows = 8, .lane_columns = 8 }, layout);
-        try writeTiled(w, null, @embedFile("matmul_cooperative.mlir"), .{ .rows = 4, .columns = 4, .lane_rows = 8, .lane_columns = 8 }, layout);
-        try writeTiled(w, null, @embedFile("matmul_cooperative.mlir"), .{ .rows = 4, .columns = 8, .lane_rows = 16, .lane_columns = 8 }, layout);
-        for ([_]usize{ 16, 32, 64 }) |extent| try arithmetic.writeModes(w, .guarded, tiledEntry(extent, layout));
+        try writeTiled(w, null, layout);
+        try arithmetic.writeModes(w, .guarded, tiledEntry(layout));
     }
 }
 
-fn writeLeftIndices(w: *std.Io.Writer, cooperative: bool, transposed: bool) !void {
-    if (cooperative) {
-        if (transposed) {
-            try w.writeAll("          %left_size = spirv.IMul %rows, %inner : i32\n          %left_base = spirv.IMul %batch, %left_size : i32\n          %local_base = spirv.UMod %row_base, %rows : i32\n          %arow = spirv.IAdd %local_base, %ar : i32\n          %ak = spirv.IAdd %base, %ac : i32\n          %aoffset = spirv.IMul %ak, %rows : i32\n          %arelative = spirv.IAdd %aoffset, %arow : i32\n          %ai = spirv.IAdd %left_base, %arelative : i32\n");
-        } else try w.writeAll("          %arow = spirv.IAdd %row_base, %ar : i32\n          %aoffset = spirv.IMul %arow, %inner : i32\n          %ak = spirv.IAdd %base, %ac : i32\n          %ai = spirv.IAdd %aoffset, %ak : i32\n");
-    } else if (transposed) {
+fn writeLeftIndices(w: *std.Io.Writer, transposed: bool) !void {
+    if (transposed) {
         try w.writeAll("      %left_size = spirv.IMul %rows, %inner : i32\n      %left_base = spirv.IMul %batch, %left_size : i32\n      %local_row0 = spirv.UMod %row0, %rows : i32\n      %local_row1 = spirv.UMod %row1, %rows : i32\n      %left_offset = spirv.IMul %k, %rows : i32\n      %left_k = spirv.IAdd %left_base, %left_offset : i32\n      %ak0 = spirv.IAdd %left_k, %local_row0 : i32\n      %ak1 = spirv.IAdd %left_k, %local_row1 : i32\n");
     } else try w.writeAll("      %ak0 = spirv.IAdd %left0, %k : i32\n      %ak1 = spirv.IAdd %left1, %k : i32\n");
 }
 
-fn writeRightIndices(w: *std.Io.Writer, cooperative: bool, right_transposed: bool) !void {
-    if (cooperative) {
-        try w.writeAll("          %bcol = spirv.IAdd %col_base, %bc : i32\n");
-        if (right_transposed) {
-            try w.writeAll("          %boffset_relative = spirv.IMul %bcol, %inner : i32\n          %brelative = spirv.IAdd %boffset_relative, %bk : i32\n");
-        } else {
-            try w.writeAll("          %boffset_relative = spirv.IMul %bk, %columns : i32\n          %brelative = spirv.IAdd %boffset_relative, %bcol : i32\n");
-        }
-        try w.writeAll("          %bi = spirv.IAdd %right_base, %brelative : i32\n");
-    } else if (right_transposed) {
+fn writeRightIndices(w: *std.Io.Writer, right_transposed: bool) !void {
+    if (right_transposed) {
         try w.writeAll("      %bcol0 = spirv.IMul %col0, %inner : i32\n      %bcol1 = spirv.IMul %col1, %inner : i32\n      %bk = spirv.IAdd %right_base, %k : i32\n      %bk0 = spirv.IAdd %bk, %bcol0 : i32\n      %bk1 = spirv.IAdd %bk, %bcol1 : i32\n");
     } else {
         try w.writeAll("      %bk_relative = spirv.IMul %k, %columns : i32\n      %bk = spirv.IAdd %right_base, %bk_relative : i32\n      %bk0 = spirv.IAdd %bk, %col0 : i32\n      %bk1 = spirv.IAdd %bk, %col1 : i32\n");
     }
 }
 
-const Tile = struct {
-    rows: usize,
-    columns: usize,
-    lane_rows: usize,
-    lane_columns: usize,
-
-    fn extent(self: Tile) usize {
-        std.debug.assert(self.rows * self.lane_rows == self.columns * self.lane_columns);
-        return self.rows * self.lane_rows;
-    }
-};
-
-fn writeTiled(w: *std.Io.Writer, epilogue: ?[]const u8, template: []const u8, tile: Tile, layout: Layout) !void {
+fn writeTiled(w: *std.Io.Writer, epilogue: ?[]const u8, layout: Layout) !void {
+    const tile = .{ .rows = 2, .columns = 2, .lane_rows = 8, .lane_columns = 8 };
     const Field = enum { entry, layout_suffix, left_indices, right_indices, left_load_coordinates, right_load_coordinates, extent, words, lanes, cells, lane_columns, variables, initialize, coordinates, operands, step, output_rows, store };
-    const words = tile.extent() * 16;
-    var parts = std.mem.splitScalar(u8, template, '$');
+    const words = 16 * 16;
+    var parts = std.mem.splitScalar(u8, @embedFile("matmul_tiled.mlir"), '$');
     try w.writeAll(parts.first());
     while (parts.next()) |field| {
         const section = std.meta.stringToEnum(Field, field).?;
         switch (section) {
-            .entry => try w.writeAll(tiledEntry(tile.extent(), layout)),
+            .entry => try w.writeAll(tiledEntry(layout)),
             .layout_suffix => try w.writeAll(layout.suffix()),
-            .left_indices => try writeLeftIndices(w, tile.extent() != 16, layout.leftTransposed()),
-            .right_indices => try writeRightIndices(w, tile.extent() != 16, layout.rightTransposed()),
+            .left_indices => try writeLeftIndices(w, layout.leftTransposed()),
+            .right_indices => try writeRightIndices(w, layout.rightTransposed()),
             .left_load_coordinates => {
                 if (layout.leftTransposed()) {
                     try w.writeAll("        %ar = spirv.UMod %item, %tile_extent : i32\n        %ac = spirv.UDiv %item, %tile_extent : i32\n        %left_row = spirv.IMul %ar, %sixteen : i32\n        %left_index = spirv.IAdd %left_row, %ac : i32\n");
@@ -346,7 +302,7 @@ fn writeTiled(w: *std.Io.Writer, epilogue: ?[]const u8, template: []const u8, ti
                 }
                 try w.print("        %right_slot = spirv.AccessChain %shared_right[%{s}] : !spirv.ptr<!spirv.array<{d} x f32>, Workgroup>, i32 -> !spirv.ptr<f32, Workgroup>\n", .{ if (layout.rightTransposed()) "right_index" else "item", words });
             },
-            .extent => try w.print("{d}", .{tile.extent()}),
+            .extent => try w.print("{d}", .{16}),
             .words => try w.print("{d}", .{words}),
             .lanes => try w.print("{d}", .{tile.lane_rows * tile.lane_columns}),
             .cells => try w.print("{d}", .{tile.rows * tile.columns}),
@@ -383,7 +339,7 @@ fn writeTiled(w: *std.Io.Writer, epilogue: ?[]const u8, template: []const u8, ti
             },
             else => {},
         }
-        const count = switch (section) {
+        const count: usize = switch (section) {
             .variables, .initialize, .step, .store => tile.rows * tile.columns,
             .output_rows => tile.rows,
             else => 0,

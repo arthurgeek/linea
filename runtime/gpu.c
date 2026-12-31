@@ -1848,42 +1848,19 @@ static void execution_finish_measurement(struct gpu_submission *s, uint64_t fini
 static unsigned pipeline_cache_misses(struct gpu_device *d, const void *image, unsigned long image_bytes,
                                        const char *const *entries, unsigned count);
 
-enum { matrix_tile_width = 16, matrix_cooperative_tile_width = 32, matrix_wide_tile_width = 64,
-       matrix_wide_lanes = 128, matrix_wide_shared_bytes = 2 * matrix_wide_tile_width * 16 * 4 };
+enum { matrix_tile_width = 16 };
 
-static uint32_t matrix_tile_extent(const struct gpu_device *d, const uint32_t dimensions[4]) {
-    const uint32_t rows = dimensions[1], inner = dimensions[2], columns = dimensions[3];
-    const VkPhysicalDeviceLimits *limits = &d->properties.limits;
-    /* The larger register tile needs enough independent workgroups to amortize
-     * its larger allocation. The measured dense geometry favors it from 64
-     * complete tiles; smaller and packed products retain the previous path. */
-    if (dimensions[0] == (uint64_t)rows * columns &&
-        dimensions[0] >= 64 * matrix_wide_tile_width * matrix_wide_tile_width && inner >= 256 &&
-        rows % matrix_wide_tile_width == 0 && columns % matrix_wide_tile_width == 0 &&
-        limits->maxComputeWorkGroupInvocations >= matrix_wide_lanes &&
-        limits->maxComputeWorkGroupSize[0] >= matrix_wide_lanes &&
-        limits->maxComputeSharedMemorySize >= matrix_wide_shared_bytes)
-        return matrix_wide_tile_width;
-    return rows % matrix_cooperative_tile_width == 0 && columns % matrix_cooperative_tile_width == 0
-        ? matrix_cooperative_tile_width : matrix_tile_width;
-}
-
-static const char *matrix_tiled_entry(const struct gpu_device *d, const uint32_t dimensions[4], int layout) {
-    static const char *const entries[][4] = {
-        {"linea_matmul_tiled", "linea_matmul_tiled_rhs_transposed", "linea_matmul_tiled_lhs_transposed", "linea_matmul_tiled_both_transposed"},
-        {"linea_matmul_tiled32", "linea_matmul_tiled32_rhs_transposed", "linea_matmul_tiled32_lhs_transposed", "linea_matmul_tiled32_both_transposed"},
-        {"linea_matmul_tiled64", "linea_matmul_tiled64_rhs_transposed", "linea_matmul_tiled64_lhs_transposed", "linea_matmul_tiled64_both_transposed"},
+static const char *matrix_tiled_entry(int layout) {
+    static const char *const entries[] = {
+        "linea_matmul_tiled", "linea_matmul_tiled_rhs_transposed",
+        "linea_matmul_tiled_lhs_transposed", "linea_matmul_tiled_both_transposed",
     };
-    switch (matrix_tile_extent(d, dimensions)) {
-    case matrix_wide_tile_width: return entries[2][layout];
-    case matrix_cooperative_tile_width: return entries[1][layout];
-    default: return entries[0][layout];
-    }
+    return entries[layout];
 }
 
 static unsigned matrix_cold_classifiers(struct gpu_device *d, const void *image, unsigned long image_bytes,
-                                       const uint32_t dimensions[4], int layout) {
-    const char *const entries[] = {"linea_matmul_classify", matrix_tiled_entry(d, dimensions, layout)};
+                                       int layout) {
+    const char *const entries[] = {"linea_matmul_classify", matrix_tiled_entry(layout)};
     return (unsigned)__builtin_popcount(pipeline_cache_misses(d, image, image_bytes, entries, 2));
 }
 
@@ -1898,7 +1875,7 @@ static struct gpu_matrix_plan *matrix_create_plan(struct gpu_device *d, struct g
 static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions[4], uint32_t minimum,
                              const void *image, unsigned long image_bytes, int layout) {
     struct gpu_device *d = s->device;
-    const unsigned cold_entries[] = {0, matrix_cold_classifiers(d, image, image_bytes, dimensions, layout)};
+    const unsigned cold_entries[] = {0, matrix_cold_classifiers(d, image, image_bytes, layout)};
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     int classified = 0;
     if (atomic_load(&d->terminal) || !s->kernel->identity) goto done;
@@ -3052,10 +3029,9 @@ static int matrix_classified_grid(const struct gpu_device *d, const uint32_t pus
     const uint64_t scan = left_words > right_words ? left_words : right_words;
     const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
     const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
-    const uint32_t tile = matrix_tile_extent(d, push);
-    grid->tiled_width = tile == matrix_wide_tile_width ? matrix_wide_lanes : gpu_workgroup_width;
+    grid->tiled_width = gpu_workgroup_width;
     return dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, gpu_workgroup_width, &grid->scan_x, &grid->scan_y) &&
-        dispatch_grid(push[0] / (tile * tile), max_x, max_y, 1, grid->tiled_width, &grid->tiled_x, &grid->tiled_y);
+        dispatch_grid(push[0] / (matrix_tile_width * matrix_tile_width), max_x, max_y, 1, grid->tiled_width, &grid->tiled_x, &grid->tiled_y);
 }
 
 static void record_matrix_classification(struct gpu_submission *s, VkCommandBuffer command, VkDescriptorSet classifier_set,
@@ -3898,9 +3874,6 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
         memcpy(s->metal_dimensions, push_words, 4 * sizeof(uint32_t));
         s->metal_dimensions[4] = (uint32_t)kernel.matrix_layout;
         if (s->profile) s->metal_command_identity = profile_identity();
-        classified_grid.tiled_x = push_words[0] / (64 * 64);
-        classified_grid.tiled_y = 1;
-        classified_grid.tiled_width = 128;
     }
     const int can_classify = classified;
     const struct gpu_launch *ordinary_launch = launch;
@@ -3922,7 +3895,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
 prepare:
     if (classified) {
         GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, native ? "linea_matmul_classify_accelerated" : "linea_matmul_classify", &s->classifier));
-        if (!native) GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, matrix_tiled_entry(d, push_words, kernel.matrix_layout), &s->tiled));
+        if (!native) GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, matrix_tiled_entry(kernel.matrix_layout), &s->tiled));
         const unsigned long indirect_started = native && s->profile ? profile_clock() : 0;
         linea_park_lock(&d->storage_changed);
         long scratch = atomic_load(&d->terminal) ? -EIO : buffer_new_with_usage((uintptr_t)d, matrix_indirect_words * sizeof(uint32_t),
@@ -4757,7 +4730,7 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
         if (choice->classified) {
             if (!(checked_classifiers & (1u << recording))) {
                 const struct gpu_pipeline_step *step = &choice->recording->steps[choice->classified->step];
-                classifier_costs[recording] = matrix_cold_classifiers(d, step->image.image, step->image.bytes, step->push, step->image.matrix_layout);
+                classifier_costs[recording] = matrix_cold_classifiers(d, step->image.image, step->image.bytes, step->image.matrix_layout);
                 checked_classifiers |= 1u << recording;
             }
             cold_entries[i] += classifier_costs[recording];
@@ -5019,7 +4992,7 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_batc
         const struct gpu_pipeline_step *step = &stages[classified->step];
         r = acquire_pipeline(d, step->image.image, step->image.bytes, "linea_matmul_classify", &batch->classified.classifier);
         if (r != VK_SUCCESS) return r;
-        r = acquire_pipeline(d, step->image.image, step->image.bytes, matrix_tiled_entry(d, step->push, step->image.matrix_layout), &batch->classified.tiled);
+        r = acquire_pipeline(d, step->image.image, step->image.bytes, matrix_tiled_entry(step->image.matrix_layout), &batch->classified.tiled);
         if (r != VK_SUCCESS) return r;
         layouts[set_count++] = batch->classified.classifier->set_layout;
     }

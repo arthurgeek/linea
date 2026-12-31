@@ -2633,33 +2633,17 @@ static void classified_matrix(void) {
             const uint32_t large[] = {512 * 512, 512, 513, 512};
             const uint32_t small[] = {512 * 528, 512, 513, 528};
             REQUIRE(matrix_classified_grid(device_state, large, matrix_fixture_minimum, &grid));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, large, 0), "linea_matmul_tiled32"));
-            REQUIRE(grid.tiled_x == 256 && grid.tiled_y == 1 && grid.tiled_width == 64);
-            /* A device with legal 128-lane workgroups and enough shared memory
-             * may select the wide entry. Neither partial nor packed tiles use it. */
-            VkPhysicalDeviceLimits *limits = &device_state->properties.limits;
-            limits->maxComputeWorkGroupInvocations = limits->maxComputeWorkGroupSize[0] = 128;
-            limits->maxComputeSharedMemorySize = matrix_wide_shared_bytes - 1;
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, large, 0), "linea_matmul_tiled32"));
-            limits->maxComputeSharedMemorySize = matrix_wide_shared_bytes;
-            REQUIRE(matrix_classified_grid(device_state, large, matrix_fixture_minimum, &grid));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, large, 0), "linea_matmul_tiled64"));
-            REQUIRE(grid.tiled_x == 64 && grid.tiled_y == 1 && grid.tiled_width == 128);
-            const uint32_t underfilled[] = {384 * 384, 384, 2048, 384};
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, underfilled, 0), "linea_matmul_tiled32"));
+            REQUIRE(!strcmp(matrix_tiled_entry(0), "linea_matmul_tiled"));
+            REQUIRE(!strcmp(matrix_tiled_entry(1), "linea_matmul_tiled_rhs_transposed"));
+            REQUIRE(!strcmp(matrix_tiled_entry(2), "linea_matmul_tiled_lhs_transposed"));
+            REQUIRE(!strcmp(matrix_tiled_entry(3), "linea_matmul_tiled_both_transposed"));
+            REQUIRE(grid.tiled_x == 1024 && grid.tiled_y == 1 && grid.tiled_width == 64);
             REQUIRE(matrix_classified_grid(device_state, small, matrix_fixture_minimum, &grid));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, small, 0), "linea_matmul_tiled"));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, small, 1), "linea_matmul_tiled_rhs_transposed"));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, underfilled, 1), "linea_matmul_tiled32_rhs_transposed"));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, large, 1), "linea_matmul_tiled64_rhs_transposed"));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, small, 2), "linea_matmul_tiled_lhs_transposed"));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, underfilled, 3), "linea_matmul_tiled32_both_transposed"));
-            REQUIRE(!strcmp(matrix_tiled_entry(device_state, large, 3), "linea_matmul_tiled64_both_transposed"));
             REQUIRE(grid.tiled_x == 1056 && grid.tiled_y == 1);
             const uint32_t packed[] = {48 * 256 * 256, 256, 64, 256};
             REQUIRE(matrix_classified_grid(device_state, packed, matrix_fixture_minimum, &grid));
             REQUIRE(grid.scan_x == 12288 && grid.scan_y == 1);
-            REQUIRE(grid.tiled_x == 3072 && grid.tiled_y == 1);
+            REQUIRE(grid.tiled_x == 12288 && grid.tiled_y == 1);
             REQUIRE(grid.left_words == 48 * 256 * 64 && grid.right_words == 48 * 64 * 256);
             const uint32_t single[] = {256 * 256, 256, 64, 256};
             REQUIRE(!matrix_keys_match(matrix_key(1, packed, matrix_fixture_minimum),
