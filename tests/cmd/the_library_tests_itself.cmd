@@ -11,7 +11,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   >     }
   >     cat shard >> out || exit 1
   > done
-  $ awk -v parts=48 -v expected=2958 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=48 -v expected=2959 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1925,6 +1925,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.compiled parameter slots reject other graphs generations and registration orders
   ok    nn.composed layers share persistent parameters across recordings
   ok    nn.construction rolls back nested registrations aliases and streams
+  ok    nn.custom objectives bind targets independently of prediction geometry
   ok    nn.decoder dropout rejects impossible geometry before allocating streams
   ok    nn.decoder layer profile pools centered residuals and counts activation zeros
   GPU   nn.decoder profile resident activation reductions count signed zeros and reject nonfinite input
@@ -2970,4 +2971,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2737 passed, 0 failed
+  non-GPU: 2738 passed, 0 failed
