@@ -10339,6 +10339,7 @@ test "slow: GPU selector declarations have their certified signatures" {
             for ([_]struct { decl: DeclId, kind: @import("../sema/types.zig").GpuSelectorKind }{
                 .{ .decl = raw.gpu_function, .kind = .map },
                 .{ .decl = raw.gpu_scan_words, .kind = .scan_words },
+                .{ .decl = raw.gpu_generate_words, .kind = .generate_words },
                 .{ .decl = raw.gpu_reduce_function, .kind = .reduce },
                 .{ .decl = raw.gpu_zip_uniform_function, .kind = .zip_uniform },
                 .{ .decl = raw.gpu_zip_uniform_pair_function, .kind = .zip_uniform_pair },

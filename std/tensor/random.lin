@@ -85,7 +85,7 @@ impl RandomKey {
         let words = uniform_words(self, block)
         var samples: [Float32; 4] = mem.filled(0.0)
         for i in UInt64(0)..4 {
-            samples[i] = Float32(words[i] >> 8) * 0.000000059604644775390625
+            samples[i] = uniform_value(words[i])
         }
         samples
     }
@@ -176,28 +176,81 @@ test "keyed random prefixes agree across shapes and partial blocks" {
     .Ok(())
 }
 
-// Philox4x32-10, with the 64-bit block in the two low counter words and
-// the stream in the next word. Products fit UInt64. The key schedule
-// explicitly keeps the low 32 bits of each addition.
+// Keep both halves of the product exact using only checked word arithmetic.
+// Each intermediate is bounded by 2^32 - 1. This also works on devices
+// without 64-bit integer support.
+fn multiply_words(left: UInt32, right: UInt32) -> [UInt32; 2] where carries() {
+    let a = left % 65536
+    let b = left / 65536
+    let c = right % 65536
+    let d = right / 65536
+    let low = a * c
+    let middle = b * c + low / 65536
+    let upper = a * d + middle % 65536
+    let high = b * d + middle / 65536 + upper / 65536
+    [low % 65536 + (upper % 65536) * 65536, high]
+}
+
+fn add_word(left: UInt32, right: UInt32) -> UInt32 where carries() {
+    let low = left % 65536 + right % 65536
+    let high = left / 65536 + right / 65536 + low / 65536
+    low % 65536 + (high % 65536) * 65536
+}
+
 fn uniform_words(key: RandomKey, block: UInt64) -> [UInt32; 4] {
     let mask = UInt64(4294967295)
-    var x0 = UInt32(block & mask)
-    var x1 = UInt32(block >> 32)
-    var x2 = key.stream
+    philox(UInt32(block & mask), UInt32(block >> 32), key.stream, UInt32(key.seed & mask), UInt32(key.seed >> 32))
+}
+
+// Philox4x32-10. The stream is the third counter word. CPU blocks and
+// indexed device draws use the same recurrence.
+fn philox(low: UInt32, high: UInt32, stream: UInt32, seed_low: UInt32, seed_high: UInt32) -> [UInt32; 4] where carries() {
+    var x0 = low
+    var x1 = high
+    var x2 = stream
     var x3 = UInt32(0)
-    var key0 = UInt32(key.seed & mask)
-    var key1 = UInt32(key.seed >> 32)
-    for _ in UInt64(0)..10 {
-        let p0 = UInt64(x0) * 3528531795
-        let p1 = UInt64(x2) * 3449720151
-        x0 = UInt32(p1 >> 32) ^ x1 ^ key0
-        x1 = UInt32(p1 & mask)
-        x2 = UInt32(p0 >> 32) ^ x3 ^ key1
-        x3 = UInt32(p0 & mask)
-        key0 = UInt32((UInt64(key0) + 2654435769) & mask)
-        key1 = UInt32((UInt64(key1) + 3144134277) & mask)
+    var key0 = seed_low
+    var key1 = seed_high
+    var round = UInt32(0)
+    while round < 10 {
+        let p0 = multiply_words(x0, 3528531795)
+        let p1 = multiply_words(x2, 3449720151)
+        x0 = p1[1] ^ x1 ^ key0
+        x1 = p1[0]
+        x2 = p0[1] ^ x3 ^ key1
+        x3 = p0[0]
+        key0 = add_word(key0, 2654435769)
+        key1 = add_word(key1, 3144134277)
+        round += 1
     }
     [x0, x1, x2, x3]
+}
+
+fn uniform_value(word: UInt32) -> Float32 where carries() {
+    Float32(word / 256) * 0.000000059604644775390625
+}
+
+// Add the lane and offset without losing carries across a 32-bit boundary.
+// The block number is floor((offset + index) / 4), even at UInt64.max.
+internal fn indexed_draw(index: UInt32, seed_low: UInt32, seed_high: UInt32, stream: UInt32, offset_low: UInt32, offset_high: UInt32, threshold: UInt32, multiplier: UInt32) -> UInt32 where carries() {
+    let lane = offset_low % 4 + index % 4
+    let first = offset_low / 4 + index / 4 + lane / 4
+    let low = add_word(first, (offset_high % 4) * 1073741824)
+    let high = if low < first {
+        offset_high / 4 + 1
+    } else {
+        offset_high / 4
+    }
+    let words = philox(low, high, stream, seed_low, seed_high)
+    let word = words[UInt64(lane % 4)]
+    if multiplier == 0 {
+        return uniform_value(word).to_bits()
+    }
+    if word / 256 < threshold {
+        UInt32(0)
+    } else {
+        multiplier
+    }
 }
 
 impl[A: Allocator] RandomDomain for A {

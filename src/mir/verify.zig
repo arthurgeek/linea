@@ -4347,7 +4347,7 @@ fn sameForeignEntry(types: *const types_mod.Typing, target: TypeId, declared: Ty
 
 test "GPU selector metadata names an external selector of the required shape" {
     const gpa = testing.allocator;
-    inline for (.{ "gpu_function", "gpu_scan_words", "gpu_reduce_function", "gpu_zip_uniform_function", "gpu_zip_uniform_pair_function", "gpu_zip_uniform_triple_function", "gpu_matmul_function", "gpu_function_f64", "gpu_reduce_function_f64", "gpu_matmul_function_f64" }) |field| {
+    inline for (.{ "gpu_function", "gpu_scan_words", "gpu_generate_words", "gpu_reduce_function", "gpu_zip_uniform_function", "gpu_zip_uniform_pair_function", "gpu_zip_uniform_triple_function", "gpu_matmul_function", "gpu_function_f64", "gpu_reduce_function_f64", "gpu_matmul_function_f64" }) |field| {
         for (0..3) |kind| {
             const functions = try gpa.dupe(Mir, &.{try pointerTarget(gpa, Harness.nullary_callable, null)});
             var h = try Harness.init(gpa, functions);

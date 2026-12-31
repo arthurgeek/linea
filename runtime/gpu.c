@@ -2976,6 +2976,7 @@ static const char *const *workgroup_entries(const char *entry) {
     static const char *const entries[][workgroup_variants] = {
         { "linea_map", "linea_map_32", "linea_map_128" },
         { "linea_map_split", "linea_map_split_32", "linea_map_split_128" },
+        { "linea_generate_words", "linea_generate_words_32", "linea_generate_words_128" },
         { "linea_uniform", "linea_uniform_32", "linea_uniform_128" },
         { "linea_zip", "linea_zip_32", "linea_zip_128" },
         { "linea_zip_rows", "linea_zip_rows_32", "linea_zip_rows_128" },
@@ -4206,7 +4207,7 @@ long linea_gpu_download_bool_owned(unsigned long buffer, unsigned long count) {
 }
 
 enum { allow_uniform_zip = 1u << 4, allow_split_map = 1u << 5,
-       allow_uniform_pair_zip = 1u << 6, allow_uniform_triple_zip = 1u << 7, allow_scan_words = 1u << 8 };
+       allow_uniform_pair_zip = 1u << 6, allow_uniform_triple_zip = 1u << 7, allow_scan_words = 1u << 8, allow_generate_words = 1u << 9 };
 
 static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned allowed_kinds,
                          struct gpu_kernel_selection *selected) {
@@ -4232,6 +4233,8 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
         const unsigned allowed = kind == LINEA_GPU_KERNEL_ZIP_UNIFORM ? allow_uniform_zip :
             kind == LINEA_GPU_KERNEL_ZIP_UNIFORM_PAIR ? allow_uniform_pair_zip : allow_uniform_triple_zip;
         if (!(allowed_kinds & allowed) || wide || typed || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX)) return -EINVAL;
+    } else if (kind == LINEA_GPU_KERNEL_GENERATE_WORDS) {
+        if (!(allowed_kinds & allow_generate_words) || wide || typed || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX)) return -EINVAL;
     } else if (kind == LINEA_GPU_KERNEL_SCAN_WORDS) {
         if (!(allowed_kinds & allow_scan_words) || wide || typed || (flags & profiles)) return -EINVAL;
     } else if (kind == LINEA_GPU_KERNEL_MAP_SPLIT) {
@@ -6600,53 +6603,22 @@ long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned lon
     return result;
 }
 
-static const unsigned char random_image[] __attribute__((aligned(4))) = {
-#include <gpu_random.inc>
-};
-#if NATIVE_BUILTINS
-static const unsigned char random_metal_image[] = {
-#include <gpu_random_metal.inc>
-};
-#endif
-
-long linea_gpu_random_uniform(unsigned long output, unsigned long seed, unsigned long stream) {
-    return linea_gpu_random_uniform_at(output, seed, stream, 0);
-}
-
-static long random_submit(unsigned long output, unsigned long seed, unsigned long stream, unsigned long offset, uint32_t threshold, uint32_t multiplier, int mask) {
+long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
+                              unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                              unsigned long e, unsigned long f, unsigned long g) {
     const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
-    if (!target || target->bytes % 4 || stream > UINT32_MAX) return -EINVAL;
-    const unsigned long count = target->bytes / 4;
+    if (!target || !kernel || target->bytes % sizeof(uint32_t)) return -EINVAL;
+    const unsigned long count = target->bytes / sizeof(uint32_t);
     if (count > UINT32_MAX) return -EOVERFLOW;
-    const struct gpu_kernel_selection image = {
-        .image = random_image, .bytes = sizeof(random_image),
-        NATIVE_ENTRIES(random)
-        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1, .output_only = 1,
-    };
-    // Count whole counter blocks including the skipped prefix. Keep the
-    // addition wide even for a maximum-sized output starting at lane 3.
-    const unsigned long first = offset / 4;
-    const uint32_t skip = (uint32_t)(offset % 4);
-    const uint32_t blocks = count ? (uint32_t)ceil_div(count + skip, 4) : 0;
-    const uint32_t push[8] = {
-        (uint32_t)count, (uint32_t)seed, (uint32_t)(seed >> 32), (uint32_t)stream,
-        mask ? (uint32_t)offset : (uint32_t)first,
-        mask ? (uint32_t)(offset >> 32) : (uint32_t)(first >> 32),
-        mask ? threshold : skip, mask ? multiplier : blocks,
-    };
-    return gpu_dispatch(0, 0, output, image, mask ? "linea_random_dropout_mask" : "linea_random_uniform", push, sizeof(push),
-                        ceil_div(blocks, gpu_workgroup_width), 0, NULL, NULL);
-}
-
-long linea_gpu_random_uniform_at(unsigned long output, unsigned long seed, unsigned long stream, unsigned long offset) {
-    return random_submit(output, seed, stream, offset, 0, 0, 0);
-}
-
-long linea_gpu_random_dropout_mask(unsigned long output, unsigned long seed, unsigned long stream, unsigned long offset,
-                                   unsigned long threshold, unsigned long multiplier) {
-    // Inverted dropout for binary32 probabilities in [0, 1).
-    if (threshold > 16777216 || multiplier < 0x3f800000 || multiplier > 0x4b800000) return -EINVAL;
-    return random_submit(output, seed, stream, offset, (uint32_t)threshold, (uint32_t)multiplier, 1);
+    if ((a | b | c | d | e | f | g) > UINT32_MAX) return -EINVAL;
+    struct gpu_kernel_selection image;
+    const long status = kernel_image(target->device, kernel, allow_generate_words, &image);
+    if (status < 0) return status;
+    image.output_only = 1;
+    const uint32_t push[] = { (uint32_t)count, (uint32_t)a, (uint32_t)b, (uint32_t)c,
+                              (uint32_t)d, (uint32_t)e, (uint32_t)f, (uint32_t)g };
+    return gpu_dispatch(0, 0, output, image, "linea_generate_words", push, sizeof(push),
+                        ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
 }
 
 static long submit_maximum(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order) {

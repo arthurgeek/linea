@@ -1922,6 +1922,12 @@ tensor or `key.uniform_block(n)` for four values starting at offset
 `4 * n` in the same sequence. Each value lies in [0, 1). Reading a
 block leaves the key unchanged.
 
+CPU and GPU draws use the same Linea Philox rounds. `device.generate_words`
+queues a checked function of a row-major UInt32 index and seven constant
+words. It returns a pending UInt32 tensor. Unsupported device functions
+return `UnsupportedFunction`. The compiler lowers the function for the
+selected device, including the exact two-word products used by Philox.
+
 Use `key.with_offset(i)` to start at sample `i` without generating or
 allocating the preceding samples. The offset counts individual values.
 It replaces any previous offset and survives a change of stream.

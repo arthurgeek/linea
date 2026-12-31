@@ -650,26 +650,18 @@ long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned lon
     return -ENODEV;
 }
 
-long linea_gpu_random_uniform(unsigned long output, unsigned long seed, unsigned long stream) {
-    return linea_gpu_random_uniform_at(output, seed, stream, 0);
-}
-
-long linea_gpu_random_uniform_at(unsigned long output, unsigned long seed, unsigned long stream, unsigned long offset) {
+long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
+                              unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                              unsigned long e, unsigned long f, unsigned long g) {
     (void)output;
-    (void)seed;
-    (void)stream;
-    (void)offset;
-    return -ENODEV;
-}
-
-long linea_gpu_random_dropout_mask(unsigned long output, unsigned long seed, unsigned long stream, unsigned long offset,
-                                   unsigned long threshold, unsigned long multiplier) {
-    (void)output;
-    (void)seed;
-    (void)stream;
-    (void)offset;
-    (void)threshold;
-    (void)multiplier;
+    (void)kernel;
+    (void)a;
+    (void)b;
+    (void)c;
+    (void)d;
+    (void)e;
+    (void)f;
+    (void)g;
     return -ENODEV;
 }
 

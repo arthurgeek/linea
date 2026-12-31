@@ -115,11 +115,7 @@ extern fn linea_gpu_axis_sort(input: UInt64, output: UInt64, width: UInt64, stri
 
 extern fn linea_gpu_top_k(input: UInt64, output: UInt64, coordinates: UInt64, width: UInt64, stride: UInt64, selected: UInt64) -> Int64
 
-extern fn linea_gpu_random_uniform(output: UInt64, seed: UInt64, stream: UInt64) -> Int64
-
-extern fn linea_gpu_random_uniform_at(output: UInt64, seed: UInt64, stream: UInt64, offset: UInt64) -> Int64
-
-extern fn linea_gpu_random_dropout_mask(output: UInt64, seed: UInt64, stream: UInt64, offset: UInt64, threshold: UInt64, multiplier: UInt64) -> Int64
+extern fn linea_gpu_generate_words(output: UInt64, kernel: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64) -> Int64
 
 extern fn linea_gpu_window(input: UInt64, output: UInt64, shape_at: UInt64, window_at: UInt64, strides_at: UInt64, rank: UInt64, operation: UInt64) -> Int64
 
@@ -192,6 +188,8 @@ extern fn linea_gpu_matmul_function_f64() -> UInt64
 extern fn linea_gpu_function_f64(body: fn(value: Float64) -> Float64) -> UInt64
 
 extern fn linea_gpu_scan_function(body: fn(left: UInt32, right: UInt32) -> UInt32 where carries()) -> UInt64
+
+extern fn linea_gpu_generate_function(body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> UInt64
 
 extern fn linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32) -> UInt64
 
@@ -1971,17 +1969,18 @@ internal fn gpu_kernel(body: fn(value: Float32) -> Float32) -> GpuKernel {
     .{ handle = linea_gpu_function(body) }
 }
 
-internal fn gpu_random_uniform[B: GpuResidentBuffer](sink output: B, seed: UInt64, stream: UInt32, offset: UInt64) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
-    let handle = if offset == 0 {
-        linea_gpu_random_uniform(gpu_identity(output), seed, UInt64(stream))
-    } else {
-        linea_gpu_random_uniform_at(gpu_identity(output), seed, UInt64(stream), offset)
-    }
-    gpu_job(output, handle)
-}
-
-internal fn gpu_random_dropout_mask[B: GpuResidentBuffer](sink output: B, seed: UInt64, stream: UInt32, offset: UInt64, threshold: UInt32, multiplier: UInt32) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
-    let handle = linea_gpu_random_dropout_mask(gpu_identity(output), seed, UInt64(stream), offset, UInt64(threshold), UInt64(multiplier))
+internal fn gpu_generate_words[B: GpuResidentBuffer](sink output: B, kernel: GpuKernel, words: [UInt32; 7]) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
+    let handle = linea_gpu_generate_words(
+        gpu_identity(output),
+        kernel.handle,
+        UInt64(words[0]),
+        UInt64(words[1]),
+        UInt64(words[2]),
+        UInt64(words[3]),
+        UInt64(words[4]),
+        UInt64(words[5]),
+        UInt64(words[6]),
+    )
     gpu_job(output, handle)
 }
 
@@ -2303,6 +2302,10 @@ internal fn gpu_map_split_typed[I: GpuElement, T: GpuElement](body: fn(value: I)
 
 internal fn gpu_unary_typed[I: GpuElement, T: GpuElement](body: fn(value: I) -> T where carries()) -> GpuKernel {
     .{ handle = linea_gpu_unary_typed(body) }
+}
+
+internal fn gpu_generate_function(body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> GpuKernel {
+    .{ handle = linea_gpu_generate_function(body) }
 }
 
 internal fn gpu_scan_function(body: fn(left: UInt32, right: UInt32) -> UInt32 where carries()) -> GpuKernel {

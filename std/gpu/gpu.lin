@@ -14,6 +14,23 @@ pub enum GpuError {
     Busy,
 }
 
+fn indexed_coordinates(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries() {
+    index ^ a ^ b ^ c ^ d ^ e ^ f ^ g
+}
+
+test "indexed generation reads each argument and writes only the result" {
+    defer let device = compiled_test_device()?
+    let words = [UInt32(1), 2, 4, 8, 16, 32, 64]
+    let pending = device.generate_words([UInt64(3), 97], indexed_coordinates, words).unwrap()
+    defer let output = pending.wait().unwrap()
+    defer let actual = download(output).unwrap()
+    testing.assert_eq(actual.length(), UInt64(291), "wrong generated extent")?
+    for i in UInt64(0)..actual.length() {
+        testing.assert_eq(actual[i], UInt32(i) ^ 127, "wrong row-major index or uniform")?
+    }
+    .Ok(())
+}
+
 fn runtime_error(code: Int64) -> GpuError {
     if code == -19 {
         .Unavailable
@@ -293,6 +310,20 @@ impl tensor.RandomDomain for Device {
 }
 
 impl Device {
+    /// Generate one word per row-major index from a device-safe function.
+    /// The remaining arguments are constant across the dispatch.
+    pub fn generate_words[let rank: UInt64](self: Self, shape: [UInt64; rank], body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries(), words: [UInt32; 7]) -> Result[Pending[mem.GpuBuffer, UInt32, rank], GpuError] where carries() {
+        let count = tensor.element_count(shape) else {
+            return .Err(.Shape)
+        }
+        if count > UInt64(UInt32.max) {
+            return .Err(.Shape)
+        }
+        let buffer = self.resource.allocate(count * 4).map_err(|sink code| runtime_error(code))?
+        let job = generate_job(buffer, body, words)?
+        .Ok(.{ job, shape = copy(shape), inputs = .{} })
+    }
+
     fn uniform_job(self: Self, key: tensor.RandomKey, count: UInt64) -> Result[mem.GpuJob[mem.GpuBuffer], GpuError] where carries() {
         if count > UInt64(UInt32.max) {
             return .Err(.Shape)
@@ -320,12 +351,8 @@ impl Device {
             Ok(value) => value,
             Err(code) => return .Err(runtime_error(code)),
         }
-        let (seed, stream, offset) = key.parameters()
         let (threshold, multiplier) = rule.mask_parameters()
-        let job = match mem.gpu_random_dropout_mask(buffer, seed, stream, offset, threshold, multiplier) {
-            Ok(value) => value,
-            Err(code) => return .Err(runtime_error(code)),
-        }
+        let job = random_job(buffer, key, threshold: threshold, multiplier: multiplier)?
         .Ok(.Some(.{ job, shape = copy(shape), inputs = .{} }))
     }
 }
@@ -481,9 +508,20 @@ impl tensor.RandomDomain for ArenaHandle {
     }
 }
 
-fn random_job[B: mem.GpuResidentBuffer](sink buffer: B, key: tensor.RandomKey) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: buffer) {
+fn random_job[B: mem.GpuResidentBuffer](sink buffer: B, key: tensor.RandomKey, threshold: UInt32 = 0, multiplier: UInt32 = 0) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: buffer) {
     let (seed, stream, offset) = key.parameters()
-    mem.gpu_random_uniform(buffer, seed, stream, offset).map_err(|sink code| runtime_error(code))
+    let mask = UInt64(4294967295)
+    let words = [UInt32(seed & mask), UInt32(seed >> 32), stream, UInt32(offset & mask), UInt32(offset >> 32), threshold, multiplier]
+    generate_job(buffer, tensor.indexed_draw, words)
+}
+
+fn generate_job[B: mem.GpuResidentBuffer](sink buffer: B, body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries(), words: [UInt32; 7]) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: buffer) {
+    defer let output = buffer
+    let kernel = mem.gpu_generate_function(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    mem.gpu_generate_words(output, kernel, words).map_err(|sink code| runtime_error(code))
 }
 
 // The sealed element contract admits only the types the device storage ABI

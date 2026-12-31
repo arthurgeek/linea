@@ -134,6 +134,7 @@ struct linea_gpu_kernel {
 #define LINEA_GPU_KERNEL_ZIP_WORDS 3ul
 /* Distinct from the older kinds and their low-bit capability flags. */
 #define LINEA_GPU_KERNEL_SCAN_WORDS 131072ul
+#define LINEA_GPU_KERNEL_GENERATE_WORDS 262144ul
 #define LINEA_GPU_KERNEL_ZIP_UNIFORM 4096ul
 #define LINEA_GPU_KERNEL_ZIP_UNIFORM_PAIR 32768ul
 #define LINEA_GPU_KERNEL_ZIP_UNIFORM_TRIPLE 65536ul
@@ -309,9 +310,9 @@ long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned lon
                          unsigned long stride, unsigned long descending);
 long linea_gpu_top_k(unsigned long input, unsigned long output, unsigned long coordinates,
                      unsigned long width, unsigned long stride, unsigned long selected);
-long linea_gpu_random_uniform(unsigned long output, unsigned long seed, unsigned long stream);
-long linea_gpu_random_uniform_at(unsigned long output, unsigned long seed, unsigned long stream, unsigned long offset);
-long linea_gpu_random_dropout_mask(unsigned long output, unsigned long seed, unsigned long stream, unsigned long offset, unsigned long threshold, unsigned long multiplier);
+long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
+                              unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                              unsigned long e, unsigned long f, unsigned long g);
 long linea_gpu_window(unsigned long input, unsigned long output, unsigned long shape_at,
                            unsigned long window_at, unsigned long strides_at, unsigned long rank,
                            unsigned long operation);

@@ -3,6 +3,7 @@
 const std = @import("std");
 const mir_mod = @import("../mir/mir.zig");
 const loops_mod = @import("../mir/index_loops.zig");
+const control_flow = @import("../mir/control_flow.zig");
 const count_ranges = @import("gpu/count_ranges.zig");
 const integers = @import("integer_intervals.zig");
 const InstId = mir_mod.InstId;
@@ -41,6 +42,7 @@ const SlotDefinition = union(enum) {
     unseen,
     definition: InstId,
     unknown,
+    addressed,
 };
 
 /// A single direct store fixes the range of a scalar's value wherever it
@@ -53,16 +55,51 @@ fn slotDefinitions(gpa: std.mem.Allocator, mir: *const Mir) ![]SlotDefinition {
     for (mir.insts.items(.tag), 0..) |tag, i| {
         const inst = InstId.at(@intCast(i));
         switch (tag) {
-            .addr_of => slots[mir.localOf(inst).index()] = .unknown,
+            .addr_of => slots[mir.localOf(inst).index()] = .addressed,
             .store => {
                 const store = mir.storeOf(inst);
                 const slot = &slots[store.local.index()];
-                slot.* = if (slot.* == .unseen) .{ .definition = store.value } else .unknown;
+                if (slot.* != .addressed)
+                    slot.* = if (slot.* == .unseen) .{ .definition = store.value } else .unknown;
             },
             else => {},
         }
     }
     return slots;
+}
+
+/// A true edge from a word comparison bounds subsequent reads of the
+/// same local until its next assignment. An alternate incoming edge or
+/// an address escape would invalidate that fact. Visit each block once.
+fn guardedLoads(gpa: std.mem.Allocator, mir: *const Mir, slots: []const SlotDefinition, items: []?Interval) !void {
+    var flow = try control_flow.analyze(gpa, mir);
+    defer flow.deinit(gpa);
+    for (flow.reversePostorder()) |header| {
+        const term = mir.terminatorOf(header);
+        if (mir.tagOf(term) != .branch) continue;
+        const branch = mir.branchOf(term);
+        if (mir.tagOf(branch.cond) != .cmp_lt) continue;
+        const comparison = mir.binaryOf(branch.cond);
+        if (mir.tagOf(comparison.lhs) != .load or mir.typeOf(comparison.lhs) != .u32 or
+            mir.tagOf(comparison.rhs) != .constant or mir.typeOf(comparison.rhs) != .u32) continue;
+        const limit = mir.constantOf(comparison.rhs);
+        if (limit <= 0 or limit > std.math.maxInt(u32)) continue;
+        const local = mir.localOf(comparison.lhs);
+        if (slots[local.index()] == .addressed or branch.then_block == mir.entry) continue;
+        var incoming = flow.predecessors(branch.then_block);
+        if (incoming.next() != header or incoming.next() != null) continue;
+        const instructions = mir.instsOf(header);
+        const position = std.mem.indexOfScalar(InstId, instructions, comparison.lhs) orelse continue;
+        for (instructions[position + 1 ..]) |inst| {
+            if (mir.tagOf(inst) == .store and mir.storeOf(inst).local == local) break;
+        } else {
+            for (mir.instsOf(branch.then_block)) |inst| {
+                if (mir.tagOf(inst) == .store and mir.storeOf(inst).local == local) break;
+                if (mir.tagOf(inst) == .load and mir.localOf(inst) == local)
+                    items[inst.index()] = .{ .min = 0, .max = @intCast(limit - 1) };
+            }
+        }
+    }
 }
 
 /// A checked conversion may consume an Int64 literal stored as a single
@@ -100,7 +137,9 @@ pub const Ranges = struct {
         const slots = if (has_signed or has_unsigned_locals or native_integers) try slotDefinitions(gpa, mir) else &.{};
         defer gpa.free(slots);
         var result: Ranges = .{ .items = items, .signed = signed, .loops = loops, .mir = mir };
+        if (has_unsigned_locals) try guardedLoads(gpa, mir, slots, items);
         for (items, 0..) |*item, i| {
+            if (item.* != null) continue;
             const id = InstId.at(@intCast(i));
             const ty = mir.typeOf(id);
             if (ty == .i32) {
@@ -620,6 +659,41 @@ test "device index checks require exact values and satisfied predicates" {
         const result = ranges.at(check, check);
         try std.testing.expectEqual(case.accepted, result != null);
         if (result) |interval| try std.testing.expectEqual(Interval.constant(@intCast(case.input)), interval);
+    }
+}
+
+test "device guarded word loads stop at reassignment and reject alternate entry" {
+    const gpa = std.testing.allocator;
+    const Variant = enum { guarded, reassign, escape, alternate };
+    for (std.enums.values(Variant)) |variant| {
+        var builder = Mir.Builder.init(gpa);
+        defer builder.deinit();
+        const local = try builder.addLocal(.u32, .value);
+        builder.param_count = 1;
+        const header = try builder.addBlock();
+        const body = try builder.addBlock();
+        const exit = try builder.addBlock();
+        const load = try builder.addInst(header, .{ .tag = .load, .ty = .u32, .span = .empty, .data = .{ .local = local } });
+        const limit = try builder.addInst(header, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 10 } });
+        const less = try builder.addInst(header, .{ .tag = .cmp_lt, .ty = .bool_, .span = .empty, .data = .{ .binary = .{ .lhs = load, .rhs = limit } } });
+        _ = try builder.setTerminator(header, .{ .tag = .branch, .ty = .unit, .span = .empty, .data = .{ .branch = .{ .cond = less, .then_block = body, .else_block = if (variant == .alternate) body else exit } } });
+        if (variant == .escape)
+            _ = try builder.addInst(body, .{ .tag = .addr_of, .ty = .u32, .span = .empty, .data = .{ .local = local } });
+        if (variant == .reassign)
+            _ = try builder.addInst(body, .{ .tag = .store, .ty = .u32, .span = .empty, .data = .{ .store = .{ .local = local, .value = limit } } });
+        const read = try builder.addInst(body, .{ .tag = .load, .ty = .u32, .span = .empty, .data = .{ .local = local } });
+        const one = try builder.addInst(body, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 1 } });
+        const step = try builder.addInst(body, .{ .tag = .add, .ty = .u32, .span = .empty, .data = .{ .binary = .{ .lhs = read, .rhs = one } } });
+        _ = try builder.setTerminator(body, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = step } });
+        _ = try builder.setTerminator(exit, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = load } });
+        var mir = try builder.finish(header, .from(0));
+        defer mir.deinit(gpa);
+        var ranges = (try Ranges.init(gpa, &mir, null, false)).?;
+        defer ranges.deinit(gpa);
+        const interval = ranges.at(step, step);
+        if (variant == .guarded) {
+            try std.testing.expectEqual(@as(u32, 10), interval.?.max);
+        } else try std.testing.expect(interval == null);
     }
 }
 

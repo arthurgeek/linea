@@ -3934,31 +3934,33 @@ static void argmax_checks_geometry_before_dispatch(void) {
     clean();
 }
 
-static void random_uniform_uses_only_output_storage(void) {
+static void generate_words_uses_only_output_storage(void) {
     reset();
     state.group_limit_x = 1;
-    state.group_limit_y = 2;
+    state.group_limit_y = 5;
     state.dispatched_x = 1;
-    state.dispatched_y = 2;
+    state.dispatched_y = 5;
     const long d = device();
     const long output = linea_gpu_buffer_new((unsigned long)d, 259 * sizeof(uint32_t));
     const long malformed = linea_gpu_buffer_new((unsigned long)d, 3);
     const long empty = linea_gpu_buffer_new((unsigned long)d, 0);
     REQUIRE(output > 0 && malformed > 0 && empty > 0);
-    REQUIRE(linea_gpu_random_uniform((unsigned long)malformed, 0, 0) == -EINVAL);
-    REQUIRE(linea_gpu_random_uniform_at((unsigned long)output, 0, UINT64_C(4294967296), 0) == -EINVAL);
-    const long no_work = linea_gpu_random_uniform_at((unsigned long)empty, UINT64_MAX, UINT32_MAX, UINT64_MAX);
+    const struct linea_gpu_kernel image = { image_words, sizeof image_words, LINEA_GPU_KERNEL_GENERATE_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID };
+    const struct linea_gpu_kernel other = { image_words, sizeof image_words, LINEA_GPU_KERNEL_SCAN_WORDS };
+    REQUIRE(linea_gpu_generate_words((unsigned long)malformed, (uintptr_t)&image, 0, 0, 0, 0, 0, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_generate_words((unsigned long)output, (uintptr_t)&other, 0, 0, 0, 0, 0, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_generate_words((unsigned long)output, (uintptr_t)&image, UINT64_C(4294967296), 0, 0, 0, 0, 0, 0) == -EINVAL);
+    const long no_work = linea_gpu_generate_words((unsigned long)empty, (uintptr_t)&image, 0, 0, 0, 0, 0, 0, 0);
     REQUIRE(no_work > 0 && linea_gpu_wait((unsigned long)no_work) == 0);
     REQUIRE(state.queue_submits == 0);
     linea_gpu_submission_drop((unsigned long)no_work);
 
     state.selective_completion = 1;
     const unsigned allocations = state.memory_calls;
-    const long job = linea_gpu_random_uniform_at((unsigned long)output, UINT64_MAX, UINT32_MAX, UINT64_C(0x12345678ffffffff));
+    const long job = linea_gpu_generate_words((unsigned long)output, (uintptr_t)&image, UINT32_MAX, 2, 3, 4, 5, 6, 7);
     REQUIRE(state.push_bytes == 32 && state.push_words[0] == 259);
-    REQUIRE(state.push_words[1] == UINT32_MAX && state.push_words[2] == UINT32_MAX && state.push_words[3] == UINT32_MAX);
-    REQUIRE(state.push_words[4] == 0x3fffffff && state.push_words[5] == 0x048d159e);
-    REQUIRE(state.push_words[6] == 3 && state.push_words[7] == 66);
+    REQUIRE(state.push_words[1] == UINT32_MAX);
+    for (unsigned i = 2; i < 8; ++i) REQUIRE(state.push_words[i] == i);
     REQUIRE(job > 0);
     const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
     const unsigned fence = ID(submission->recording.fence);
@@ -3980,20 +3982,6 @@ static void random_uniform_uses_only_output_storage(void) {
     lock_state();
     state.selective_completion = 0;
     unlock_state();
-    const long legacy = linea_gpu_random_uniform((unsigned long)output, UINT64_MAX, UINT32_MAX);
-    REQUIRE(legacy > 0 && linea_gpu_wait((unsigned long)legacy) == 0);
-    REQUIRE(state.push_words[4] == 0 && state.push_words[5] == 0);
-    REQUIRE(state.push_words[6] == 0 && state.push_words[7] == 65);
-    linea_gpu_submission_drop((unsigned long)legacy);
-    REQUIRE(linea_gpu_random_dropout_mask((unsigned long)output, 0, 0, 0, 16777217, 0x3f800000) == -EINVAL);
-    REQUIRE(linea_gpu_random_dropout_mask((unsigned long)output, 0, 0, 0, 1, 0x7f800000) == -EINVAL);
-    const long mask = linea_gpu_random_dropout_mask((unsigned long)output, UINT64_MAX, UINT32_MAX,
-                                                     UINT64_C(0x12345678ffffffff), 3355444, 0x3fa00000);
-    REQUIRE(mask > 0 && linea_gpu_wait((unsigned long)mask) == 0);
-    REQUIRE(state.push_bytes == 32 && state.push_words[0] == 259);
-    REQUIRE(state.push_words[4] == UINT32_MAX && state.push_words[5] == 0x12345678);
-    REQUIRE(state.push_words[6] == 3355444 && state.push_words[7] == 0x3fa00000);
-    linea_gpu_submission_drop((unsigned long)mask);
     owners(d, output, malformed, empty);
     clean();
 }
@@ -8242,7 +8230,7 @@ int main(int argc, char **argv) {
         axis_sort_checks_geometry_and_scratch();
         top_k_checks_both_outputs();
         top_k_accepts_word_aligned_coordinates();
-        random_uniform_uses_only_output_storage();
+        generate_words_uses_only_output_storage();
         concat_checks_geometry_before_dispatch(); pad_checks_geometry_before_dispatch();
         queued_regions_retry_failed_admission();
         max_pool_checks_geometry_before_dispatch(); pending_and_aliases();

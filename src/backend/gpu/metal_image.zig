@@ -9,14 +9,14 @@ const spirv = @import("spirv_binary.zig");
 pub const matrix_classifier = "linea_matmul_classify_accelerated";
 
 pub const names = [_][]const u8{
-    "linea_map",                   "linea_map_split",                     "linea_uniform",                        "linea_zip",              "linea_zip_rows",
-    "linea_zip_columns",           "linea_outer_words",                   "linea_outer_words_flat",               "linea_reduce",           "linea_axis_reduce",
-    "linea_axis_reduce_regular",   "linea_axis_scan",                     "linea_matmul",                         "linea_batched_matmul",   "linea_batched_matmul_rhs_transposed",
-    "linea_batched_matmul_seeded", "linea_batched_matmul_lhs_transposed", "linea_batched_matmul_both_transposed", "linea_broadcast",        "linea_store_words",
-    "linea_concat",                "linea_pad",                           "linea_axis_sort",                      "linea_top_k",            "linea_random_uniform",
-    "linea_random_dropout_mask",   "linea_gather_rows",                   "linea_indexed_columns",                "linea_scatter_add_rows", "linea_argmax",
-    "linea_window_pool",           "linea_reversed_windows",              "linea_compact_words",                  "linea_compact_count",    "linea_scan_words",
-    "linea_scan_cooperative",      "linea_classify_rows",
+    "linea_map",                   "linea_map_split",                     "linea_uniform",                        "linea_zip",            "linea_zip_rows",
+    "linea_zip_columns",           "linea_outer_words",                   "linea_outer_words_flat",               "linea_reduce",         "linea_axis_reduce",
+    "linea_axis_reduce_regular",   "linea_axis_scan",                     "linea_matmul",                         "linea_batched_matmul", "linea_batched_matmul_rhs_transposed",
+    "linea_batched_matmul_seeded", "linea_batched_matmul_lhs_transposed", "linea_batched_matmul_both_transposed", "linea_broadcast",      "linea_store_words",
+    "linea_concat",                "linea_pad",                           "linea_axis_sort",                      "linea_top_k",          "linea_generate_words",
+    "linea_gather_rows",           "linea_indexed_columns",               "linea_scatter_add_rows",               "linea_argmax",         "linea_window_pool",
+    "linea_reversed_windows",      "linea_compact_words",                 "linea_compact_count",                  "linea_scan_words",     "linea_scan_cooperative",
+    "linea_classify_rows",
 };
 
 pub const selectEntry = spirv.selectComputeEntry;
