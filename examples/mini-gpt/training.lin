@@ -411,7 +411,7 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     defer let layers = layers
     var scope = nn.TrainingScope.new()
     let rule = tensor.Dropout.new(config.dropout).unwrap()
-    defer var active = trainer.prepare_decoder(&scope, layers, config.batch, rule, config.dropout_seed, 1, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, clipping: config.clipping, replay_depth: config.replay_depth).unwrap()
+    defer var active = trainer.prepare_decoder(&scope, layers, config.batch, rule, config.dropout_seed, 2, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, clipping: config.clipping, replay_depth: config.replay_depth).unwrap()
     let source = borrow dataset
     let span = config.geometry.context
     var proposed = cursor
@@ -425,6 +425,8 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     let live = active.evaluate_decoder(layers, held_out, validation, device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers).unwrap()
     let published = first.evaluate(validation, held_out, device).unwrap()
     testing.assert_eq(live.loss, published.loss, "live validation must use the completed update")?
+    let _ = (&active.step_accumulated(&sample, &profile)).unwrap()
+    defer let observed = active.finish().unwrap().into_trainer().unwrap()
     defer let state = first.checkpoint_state()
     let contract = config.contract(dataset.digest, identity)
     defer let bytes = first.trainer.indexed_checkpoint(contract, state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock)).unwrap().into_bytes().unwrap()
@@ -450,6 +452,13 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     testing.assert_eq(continued.cursor.state_word(), direct.cursor.state_word(), "physical batches changed sampler")?
     testing.assert_eq(continued.cursor.draws(), direct.cursor.draws(), "resume lost rejected draws")?
     testing.assert_eq(continued.cursor.draws(), config.batch.effective() * 2, "effective batches advanced the wrong number of draws")?
+    // Compare the entire archive on the same backend, including the cursor,
+    // optimizer clock and both moments, after stepping the validated plan.
+    defer let live_state = config.state(proposed, 2)
+    defer let saved = continued.checkpoint_state()
+    defer let live_bytes = observed.indexed_checkpoint(contract, live_state, [config] |state: DecoderTrainingState, clock: UInt64| state.valid(config, clock)).unwrap().into_bytes().unwrap()
+    defer let resumed_bytes = continued.trainer.indexed_checkpoint(contract, saved, [config] |state: DecoderTrainingState, clock: UInt64| state.valid(config, clock)).unwrap().into_bytes().unwrap()
+    testing.assert(live_bytes.as_slice() == resumed_bytes.as_slice(), "validation changed continuation state")?
     defer let windows = nn.EvaluationWindows.new(dataset.validation(), config.geometry.context).unwrap()
     let regions = nn.EvaluationRegions.new(dataset.validation(), training: .Some(dataset.training())).unwrap()
     let expected_score = direct.evaluate(regions, windows, cpu_device, training_seed: .Some(23)).unwrap()
