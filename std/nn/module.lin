@@ -215,10 +215,10 @@ impl[let steps: UInt64, let channels: UInt64, let outputs: UInt64] Module for Ch
     type Output = Features[outputs]
 
     fn record[A: mem.Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-        if steps < 2 {
+        let rows = graph.shape(input)?[0]
+        if steps < 2 || rows == 0 || rows % steps != 0 {
             return .Err(.Shape)
         }
-        let rows = graph.shape(input)?[0]
         let count = rows / steps
         let ordered = &graph.swap_row_groups(input, count, steps)?
         let before = &graph.slice(ordered, [UInt64(0), 0], [rows - count, channels])?
