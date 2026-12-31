@@ -103,6 +103,63 @@ impl TrainingOverrides {
         })
     }
 
+    // Do not substitute fresh defaults for values inherited from an archive.
+    fn validate_invocation(self: Self, resume: Bool, initialize: Bool) -> Result[(), cli.CliError] {
+        let base = fresh_config()
+        if !resume && !initialize {
+            let request = PolicyRequest { device = .Auto, numerics = .None, matrix = .None }
+            let _ = self.resolve(base, request, archived: false)?
+            return .Ok(())
+        }
+        let split = copy(self.split).unwrap_or(base.split)
+        if split == 0 || split >= 100 {
+            return .Err(.InvalidValue("--split must be a validation percentage from 1 to 99"))
+        }
+        let physical = copy(self.physical).unwrap_or(
+            if resume {
+                UInt64(1)
+            } else {
+                base.batch.physical()
+            },
+        )
+        let effective = copy(self.effective).unwrap_or(
+            if resume {
+                physical
+            } else {
+                base.batch.effective()
+            },
+        )
+        if nn.BatchGeometry.new(physical, effective).is_none() {
+            return .Err(.InvalidValue("--batch and --effective-batch must be positive and --effective-batch must be a multiple of --batch"))
+        }
+        let width = copy(self.width)
+        let heads = copy(self.heads)
+        if width == .Some(UInt64(0)) || heads == .Some(UInt64(0)) || (width.is_some() && heads.is_some() && width.unwrap() % heads.unwrap() != 0) {
+            return .Err(.InvalidValue("--width and --heads must be positive and --width must be divisible by --heads"))
+        }
+        if self.context == .Some(UInt64(0)) || self.depth == .Some(UInt64(0)) || copy(self.depth).unwrap_or(1) > 341 || self.feed == .Some(UInt64(0)) {
+            return .Err(.InvalidValue("invalid model or training geometry"))
+        }
+        let replay = copy(self.replay_depth).unwrap_or(base.replay_depth)
+        if replay == 0 || replay > 2 {
+            return .Err(.InvalidValue("--replay-depth must be 1 or 2"))
+        }
+        if copy(self.workers).unwrap_or(copy(base.workers)).worker_limit() == 0 {
+            return .Err(.InvalidValue("--workers must be auto, sequential or a positive worker count"))
+        }
+        if self.sampling_seed == .Some(UInt64(0)) {
+            return .Err(.InvalidValue("--sampling-seed must be nonzero"))
+        }
+        if tensor.Dropout.new(copy(self.dropout).unwrap_or(base.dropout)).is_none() {
+            return .Err(.InvalidValue("--dropout must be at least 0 and less than 1"))
+        }
+        let clip = copy(self.clip).unwrap_or(0.0)
+        if clip < 0.0 || !clip.is_finite() {
+            return .Err(.InvalidValue("--clip-norm must be finite and nonnegative"))
+        }
+        .Ok(())
+    }
+
     fn resolve(self: Self, base: TrainingConfig, request: PolicyRequest, archived: Bool) -> Result[TrainingConfig, cli.CliError] {
         var config = resolve_policy(base, request, archived)
         config.geometry.vocabulary = copy(self.vocabulary).unwrap_or(copy(config.geometry.vocabulary))
@@ -238,6 +295,7 @@ impl TrainingInvocation {
         if resume.is_none() && continuation == .Numerical {
             return .Err(.InvalidValue("--numerical-continuation requires --resume"))
         }
+        overrides.validate_invocation(resume.is_some(), initialize.is_some())?
         .Ok(.{ corpus, destination, steps, report_every, events, profile_skip, profile_updates, overrides, vocabulary_file, continuation, resume, initialize, export_path })
     }
 }

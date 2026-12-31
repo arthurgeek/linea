@@ -106,11 +106,27 @@ test "canonical CLI reports invalid model and training options at the option bou
         let words = ["train", "corpus", "checkpoint", field, value]
         defer let matches = parse_cli_test(words.as_slice())
         let child = derived_train(matches)
-        let options = policy_request(matches.globals)
-        let result = TrainingOverrides.decode(*child).unwrap().resolve(fresh_config(), options, archived: false)
+        let result = TrainingInvocation.decode(*child)
         testing.assert(match result { Err(InvalidValue(text)) => text == message, _ => false }, "missing contextual training diagnostic")?
     }
     .Ok(())
+}
+
+test "archive requests reject independent errors before opening a checkpoint" {
+    for (field, value) in [("--split", "100"), ("--batch", "0"), ("--effective-batch", "0"), ("--heads", "0"), ("--width", "0"), ("--dropout", "1")] {
+        let words = ["train", "corpus", "checkpoint", "--resume", "missing", field, value]
+        defer let parsed = parse_cli_test(words.as_slice())
+        testing.assert(TrainingInvocation.decode(*derived_train(parsed)).is_err(), "invalid override reached archive inspection")?
+    }
+    let bad_batch = ["train", "corpus", "checkpoint", "--resume", "missing", "--batch", "3", "--effective-batch", "8"]
+    defer let batch = parse_cli_test(bad_batch.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(batch)).is_err(), "invalid batch pair")?
+    let bad_heads = ["train", "corpus", "checkpoint", "--init-from", "missing", "--width", "8", "--heads", "3"]
+    defer let heads = parse_cli_test(bad_heads.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(heads)).is_err(), "invalid attention geometry")?
+    let inherited = ["train", "corpus", "checkpoint", "--resume", "missing", "--batch", "3", "--heads", "5"]
+    defer let partial = parse_cli_test(inherited.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(partial)).is_ok(), "fresh defaults replaced inherited values")
 }
 
 test "canonical CLI preserves inherited values and explicit default overrides" {
