@@ -1399,37 +1399,42 @@ unsigned long linea_arg_span(unsigned long i, unsigned long *length) {
     return (unsigned long)linea_argv[i];
 }
 
-/* A stable compatibility fingerprint of the actual OS and host model.
- * Terminate each field with a zero delimiter, including empty fields. This is
- * distinct from a cryptographic digest of the executable itself. */
-static uint64_t host_identity_field(uint64_t hash, const char *field) {
-    const unsigned char *bytes = (const unsigned char *)field;
-    while (*bytes) {
-        (void)__builtin_mul_overflow(hash ^ *bytes, UINT64_C(1099511628211), &hash);
-        ++bytes;
-    }
-    (void)__builtin_mul_overflow(hash, UINT64_C(1099511628211), &hash);
-    return hash;
-}
-
-uint64_t linea_host_execution_identity(void) {
+/* Copy the OS fields as terminated byte strings. The library owns their
+ * interpretation. A failed query or a short buffer publishes no bytes. */
+unsigned long linea_host_fields(unsigned long at, unsigned long extent) {
+    if (!at || !extent) return 0;
+    linea_storage_extent(at, extent);
     struct utsname system;
     if (uname(&system) != 0) return 0;
-    uint64_t hash = UINT64_C(14695981039346656037);
-    hash = host_identity_field(hash, system.sysname);
-    hash = host_identity_field(hash, system.release);
-    hash = host_identity_field(hash, system.version);
-    hash = host_identity_field(hash, system.machine);
 #if defined(__APPLE__)
-    char value[256] = {0};
-    size_t count = sizeof(value);
-    if (sysctlbyname("hw.model", value, &count, NULL, 0) != 0 || count == 0 || count > sizeof(value) || value[count - 1] != 0) return 0;
-    hash = host_identity_field(hash, value);
-    count = sizeof(value);
-    if (sysctlbyname("kern.osversion", value, &count, NULL, 0) != 0 || count == 0 || count > sizeof(value) || value[count - 1] != 0) return 0;
-    hash = host_identity_field(hash, value);
+    char model[256], version[256];
+    size_t count = sizeof(model);
+    if (sysctlbyname("hw.model", model, &count, NULL, 0) != 0 ||
+        !count || count > sizeof(model) || model[count - 1] != 0) return 0;
+    count = sizeof(version);
+    if (sysctlbyname("kern.osversion", version, &count, NULL, 0) != 0 ||
+        !count || count > sizeof(version) || version[count - 1] != 0) return 0;
 #endif
-    return hash;
+    const char *fields[] = {
+        system.sysname, system.release, system.version, system.machine,
+#if defined(__APPLE__)
+        model, version,
+#endif
+    };
+    const size_t n = sizeof(fields) / sizeof(fields[0]);
+    size_t lengths[sizeof(fields) / sizeof(fields[0])];
+    size_t total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        lengths[i] = strlen(fields[i]) + 1;
+        if (lengths[i] > extent - total) return 0;
+        total += lengths[i];
+    }
+    char *output = (char *)(uintptr_t)at;
+    for (size_t i = 0; i < n; ++i) {
+        memcpy(output, fields[i], lengths[i]);
+        output += lengths[i];
+    }
+    return total;
 }
 
 /* How many entries the environment held at startup, and where entry `i`

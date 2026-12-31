@@ -864,7 +864,7 @@ pub const runtime_functions = [_]Signature{
     .{ .symbol = "linea_signal_release", .parameters = &.{ p(.u8), p(.u64) }, .result = .unit, .declared_by = io_signal, .migration_contract = .neutral },
     .{ .symbol = "linea_signal_deliver_simulated", .parameters = &.{ p(.u64), p(.u8) }, .result = .unit, .declared_by = io_simulation, .migration_contract = .bound_by_context },
     // A task's thread and the queue of its session.
-    .{ .symbol = "linea_host_execution_identity", .parameters = &.{}, .result = .u64, .declared_by = .{ .library = .{ .module = "env", .reached_through = "`env.host_execution_identity`" } }, .migration_contract = .neutral },
+    .{ .symbol = "linea_host_fields", .parameters = &.{ bytes_at, p(.u64) }, .result = .u64, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "env.host_execution_identity" } }, .migration_contract = .neutral },
     .{ .symbol = "linea_available_parallelism", .parameters = &.{}, .result = .u64, .declared_by = .{ .library = .{ .module = "env", .reached_through = "`env.available_parallelism`" } }, .migration_contract = .neutral },
     .{ .symbol = "linea_fiber_current_carrier", .declared_by = heldBy("task", "`task.current_carrier`"), .parameters = &.{}, .result = .u64, .migration_contract = .neutral },
     // New carriers install their own TLS. The preparing thread only waits

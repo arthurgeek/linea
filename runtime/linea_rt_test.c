@@ -31,7 +31,7 @@ unsigned long linea_arg_count(void);
 unsigned long linea_claim_identity(void);
 unsigned long linea_arg_span(unsigned long i, unsigned long *length);
 unsigned long linea_env_count(void);
-uint64_t linea_host_execution_identity(void);
+unsigned long linea_host_fields(unsigned long at, unsigned long extent);
 unsigned long linea_env_span(unsigned long i, unsigned long *length);
 void linea_trap(int kind, const char *file, int line, int col);
 void linea_panic(unsigned long at, unsigned long len, const char *file, int line, int col);
@@ -594,8 +594,24 @@ static void environment(void) {
     unsigned long count = 0;
     while (environ[count] != NULL) count += 1;
     assert(linea_env_count() == count);
-    const uint64_t host_identity = linea_host_execution_identity();
-    assert(host_identity != 0 && linea_host_execution_identity() == host_identity);
+    unsigned long host = linea_alloc(2048, 1);
+    assert(host != 0);
+    const unsigned long host_length = linea_host_fields(host, 2048);
+    assert(host_length > 0 && host_length <= 2048);
+    char *bytes = (char *)(uintptr_t)host;
+    assert(bytes[host_length - 1] == 0);
+    unsigned fields = 0;
+    for (unsigned long i = 0; i < host_length; ++i) fields += bytes[i] == 0;
+#if defined(__APPLE__)
+    assert(fields == 6);
+#else
+    assert(fields == 4);
+#endif
+    memset(bytes, 0x5a, host_length);
+    assert(linea_host_fields(host, host_length - 1) == 0);
+    for (unsigned long i = 0; i < host_length; ++i) assert(bytes[i] == 0x5a);
+    assert(linea_host_fields(host, host_length) == host_length);
+    linea_free(host, 2048, 1);
     int found = 0;
     for (unsigned long i = 0; i < count; i += 1) {
         unsigned long length = 0;

@@ -140,6 +140,22 @@ extern fn linea_executable_open() -> Int64
 
 extern fn linea_executable_validate(fd: Int32) -> Int64
 
+extern fn linea_host_fields(at: UInt64, extent: UInt64) -> UInt64
+
+impl[A: Allocator] Buffer[A] {
+    internal fn host_fields(inout self: Self) -> Option[UInt64] {
+        let capacity = self.length()
+        if capacity == 0 {
+            return .None
+        }
+        let used = linea_host_fields(address.raw(bytes_in(self, 0)), capacity)
+        if used == 0 || used > capacity {
+            return .None
+        }
+        .Some(used)
+    }
+}
+
 internal fn validate_executable_fd(fd: Int32) -> Int64 {
     linea_executable_validate(fd)
 }

@@ -11,7 +11,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   >     }
   >     cat shard >> out || exit 1
   > done
-  $ awk -v parts=48 -v expected=2950 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=48 -v expected=2952 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -284,6 +284,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    env.every entry has a name
   ok    env.every variable has a name and no equals sign in it
   ok    env.host execution identity is stable within a process
+  ok    env.host execution identity preserves checkpoint fingerprints
   ok    env.raw arguments preserve existing storage and missing indices
   ok    env.running executable identity is stable across independent reads
   ok    ffi.a view of nothing is lent at an address
@@ -2046,6 +2047,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    num.fixed array map preserves shape order and source values
   ok    num.fixed empty array map does not invoke its body
   ok    num.floating comparison distinguishes bits ULP positions and nonfinite validity
+  ok    num.low product preserves carries and discards overflow
   ok    num.next-element windows reuse buffers and preserve exact sampled cursor
   ok    num.online moments distinguish sample and population variance
   ok    num.ordered difference retains finite sums zero reference and first nonfinite index
@@ -2962,4 +2964,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2729 passed, 0 failed
+  non-GPU: 2731 passed, 0 failed
