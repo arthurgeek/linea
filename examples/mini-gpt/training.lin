@@ -426,6 +426,9 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     let published = first.evaluate(validation, held_out, device).unwrap()
     testing.assert_eq(live.loss, published.loss, "live validation must use the completed update")?
     let _ = (&active.step_accumulated(&sample, &profile)).unwrap()
+    defer let excess = &active.step_accumulated(&sample, &profile)
+    testing.assert(match read excess { Err(Training(InvalidState)) => true, _ => false }, "accepted an update past the prepared segment")?
+    testing.assert_eq(proposed.draws(), config.batch.effective() * 2, "rejected step advanced the sampler")?
     defer let observed = active.finish().unwrap().into_trainer().unwrap()
     defer let state = first.checkpoint_state()
     let contract = config.contract(dataset.digest, identity)

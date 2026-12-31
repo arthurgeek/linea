@@ -211,7 +211,8 @@ impl SupervisedTrainer {
         }
         // Check the last requested window before admitting the first update.
         // A stream that would overflow partway through cannot publish a prefix.
-        if updates != 0 && DecoderDropout.new(dimensions, dropout, seed, effective, states[0].steps() + updates, effective - physical, physical).is_none() {
+        let last = states[0].steps() + updates
+        if updates != 0 && DecoderDropout.new(dimensions, dropout, seed, effective, last, effective - physical, physical).is_none() {
             return .Err(.InvalidState)
         }
         let held = borrow decoder
@@ -221,7 +222,9 @@ impl SupervisedTrainer {
             }
             held.loss(&graph, bindings, ids, targets, physical, keys)
         }
-        session.prepare_indexed_accumulated(&scope, device, rows, rows, physical, batch.microbatches(), &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)
+        var prepared = session.prepare_indexed_accumulated(&scope, device, rows, rows, physical, batch.microbatches(), &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)?
+        prepared.last = last
+        .Ok(prepared)
     }
 
     /// Fit an indexed model using one prepared recording and one update per

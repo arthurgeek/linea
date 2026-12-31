@@ -223,6 +223,7 @@ struct IndexedTrainingSession {
     label_count: UInt64,
     batch: BatchGeometry,
     first: UInt64,
+    last: UInt64,
 }
 
 impl SupervisedTrainer {
@@ -282,7 +283,7 @@ impl SupervisedTrainer {
                 (selected, indices, labels, .None)
             },
         }
-        .Ok(.{ training = .{ session = .{ model = parameters, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0, weights_at = .None, moments_at = .None }, indices = host_indices, labels = host_labels, index_count, label_count, batch, first = previous })
+        .Ok(.{ training = .{ session = .{ model = parameters, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0, weights_at = .None, moments_at = .None }, indices = host_indices, labels = host_labels, index_count, label_count, batch, first = previous, last = UInt64.max })
     }
 }
 
@@ -307,7 +308,7 @@ impl IndexedTrainingSession {
     /// Accumulate every physical batch before publishing one optimizer update.
     pub fn step_accumulated[E: Owned + Release + From[TrainingError], S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E], O: TrainingObserver](inout self: Self, inout sample: S, inout observer: O) -> Result[Float32, E] where retains(self: self) {
         let effective = self.batch.effective()
-        if self.training.completed == UInt64.max || self.training.completed - self.first > (UInt64.max - (effective - self.batch.physical())) / effective {
+        if self.training.completed >= self.last || self.training.completed - self.first > (UInt64.max - (effective - self.batch.physical())) / effective {
             return .Err(E.from(TrainingError.InvalidState))
         }
         let offset = self.training.completed - self.first
@@ -421,7 +422,7 @@ impl IndexedTrainingSession {
     }
 
     pub fn finish(sink self: Self, export_moments: Bool = true) -> Result[IndexedFit, TrainingError] {
-        let IndexedTrainingSession { training, indices, labels, index_count: _, label_count: _, batch: _, first: _ } = self
+        let IndexedTrainingSession { training, indices, labels, index_count: _, label_count: _, batch: _, first: _, last: _ } = self
         indices.release()
         labels.release()
         training.finish(export_moments)
