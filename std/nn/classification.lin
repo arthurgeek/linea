@@ -304,8 +304,12 @@ fn host_classification_metrics(scores: mem.Slice[Float32], labels: mem.Slice[UIn
 /// Record the forward graph once for changing fixed-geometry batches.
 /// GPU evaluation reads back only loss and checked class coordinates.
 /// Use `prepared: false` for eager CPU callbacks that change the graph.
+/// A GPU request for eager execution fails before sampling or recording.
 /// Ties select the first maximum by default. Every score must be finite.
 pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, classes: UInt64, batches: UInt64, inout sample: B, inout forward: F, device: Option[gpu.Device], numerics: Numerics = .Accelerated, workers: task.Policy = .Automatic, prepared: Bool = true, ties: ClassificationTie = .First) -> Result[ClassificationMetrics, E] {
+    if !prepared && device.is_some() {
+        return .Err(E.from(TrainingError.InvalidState))
+    }
     if rows == 0 || columns == 0 || classes == 0 || classes - 1 > UInt64(UInt32.max) || batches == 0 || batches > UInt64.max / rows {
         return .Err(E.from(TrainingError.InvalidState))
     }
@@ -314,7 +318,7 @@ pub fn evaluate_classifier_batches[let rows: UInt64, let columns: UInt64, E: Own
     var total_loss = Float64(0.0)
     var correct = UInt64(0)
     &sample(0, &inputs, &labels)?
-    if device.is_none() && !prepared {
+    if !prepared {
         var scope = GraphScope.new()
         defer var graph = &scope.record(workers: workers, numerics: numerics, training: false)
         defer var bindings = model.bind(&graph).map_err(|sink error| E.from(TrainingError.Graph(error)))?
@@ -431,10 +435,14 @@ test "classification batch metrics refresh resident features and targets with on
     defer var parameters = Parameters.new()
     defer let layer = Linear.from_rows(&parameters, "classifier", weights: [[Float32(1.0), 0.0], [0.0, 1.0]], bias: [Float32(0.0), 0.0], group: group).unwrap()
     let held = borrow layer
-    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+    var recordings = UInt64(0)
+    var forward = inout [held, inout recordings] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        recordings += 1
         held.forward(&graph, bindings, input)
     }
-    var sample = inout [] |index: UInt64, inout inputs: [[Float32; 2]; 2], inout labels: [UInt32; 2]| -> Result[(), FixedStepError] {
+    var samples = UInt64(0)
+    var sample = inout [inout samples] |index: UInt64, inout inputs: [[Float32; 2]; 2], inout labels: [UInt32; 2]| -> Result[(), FixedStepError] {
+        samples += 1
         if index == 0 {
             inputs = [[Float32(1.0), 0.0], [0.0, 1.0]]
             labels = [UInt32(0), 1]
@@ -462,9 +470,23 @@ test "classification batch metrics refresh resident features and targets with on
         Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
     }
     defer let execution: Option[gpu.Device] = .Some(device)
+    var unexpected = UInt64(0)
+    var rejected = inout [inout unexpected] |_index: UInt64, inout _inputs: [[Float32; 2]; 2], inout _labels: [UInt32; 2]| -> Result[(), FixedStepError] {
+        unexpected += 1
+        .Ok(())
+    }
+    match evaluate_classifier_batches(parameters, 2, 2, &rejected, &forward, device: execution, prepared: false) {
+        Err(Training(InvalidState)) => (),
+        _ => return testing.assert(false, "GPU accepted an eager callback"),
+    }
+    testing.assert_eq(unexpected, UInt64(0), "rejected execution sampled a batch")?
     let actual = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: execution).unwrap()
     testing.assert_eq(actual.correct, expected.correct, "resident feature and label refresh")?
     let last = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: execution, ties: .Last).unwrap()
+    // Four CPU and two GPU evaluations of two batches each. Only the
+    // eager CPU evaluation records the graph twice.
+    testing.assert_eq(samples, UInt64(12), "sample callback count")?
+    testing.assert_eq(recordings, UInt64(7), "forward callback count")?
     testing.assert_eq(last.correct, UInt64(4), "resident last maximum")?
     testing.assert_eq(actual.samples, expected.samples, "resident sample count")?
     testing.assert((actual.loss - prepared.loss).abs() <= 0.00001, "resident loss of changed batches")?

@@ -1446,7 +1446,8 @@ refreshes resident features and labels in place, and downloads only losses
 and checked class coordinates for aggregate classification metrics.
 CPU and GPU evaluation record a replay-compatible forward graph once.
 Use `prepared: false` for an eager CPU callback that changes the graph
-per batch. With the default prepared evaluation,
+per batch. GPU evaluation rejects this request before invoking either
+callback. With the default prepared evaluation,
 parameters are copied once, only features and labels change, the callback
 runs once, and the plan reuses its selected score and loss outputs.
 Unsupported forward recording operations and missing feature bindings are
