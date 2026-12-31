@@ -6,6 +6,9 @@ function qualification_compiler -a requested destination
     if test "$compiler" = "$launcher"
         set compiler ("$launcher" --print-compiler-path); or return 1
         set compiler (realpath "$compiler"); or return 1
+    else if string match -q '*/build/bin/linea' -- "$compiler"
+        echo 'Use the current checkout launcher or pass an explicit compiler executable.' >&2
+        return 1
     end
     test -f "$compiler"; and test -x "$compiler"; or return 1
     set -l revision (git rev-parse --verify HEAD); or return 1
