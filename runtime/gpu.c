@@ -5811,10 +5811,6 @@ static long submit_compaction(unsigned long input, unsigned long ranks, unsigned
                         ceil_div(push[0], gpu_workgroup_width), 0, prior, NULL);
 }
 
-long linea_gpu_compact_words(unsigned long input, unsigned long ranks, unsigned long output) {
-    return submit_compaction(input, ranks, output, NULL);
-}
-
 static const unsigned char gather_rows_image[] __attribute__((aligned(4))) = {
 #include <gpu_gather_rows.inc>
 };

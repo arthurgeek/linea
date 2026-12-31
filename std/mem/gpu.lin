@@ -103,7 +103,6 @@ extern fn linea_gpu_scan_axis(input: UInt64, output: UInt64, kernel: UInt64, wid
 
 extern fn linea_gpu_compact_pending(input: UInt64, mask: UInt64, output: UInt64, count: UInt64, map: UInt64, scan: UInt64) -> Int64
 
-extern fn linea_gpu_compact_words(input: UInt64, ranks: UInt64, output: UInt64) -> Int64
 
 extern fn linea_gpu_scan_words(input: UInt64, output: UInt64, kernel: UInt64, initial: UInt64, exclusive: UInt64) -> Int64
 
@@ -1087,7 +1086,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         finish_after(previous, output, handle, submitted)
     }
 
-    internal fn compact_pending(input: B, selected: B, map: GpuKernel, scan: GpuKernel) -> Result[(B, Self), Int64] where carries(.Ok: input, selected) {
+    internal fn compact_pending(input: B, selected: B, map: GpuKernel, scan: GpuKernel) -> Result[(B, Self), Int64] where carries(.Ok: input) {
         defer let buffer = input.sized_like(input.resident_bytes())?
         if input.resident_bytes() == 0 {
             defer var zero = input.sized_like(4)?
@@ -1099,15 +1098,6 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let handle = linea_gpu_compact_pending(gpu_identity(input), gpu_identity(selected), gpu_identity(buffer), gpu_identity(count), map.handle, scan.handle)
         let job = gpu_job(count, handle)?
         .Ok((buffer, job))
-    }
-
-    internal fn compact_words(input: B, ranks: B, count: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
-        if count > input.resident_bytes() / 4 {
-            return .Err(-22)
-        }
-        let output = input.sized_like(count * 4)?
-        let handle = linea_gpu_compact_words(gpu_identity(input), gpu_identity(ranks), gpu_identity(output))
-        gpu_job(output, handle)
     }
 
     internal fn scan_words(input: B, kernel: GpuKernel, initial: UInt32, exclusive: Bool) -> Result[Self, Int64] where carries(.Ok: input) {

@@ -599,13 +599,6 @@ long linea_gpu_compact_pending(unsigned long input, unsigned long mask, unsigned
     return -ENODEV;
 }
 
-long linea_gpu_compact_words(unsigned long input, unsigned long ranks, unsigned long output) {
-    (void)input;
-    (void)ranks;
-    (void)output;
-    return -ENODEV;
-}
-
 long linea_gpu_scan_words(unsigned long input, unsigned long output, unsigned long kernel,
                           unsigned long initial, unsigned long exclusive) {
     (void)input;

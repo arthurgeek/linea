@@ -1904,48 +1904,12 @@ fn valid_selection[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Reside
     length == selected.dimensions()[0] && length <= 1073741823 && mem.gpu_share_device((*input.storage()).buffer, (*selected.storage()).buffer)
 }
 
-fn selection_ranks[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: selected) {
-    if !valid_selection(input, selected) {
-        return .Err(.Shape)
-    }
-    defer let flags = map(selected, selection_word)?
-    associative_scan(flags, 0, count_selected)
-}
-
-fn compact_prefix[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], ranks: tensor.Vector[UInt32, Resident[B, UInt32]], count: UInt64) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: input) {
-    let job = match mem.GpuJob.compact_words((*input.storage()).buffer, (*ranks.storage()).buffer, count) {
-        Ok(value) => value,
-        Err(code) => return .Err(runtime_error(code)),
-    }
-    let result: Resident[B, UInt32] = completed(job)?
-    tensor.Tensor.from_storage(result, [count])
-}
-
-fn selection_count[B: mem.GpuResidentBuffer](ranks: tensor.Vector[UInt32, Resident[B, UInt32]]) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: ranks) {
-    let length = ranks.dimensions()[0]
-    if length != 0 {
-        return ranks.slice([length - 1], [UInt64(1)])
-    }
-    // An empty input has no final rank. Supply its known zero on this device.
-    defer var zero = (*ranks.storage()).buffer.sized_like(4) else |code| {
-        return .Err(runtime_error(code))
-    }
-    mem.gpu_copy_slice(&zero, [UInt32(0)].as_slice()).map_err(|sink code| runtime_error(code))?
-    let count: Resident[B, UInt32] = .{ buffer = zero }
-    tensor.Tensor.from_storage(count, [UInt64(1)])
-}
-
 /// Keep selected words in source order. Both vectors must have the same
 /// length and device. Only the final count crosses to the host to size the
 /// result. The returned vector remains resident.
 pub fn compact[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[tensor.Vector[UInt32, Resident[B, UInt32]], GpuError] where carries(.Ok: input) {
-    defer let ranks = selection_ranks(input, selected)?
-    if input.dimensions()[0] == 0 {
-        return compact_prefix(input, ranks, 0)
-    }
-    defer let last = selection_count(ranks)?
-    defer let count = download(last)?
-    compact_prefix(input, ranks, UInt64(count[0]))
+    defer let resident = compact_resident(input, selected)?
+    resident.materialize()
 }
 
 /// A stable selection with the original capacity and a resident count.
@@ -1994,7 +1958,7 @@ impl[B: mem.GpuResidentBuffer] PendingCompaction[B] {
 
 /// Enqueue a stable selection, including the resident count, without a
 /// host wait between the map, scan, scatter and count stages.
-pub fn compact_pending[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[PendingCompaction[B], GpuError] where carries(.Ok: input, selected) {
+pub fn compact_pending[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[PendingCompaction[B], GpuError] where carries(.Ok: input) {
     if !valid_selection(input, selected) {
         return .Err(.Shape)
     }
@@ -2014,7 +1978,7 @@ pub fn compact_pending[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Re
 }
 
 /// Keep the count on the device for a downstream resident consumer.
-pub fn compact_resident[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[CompactedWords[B], GpuError] where carries(.Ok: input, selected) {
+pub fn compact_resident[B: mem.GpuResidentBuffer](input: tensor.Vector[UInt32, Resident[B, UInt32]], selected: tensor.Vector[Bool, Resident[B, Bool]]) -> Result[CompactedWords[B], GpuError] where carries(.Ok: input) {
     compact_pending(input, selected)?.complete()
 }
 

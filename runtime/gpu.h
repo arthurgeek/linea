@@ -298,7 +298,6 @@ long linea_gpu_reduce_axes_retained(unsigned long predecessor, unsigned long inp
                                  unsigned long rank, unsigned long initial_bits, unsigned long flags);
 long linea_gpu_compact_pending(unsigned long input, unsigned long mask, unsigned long output,
                                unsigned long count, unsigned long map, unsigned long scan);
-long linea_gpu_compact_words(unsigned long input, unsigned long ranks, unsigned long output);
 long linea_gpu_scan_words(unsigned long input, unsigned long output, unsigned long kernel,
                           unsigned long initial, unsigned long exclusive);
 long linea_gpu_scan_axis(unsigned long input, unsigned long output, unsigned long kernel,
