@@ -434,7 +434,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
                 \\directory=$(mktemp -d) || exit 1
                 \\trap 'rm -f "$directory/trace.json" "$directory/mixed.json"; rmdir "$directory"' EXIT
                 \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json"
-                \\export LINEA_PROFILE_CAPACITY=16384 LINEA_PROFILE_TIMESTAMPS=0
+                \\export LINEA_PROFILE_CAPACITY=16384 LINEA_PROFILE_TIMESTAMPS=1
                 \\"$1" --require-device --native-fixtures || exit 1
                 \\"$2" --matrix-provider-fixture "$LINEA_PROFILE_RUNTIME_TRACE" metal "$3" packed || exit 1
                 \\jq '([.traceEvents[] | select(.cat=="gpu.metal.command") | .args.submission_id] | first) as $first | .traceEvents |= map(if .cat=="gpu.metal.command" then .args.device_id = (if .args.submission_id==$first then 2 else 1 end) else . end)' "$LINEA_PROFILE_RUNTIME_TRACE" > "$directory/mixed.json" || exit 1
@@ -458,7 +458,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
             \\directory=$(mktemp -d) || exit 1
             \\trap 'rm -f "$directory/trace.json"; rmdir "$directory"' EXIT
             \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json"
-            \\export LINEA_PROFILE_CAPACITY=16384 LINEA_PROFILE_TIMESTAMPS=0 LINEA_PROFILE_CLASSIFIER=1
+            \\export LINEA_PROFILE_CAPACITY=16384 LINEA_PROFILE_TIMESTAMPS=1 LINEA_PROFILE_CLASSIFIER=1
             \\"$1" --require-device || exit 1
             \\"$2" --matrix-medium-provider-fixture "$LINEA_PROFILE_RUNTIME_TRACE"
             ,
@@ -476,7 +476,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
             \\directory=$(mktemp -d) || exit 1
             \\trap 'rm -f "$directory/trace.json" "$directory/test.log"; rmdir "$directory"' EXIT
             \\export LINEA_RUNTIME="$2" LINEA_GPU_BACKEND=metal
-            \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json" LINEA_PROFILE_CAPACITY=16384 LINEA_PROFILE_TIMESTAMPS=0
+            \\export LINEA_PROFILE_RUNTIME_TRACE="$directory/trace.json" LINEA_PROFILE_CAPACITY=16384 LINEA_PROFILE_TIMESTAMPS=1
             \\"$1" test "$4" --deny-skips --filter "resident strided copy preserves large tiled packed and fallback layouts" > "$directory/test.log" || exit 1
             \\grep -Fxq 'ok    gpu.resident strided copy preserves large tiled packed and fallback layouts' "$directory/test.log" || exit 1
             \\"$3" --strided-copy-fixture "$LINEA_PROFILE_RUNTIME_TRACE" || exit 1

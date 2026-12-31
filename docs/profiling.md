@@ -187,6 +187,10 @@ the checkout revision, tracked patch and untracked file names. The checkout
 revision describes the sources at capture time. Use `linea-update` to build
 the release compiler from that checkout before collecting a new run.
 
+The examples below that use `tools/` assume a separate local copy of the
+research utilities. The checkout supplies the qualification scripts and
+verifier in `build/qualification/`.
+
 On the M1 Pro the isolated fixture preserved all 60 GPU records under a
 64-event capacity, captured two valid clock samples and labeled every recorded
 dispatch. The full optimized V9 physical-eight two-update profile retained
@@ -618,19 +622,38 @@ mapped and unresolved stages and separate summed activity from the union of
 active intervals.
 
 On Apple hardware, `zig build test-gpu-native-metal-matrix` checks native
-provider admission. The local `tools/qualify-matrix-provider.fish` experiment exercises public
-matrix operations and checks classifier-observed Metal admissions, including
-recorded adjoints, transposed operands and chained products. Set
-`LINEA_GPU_MATRIX_PROVIDER=vulkan` for a negative provider control. This
-keeps Vulkan execution available and disables the optional Metal matrix
-provider. The native admission gate must fail in that control.
+provider admission. To qualify the public matrix operations, run the fixture
+from the checkout root with a fresh directory for each capture.
+
+```fish
+set -l run (mktemp -d); or exit 1
+fish build/qualification/qualify-matrix-provider.fish (which linea) "$run/metal" metal auto
+fish build/qualification/qualify-matrix-provider.fish (which linea) "$run/generated" metal generated
+fish build/qualification/qualify-matrix-provider.fish (which linea) "$run/mixed" vulkan mps
+```
+
+The verifier checks actual classifier outcomes for recorded adjoints,
+transposed operands and chained products. On standalone Metal the automatic
+case requires MPS admission. The runtime prefers MPS when available and
+uses generated kernels when the framework is absent. On mixed Vulkan/Metal,
+automatic selection uses generated Metal. For a negative mixed control,
+`LINEA_GPU_MATRIX_PROVIDER=vulkan` disables the optional Metal provider.
+Use the same compiler and verifier as the mixed run. The capture must
+succeed and the admission check must return status 1.
+
+```fish
+set -l compiler (cat "$run/mixed/compiler.path"); or exit 1
+shasum -a 256 -c "$run/mixed/compiler.sha256"; or exit 1
+env LINEA_GPU_BACKEND=vulkan LINEA_GPU_MATRIX_PROVIDER=vulkan LINEA_PROFILE_TIMESTAMPS=1 LINEA_PROFILE_CAPACITY=16384 "$compiler" profile -O3 tests/tensor/matrix_arithmetic_policy_gpu.lin --gpu --trace "$run/portable.json" -- --require-device --native-fixtures; or exit 1
+"$run/mixed/verifier" --matrix-provider-fixture "$run/portable.json" vulkan linea_mps_matrix_product
+test "$status" -eq 1; or exit 1
+```
 
 `LINEA_GPU_MATRIX_PROVIDER=mps` is a diagnostic override for the mixed
 Vulkan/Metal provider. When available, an eligible product prepares an MPS
 matrix plan and selects it after the classifier establishes admissible
 operands. Ineligible products retain the qualified Vulkan fallback. The
-ordinary automatic provider selection continues to use generated Metal.
-The native admission gate under the MPS override requires actual MPS
+admission gate under the MPS override requires actual MPS
 commands rather than fallback alone. `--metal-matrix-commands` and its
 summary identify the provider for each record. MPS command-buffer duration
 is observable; its private shader hash and workgroup geometry are unavailable
