@@ -80,11 +80,6 @@ comptime {
     _ = @import("backend/gpu/entry_ranges.zig");
     _ = @import("backend/gpu/spirv_binary.zig");
     _ = @import("backend/gpu/metal_image.zig");
-    _ = @import("backend/gpu/gelu_pair.zig");
-    _ = @import("backend/gpu/layer_norm.zig");
-    _ = @import("backend/gpu/softmax_adjoint.zig");
-    _ = @import("backend/gpu/softmax_forward.zig");
-    _ = @import("backend/gpu/compensated_sum.zig");
     _ = @import("backend/gpu_ranges.zig");
     _ = @import("backend/integer_intervals.zig");
     _ = @import("driver/toolchain.zig");

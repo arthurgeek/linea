@@ -1193,7 +1193,7 @@ const trees = [_]Tree{
     },
     .{
         .dir = "build",
-        .roots = &.{ "source_test.zig", "guide_gate.zig", "example_tests.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig", "gpu_matrix_layout.zig", "gpu_fma_probe.zig", "gpu_metal_embed.zig" },
+        .roots = &.{ "source_test.zig", "guide_gate.zig", "example_tests.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig", "gpu_matrix_layout.zig", "gpu_fma_probe.zig", "gpu_metal_embed.zig", "qualification/compiler_identity.zig" },
         .imported_by = "build.zig",
         .layered = false,
         .test_manifests = &.{ "source_test.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig" },
@@ -2746,6 +2746,15 @@ pub fn build(b: *std.Build) void {
     };
     const exe = heavy.compiler();
     b.installArtifact(exe);
+    const identity = b.addExecutable(.{
+        .name = "linea-identity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/qualification/compiler_identity.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    b.installArtifact(identity);
     const target_planner = b.graph.environ_map.get("LINEA_TARGET_PLAN") orelse
         @panic("LINEA_TARGET_PLAN is not set: build inside `nix develop`");
     const install_planner = b.addInstallFile(.{ .cwd_relative = target_planner }, "bin/linea-target-plan");

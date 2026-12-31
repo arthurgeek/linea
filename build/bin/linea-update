@@ -7,4 +7,4 @@ if [ -z "${LINEA_DEV_ROOT:-}" ]; then
 fi
 
 cd "$LINEA_DEV_ROOT"
-exec python3 build/qualification/compiler_identity.py build "$LINEA_RELEASE_PREFIX/bin/linea" "$LINEA_DEV_GPU"
+exec zig run build/qualification/compiler_identity.zig -O ReleaseSmall -- build "$LINEA_RELEASE_PREFIX/bin/linea" "$LINEA_DEV_GPU"

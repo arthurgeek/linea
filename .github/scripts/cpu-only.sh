@@ -71,63 +71,58 @@ export LINEA_VULKAN_LOADER="$cpu_scratch/poison"
 # The decoder specializes a large numerical program. Use the release
 # compiler for the application and keep the unit cases below in Debug.
 echo 'Building and exercising the CPU-only compiler and runtimes'
-python3 -B - "$cpu_scratch" <<'PY'
-from pathlib import Path
-import subprocess
-import sys
+identity="$cpu_scratch/linea-identity"
+compiler="$cpu_scratch/install/bin/linea"
+zig build-exe build/qualification/compiler_identity.zig -O ReleaseSmall -femit-bin="$identity"
+"$identity" build "$compiler" false -j1 --cache-dir "$cpu_scratch/cache" test-cpu-only install
 
-sys.path.insert(0, "build/qualification")
-import compiler_identity as identity
+verify() {
+  "$identity" verify "$compiler" false
+}
 
-scratch = Path(sys.argv[1])
-compiler = scratch / "install/bin/linea"
-identity.install(compiler, "false", ["-j1", "--cache-dir", str(scratch / "cache"),
-                                     "test-cpu-only", "install"])
-command = [sys.executable, str(identity.__file__), "verify", str(compiler), "false"]
-subprocess.run(command, check=True)
+reject() {
+  if verify > "$cpu_scratch/identity.log" 2>&1 || ! grep -Fq "$1" "$cpu_scratch/identity.log"; then
+    cat "$cpu_scratch/identity.log" >&2
+    echo "Expected identity rejection for $1" >&2
+    exit 1
+  fi
+}
 
-def reject(expected):
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode == 0 or expected not in result.stderr:
-        raise SystemExit(f"expected identity rejection for {expected}: {result.stderr}")
+verify
+receipt="$cpu_scratch/install/bin/linea.build.json"
+mv "$receipt" "$receipt.saved"
+echo '{}' > "$receipt"
+reject MissingCompilerDigest
+mv "$receipt.saved" "$receipt"
 
-receipt = compiler.with_name("linea.build.json")
-original = receipt.read_bytes()
-try:
-    receipt.write_text("{}")
-    reject("compiler digest differs")
-finally:
-    receipt.write_bytes(original)
+planner="$cpu_scratch/bin/linea-target-plan"
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$planner"
+chmod 700 "$planner"
+reject 'target planner on PATH differs'
+rm "$planner"
 
-planner = scratch / "bin/linea-target-plan"
-with planner.open("x") as stream:
-    stream.write("#!/bin/sh\nexit 1\n")
-try:
-    planner.chmod(0o700)
-    reject("target planner on PATH differs")
-finally:
-    planner.unlink()
-
-runtime = compiler.parent.parent / "lib/liblinea_rt_checked.a"
-size = runtime.stat().st_size
-try:
-    with runtime.open("ab") as stream:
-        stream.write(b"stale")
-    reject("build information differs")
-finally:
-    with runtime.open("r+b") as stream:
-        stream.truncate(size)
+runtime="$cpu_scratch/install/lib/liblinea_rt_checked.a"
+cp "$runtime" "$runtime.saved"
+printf stale >> "$runtime"
+reject 'build information differs'
+mv "$runtime.saved" "$runtime"
 
 # A newly added untracked source must invalidate the installed compiler.
-probe = identity.ROOT / "src/ci-stale-compiler-probe.zig"
-with probe.open("x") as stream:
-    stream.write("// provenance fixture\n")
-try:
-    reject("source_sha256 differs")
-finally:
-    probe.unlink()
-subprocess.run(command, check=True)
-PY
+probe=src/ci-stale-compiler-probe.zig
+(set -C; echo '// provenance fixture' > "$probe")
+trap 'rm -f "$probe"' EXIT
+reject 'source_sha256 differs'
+"$identity" launch "$compiler" false >/dev/null
+rm "$probe"
+ln -s "$cpu_scratch/graph.log" "$probe"
+reject SymlinkedSource
+rm "$probe"
+probe=std/ci-stale-compiler-probe
+ln -s "$cpu_scratch" "$probe"
+reject SymlinkedSource
+rm "$probe"
+trap - EXIT
+verify
 if test -n "$gpu_control_compiler"; then
   echo 'Checking provider selection across compiler and runtime variants'
   for variant in 0 1; do

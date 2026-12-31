@@ -15,7 +15,9 @@ function qualification_compiler -a requested destination
         return 1
     end
     test -f "$compiler"; and test -x "$compiler"; or return 1
-    python3 build/qualification/compiler_identity.py verify "$compiler" "$LINEA_DEV_GPU" > "$destination/compiler.build.json"; or return 1
+    set -l identity (dirname "$compiler")/linea-identity
+    test -x "$identity"; and not test -L "$identity"; or return 1
+    "$identity" verify "$compiler" "$LINEA_DEV_GPU" > "$destination/compiler.build.json"; or return 1
     set -l revision (git rev-parse --verify HEAD); or return 1
     printf '%s\n' "$compiler" > "$destination/compiler.path"; or return 1
     printf '%s\n' "$revision" > "$destination/checkout.revision"; or return 1
