@@ -589,10 +589,6 @@ impl[M: Module] ModuleTrainer[M] {
     }
 
     fn fit_classes[let rows: UInt64](sink self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], updates: UInt64) -> Result[Self, TrainingError] where carries(.Ok: self) {
-        let classes = copy(labels)
-        var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
-            &graph.cross_entropy(prediction, classes.as_slice())
-        }
         defer let trainer = self.for_objective(.Classification, updates)?
         validate_classification_batch(inputs.values, labels.as_slice(), feature_width[M.Output]())?
         if inputs.values.length() == 0 || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
@@ -601,11 +597,9 @@ impl[M: Module] ModuleTrainer[M] {
         if updates == 0 {
             return .Ok(trainer)
         }
-        let result = trainer.with_objective(
+        let result = trainer.with_training_batch(
             inputs,
-            .Some(copy(labels)),
-            .None,
-            &objective,
+            labels,
             inout [updates] |inout training| -> Result[(), FixedStepError] {
                 &training.repeat_bound(updates)
             },
@@ -623,7 +617,7 @@ impl[M: Module] ModuleTrainer[M] {
         var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             mean_squared_error(&graph, prediction, target)
         }
-        let shape = batch_shape[M.Output](rows).map_err(|sink error| E.from(error))?
+        let shape = TargetShape[M.Output] { physical = batch_shape[M.Output](rows).map_err(|sink error| E.from(error))? }
         trainer.fit_stream_with(
             &source,
             &loss,
@@ -643,7 +637,7 @@ impl[M: Module] ModuleTrainer[M] {
         let objective = TrainingObjective.custom(identity) else {
             return .Err(E.from(TrainingError.InvalidState))
         }
-        let shape = batch_shape[Target](rows).map_err(|sink error| E.from(error))?
+        let shape = TargetShape[Target] { physical = batch_shape[Target](rows).map_err(|sink error| E.from(error))? }
         trainer.fit_stream_with(
             &source,
             &loss,
@@ -656,7 +650,7 @@ impl[M: Module] ModuleTrainer[M] {
         )
     }
 
-    fn fit_stream_with[let rows: UInt64, T: Copyable + Release, G: fn(value: T) -> StreamBinding[rows] where carries(value), E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64) -> Result[(Batch[M.Input, rows], T), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout source: B, inout loss: F, updates: UInt64, contract: TrainingObjective, bind: G, shape: [UInt64; 2]) -> Result[Self, E] where carries(.Ok: self) {
+    fn fit_stream_with[let rows: UInt64, Target: FeatureShape, T: Copyable + Release, G: fn(value: T) -> StreamBinding[rows] where carries(value), E: Owned + Release + From[TrainingError], B: inout fn(index: UInt64) -> Result[(Batch[M.Input, rows], T), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout source: B, inout loss: F, updates: UInt64, contract: TrainingObjective, bind: G, shape: TargetShape[Target]) -> Result[Self, E] where carries(.Ok: self) {
         defer let trainer = self.for_objective(contract, updates).map_err(|sink err| E.from(err))?
         if !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
             return .Err(E.from(TrainingError.InvalidState))
@@ -665,7 +659,7 @@ impl[M: Module] ModuleTrainer[M] {
             return .Ok(trainer)
         }
         let (inputs, targets) = &source(0)?
-        var run = inout [inout source, updates, bind] |inout training: ModuleTrainingSession[M, rows]| -> Result[(), E] {
+        var run = inout [inout source, updates, bind] |inout training: ModuleTrainingSession[M, rows, Target]| -> Result[(), E] {
             let _ = &training.step().map_err(|sink err| E.from(err))?
             for index in UInt64(1)..updates {
                 let (next, expected) = &source(index)?
@@ -676,20 +670,20 @@ impl[M: Module] ModuleTrainer[M] {
         trainer.fit_changing(inputs, bind(targets), &loss, &run, contract, shape)
     }
 
-    fn fit_changing[let rows: UInt64, E: Owned + Release + From[TrainingError], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), B: inout fn(inout training: ModuleTrainingSession[M, rows]) -> Result[(), E]](sink self: Self, inputs: Batch[M.Input, rows], targets: StreamBinding[rows], inout loss: F, inout run: B, contract: TrainingObjective, shape: [UInt64; 2]) -> Result[Self, E] where carries(.Ok: self) {
+    fn fit_changing[let rows: UInt64, Target: FeatureShape, E: Owned + Release + From[TrainingError], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), B: inout fn(inout training: ModuleTrainingSession[M, rows, Target]) -> Result[(), E]](sink self: Self, inputs: Batch[M.Input, rows], targets: StreamBinding[rows], inout loss: F, inout run: B, contract: TrainingObjective, shape: TargetShape[Target]) -> Result[Self, E] where carries(.Ok: self) {
         defer let trainer = self
         let (trained, _) = match copy(targets) {
             Classes(labels) => {
                 if contract != .Classification {
                     return .Err(E.from(TrainingError.InvalidState))
                 }
-                trainer.with_training_batch(inputs, labels, &run)?
+                trainer.with_training_batch_typed(inputs, labels, &run, shape)?
             },
             Values(values) => {
                 if contract == .Classification {
                     return .Err(E.from(TrainingError.InvalidState))
                 }
-                trainer.with_bound_values(inputs, ContinuousTarget { values, shape = copy(shape) }, &loss, &run)?
+                trainer.with_bound_values(inputs, ContinuousTarget[Target] { values, shape = copy(shape.physical) }, &loss, &run)?
             },
         }
         .Ok(trained)
@@ -710,7 +704,7 @@ impl[M: Module] ModuleTrainer[M] {
         var targets: [T; rows] = mem.filled(T.empty())
         &sample(0, &inputs, &targets)?
         let batch: Result[Batch[M.Input, rows], TrainingError] = Batch.from_slice(I.flat(inputs.as_slice()))
-        var run = inout [inout sample, updates, inputs, targets] |inout training: ModuleTrainingSession[M, rows]| -> Result[(), E] {
+        var run = inout [inout sample, updates, inputs, targets] |inout training: ModuleTrainingSession[M, rows, M.Output]| -> Result[(), E] {
             var next_inputs = copy(inputs)
             var next_targets = copy(targets)
             let _ = &training.step().map_err(|sink error| E.from(error))?
@@ -724,7 +718,7 @@ impl[M: Module] ModuleTrainer[M] {
         var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
             mean_squared_error(&graph, prediction, target)
         }
-        let shape = batch_shape[M.Output](rows).map_err(|sink error| E.from(error))?
+        let shape = TargetShape[M.Output] { physical = batch_shape[M.Output](rows).map_err(|sink error| E.from(error))? }
         let checked = batch.map_err(|sink error| E.from(error))?
         trainer.fit_changing(checked, T.binding(targets), &loss, &run, contract, shape)
     }

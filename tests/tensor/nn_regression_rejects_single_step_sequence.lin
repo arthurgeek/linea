@@ -1,0 +1,19 @@
+import std.nn
+
+fn main() -> UInt8 {
+    let model = nn.seeded_dense[2, 2]()
+    let trainer = nn.train_model(model, nn.adamw(learning_rate: 0.01).unwrap()).unwrap()
+    let inputs_data = [[Float32(1.0), 2.0]]
+    let inputs = nn.features(inputs_data).unwrap()
+    let sequence_data = [[[Float32(1.0), 2.0]]]
+    let sequence = nn.sequences(sequence_data).unwrap()
+    let (trained, _) = trainer.with_regression_batch(
+        inputs,
+        inputs,
+        inout [inputs, sequence] |inout session| -> Result[Float32, nn.TrainingError] {
+            &session.step_continuous(inputs, sequence)
+        },
+    ).unwrap()
+    trained.release()
+    0
+}

@@ -1192,7 +1192,9 @@ on the most recently bound batch or `&session.step_classification(batch, labels)
 For a custom scalar loss on sequence or image batches, use
 `trainer.with_objective_batch(inputs, targets, &loss, &body, identity: name)`.
 In the body, `&session.step_continuous(inputs, targets)` binds a new batch with
-the same logical shapes. The trainer records the loss once for the whole scope.
+the same logical shapes. The prepared session carries the target type, so an
+image cannot replace a sequence even when both occupy the same matrix shape.
+The trainer records the loss once for the whole scope.
 For changing batches, use `trainer.fit_batches(&sample, updates: n)`.
 The callback fills sample rows and either labels or continuous targets.
 A custom objective can use a borrowed source with `fit_stream`.

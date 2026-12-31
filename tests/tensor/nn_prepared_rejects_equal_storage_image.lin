@@ -1,0 +1,28 @@
+import std.nn
+import std.tensor
+
+fn main() -> UInt8 {
+    let model = nn.seeded_dense[2, 2]()
+    let trainer = nn.train_model(model, nn.adamw(learning_rate: 0.01).unwrap()).unwrap()
+    let inputs_data = [[Float32(1.0), 2.0]]
+    let inputs = nn.features(inputs_data).unwrap()
+    let sequence_data = [[[Float32(1.0), 2.0]]]
+    let sequence = nn.sequences(sequence_data).unwrap()
+    let image_data = [[[[Float32(1.0)]], [[2.0]]]]
+    let image = nn.images(image_data).unwrap()
+    var loss = inout [] |inout graph: nn.Graph, prediction: nn.Value, target: nn.Value| -> Result[nn.Value, tensor.GradientError] where carries(.Ok: graph) {
+        let delta = &graph.subtract(prediction, target)?
+        &graph.mean(delta)
+    }
+    let (trained, _) = trainer.with_objective_batch(
+        inputs,
+        sequence,
+        &loss,
+        inout [inputs, image] |inout session| -> Result[Float32, nn.TrainingError] {
+            &session.step_continuous(inputs, image)
+        },
+        identity: "mean-delta-v1",
+    ).unwrap()
+    trained.release()
+    0
+}
