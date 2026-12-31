@@ -2445,7 +2445,9 @@ test "plan-only matrix recording retains leaves and compiles the eager graph" {
     testing.assert(planned.value_slice(second, []).is_err(), "uncomputed value exposed")?
     defer let unavailable = planned.backward(second)
     testing.assert(unavailable.is_err(), "CPU pullback evaluated a plan-only tape")?
-    testing.assert((&planned.sum(0)).is_err(), "unsupported operation was silently evaluated")?
+    let total = &planned.sum(0).unwrap()
+    testing.assert(planned.value_slice(total, [UInt64(1), 1]).is_err(), "planning evaluated a sum")?
+    testing.assert_eq(planned.storage().forward_bytes, storage.forward_bytes, "sum retained a primal")?
     &planned.reset()
     testing.assert_eq(planned.storage().forward_bytes, UInt64(0), "reset retained input data")
 }
