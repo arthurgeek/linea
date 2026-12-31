@@ -251,17 +251,19 @@ impl Context {
 }
 
 fn objective_shape[let rank: UInt64](shape: [UInt64; rank]) -> Result[[UInt64; 2], ExecutionError] {
-    var rows = UInt64(1)
+    var leading = copy(shape)
     var columns = UInt64(1)
     for axis in UInt64(0)..rank {
         if axis + 1 == rank {
             columns = shape[axis]
-        } else {
-            let next = tensor.element_count([rows, shape[axis]]) else {
-                return .Err(.Shape)
-            }
-            rows = next
+            leading[axis] = 1
         }
+    }
+    let rows = tensor.element_count(leading) else {
+        if columns == 0 {
+            return .Ok([UInt64(0), 0])
+        }
+        return .Err(.Shape)
     }
     .Ok([rows, columns])
 }
@@ -514,6 +516,21 @@ fn verify_paired_gathers(context: Context) -> Result[(), testing.Failure] {
 }
 
 fn verify_objective_values(context: Context) -> Result[(), testing.Failure] {
+    let empty: [Float32; 0] = []
+    let empty_shape = [UInt64.max, 2, 0, 3]
+    defer let batch = context.input(empty.as_slice(), empty_shape).unwrap()
+    let (sum, empty_gradient) = context.differentiate(
+        [borrow batch],
+        0,
+        |inout graph: ObjectiveGraph, values: [ObjectiveValue; 1]| -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+            &graph.sum(values[0])
+        },
+    ).unwrap()
+    defer sum.release()
+    defer empty_gradient.release()
+    defer let observed = sum.snapshot().unwrap()
+    testing.assert_eq(observed.as_slice()[0], Float32(0.0), "empty ranked sum")?
+    testing.assert_eq(empty_gradient.dimensions(), empty_shape, "empty ranked gradient geometry")?
     let shape = [UInt64(2), 1, 2]
     let values = [Float32(2.0), -1.0, 4.0, 3.0]
     defer let sequence = context.input(values.as_slice(), shape).unwrap()
