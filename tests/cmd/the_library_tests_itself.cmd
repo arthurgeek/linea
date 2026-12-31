@@ -4,7 +4,12 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ for part in $(seq 1 48); do
-  >     linea test "$LINEA_ROOT"/std --shard "$part/48" >> out || exit 1
+  >     linea test "$LINEA_ROOT"/std --shard "$part/48" > shard || {
+  >         echo "library shard $part/48 failed" >&2
+  >         cat shard >&2
+  >         exit 1
+  >     }
+  >     cat shard >> out || exit 1
   > done
   $ awk -v parts=48 -v expected=2943 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
