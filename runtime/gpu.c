@@ -255,17 +255,15 @@ struct gpu_device {
     VkSemaphore metal_semaphore;
     void *metal_device_object, *metal_event_object;
     struct linea_metal_device *metal;
-    void *native_matrix_pipeline;
     int native_metal;
     int native_guarded;
     int requested_float32_mode;
     uint64_t physical_identity[2];
-    int metal_attempted, metal_disabled, metal_mps;
+    int metal_attempted, metal_mps;
     int requested_matrix_provider;
     struct gpu_mps_cached_plan mps_plans[matrix_plan_slots];
     unsigned next_mps_plan;
     uint64_t metal_value;
-    unsigned long metal_pipeline_identity, metal_shader_hash;
     uint32_t family;
     uint32_t profile_timestamp_bits;
     int profile_enabled;
@@ -542,8 +540,7 @@ int linea_gpu_supports_int64(unsigned long device) {
  * Unlike trace IDs, these words are suitable for cross-process comparison. */
 static int resolved_matrix_provider(const struct gpu_device *d) {
     if (d->metal_mps) return 1;
-    if (d->metal_disabled) return 2;
-    return d->native_metal ? 3 : 0;
+    return d->native_metal ? 3 : 2;
 }
 
 uint64_t linea_gpu_execution_identity(unsigned long device, unsigned long field) {
@@ -657,7 +654,6 @@ long linea_gpu_open_backend(unsigned long request) {
     if (!d) return -ENOMEM;
     d->requested_float32_mode = requested_float32_mode;
     d->requested_matrix_provider = requested_matrix_provider;
-    d->metal_disabled = requested_matrix_provider == 2;
     d->metal_mps = requested_matrix_provider == 1;
     int lock_status = pthread_mutex_init(&d->references_lock, NULL);
     if (lock_status != 0) { free(d); return -lock_status; }
@@ -787,7 +783,7 @@ long linea_gpu_open_backend(unsigned long request) {
     /* Export capability is optional. Unsupported drivers keep the portable
      * path, including when the instance rejects the export declaration. */
 #if defined(__APPLE__)
-    int metal_requested = !d->metal_disabled && application_version >= VK_API_VERSION_1_2;
+    int metal_requested = d->metal_mps && application_version >= VK_API_VERSION_1_2;
 #else
     int metal_requested = 0;
 #endif
@@ -2380,20 +2376,20 @@ static void profile_collect_submission(struct gpu_submission *s, int completed) 
         }
         if (s->metal_command && !d->native_metal) {
             struct profile_gpu_event native = p->stages[0];
-            native.entry = s->metal_mps_used ? "linea_mps_matrix_product" : "linea_metal_matrix_product";
+            native.entry = s->metal_mps_used ? "linea_mps_matrix_product" : "linea_metal_barrier";
             native.native_metal = 1;
             native.classifier_elements_per_thread = 0;
             native.metal_right_transposed = !!(s->metal_dimensions[4] & 1);
             native.metal_left_transposed = !!(s->metal_dimensions[4] & 2);
             native.stage = 1;
             native.command = s->metal_command_identity;
-            native.pipeline = s->metal_mps_used ? s->metal_mps_pipeline : d->metal_pipeline_identity;
-            native.shader_hash = s->metal_mps_used ? 0 : d->metal_shader_hash;
-            native.groups_x = s->metal_mps_used ? 0 : s->metal_dimensions[0] / (64 * 64);
-            native.groups_y = s->metal_mps_used ? 0 : 1;
-            native.workgroup_width = s->metal_mps_used ? 0 : 128;
+            native.pipeline = s->metal_mps_pipeline;
+            native.shader_hash = 0;
+            native.groups_x = 0;
+            native.groups_y = 0;
+            native.workgroup_width = 0;
             memcpy(native.push, s->metal_dimensions, sizeof(native.push));
-            native.indirect = !s->metal_mps_used;
+            native.indirect = 0;
             native.classifier_outcome = outcome;
             native.debug_labeled = 0;
             native.command_named = s->metal_mps_used ? s->metal_mps_named : p->metal_command_named;
@@ -3362,10 +3358,9 @@ static int submission_follow_pending(struct gpu_submission *s) {
     return result;
 }
 
-/* Compile the optional device program only for an accelerated product.
- * Its lifetime is the resident device's, including all submitted commands. */
+/* The optional interop provider owns a queue and shares the Vulkan timeline. */
 static int metal_matrix_available(struct gpu_device *d) {
-    if (!d->metal_export || d->metal_disabled) return 0;
+    if (!d->metal_export || !d->metal_mps) return 0;
     if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
     int failure = -ENODEV;
     if (!d->metal_attempted) {
@@ -3380,8 +3375,6 @@ static int metal_matrix_available(struct gpu_device *d) {
             char metal_name[256];
             const uint64_t registry = linea_metal_device_identity(d->metal, metal_name, sizeof(metal_name));
             if (d->profile_identity) profile_device_metal(d->profile_identity, registry, metal_name);
-            d->metal_pipeline_identity = profile_identity();
-            d->metal_shader_hash = (unsigned long)linea_metal_shader_hash();
         }
     }
     const int available = d->metal ? 1 : (failure == -ENODEV ? 0 : failure);
@@ -3463,10 +3456,7 @@ static VkResult metal_matrix_submit(struct gpu_submission *s) {
     const char *name = s->profile && profile_labels_enabled() &&
         profile_command_label(s, s->metal_command_identity, label, sizeof(label)) ? label : NULL;
     unsigned long started = s->profile ? profile_clock() : 0;
-    s->metal_command = linea_metal_matrix_prepare(d->metal,
-        s->metal_buffers[0], s->input->offset, s->metal_buffers[1], s->right->offset,
-        s->metal_buffers[2], s->output->offset, s->metal_buffers[3], s->dispatch_arguments->offset,
-        s->metal_dimensions, one, two, name, s->profile ? &s->profile->metal_command_named : NULL);
+    s->metal_command = linea_metal_barrier_prepare(d->metal, one, two, name);
     if (s->profile) s->profile->metal.generated_prepare_ns = profile_clock() - started;
     if (!s->metal_command) return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (d->metal_mps) {
@@ -3662,36 +3652,12 @@ static uint32_t native_bindings(struct gpu_device *d, const struct gpu_native_en
  * the conditional SIMD product and the conditional strict fallback in
  * ordered encoders of one command buffer. No host decision splits the
  * dependency chain. */
-static void *native_matrix_pipeline(struct gpu_device *d, int *failure) {
-    *failure = -ENODEV;
-    if (d->metal_disabled) return NULL;
-    if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
-    if (!d->metal_attempted) {
-        d->native_matrix_pipeline = linea_metal_matrix_pipeline(d->metal, failure);
-        d->metal_attempted = d->native_matrix_pipeline != NULL || *failure == -ENODEV;
-        if (d->native_matrix_pipeline && d->profile_enabled) {
-            d->metal_pipeline_identity = profile_identity();
-            d->metal_shader_hash = (unsigned long)linea_metal_shader_hash();
-        }
-    }
-    void *pipeline = d->native_matrix_pipeline;
-    if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
-    return pipeline;
-}
-
-/* Medium contractions also amortize classification and bounded zero padding.
- * The same work threshold applies to the original and the padded geometry. */
-static uint64_t native_matrix_minimum_work(const struct gpu_device *d) {
-    return UINT64_C(1) << (d->metal_mps ? 23 : 25);
-}
-
 static int native_accelerated_geometry(const struct gpu_device *d, const uint32_t push[4]) {
-    /* MPS has its own matrix layout. Keep generated Metal's complete 64
-     * tiles separate from the independently qualified 32-aligned MPS path. */
-    const uint32_t alignment = d->metal_mps ? 32 : 64;
+    if (!d->metal_mps) return 0;
+    const uint32_t alignment = 32;
     return push[0] && push[1] && push[2] && push[3] &&
         !(push[1] % alignment) && !(push[2] % 32) && !(push[3] % alignment) &&
-        push[2] <= (1u << 20) && (uint64_t)push[0] * push[2] >= native_matrix_minimum_work(d);
+        push[2] <= (1u << 20) && (uint64_t)push[0] * push[2] >= (UINT64_C(1) << 23);
 }
 
 static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kernel_selection kernel,
@@ -3706,8 +3672,6 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
     if (!matrix_classified_grid(d, push, 1, &grid)) return 0;
     const unsigned long classifier_started = s->profile ? profile_clock() : 0;
     int failure;
-    void *pipeline = d->metal_mps ? NULL : native_matrix_pipeline(d, &failure);
-    if (!d->metal_mps && !pipeline) return failure == -ENODEV ? 0 : failure;
     VkResult acquired = acquire_pipeline(d, classifier.source, classifier.bytes, "linea_matmul_classify_accelerated", &s->classifier);
     if (acquired != VK_SUCCESS)
         return acquired == VK_ERROR_FEATURE_NOT_PRESENT && d->requested_matrix_provider != 1 ? 0 : (int)gpu_error(acquired);
@@ -3721,76 +3685,60 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
     s->dispatch_arguments = (struct gpu_buffer *)(uintptr_t)arguments;
     /* MPS is encoded provisionally, without an indirect tile grid. The
      * classifier needs only a nonzero admission word in that case. */
-    const uint32_t tiled_x = d->metal_mps ? 1 : push[0] / (64 * 64);
+    const uint32_t tiled_x = 1;
     const uint32_t initial[matrix_indirect_words] = { tiled_x, 1, 1, 0, launch->y, 1, launch->x };
     if (linea_gpu_buffer_write((unsigned long)arguments, initial, sizeof(initial)) != 0) { failure = -EIO; goto reject; }
     const uint32_t scan[4] = {grid.left_words, grid.right_words, 0, 0};
     const uint32_t dimensions[5] = {push[0], push[1], push[2], push[3], (uint32_t)kernel.matrix_layout};
     struct gpu_buffer *classifier_buffers[] = {s->input, s->dispatch_arguments, s->right};
     struct gpu_buffer *product_buffers[] = {s->input, s->output, s->right};
-    struct linea_metal_binding bindings[3][3];
-    const struct gpu_native_entry hardware = { .bindings = 0x04030201 };
+    struct linea_metal_binding bindings[2][3];
     const uint32_t counts[] = {
         native_bindings(d, &classifier, classifier_buffers, bindings[0]),
-        native_bindings(d, &hardware, product_buffers, bindings[1]),
-        native_bindings(d, ordinary, product_buffers, bindings[2]),
+        native_bindings(d, ordinary, product_buffers, bindings[1]),
     };
-    struct linea_metal_dispatch commands[3] = {
+    struct linea_metal_dispatch commands[2] = {
         {.pipeline = s->classifier->native_pipeline, .bindings = bindings[0], .binding_count = counts[0],
          .push = scan, .push_bytes = 8, .push_index = (classifier.bindings >> 24) - 1,
          .groups = {grid.scan_x, grid.scan_y, 1}, .width = gpu_workgroup_width},
-        {.pipeline = pipeline, .bindings = bindings[1], .binding_count = counts[1],
-         .push = dimensions, .push_bytes = sizeof(dimensions), .push_index = 3,
-         .groups = {tiled_x, 1, 1}, .width = 128,
-         .indirect_buffer = s->dispatch_arguments->native_buffer},
-        {.pipeline = s->kernel->native_pipeline, .bindings = bindings[2], .binding_count = counts[2],
+        {.pipeline = s->kernel->native_pipeline, .bindings = bindings[1], .binding_count = counts[1],
          .push = push, .push_bytes = push_bytes, .push_index = (ordinary->bindings >> 24) - 1,
          .groups = {launch->x, launch->y, 1}, .width = launch->width,
          .indirect_buffer = s->dispatch_arguments->native_buffer, .indirect_offset = matrix_exact_offset},
     };
-    const char *entries[] = { "linea_matmul_classify_accelerated", "linea_metal_matrix_product", launch->entry };
-    char names[3][192];
-    if (label) for (unsigned i = 0; i < 3; ++i) {
+    const char *entries[] = { "linea_matmul_classify_accelerated", launch->entry };
+    char names[2][192];
+    if (label) for (unsigned i = 0; i < 2; ++i) {
         const int length = snprintf(names[i], sizeof(names[i]), "%s:Compute Command %u %s", label, i, entries[i]);
         if (length >= 0 && (size_t)length < sizeof(names[i])) commands[i].label = names[i];
     }
     /* MPS can write a provisional product before the classifier outcome is
      * observed. The strict indirect dispatch overwrites it on rejection.
      * The shared command and submission pins prevent early observation. */
-    if (d->metal_mps) {
-        if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
-        const unsigned long started = s->profile ? profile_clock() : 0;
-        struct gpu_mps_cached_plan *cached = mps_cached_plan(s, dimensions, &failure);
-        if (cached) {
-            failure = -EIO;
-            s->metal_command = linea_metal_mps_classified_prepare(cached->plan,
-                s->input->native_buffer, s->input->offset, s->right->native_buffer, s->right->offset,
-                s->output->native_buffer, s->output->offset, &commands[0], &commands[2], label);
-            if (s->metal_command) {
-                s->metal_mps_used = 1;
-                s->metal_mps_pipeline = cached->identity;
-            }
+    if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
+    const unsigned long started = s->profile ? profile_clock() : 0;
+    struct gpu_mps_cached_plan *cached = mps_cached_plan(s, dimensions, &failure);
+    if (cached) {
+        failure = -EIO;
+        s->metal_command = linea_metal_mps_classified_prepare(cached->plan,
+            s->input->native_buffer, s->input->offset, s->right->native_buffer, s->right->offset,
+            s->output->native_buffer, s->output->offset, &commands[0], &commands[1], label);
+        if (s->metal_command) {
+            s->metal_mps_used = 1;
+            s->metal_mps_pipeline = cached->identity;
         }
-        if (s->profile) s->profile->metal.mps_prepare_ns = profile_clock() - started;
-        if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
     }
-    if (d->metal_mps && !s->metal_command) goto reject;
-    if (!s->metal_command) {
-        const unsigned long started = s->profile ? profile_clock() : 0;
-        s->metal_command = linea_metal_batch_prepare(d->metal, commands, 3, label);
-        if (s->profile) s->profile->metal.generated_prepare_ns = profile_clock() - started;
-    }
-    if (!s->metal_command) { failure = -EIO; goto reject; }
+    if (s->profile) s->profile->metal.mps_prepare_ns = profile_clock() - started;
+    if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
+    if (!s->metal_command) goto reject;
     if (s->profile) {
         const struct gpu_pipeline observed = {
-            .entry = s->metal_mps_used ? "linea_mps_matrix_product" : entries[1],
-            .profile_identity = s->metal_mps_used ? s->metal_mps_pipeline : d->metal_pipeline_identity,
-            .profile_hash = s->metal_mps_used ? 0 : d->metal_shader_hash,
+            .entry = "linea_mps_matrix_product",
+            .profile_identity = s->metal_mps_pipeline,
         };
         profile_dispatch_begin(s, s->classifier, scan, 8, grid.scan_x, grid.scan_y, gpu_workgroup_width, 0);
         s->profile->stages[s->profile->count - 1].classifier_elements_per_thread = 1;
-        profile_dispatch_begin(s, &observed, dimensions, 16, s->metal_mps_used ? 0 : tiled_x,
-            s->metal_mps_used ? 0 : 1, s->metal_mps_used ? 0 : 128, !s->metal_mps_used);
+        profile_dispatch_begin(s, &observed, dimensions, 16, 0, 0, 0, 0);
         s->profile->stages[s->profile->count - 1].metal_right_transposed = !!(kernel.matrix_layout & 1);
         s->profile->stages[s->profile->count - 1].metal_left_transposed = !!(kernel.matrix_layout & 2);
         profile_dispatch_begin(s, s->kernel, push, push_bytes, launch->x, launch->y, launch->width, 1);
@@ -3936,7 +3884,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     VkResult r;
     struct gpu_completion_worker *worker = NULL;
 #define GPU_CHECK(expr) do { r = (expr); if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d); error = gpu_error(r); goto fail; } } while (0)
-    int native = kernel.matrix_accelerated && classified && groups && push_bytes == 16 &&
+    int native = d->metal_mps && kernel.matrix_accelerated && classified && groups && push_bytes == 16 &&
         push_words[1] % 64 == 0 && push_words[2] % 32 == 0 && push_words[3] % 64 == 0 &&
         push_words[2] <= (1u << 20) && (uint64_t)push_words[0] * push_words[2] >= (UINT64_C(1) << 27);
     if (native) native = metal_matrix_available(d);
@@ -4459,9 +4407,8 @@ long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel,
     /* Explicit arena budgets describe the unpadded logical operation. */
     if (source->arena) return 0;
     struct gpu_device *d = source->device;
-    if (!d->native_metal || d->metal_disabled || atomic_load(&d->terminal)) return 0;
-    /* A fully 32-aligned MPS contraction needs no materialized padding.
-     * Keep the existing 64-aligned padding rule for all other geometries. */
+    if (!d->native_metal || !d->metal_mps || atomic_load(&d->terminal)) return 0;
+    /* A fully 32-aligned MPS contraction needs no materialized padding. */
     if (d->metal_mps && !(rows % 32) && !(inner % 32) && !(columns % 32)) return 0;
     const unsigned long m = (rows + 63) & ~63ul, k = (inner + 31) & ~31ul, n = (columns + 63) & ~63ul;
     if (m == rows && k == inner && n == columns) return 0;
@@ -4472,17 +4419,15 @@ long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel,
         batches > limit / geometry.result) return 0;
     const uint64_t original_work = (uint64_t)batches * rows * inner * columns;
     const uint32_t push[4] = { (uint32_t)(batches * geometry.result), (uint32_t)m, (uint32_t)k, (uint32_t)n };
-    if (original_work < native_matrix_minimum_work(d) ||
+    if (original_work < (UINT64_C(1) << 23) ||
         (uint64_t)push[0] * push[2] > 2 * original_work || !native_accelerated_geometry(d, push)) return 0;
     struct gpu_kernel_selection image;
     struct gpu_native_entry classifier;
     struct gpu_classified_grid grid;
-    int failure;
     if (kernel_image(d, kernel, 1u << 2, &image) < 0 || image.input_bytes != 4 ||
         image.right_bytes != 4 || image.output_bytes != 4 ||
         !native_entry(image.native_entries, "linea_matmul_classify_accelerated", &classifier) ||
         !matrix_classified_grid(d, push, 1, &grid)) return 0;
-    if (!d->metal_mps && !native_matrix_pipeline(d, &failure)) return failure == -ENODEV ? 0 : failure;
     return (long)(((m - rows) << 16) | ((k - inner) << 8) | (n - columns));
 }
 

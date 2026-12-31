@@ -1,5 +1,5 @@
-// Independent hardware qualification of the native provider, including the
-// zero indirect grid used when Vulkan's numerical classifier rejects a job.
+// Independent hardware qualification of generated queues, MPS plans
+// and the timeline that retires a rejected interop product.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "gpu_metal.h"
@@ -10,25 +10,6 @@
 
 static float from_bits(uint32_t bits) { float value; memcpy(&value, &bits, sizeof(value)); return value; }
 static uint32_t bits(float value) { uint32_t word; memcpy(&word, &value, sizeof(word)); return word; }
-
-enum { rows = 64, inner = 32, columns = 64, cells = rows * columns };
-
-static int submit(struct linea_metal_device *provider, id<MTLSharedEvent> event,
-                  id<MTLBuffer> left, id<MTLBuffer> right, id<MTLBuffer> output,
-                  id<MTLBuffer> arguments, const uint32_t dimensions[5], uint64_t *timeline) {
-    const uint64_t one = *timeline + 1, two = one + 1;
-    int named = 0;
-    struct linea_metal_command *command = linea_metal_matrix_prepare(provider,
-        (__bridge void *)left, 0, (__bridge void *)right, 0, (__bridge void *)output, 0,
-        (__bridge void *)arguments, 0, dimensions, one, two, "linea-submit-1-2-3", &named);
-    if (!command) return 0;
-    event.signaledValue = one;
-    linea_metal_command_commit(command);
-    const int completed = linea_metal_command_wait(command);
-    linea_metal_command_drop(command);
-    *timeline = two;
-    return completed && named && event.signaledValue == two;
-}
 
 // A native-only queue, generated-kernel ABI, and two resident commands.
 // The fixture uses integer arithmetic with an independent exact oracle.
@@ -199,126 +180,14 @@ int main(void) {
         int failure;
         struct linea_metal_device *provider = linea_metal_open((__bridge void *)device, (__bridge void *)event, &failure);
         if (!provider) return failure == -ENODEV ? 77 : 1;
-        id<MTLBuffer> left = [device newBufferWithLength:2 * rows * inner * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> right = [device newBufferWithLength:2 * inner * columns * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> output = [device newBufferWithLength:2 * cells * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> arguments = [device newBufferWithLength:3 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        if (!left || !right || !output || !arguments) { linea_metal_close(provider); return 1; }
-        uint32_t *grid = arguments.contents;
-        float *a = left.contents, *b = right.contents, *c = output.contents;
-        uint32_t dimensions[5] = { cells, rows, inner, columns, 0 };
-        uint64_t timeline = 0;
-        int result = 1;
-        memset(a, 0, left.length); memset(b, 0, right.length);
-        // A single product in each dot exposes reduced operand precision.
-        // Low mantissa bits, signs and the admitted exponent extremes vary.
-        for (unsigned narrow_side = 0; narrow_side < 2; ++narrow_side) {
-            for (unsigned r = 0; r < rows; ++r) {
-                const uint32_t exponent = narrow_side == 0 ? 1 + r * 165 / (rows - 1) : 127 + r * 39 / (rows - 1);
-                a[r * inner] = from_bits(((r & 1u) << 31) | (exponent << 23) | (1u + 17u * r));
-            }
-            for (unsigned col = 0; col < columns; ++col) {
-                const uint32_t exponent = narrow_side == 1 ? 1 + col * 165 / (columns - 1) : 127 + col * 39 / (columns - 1);
-                b[col] = from_bits(((col & 1u) << 31) | (exponent << 23) | (3u + 29u * col));
-            }
-            grid[0] = 1; grid[1] = 1; grid[2] = 1;
-            if (!submit(provider, event, left, right, output, arguments, dimensions, &timeline)) goto done;
-            for (unsigned r = 0; r < rows; ++r) for (unsigned col = 0; col < columns; ++col) {
-                const float expected = (float)((double)a[r * inner] * (double)b[col]);
-                if (bits(c[r * columns + col]) != bits(expected)) {
-                    fprintf(stderr, "full precision product mismatch side=%u r=%u c=%u expected=%08x got=%08x\n", narrow_side, r, col, bits(expected), bits(c[r * columns + col]));
-                    goto done;
-                }
-            }
-        }
-        // Opposing terms at the lower admissible lattice, including the
-        // cancellation case that distinguishes fused and two-round arithmetic.
-        for (unsigned fixture = 0; fixture < 2; ++fixture) {
-            const float unit = fixture == 0 ? 1.0f : from_bits(0x2c000000);
-            const float above = unit * from_bits(0x3f800001);
-            const float below = unit * from_bits(0x3f7ffffe);
-            const float exact = fixture == 0 ? from_bits(0xa8800000) : from_bits(0x81800000);
-            memset(a, 0, left.length); memset(b, 0, right.length);
-            for (unsigned r = 0; r < rows; ++r) { a[r * inner] = -unit; a[r * inner + 1] = above; }
-            for (unsigned col = 0; col < columns; ++col) { b[col] = unit; b[columns + col] = below; }
-            if (!submit(provider, event, left, right, output, arguments, dimensions, &timeline)) goto done;
-            for (unsigned i = 0; i < cells; ++i) if (c[i] != 0.0f && c[i] != exact) {
-                fprintf(stderr, "cancellation fixture %u: expected zero or %08x, got %08x\n", fixture, bits(exact), bits(c[i]));
-                goto done;
-            }
-        }
-        // Normal input operands down to 2^-126 are retained even on a
-        // device that flushes underflowing intermediate products. A large
-        // partner makes their single product exactly normal (2^-86).
-        memset(a, 0, left.length); memset(b, 0, right.length);
-        for (unsigned r = 0; r < rows; ++r) a[r * inner] = from_bits(0x00800000);
-        for (unsigned col = 0; col < columns; ++col) b[col] = from_bits(0x53800000);
-        if (!submit(provider, event, left, right, output, arguments, dimensions, &timeline)) goto done;
-        for (unsigned i = 0; i < cells; ++i) if (bits(c[i]) != 0x14800000) goto done;
-
-        // Every nonzero operand is normal, but products underflow to the
-        // subnormal range. Qualify the absolute underflow allowance against
-        // the exact real products using an independent binary64 oracle.
-        for (unsigned r = 0; r < rows; ++r) a[r * inner] = from_bits(0x1c800000);
-        for (unsigned col = 0; col < columns; ++col) b[col] = from_bits(0x1c800000);
-        if (!submit(provider, event, left, right, output, arguments, dimensions, &timeline)) goto done;
-        const double normal_floor = (double)from_bits(0x00800000);
-        const double exact_underflow = (double)a[0] * (double)b[0];
-        const double allowance = (2.0 * inner * exact_underflow / 16777216.0 +
-            6.0 * inner * normal_floor) / (1.0 - 2.0 * inner / 16777216.0);
-        for (unsigned i = 0; i < cells; ++i) {
-            const double absolute = (double)c[i] - exact_underflow;
-            if (!(absolute <= allowance && absolute >= -allowance)) goto done;
-        }
-        // The other end of the admitted exponent interval cannot overflow.
-        for (unsigned i = 0; i < rows * inner; ++i) a[i] = from_bits(0x53800000);
-        for (unsigned i = 0; i < inner * columns; ++i) b[i] = from_bits(0x53800000);
-        if (!submit(provider, event, left, right, output, arguments, dimensions, &timeline)) goto done;
-        for (unsigned i = 0; i < cells; ++i) if (bits(c[i]) != 0x6a000000) goto done;
-
-        // Independent Float64 reference for the declared finite-dot error
-        // bound, using non-exact and mixed-sign input mantissas.
-        for (unsigned i = 0; i < rows * inner; ++i) a[i] = from_bits(((i % 3u == 0) ? 0x80000000u : 0) | ((115u + i % 25u) << 23) | ((i * 7919u) & 0x7fffffu));
-        for (unsigned i = 0; i < inner * columns; ++i) b[i] = from_bits(((i % 5u == 0) ? 0x80000000u : 0) | ((115u + i % 24u) << 23) | ((i * 3571u) & 0x7fffffu));
-        if (!submit(provider, event, left, right, output, arguments, dimensions, &timeline)) goto done;
-        const double gamma = (2.0 * inner / 16777216.0) / (1.0 - 2.0 * inner / 16777216.0);
-        for (unsigned r = 0; r < rows; ++r) for (unsigned col = 0; col < columns; ++col) {
-            double reference = 0.0, magnitude = 0.0;
-            for (unsigned k = 0; k < inner; ++k) {
-                const double product = (double)a[r * inner + k] * (double)b[k * columns + col];
-                reference += product;
-                magnitude += product < 0.0 ? -product : product;
-            }
-            const double difference = (double)c[r * columns + col] - reference;
-            const double absolute = difference < 0.0 ? -difference : difference;
-            if (!(absolute <= gamma * magnitude)) goto done;
-        }
-        // A rejected classifier's zero grid must leave every word alone.
-        memset(c, 0x5a, output.length);
-        grid[0] = 0;
-        if (!submit(provider, event, left, right, output, arguments, dimensions, &timeline)) goto done;
-        for (unsigned i = 0; i < 2 * cells; ++i) if (bits(c[i]) != 0x5a5a5a5a) goto done;
-        // Two independent planes with right matrices stored transposed.
-        // Every result is exactly representable and the planes must not mix.
-        memset(a, 0, left.length); memset(b, 0, right.length);
-        for (unsigned r = 0; r < rows; ++r) {
-            a[r * inner] = (float)(r + 1);
-            a[rows * inner + r * inner] = -(float)(r + 1);
-        }
-        for (unsigned col = 0; col < columns; ++col) {
-            b[col * inner] = (float)(col + 1);
-            b[columns * inner + col * inner] = 2.0f;
-        }
-        dimensions[0] = 2 * cells; dimensions[4] = 1; grid[0] = 2;
-        if (!submit(provider, event, left, right, output, arguments, dimensions, &timeline)) goto done;
-        for (unsigned r = 0; r < rows; ++r) for (unsigned col = 0; col < columns; ++col) {
-            if (c[r * columns + col] != (float)((r + 1) * (col + 1)) ||
-                c[cells + r * columns + col] != -2.0f * (float)(r + 1)) goto done;
-        }
-        printf("native_matrix_full_precision=%u,zero_grid=%u,transposed_planes=%u,timeline=%llu\n", 2 * cells, 2 * cells, 2 * cells, (unsigned long long)timeline);
-        result = 0;
-    done:
+        const uint64_t initial = event.signaledValue;
+        struct linea_metal_command *barrier = linea_metal_barrier_prepare(provider, initial + 1, initial + 2, "linea-rejection");
+        if (!barrier) { linea_metal_close(provider); return 1; }
+        event.signaledValue = initial + 1;
+        linea_metal_command_commit(barrier);
+        const int completed = linea_metal_command_wait(barrier);
+        linea_metal_command_drop(barrier);
         linea_metal_close(provider);
-        return result;
+        return completed && event.signaledValue == initial + 2 ? 0 : 1;
     }
 }

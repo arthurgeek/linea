@@ -77,7 +77,6 @@ pub const private_provider_functions = [_][]const u8{
     "linea_metal_native_object_drop",
     "linea_metal_buffer_write",
     "linea_metal_buffer_read",
-    "linea_metal_matrix_pipeline",
     "linea_metal_pipeline_new",
     "linea_metal_batch_prepare",
     "linea_metal_dispatch_prepare",
@@ -87,11 +86,10 @@ pub const private_provider_functions = [_][]const u8{
     "linea_metal_mps_prepare",
     "linea_metal_mps_classified_prepare",
     "linea_metal_mps_prepare_timeline",
-    "linea_metal_matrix_prepare",
+    "linea_metal_barrier_prepare",
     "linea_metal_command_commit",
     "linea_metal_command_wait",
     "linea_metal_command_times",
-    "linea_metal_shader_hash",
     "linea_metal_command_drop",
 };
 

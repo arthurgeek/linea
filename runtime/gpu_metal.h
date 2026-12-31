@@ -36,7 +36,6 @@ int linea_metal_buffer_read(struct linea_metal_device *device, void *buffer,
  * The caller serializes the first request. */
 /* On refusal, failure distinguishes unavailable capability from a host
  * allocation failure. Only an unavailable capability permits another plan. */
-void *linea_metal_matrix_pipeline(struct linea_metal_device *device, int *failure);
 void *linea_metal_pipeline_new(struct linea_metal_device *device, const char *source,
     uint64_t source_bytes, const char *entry, int *failure);
 struct linea_metal_binding {
@@ -91,11 +90,9 @@ struct linea_metal_command *linea_metal_mps_prepare_timeline(struct linea_metal_
     void *output, uint64_t output_offset, uint64_t wait_value, uint64_t signal_value,
     const char *label, int *named);
 
-struct linea_metal_command *linea_metal_matrix_prepare(struct linea_metal_device *device,
-    void *left, uint64_t left_offset, void *right, uint64_t right_offset,
-    void *output, uint64_t output_offset, void *arguments, uint64_t arguments_offset,
-    const uint32_t dimensions[5], uint64_t wait_value, uint64_t signal_value,
-    const char *label, int *named);
+/* Retire a rejected interop product without touching its output. */
+struct linea_metal_command *linea_metal_barrier_prepare(struct linea_metal_device *d,
+        uint64_t wait_value, uint64_t signal_value, const char *label);
 void linea_metal_command_commit(struct linea_metal_command *command);
 /* Observe terminal completion before releasing tensor pins. A missing
  * timeline signal is advanced so a dependent Vulkan wait can settle, and
@@ -104,7 +101,6 @@ int linea_metal_command_wait(struct linea_metal_command *command);
 /* Metal command-buffer GPU times are raw system-time observations, not
  * timestamps in the Vulkan query clock domain. Zero denotes unavailable. */
 void linea_metal_command_times(struct linea_metal_command *command, uint64_t *start, uint64_t *end);
-uint64_t linea_metal_shader_hash(void);
 void linea_metal_command_drop(struct linea_metal_command *command);
 
 #endif

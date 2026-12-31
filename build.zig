@@ -2612,7 +2612,6 @@ pub fn build(b: *std.Build) void {
             terminal.addFileArg(b.path("runtime/tests/gpu_metal/terminal.c"));
             terminal.addFileInput(b.path("runtime/gpu_metal.c"));
             terminal.addFileInput(b.path("runtime/gpu_metal.h"));
-            terminal.addFileInput(b.path("runtime/gpu_metal_shader.h"));
             terminal.addArg("-o");
             const terminal_binary = terminal.addOutputFileArg("gpu-metal-terminal");
             const terminal_run = std.Build.Step.Run.create(b, "run Metal timeline terminal faults");

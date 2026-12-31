@@ -428,7 +428,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         const provider_build = command(b, compiler, runtime, "build", "build/qualification/numerical-bench-summary.lin");
         provider_build.addArgs(&.{ "-O3", "-o" });
         const provider_binary = provider_build.addOutputFileArg("provider-verifier");
-        for ([_][]const u8{ "generated", "auto", "mps" }, [_][]const u8{ "linea_metal_matrix_product", "linea_mps_matrix_product", "linea_mps_matrix_product" }) |provider, expected| {
+        for ([_][]const u8{ "generated", "auto", "mps" }, [_][]const u8{ "generated", "linea_mps_matrix_product", "linea_mps_matrix_product" }) |provider, expected| {
             const verify = b.addSystemCommand(&.{
                 "/bin/sh",       "-c",
                 \\directory=$(mktemp -d) || exit 1

@@ -5,7 +5,6 @@
 #include <stdlib.h>
 
 #if defined(__APPLE__)
-#include "gpu_metal_shader.h"
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
@@ -51,7 +50,7 @@ struct metal_api {
 struct linea_metal_device {
     void *objc, *foundation, *metal, *mps;
     struct metal_api api;
-    metal_object queue, pipeline, event, native_device;
+    metal_object queue, event, native_device;
 };
 
 struct linea_metal_command {
@@ -112,7 +111,6 @@ void linea_metal_close(struct linea_metal_device *d) {
     if (!d) return;
     if (d->api.pool_push && d->api.pool_pop && d->api.action && d->api.selector) {
         void *pool = d->api.pool_push();
-        metal_release(d, d->pipeline);
         metal_release(d, d->queue);
         metal_release(d, d->event);
         metal_release(d, d->native_device);
@@ -135,13 +133,13 @@ struct linea_metal_device *linea_metal_open(void *device, void *event, int *fail
     void *pool = a->pool_push();
     d->native_device = a->object(device, a->selector("retain"));
     if (!d->native_device) *failure = -EIO;
-    else if (linea_metal_matrix_pipeline(d, failure)) {
+    else {
         *failure = -EIO;
         d->queue = a->object(device, a->selector("newCommandQueue"));
         if (d->queue) d->event = a->object(event, a->selector("retain"));
     }
     a->pool_pop(pool);
-    if (!d->pipeline || !d->queue || !d->event) { linea_metal_close(d); return NULL; }
+    if (!d->queue || !d->event) { linea_metal_close(d); return NULL; }
     *failure = 0;
     return d;
 }
@@ -281,37 +279,6 @@ void *linea_metal_pipeline_new(struct linea_metal_device *d, const char *source,
     metal_release(d, name);
     metal_release(d, text);
     a->pool_pop(pool);
-    return pipeline;
-}
-
-void *linea_metal_matrix_pipeline(struct linea_metal_device *d, int *failure) {
-    *failure = -ENODEV;
-    if (!d || !d->native_device) return NULL;
-    if (d->pipeline) return d->pipeline;
-    struct metal_api *a = &d->api;
-    /* Apple GPU family 7 introduced the matrix instructions used here. */
-    if (!a->supports_family(d->native_device, a->selector("supportsFamily:"), 1007)) return NULL;
-    const size_t line_count = sizeof(linea_metal_matrix_source) / sizeof(*linea_metal_matrix_source);
-    size_t size = 0;
-    for (size_t i = 0; i < line_count; ++i) size += strlen(linea_metal_matrix_source[i]);
-    char *source = malloc(size);
-    if (!source) { *failure = -ENOMEM; return NULL; }
-    size_t at = 0;
-    for (size_t i = 0; i < line_count; ++i) {
-        const size_t length = strlen(linea_metal_matrix_source[i]);
-        memcpy(source + at, linea_metal_matrix_source[i], length);
-        at += length;
-    }
-    metal_object pipeline = linea_metal_pipeline_new(d, source, size, "linea_matrix_product", failure);
-    free(source);
-    if (pipeline &&
-            (a->number(pipeline, a->selector("threadExecutionWidth")) != 32 ||
-             a->number(pipeline, a->selector("maxTotalThreadsPerThreadgroup")) < 128)) {
-        linea_metal_native_object_drop(d, pipeline);
-        *failure = -ENODEV;
-        return NULL;
-    }
-    d->pipeline = pipeline;
     return pipeline;
 }
 
@@ -657,64 +624,24 @@ done:
     return supported;
 }
 
-struct linea_metal_command *linea_metal_matrix_prepare(struct linea_metal_device *d,
-    void *left, uint64_t left_offset, void *right, uint64_t right_offset,
-    void *output, uint64_t output_offset, void *arguments, uint64_t arguments_offset,
-    const uint32_t dimensions[5], uint64_t wait_value, uint64_t signal_value,
-    const char *label, int *named) {
-    if (named) *named = 0;
-    if (!d || !dimensions || !dimensions[0] || !dimensions[1] || !dimensions[2] || !dimensions[3] ||
-        dimensions[1] % 64 || dimensions[2] % 32 || dimensions[3] % 64 || dimensions[4] > 3 ||
-        dimensions[2] > (1u << 20) || !wait_value || signal_value <= wait_value) return NULL;
-    const uint64_t plane = (uint64_t)dimensions[1] * dimensions[3];
-    if (dimensions[0] % plane) return NULL;
-    const uint64_t left_bytes = (uint64_t)(dimensions[0] / dimensions[3]) * dimensions[2] * 4;
-    const uint64_t right_bytes = (uint64_t)(dimensions[0] / dimensions[1]) * dimensions[2] * 4;
-    const uint64_t output_bytes = (uint64_t)dimensions[0] * 4;
+struct linea_metal_command *linea_metal_barrier_prepare(struct linea_metal_device *d,
+        uint64_t wait_value, uint64_t signal_value, const char *label) {
+    if (!d || !d->event || !wait_value || signal_value <= wait_value) return NULL;
+    struct linea_metal_command *pending = calloc(1, sizeof(*pending));
+    if (!pending) return NULL;
     struct metal_api *a = &d->api;
     void *pool = a->pool_push();
-    struct linea_metal_command *pending = NULL;
-    if (!buffer_contains(d, left, left_offset, left_bytes) || !buffer_contains(d, right, right_offset, right_bytes) ||
-        !buffer_contains(d, output, output_offset, output_bytes) || !buffer_contains(d, arguments, arguments_offset, 12)) goto done;
     metal_object command = a->object(d->queue, a->selector("commandBuffer"));
-    if (!command) goto done;
-    a->event(command, a->selector("encodeWaitForEvent:value:"), d->event, wait_value);
-    metal_object encoder = a->object(command, a->selector("computeCommandEncoder"));
-    if (!encoder) goto done;
-    if (label) {
-        char encoder_label[192];
-        const int length = snprintf(encoder_label, sizeof(encoder_label), "%s:linea_metal_matrix_product ComputeEncoder", label);
-        if (length >= 0 && (size_t)length < sizeof(encoder_label)) {
-            metal_object command_name = a->string(a->object(a->get_class("NSString"), a->selector("alloc")),
-                a->selector("initWithBytes:length:encoding:"), label, strlen(label), 4);
-            metal_object encoder_name = a->string(a->object(a->get_class("NSString"), a->selector("alloc")),
-                a->selector("initWithBytes:length:encoding:"), encoder_label, (size_t)length, 4);
-            if (command_name && encoder_name) {
-                a->set_object(command, a->selector("setLabel:"), command_name);
-                a->set_object(encoder, a->selector("setLabel:"), encoder_name);
-                if (named) *named = 1;
-            }
-            metal_release(d, command_name);
-            metal_release(d, encoder_name);
-        }
-    }
-    a->set_object(encoder, a->selector("setComputePipelineState:"), d->pipeline);
-    a->buffer(encoder, a->selector("setBuffer:offset:atIndex:"), left, left_offset, 0);
-    a->buffer(encoder, a->selector("setBuffer:offset:atIndex:"), output, output_offset, 1);
-    a->buffer(encoder, a->selector("setBuffer:offset:atIndex:"), right, right_offset, 2);
-    a->bytes(encoder, a->selector("setBytes:length:atIndex:"), dimensions, 5 * sizeof(uint32_t), 3);
-    a->dispatch(encoder, a->selector("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
-        arguments, arguments_offset, (struct metal_size){ 128, 1, 1 });
-    a->action(encoder, a->selector("endEncoding"));
-    a->event(command, a->selector("encodeSignalEvent:value:"), d->event, signal_value);
-    pending = calloc(1, sizeof(*pending));
-    if (pending) {
-        pending->device = d;
+    if (command) {
+        native_label(d, command, label);
+        a->event(command, a->selector("encodeWaitForEvent:value:"), d->event, wait_value);
+        a->event(command, a->selector("encodeSignalEvent:value:"), d->event, signal_value);
         pending->command = a->object(command, a->selector("retain"));
-        pending->signal_value = signal_value;
     }
-done:
     a->pool_pop(pool);
+    if (!pending->command) { free(pending); return NULL; }
+    pending->device = d;
+    pending->signal_value = signal_value;
     return pending;
 }
 
@@ -764,15 +691,6 @@ void linea_metal_command_times(struct linea_metal_command *command, uint64_t *st
     a->pool_pop(pool);
 }
 
-uint64_t linea_metal_shader_hash(void) {
-    uint64_t hash = UINT64_C(14695981039346656037);
-    for (size_t i = 0; i < sizeof(linea_metal_matrix_source) / sizeof(*linea_metal_matrix_source); ++i) {
-        const unsigned char *bytes = (const unsigned char *)linea_metal_matrix_source[i];
-        for (; *bytes; ++bytes) (void)__builtin_mul_overflow(hash ^ *bytes, UINT64_C(1099511628211), &hash);
-    }
-    return hash;
-}
-
 void linea_metal_command_drop(struct linea_metal_command *command) {
     if (!command) return;
     if (command->committed && !command->signal_value && !command->observed)
@@ -809,7 +727,6 @@ int linea_metal_buffer_write(struct linea_metal_device *device, void *buffer, ui
 int linea_metal_buffer_read(struct linea_metal_device *device, void *buffer, uint64_t offset, void *data, uint64_t bytes) {
     (void)device; (void)buffer; (void)offset; (void)data; (void)bytes; return 0;
 }
-void *linea_metal_matrix_pipeline(struct linea_metal_device *device, int *failure) { (void)device; *failure = -ENODEV; return NULL; }
 void *linea_metal_pipeline_new(struct linea_metal_device *device, const char *source, uint64_t source_bytes, const char *entry, int *failure) {
     *failure = -ENODEV;
     (void)device; (void)source; (void)source_bytes; (void)entry; return NULL;
@@ -859,22 +776,14 @@ struct linea_metal_command *linea_metal_dispatch_prepare(struct linea_metal_devi
 }
 
 void linea_metal_close(struct linea_metal_device *device) { (void)device; }
-struct linea_metal_command *linea_metal_matrix_prepare(struct linea_metal_device *device,
-    void *left, uint64_t left_offset, void *right, uint64_t right_offset,
-    void *output, uint64_t output_offset, void *arguments, uint64_t arguments_offset,
-    const uint32_t dimensions[5], uint64_t wait_value, uint64_t signal_value,
-    const char *label, int *named) {
-    (void)label;
-    if (named) *named = 0;
-    (void)device; (void)left; (void)left_offset; (void)right; (void)right_offset;
-    (void)output; (void)output_offset; (void)arguments; (void)arguments_offset;
-    (void)dimensions; (void)wait_value; (void)signal_value; return NULL;
+struct linea_metal_command *linea_metal_barrier_prepare(struct linea_metal_device *d,
+        uint64_t wait_value, uint64_t signal_value, const char *label) {
+    (void)d; (void)wait_value; (void)signal_value; (void)label; return NULL;
 }
 void linea_metal_command_commit(struct linea_metal_command *command) { (void)command; }
 int linea_metal_command_wait(struct linea_metal_command *command) { (void)command; return 0; }
 void linea_metal_command_times(struct linea_metal_command *command, uint64_t *start, uint64_t *end) {
     (void)command; *start = *end = 0;
 }
-uint64_t linea_metal_shader_hash(void) { return 0; }
 void linea_metal_command_drop(struct linea_metal_command *command) { (void)command; }
 #endif

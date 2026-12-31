@@ -753,7 +753,7 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     let provider = record.get("effective_provider")?.as_str()?
     let admissions = manifest_value(borrow record, "observed_native_admissions")?
     let _rejections = manifest_value(borrow record, "observed_native_rejections")?
-    let native_provider = provider == "metal_admitted" || provider == "mps_admitted" || provider == "mixed_metal_mps_admitted"
+    let native_provider = provider == "mps_admitted"
     if native_provider && (admissions == 0 || policy != "accelerated") || !native_provider && admissions != 0 {
         return .None
     }
@@ -765,13 +765,13 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
             if request == "mps" && (provider != "mps_admitted" || _rejections != 0) {
                 return .None
             }
-            if request == "generated" && (provider != "metal_admitted" || _rejections != 0) {
+            if request == "generated" && (provider != "strict_or_portable_fallback" || _rejections != 0) {
                 return .None
             }
             if request == "vulkan" && admissions != 0 {
                 return .None
             }
-            if request == "auto" && (purpose == "provider-control" || admissions == 0) {
+            if request == "auto" && (purpose == "provider-control" || (backend == "metal" && admissions == 0)) {
                 return .None
             }
         } else if purpose == "strict-control" || purpose == "fallback-control" {
@@ -1196,7 +1196,11 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
         let row_product = name == "linea_matmul_rows"
         let standalone = row_product || name == "linea_batched_matmul_seeded"
         let product = standalone || name == "linea_matmul" || name == "linea_batched_matmul" || (name == "linea_batched_matmul_rhs_transposed" || name == "linea_batched_matmul_lhs_transposed" || name == "linea_batched_matmul_both_transposed")
-        let hardware = name == "linea_metal_matrix_product" || name == "linea_mps_matrix_product"
+        let barrier = name == "linea_metal_barrier"
+        if name == "linea_metal_matrix_product" || (barrier && (scope != 0 || outcome != 0)) {
+            return .None
+        }
+        let hardware = barrier || name == "linea_mps_matrix_product"
         let tiled = name.starts_with("linea_matmul_tiled")
         let accelerated_classifier = name == "linea_matmul_classify_accelerated"
         let native = category == "gpu.metal.command"
@@ -1254,7 +1258,7 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
                 continue
             }
         }
-        if stage != 1 || (name != "linea_metal_matrix_product" && name != "linea_mps_matrix_product") {
+        if stage != 1 || !hardware {
             return .None
         }
         if outcome == 1 {
@@ -1386,11 +1390,56 @@ fn fixture_push(args: borrow json.Value) -> Option[[UInt64; 4]] {
     .Some(push)
 }
 
+// Generated products retain the original, unpadded shapes. A Vulkan tiled
+// pair has a classifier and two alternatives for the same logical product.
+fn generated_matrix_fixture(events: mem.Slice[json.Value], evidence: ProviderEvidence) -> Bool {
+    if evidence.admitted != 0 || evidence.rejected != 0 || evidence.products != 18 {
+        return false
+    }
+    defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
+    for read event in events {
+        let name = event.get("name").unwrap().as_str().unwrap()
+        let right = name == "linea_batched_matmul_rhs_transposed"
+        let left = name == "linea_batched_matmul_lhs_transposed"
+        if !right && !left && name != "linea_batched_matmul" {
+            continue
+        }
+        let args = event.get("args").unwrap()
+        let push = fixture_push(args) else {
+            return false
+        }
+        let outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2)
+        &products.push(.{ submission = manifest_value(args, "submission_id").unwrap(), outcome, transposed = right, left_transposed = left, push }).unwrap()
+    }
+    &products.sort_by(|a, b| a.submission < b.submission)
+    if products.length() != 18 {
+        return false
+    }
+    for i in UInt64(0)..18 {
+        let product = copy(products[i])
+        let dimensions = if i < 9 {
+            [UInt64(262144), 256, 512, 512]
+        } else if i == 10 {
+            [UInt64(1), 1, 1, 1]
+        } else if i < 14 {
+            [UInt64(262144), 512, 512, 512]
+        } else if i < 16 {
+            [UInt64(532480), 8192, 384, 65]
+        } else {
+            [UInt64(3146496), 4097, 65, 384]
+        }
+        if (i > 0 && product.submission <= products[i - 1].submission) || product.push != dimensions || product.transposed != (i == 3 || i == 12 || i >= 16) || product.left_transposed != (i == 13) {
+            return false
+        }
+    }
+    true
+}
+
 // The public matrix fixture has a fixed sequence of ordinary, batched,
 // transposed, rejected, selected adjoint and padded products. Validate its
 // intended geometry only after the general trace reconciler has succeeded.
 fn matrix_provider_fixture(trace: Str, backend: Str, provider: Str) -> Bool {
-    if (backend != "metal" && backend != "vulkan") || (provider != "linea_mps_matrix_product" && provider != "linea_metal_matrix_product") {
+    if (backend != "metal" && backend != "vulkan") || (provider != "linea_mps_matrix_product" && provider != "generated") {
         return false
     }
     let native = backend == "metal"
@@ -1405,6 +1454,9 @@ fn matrix_provider_fixture(trace: Str, backend: Str, provider: Str) -> Bool {
     }
     let events = document.get("traceEvents").unwrap().elements().unwrap()
     defer var products: mem.Vec[FixtureProduct] = mem.Vec.new()
+    if provider == "generated" {
+        return generated_matrix_fixture(events, evidence)
+    }
     var irregular_fallback = UInt64(0)
     var classifier_scans = UInt64(0)
     for read event in events {
@@ -1417,12 +1469,11 @@ fn matrix_provider_fixture(trace: Str, backend: Str, provider: Str) -> Bool {
             return false
         }
         let outcome = args.get("classifier_outcome").unwrap().as_int64().unwrap_or(-2)
-        if entry == "linea_metal_matrix_product" || entry == "linea_mps_matrix_product" {
+        if entry == "linea_metal_barrier" || entry == "linea_mps_matrix_product" {
             if (native || outcome == 1) && entry != provider {
                 return false
             }
-            // Mixed submissions have a separate Metal product command.
-            // A rejected provisional product need not have executed.
+            // Interop signals a rejected candidate without encoding a product.
             if !native && outcome == 1 && metal_interval(args, "metal_gpu_start_ns", "metal_gpu_end_ns").is_none() {
                 return false
             }
@@ -1607,7 +1658,7 @@ fn medium_matrix_provider_fixture(trace: Str) -> Bool {
             continue
         }
         let entry = event.get("name").unwrap().as_str().unwrap()
-        if entry == "linea_metal_matrix_product" {
+        if entry == "linea_metal_barrier" {
             return false
         }
         if entry != "linea_mps_matrix_product" {
@@ -1701,14 +1752,14 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     let ordered = summary_stage_count(stages, "ordered_classifier", observed)?
     let accelerated = summary_stage_count(stages, "accelerated_classifier", observed)?
     let mps = summary_stage_count(stages, "mps_product", observed)?
-    let metal = summary_stage_count(stages, "metal_product", observed)?
+    let barrier = summary_stage_count(stages, "metal_barrier", observed)?
     let tiled = summary_stage_count(stages, "tiled_product", observed)?
     let portable = summary_stage_count(stages, "portable_product", observed)?
-    if ordered[0] != 0 || accelerated[0] != 0 || mps[0] != 0 || metal[0] != 0 {
+    if ordered[0] != 0 || accelerated[0] != 0 || mps[0] != 0 || barrier[0] != 0 || barrier[2] != 0 || (backend == "metal" && barrier[1] != 0) {
         return .None
     }
     var stage_total = UInt64(0)
-    for counts in [copy(ordered), copy(accelerated), copy(mps), copy(metal), copy(tiled), copy(portable)] {
+    for counts in [copy(ordered), copy(accelerated), copy(mps), copy(barrier), copy(tiled), copy(portable)] {
         stage_total += counts[0] + counts[1] + counts[2]
     }
     // Older summaries omit both independent product counters. Neither
@@ -1731,27 +1782,19 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     }
     for outcome in UInt64(1)..3 {
         let classified = ordered[outcome] + accelerated[outcome]
-        if mps[outcome] + metal[outcome] != accelerated[outcome] || tiled[outcome] != ordered[outcome] || portable[outcome] != classified {
+        if mps[outcome] + barrier[outcome] != accelerated[outcome] || tiled[outcome] != ordered[outcome] || portable[outcome] != classified {
             return .None
         }
     }
-    let admitted = mps[2] + metal[2]
-    let rejected = mps[1] + metal[1]
-    let mps_observed = mps[1] + mps[2]
-    let metal_observed = metal[1] + metal[2]
-    // Vulkan interop retires a rejected MPS candidate through its indirect
-    // Metal alternative. Native Metal records the provisional MPS stage.
-    let incompatible_mps_stages = if backend == "metal" {
-        metal_observed
-    } else {
-        metal[2]
-    }
+    let admitted = mps[2]
+    let rejected = mps[1] + barrier[1]
+    let mps_observed = admitted + rejected
     let requested = device.get("requested_matrix_provider")?.as_str()?
     let float_mode = device.get("float32_mode")?.as_str()?
     if (requested != "auto" && requested != "mps" && requested != "vulkan" && requested != "generated") || (float_mode != "software" && float_mode != "guarded" && float_mode != "native") {
         return .None
     }
-    if requested == "mps" && incompatible_mps_stages != 0 || requested == "generated" && (backend != "metal" || mps_observed != 0) || requested == "vulkan" && (mps_observed != 0 || metal_observed != 0) {
+    if requested == "generated" && (backend != "metal" || mps_observed != 0) || requested == "vulkan" && (mps_observed != 0) {
         return .None
     }
     match device.get("resolved_matrix_provider") {
@@ -1764,19 +1807,15 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
                 if backend != "vulkan" || mps_observed != 0 {
                     return .None
                 }
-            } else if resolved == "mps" {
-                if incompatible_mps_stages != 0 {
-                    return .None
-                }
             } else if resolved == "generated" {
                 if backend != "metal" || mps_observed != 0 {
                     return .None
                 }
             } else if resolved == "vulkan" {
-                if mps_observed != 0 || metal_observed != 0 {
+                if mps_observed != 0 {
                     return .None
                 }
-            } else {
+            } else if resolved != "mps" {
                 return .None
             }
         },
@@ -1793,7 +1832,7 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
 }
 
 test "compact provider provenance rejects incomplete aggregate outcomes" {
-    let valid = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let valid = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     let evidence = runtime_provider_summary(valid, "accelerated").unwrap()
     let (prefix, suffix) = valid.split_once("\"portable_product\":").unwrap()
     let extra = r#""row_product":{"unknown":"7","rejected":"0","admitted":"0"},"seeded_product":{"unknown":"3","rejected":"0","admitted":"0"},"#
@@ -1810,32 +1849,32 @@ test "compact provider provenance rejects incomplete aggregate outcomes" {
     testing.assert(runtime_provider_summary(auto_mps.view(), "accelerated").is_some(), "auto can resolve to MPS")?
     defer let auto_generated = fmt.render_owned("{before}\"requested_matrix_provider\":\"auto\",\"resolved_matrix_provider\":\"generated\"{after}").unwrap()
     testing.assert(runtime_provider_summary(auto_generated.view(), "accelerated").is_none(), "resolved generated cannot admit MPS")?
-    let rejected_mps = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"generated","resolved_matrix_provider":"generated","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"2000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"0"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"0"}}}]}}"#
+    let rejected_mps = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"generated","resolved_matrix_provider":"generated","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"2000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"0"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"0"}}}]}}"#
     let (rejected_before, rejected_after) = rejected_mps.split_once("\"requested_matrix_provider\":\"generated\",\"resolved_matrix_provider\":\"generated\"").unwrap()
     defer let valid_rejected = fmt.render_owned("{rejected_before}\"requested_matrix_provider\":\"mps\",\"resolved_matrix_provider\":\"mps\"{rejected_after}").unwrap()
     testing.assert(runtime_provider_summary(valid_rejected.view(), "accelerated").is_some(), "MPS rejection evidence is complete")?
     testing.assert(runtime_provider_summary(rejected_mps, "accelerated").is_none(), "generated cannot execute even rejected MPS work")?
-    let interop = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"vulkan","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"native","vulkan_uuid":"0000000000000000000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"0","admitted":"500"},"metal_product":{"unknown":"0","rejected":"500","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
-    testing.assert(runtime_provider_summary(interop, "accelerated").is_some(), "interop retires rejected MPS work through its indirect Metal alternative")?
+    let interop = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"vulkan","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"native","vulkan_uuid":"0000000000000000000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"0","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"500","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    testing.assert(runtime_provider_summary(interop, "accelerated").is_some(), "interop retires rejected MPS work through a signal-only Metal barrier")?
     testing.assert_eq(evidence.products, UInt64(1000), "logical products")?
     testing.assert(runtime_provider_summary(valid, "accelerated", expected: .Some(UInt64(1000))).is_some(), "complete selected work")?
     testing.assert(runtime_provider_summary(valid, "accelerated", expected: .Some(UInt64(1001))).is_none(), "truncated selected work")?
     testing.assert_eq(evidence.mps, UInt64(500), "actual MPS admissions")?
     testing.assert_eq(evidence.rejected, UInt64(500), "strict fallback")?
     testing.assert(runtime_provider_summary(valid, "strict").is_none(), "strict request cannot admit accelerated products")?
-    let wrong_topology = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"500"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let wrong_topology = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"500"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(wrong_topology, "accelerated", expected: .Some(UInt64(1000))).is_none(), "accelerated classifier cannot select a tiled product")?
-    let unknown_classifier = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"1","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let unknown_classifier = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"1","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(unknown_classifier, "accelerated").is_none(), "unknown_classifier")?
-    let wrong_outcome = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"499"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let wrong_outcome = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"499"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(wrong_outcome, "accelerated").is_none(), "wrong_outcome")?
     let missing_device = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[]}}"#
     testing.assert(runtime_provider_summary(missing_device, "accelerated").is_none(), "missing_device")?
-    let dropped = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":1,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let dropped = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":1,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(dropped, "accelerated").is_none(), "dropped")?
-    let no_summary = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":false,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let no_summary = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":false,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(no_summary, "accelerated").is_none(), "no_summary")?
-    let empty_registry = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"0000000000000000","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let empty_registry = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"0000000000000000","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(empty_registry, "accelerated").is_none(), "empty_registry")
 }
 
@@ -2141,12 +2180,8 @@ fn adamw_fusion_fixture(trace: Str, backend: Str) -> Bool {
 }
 
 fn provider_label(evidence: ProviderEvidence, policy: Str) -> Str {
-    if evidence.mps > 0 && evidence.mps == evidence.admitted {
+    if evidence.mps > 0 {
         "mps_admitted"
-    } else if evidence.mps > 0 {
-        "mixed_metal_mps_admitted"
-    } else if evidence.admitted > 0 {
-        "metal_admitted"
     } else if policy == "strict" {
         "explicit_strict"
     } else {
@@ -2185,8 +2220,8 @@ test "provider evidence rejects invented admissions and incomplete submissions" 
 }
 
 test "native provider evidence validates command groups and backend identity" {
-    let trace = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_metal_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
-    defer let correct = json.parse(r#"{"effective_provider":"metal_admitted","observed_native_admissions":1,"observed_native_rejections":0}"#).unwrap()
+    let trace = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":[{"cat":"gpu.metal.command","name":"linea_matmul_classify_accelerated","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,4,0,0]}},{"cat":"gpu.metal.command","name":"linea_mps_matrix_product","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":1,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}},{"cat":"gpu.metal.command","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":2,"classifier_outcome":1,"metal_command_stage_count":3,"metal_command_start_ns":"100","metal_command_end_ns":"200","push":[4,2,2,2]}}]}"#
+    defer let correct = json.parse(r#"{"effective_provider":"mps_admitted","observed_native_admissions":1,"observed_native_rejections":0}"#).unwrap()
     testing.assert(provider_claim_matches(trace, borrow correct, "accelerated", backend: "metal"), "standalone native grouped provider")?
     testing.assert(!provider_claim_matches(trace, borrow correct, "accelerated", backend: "vulkan"), "backend identity must match")
 }
@@ -2449,7 +2484,7 @@ test "numerical report validation rejects incomplete or nonfinite results" {
 }
 
 test "qualified benchmark manifest refuses altered timing and mismatched measurement geometry" {
-    let manifest = r#"{"schema":3,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","python_interpreter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"metal_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
+    let manifest = r#"{"schema":3,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","python_interpreter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
     let csv = "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n"
     defer let valid = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1)
     testing.assert(valid.is_some(), "valid manifest accepted")?

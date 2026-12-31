@@ -54,7 +54,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define clock_gettime test_clock_gettime
 #define linea_park(park, timeout) test_gpu_park((park), (timeout))
 #define abort test_abort
-#define linea_metal_matrix_prepare test_metal_matrix_prepare
+#define linea_metal_barrier_prepare test_metal_barrier_prepare
 #define linea_metal_open test_metal_open
 #define linea_metal_open_default test_metal_open_default
 #define linea_metal_guarded_float32_supported test_metal_guarded_float32_supported
@@ -64,7 +64,6 @@ static void test_abort(void) __attribute__((noreturn));
 #define linea_metal_buffer_contents test_metal_buffer_contents
 #define linea_metal_native_object_drop test_metal_native_object_drop
 #define linea_metal_pipeline_new test_metal_pipeline_new
-#define linea_metal_matrix_pipeline test_metal_matrix_pipeline
 #define linea_metal_dispatch_prepare test_metal_dispatch_prepare
 #define linea_metal_batch_prepare test_metal_batch_prepare
 #define linea_metal_command_commit test_metal_command_commit
@@ -77,7 +76,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define linea_metal_mps_prepare_timeline test_metal_mps_prepare_timeline
 #define linea_metal_mps_classified_prepare test_metal_mps_classified_prepare
 #include "../../gpu.c"
-#undef linea_metal_matrix_prepare
+#undef linea_metal_barrier_prepare
 #undef linea_metal_open
 #undef linea_metal_open_default
 #undef linea_metal_guarded_float32_supported
@@ -87,7 +86,6 @@ static void test_abort(void) __attribute__((noreturn));
 #undef linea_metal_buffer_contents
 #undef linea_metal_native_object_drop
 #undef linea_metal_pipeline_new
-#undef linea_metal_matrix_pipeline
 #undef linea_metal_dispatch_prepare
 #undef linea_metal_batch_prepare
 #undef linea_metal_command_commit
@@ -169,7 +167,6 @@ struct fake_state {
     unsigned native_live, native_batch_prepared, native_batch_commands;
     uint32_t native_last_group_x, native_last_group_y, native_last_width;
     uint32_t native_last_push_bytes, native_last_push_words[4];
-    void *native_matrix;
     uint32_t storage_limit;
     uint64_t plan_clock, regular_ns, classified_ns, combined_ns, matrix_observation_ns, matrix_pipeline_ns;
     uint64_t local_ns[3], materialized_local_ns[3];
@@ -277,12 +274,6 @@ void *test_metal_pipeline_new(struct linea_metal_device *device, const char *sou
         return NULL;
     return native_object_new(0);
 }
-void *test_metal_matrix_pipeline(struct linea_metal_device *device, int *failure) {
-    REQUIRE(device == (void *)&metal_fixture_device);
-    if (state.matrix_alloc_failure) { *failure = -ENOMEM; return NULL; }
-    if (!state.native_matrix) state.native_matrix = native_object_new(0);
-    return state.native_matrix;
-}
 struct linea_metal_command *test_metal_batch_prepare(struct linea_metal_device *device,
         const struct linea_metal_dispatch *dispatches, uint32_t count, const char *label) {
     (void)label;
@@ -336,16 +327,10 @@ struct linea_metal_command *test_metal_dispatch_prepare(struct linea_metal_devic
     };
     return test_metal_batch_prepare(device, &dispatch, 1, label);
 }
-struct linea_metal_command *test_metal_matrix_prepare(struct linea_metal_device *device,
-    void *left, uint64_t left_offset, void *right, uint64_t right_offset, void *output,
-    uint64_t output_offset, void *arguments, uint64_t arguments_offset,
-    const uint32_t dimensions[5], uint64_t wait_value, uint64_t signal_value,
-    const char *label, int *named) {
-    (void)left; (void)right; (void)output; (void)arguments;
-    (void)left_offset; (void)right_offset; (void)output_offset; (void)arguments_offset;
+struct linea_metal_command *test_metal_barrier_prepare(struct linea_metal_device *device,
+        uint64_t wait_value, uint64_t signal_value, const char *label) {
     (void)label;
-    REQUIRE(device == (void *)&metal_fixture_device && dimensions[0] && signal_value == wait_value + 1);
-    if (named) *named = 0;
+    REQUIRE(device == (void *)&metal_fixture_device && signal_value == wait_value + 1);
     lock_state();
     if (state.metal_prepare_failure) { unlock_state(); return NULL; }
     struct linea_metal_command *command = calloc(1, sizeof(*command));
@@ -424,10 +409,10 @@ struct linea_metal_command *test_metal_mps_prepare_timeline(struct linea_metal_m
     REQUIRE(plan && plan->valid);
     lock_state(); int refused = state.mps_prepare_failure; unlock_state();
     if (refused) return NULL;
-    const uint32_t dimensions[] = {1, 1, 1, 1, 0};
-    struct linea_metal_command *command = test_metal_matrix_prepare((void *)&metal_fixture_device,
-        left, left_offset, right, right_offset, output, output_offset, NULL, 0,
-        dimensions, wait_value, signal_value, label, named);
+    (void)left; (void)right; (void)output;
+    (void)left_offset; (void)right_offset; (void)output_offset;
+    if (named) *named = 0;
+    struct linea_metal_command *command = test_metal_barrier_prepare((void *)&metal_fixture_device, wait_value, signal_value, label);
     if (command) command->mps = 1;
     return command;
 }
@@ -450,10 +435,6 @@ struct linea_metal_command *test_metal_mps_classified_prepare(struct linea_metal
 void test_metal_close(struct linea_metal_device *device) {
     if (device) {
         REQUIRE(device == (void *)&metal_fixture_device);
-        if (state.native_matrix) {
-            test_metal_native_object_drop(device, state.native_matrix);
-            state.native_matrix = NULL;
-        }
         lock_state();
         REQUIRE(state.metal_prepared == state.metal_dropped && !state.native_live);
         unlock_state();
@@ -1094,9 +1075,9 @@ static void native_medium_matrix_padding(void) {
         }}},
         .metal = {blob, length},
     };
-    state.matrix_alloc_failure = 1;
-    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 384, 65) == -ENOMEM);
-    state.matrix_alloc_failure = 0;
+    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 384, 65) == 0);
+    // The generated path uses the original geometry. Only MPS may pad.
+    ((struct gpu_device *)(uintptr_t)d)->metal_mps = 1;
     REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 384, 65) == 63);
     REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 65, 384) == (31u << 8));
     REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 384, 2048, 65) == 63);
@@ -1259,7 +1240,7 @@ static void explicit_backend_selection(void) {
 }
 
 static void native_matrix_retirement(void) {
-    enum { pipeline_refusal, prepare_refusal, accelerated_refusal, indirect_allocation_failure, shader_allocation_failure, terminal_failure, success, chain,
+    enum { pipeline_refusal, prepare_refusal, terminal_failure, success, chain,
            mps_plan_refusal, mps_refusal, mps_success, mps_chain, mps_terminal, mps_aligned32, mps_small_output,
            mps_unaligned, mps_left, mps_both, auto_plan_refusal, auto_plan_error, auto_prepare_refusal, auto_allocation_failure, auto_plan_allocation_failure, auto_success };
     for (unsigned scenario = pipeline_refusal; scenario <= auto_success; ++scenario) {
@@ -1294,9 +1275,8 @@ static void native_matrix_retirement(void) {
             REQUIRE(linea_gpu_matrix_padding((unsigned long)left, (uintptr_t)&kernel, 1, rows, inner, columns) == 0);
         if (scenario == pipeline_refusal) state.native_pipeline_failure = 2;
         if (scenario == prepare_refusal) state.metal_prepare_failure = 1;
-        if (scenario == accelerated_refusal) state.native_batch_failure = 1;
-        if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure) state.native_buffer_failure = 1;
-        if (scenario == shader_allocation_failure || scenario == auto_plan_allocation_failure) state.matrix_alloc_failure = 1;
+        if (scenario == auto_allocation_failure) state.native_buffer_failure = 1;
+        if (scenario == auto_plan_allocation_failure) state.matrix_alloc_failure = 1;
         if (scenario == terminal_failure || scenario == mps_terminal) state.metal_completion_failure = 1;
         if (scenario == mps_plan_refusal || scenario == auto_plan_refusal) state.mps_plan_failure = -ENODEV;
         if (scenario == auto_plan_error) state.mps_plan_failure = -EIO;
@@ -1305,13 +1285,13 @@ static void native_matrix_retirement(void) {
         long job = submit_batched_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output, (uintptr_t)&kernel, 1, rows, inner, columns,
             NULL, NULL, 0, layout, 1, 0);
         if (scenario == pipeline_refusal || scenario == prepare_refusal || scenario == mps_plan_refusal || scenario == mps_refusal ||
-            scenario == accelerated_refusal || scenario == auto_prepare_refusal || scenario == auto_plan_error ||
-            scenario == indirect_allocation_failure || scenario == auto_allocation_failure || state.matrix_alloc_failure) {
+            scenario == auto_prepare_refusal || scenario == auto_plan_error ||
+            scenario == auto_allocation_failure || state.matrix_alloc_failure) {
             REQUIRE(job < 0 && !state.metal_committed);
             if (scenario == pipeline_refusal || scenario == auto_plan_error) REQUIRE(job == -EIO);
             if (scenario == mps_plan_refusal) REQUIRE(job == -ENODEV);
-            if (scenario == mps_refusal || scenario == accelerated_refusal || scenario == auto_prepare_refusal) REQUIRE(job == -EIO);
-            if (scenario == indirect_allocation_failure || scenario == auto_allocation_failure || state.matrix_alloc_failure) REQUIRE(job == -ENOMEM);
+            if (scenario == mps_refusal || scenario == auto_prepare_refusal) REQUIRE(job == -EIO);
+            if (scenario == auto_allocation_failure || state.matrix_alloc_failure) REQUIRE(job == -ENOMEM);
             REQUIRE(!state.native_batch_commands);
             REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->in_flight == 0);
         } else {
@@ -1336,8 +1316,8 @@ static void native_matrix_retirement(void) {
             }
             REQUIRE(linea_gpu_wait((unsigned long)job) == ((scenario == terminal_failure || scenario == mps_terminal) ? -EIO : 0));
             linea_gpu_submission_drop((unsigned long)job);
-            if (scenario == mps_unaligned || scenario == auto_plan_refusal)
-                REQUIRE(state.native_batch_prepared == 0 && state.native_batch_commands == 1);
+            if (scenario < mps_plan_refusal || scenario == mps_unaligned || scenario == auto_plan_refusal)
+                REQUIRE(state.native_batch_prepared == 0 && state.native_batch_commands == (scenario == chain ? 2u : 1u));
             else REQUIRE(state.native_batch_prepared == ((scenario == chain || scenario == mps_chain) ? 2u : 1u));
             if (scenario == terminal_failure || scenario == mps_terminal)
                 REQUIRE(linea_gpu_buffer_new((unsigned long)d, 4) == -EIO);

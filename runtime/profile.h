@@ -66,7 +66,7 @@ struct profile_device_storage {
  * from strict fallback and disqualifies a complete classified count. */
 enum profile_provider_stage {
     profile_classify_ordered, profile_classify_accelerated,
-    profile_product_mps, profile_product_metal, profile_product_tiled,
+    profile_product_mps, profile_metal_barrier, profile_product_tiled,
     profile_product_portable, profile_product_row, profile_product_seeded,
     profile_provider_stage_count,
 };

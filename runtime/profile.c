@@ -405,7 +405,7 @@ void profile_omit(unsigned long count) {
 
 static const char *provider_stage_names[profile_provider_stage_count] = {
     "ordered_classifier", "accelerated_classifier", "mps_product",
-    "metal_product", "tiled_product", "portable_product",
+    "metal_barrier", "tiled_product", "portable_product",
     "row_product", "seeded_product",
 };
 
@@ -413,7 +413,7 @@ static int provider_stage(const char *entry) {
     if (!strcmp(entry, "linea_matmul_classify")) return profile_classify_ordered;
     if (!strcmp(entry, "linea_matmul_classify_accelerated")) return profile_classify_accelerated;
     if (!strcmp(entry, "linea_mps_matrix_product")) return profile_product_mps;
-    if (!strcmp(entry, "linea_metal_matrix_product")) return profile_product_metal;
+    if (!strcmp(entry, "linea_metal_barrier")) return profile_metal_barrier;
     // Standalone products have no classifier. Count them separately so the
     // classified portable stage still pairs with its provisional product.
     if (!strcmp(entry, "linea_matmul_rows")) return profile_product_row;

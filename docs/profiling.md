@@ -167,11 +167,12 @@ entry. The `debug_labeled` field distinguishes available Vulkan labels. When
 a command-buffer object name is established, `command_named` is true and
 the name is `linea-submit-DEVICE-SUBMISSION-COMMAND`, formed from the three
 trace identifiers. The submission identifier changes on recording reuse.
-An accelerated matrix submission can span three physical commands, a Vulkan
-classifier, a Metal product, and a Vulkan fallback. Each stage records its
-own command identity and naming result. The native compute encoder carries
-the command identity with the `linea_metal_matrix_product ComputeEncoder`
-suffix. Keep labels and classifier readback outside ordinary timing comparisons.
+An explicit MPS request on Vulkan can span three physical commands.
+The classifier precedes the Metal command and the Vulkan fallback.
+The Metal command either encodes the admitted MPS product or signals
+the shared timeline after rejection. Each stage records its command
+identity and naming result. Keep labels and classifier readback outside
+ordinary timing comparisons.
 
 The physical regression can require calibrated timestamps and labels on a
 known capable device:
@@ -560,9 +561,9 @@ use lane zero.
 
 ### Native matrix products
 
-On a capable Apple device, accelerated products can be recorded as an
-accelerated Vulkan classifier, a `linea_metal_matrix_product` command and an
-indirect strict fallback. They share a submission and originating source. The
+With MPS interop, the trace records a Vulkan classifier, a Metal command
+and an indirect strict fallback. The Metal event is `linea_mps_matrix_product`
+for an admitted product or `linea_metal_barrier` for a rejected candidate. They share a submission and originating source. The
 Metal command has its own pipeline and command identity and is recorded in
 `gpu.metal.command`. Run `profile-dispatches trace.json --metal-matrix-commands`
 for its separate timing and admission CSV. Use `profile-dispatches trace.json
@@ -579,9 +580,8 @@ bounded union of command and dispatch intervals, including scheduling effects.
 A conflicting offset intersection is refused. The combined reader also
 reports bounds for each host submission phase outside the observed GPU
 interval union. Host phases can overlap each other; their outside times are
-not additive. Its `shader_hash`
-identifies the source in `runtime/gpu_metal_shader.h`. `classifier_outcome`
-reports whether the native grid was admitted, even for its zero-work command.
+not additive. The MPS and barrier events have no handwritten shader hash.
+`classifier_outcome` reports whether the product was admitted.
 `metal_gpu_start_ns` and `metal_gpu_end_ns` are Metal's command-buffer GPU
 time observations. They occupy a separate clock domain from Vulkan query
 ticks and must be calibrated before combining timelines. Zero denotes an
@@ -632,8 +632,8 @@ fish build/qualification/qualify-matrix-provider.fish (which linea) "$run/mixed"
 The verifier checks actual classifier outcomes for recorded adjoints,
 transposed operands and chained products. On standalone Metal the automatic
 case requires MPS admission. The runtime prefers MPS when available and
-uses generated kernels when the framework is absent. On mixed Vulkan/Metal,
-automatic selection uses generated Metal. For a negative mixed control,
+uses generated kernels when the framework is absent. On Vulkan, automatic selection uses the compiled Vulkan entry.
+Metal interop requires an explicit MPS request. For a negative mixed control,
 `LINEA_GPU_MATRIX_PROVIDER=vulkan` disables the optional Metal provider.
 Use the same compiler and verifier as the mixed run. The capture must
 succeed and the admission check must return status 1.

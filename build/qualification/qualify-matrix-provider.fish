@@ -11,11 +11,11 @@ switch "$backend:$request"
     case metal:mps metal:auto
         set expected linea_mps_matrix_product
     case metal:generated
-        set expected linea_metal_matrix_product
+        set expected generated
     case vulkan:mps
         set expected linea_mps_matrix_product
     case vulkan:auto
-        set expected linea_metal_matrix_product
+        set expected generated
     case '*'
         echo 'Unsupported backend and matrix provider combination.' >&2
         exit 2

@@ -491,7 +491,8 @@ keeps its existing behavior. Both report their actual backend through
 storage. The device owner remains responsible for deterministic release.
 Native Metal automatically prefers MPS for admitted matrix products when
 the framework is available. `LINEA_GPU_MATRIX_PROVIDER=generated` selects
-the generated native provider for diagnostics. `execution_identity` reports
+the compiler-lowered matrix entry on Metal. Vulkan uses its own compiled
+entry by default. `LINEA_GPU_MATRIX_PROVIDER=mps` requests MPS explicitly. `execution_identity` reports
 both the provider request and the resolved preference; operation traces
 report actual classifier admissions and product execution.
 
