@@ -16,6 +16,18 @@ struct Predictor[phantom Input: FeatureShape, phantom let rows: UInt64] {
     download: mem.Vec[Float32],
 }
 
+/// Preserve the model's logical output shape for repeated regression.
+@(opaque, derive(Release))
+struct RegressionPredictor[Input: FeatureShape, phantom Output: FeatureShape, let rows: UInt64] {
+    predictor: Predictor[Input, rows],
+}
+
+impl[Input: FeatureShape, Output: FeatureShape, let rows: UInt64] RegressionPredictor[Input, Output, rows] {
+    pub fn evaluate_regression_batch(inout self: Self, inputs: Batch[Input, rows], targets: Batch[Output, rows]) -> Result[RegressionMetrics, TrainingError] {
+        &self.predictor.score_regression(inputs, targets)
+    }
+}
+
 /// Class predictions retained on the selected device. Checked download
 /// rejects the whole batch when any output row is nonfinite.
 @(opaque, derive(Release))
@@ -49,6 +61,10 @@ impl[let rows: UInt64] ResidentPredictions[rows] {
 impl[M: Module] ModuleTrainer[M] {
     pub fn predictor(self: Self) -> Result[Predictor[M.Input, 1], TrainingError] where borrows(self), carries(.Ok: self) {
         self.batch_predictor[1]()
+    }
+
+    pub fn regression_predictor[let rows: UInt64](self: Self) -> Result[RegressionPredictor[M.Input, M.Output, rows], TrainingError] where borrows(self), carries(.Ok: self) {
+        .Ok(.{ predictor = self.batch_predictor[rows]()? })
     }
 
     pub fn batch_predictor[let rows: UInt64](self: Self) -> Result[Predictor[M.Input, rows], TrainingError] where borrows(self), carries(.Ok: self) {
@@ -114,10 +130,7 @@ impl[Input: FeatureShape, let rows: UInt64] Predictor[Input, rows] {
 
     /// Reuse the prepared inference plan to score another continuous batch.
     /// A refused target leaves the previous snapshot available for retry.
-    pub fn evaluate_regression_batch[Output: FeatureShape](inout self: Self, inputs: Batch[Input, rows], targets: Batch[Output, rows]) -> Result[RegressionMetrics, TrainingError] {
-        if self.output_shape() != batch_shape[Output](rows)? {
-            return .Err(.Graph(.Shape))
-        }
+    fn score_regression[Output: FeatureShape](inout self: Self, inputs: Batch[Input, rows], targets: Batch[Output, rows]) -> Result[RegressionMetrics, TrainingError] {
         let expected = copy(targets.values)
         if expected.length() == 0 || inputs.values.length() == 0 {
             return .Err(.InvalidState)
