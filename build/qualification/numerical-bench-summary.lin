@@ -1132,6 +1132,15 @@ fn provider_stage_layout(name: Str, args: borrow json.Value, hardware: Bool) -> 
     )
 }
 
+fn metal_interval(args: borrow json.Value, start_key: Str, end_key: Str) -> Option[(UInt64, UInt64)] {
+    let start = args.get(start_key)?.as_str()?.parse[UInt64]().unwrap_or(0)
+    let end = args.get(end_key)?.as_str()?.parse[UInt64]().unwrap_or(0)
+    if start == 0 || end <= start {
+        return .None
+    }
+    .Some((start, end))
+}
+
 fn runtime_provider_evidence(trace: Str, runtime_only: Bool = true) -> Option[ProviderEvidence] {
     // Runtime captures can contain more events than the ordinary JSON
     // document defaults. Keep an explicit bounded diagnostic input budget.
@@ -1197,18 +1206,13 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
         if outcome < -1 || outcome > 1 {
             return .None
         }
-        let start_ns = if scope > 0 {
-            args.get("metal_command_start_ns")?.as_str()?.parse[UInt64]().unwrap_or(0)
-        } else {
-            UInt64(0)
-        }
-        let end_ns = if scope > 0 {
-            args.get("metal_command_end_ns")?.as_str()?.parse[UInt64]().unwrap_or(0)
-        } else {
-            UInt64(0)
-        }
-        if scope > 0 && (!native || start_ns == 0 || end_ns <= start_ns) {
+        if scope > 0 && !native {
             return .None
+        }
+        let (start_ns, end_ns) = if scope > 0 {
+            metal_interval(args, "metal_command_start_ns", "metal_command_end_ns")?
+        } else {
+            (UInt64(0), UInt64(0))
         }
         if classifier {
             &classifiers.push(copy(key)).unwrap()
@@ -1417,6 +1421,11 @@ fn matrix_provider_fixture(trace: Str, backend: Str, provider: Str, require_pack
             if (native || outcome == 1) && entry != provider {
                 return false
             }
+            // Mixed submissions have a separate Metal product command.
+            // A rejected provisional product need not have executed.
+            if !native && outcome == 1 && metal_interval(args, "metal_gpu_start_ns", "metal_gpu_end_ns").is_none() {
+                return false
+            }
             let transposed = args.get("metal_right_transposed") else {
                 return false
             }
@@ -1490,6 +1499,16 @@ fn matrix_fixture_products_match(products: mem.Slice[FixtureProduct], native: Bo
         }
     }
     true
+}
+
+test "matrix fixture requires positive Metal command intervals" {
+    defer let observed = json.parse(r#"{"metal_gpu_start_ns":"12","metal_gpu_end_ns":"19"}"#).unwrap()
+    defer let unavailable = json.parse(r#"{"metal_gpu_start_ns":"0","metal_gpu_end_ns":"0"}"#).unwrap()
+    defer let reversed = json.parse(r#"{"metal_gpu_start_ns":"19","metal_gpu_end_ns":"12"}"#).unwrap()
+    testing.assert(metal_interval(borrow observed, "metal_gpu_start_ns", "metal_gpu_end_ns") == .Some((UInt64(12), UInt64(19))), "timed mixed command")?
+    testing.assert(metal_interval(borrow unavailable, "metal_gpu_start_ns", "metal_gpu_end_ns").is_none(), "unavailable timestamps")?
+    testing.assert(metal_interval(borrow reversed, "metal_gpu_start_ns", "metal_gpu_end_ns").is_none(), "reversed timestamps")?
+    testing.assert(metal_interval(borrow observed, "metal_command_start_ns", "metal_command_end_ns").is_none(), "missing native interval")
 }
 
 test "native matrix fixture requires direct adjoint layouts" {
@@ -2632,15 +2651,7 @@ fn strided_copy_fixture(trace: Str) -> Bool {
         let outcome = outcome_field.as_int64() else |_| {
             return false
         }
-        let start_field = args.get("metal_command_start_ns") else {
-            return false
-        }
-        let end_field = args.get("metal_command_end_ns") else {
-            return false
-        }
-        let start = start_field.as_str().unwrap_or("").parse[UInt64]().unwrap_or(0)
-        let end = end_field.as_str().unwrap_or("").parse[UInt64]().unwrap_or(0)
-        if outcome != -1 || start == 0 || end <= start {
+        if outcome != -1 || metal_interval(args, "metal_command_start_ns", "metal_command_end_ns").is_none() {
             return false
         }
         let shader = args.get("shader_hash") else {

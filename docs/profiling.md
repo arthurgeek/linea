@@ -645,6 +645,15 @@ succeed and the admission check must return status 1.
 set -l compiler (cat "$run/mixed/compiler.path"); or exit 1
 shasum -a 256 -c "$run/mixed/compiler.sha256"; or exit 1
 env LINEA_GPU_BACKEND=vulkan LINEA_GPU_MATRIX_PROVIDER=vulkan LINEA_PROFILE_TIMESTAMPS=1 LINEA_PROFILE_CAPACITY=16384 "$compiler" profile -O3 tests/tensor/matrix_arithmetic_policy_gpu.lin --gpu --trace "$run/portable.json" -- --require-device --native-fixtures; or exit 1
+jq -e '
+    .linea.schema == 2 and .linea.gpu_requested and
+    .linea.dropped_events == 0 and .linea.dropped_gpu_events == 0 and .linea.dropped_host_events == 0 and
+    (.linea.gpu_devices | length) == 1 and
+    .linea.gpu_devices[0].backend == "vulkan" and
+    .linea.gpu_devices[0].requested_matrix_provider == "vulkan" and
+    any(.traceEvents[]; .cat == "gpu.dispatch" and (.name | contains("matmul"))) and
+    all(.traceEvents[]; .cat != "gpu.metal.command")
+' "$run/portable.json"; or exit 1
 "$run/mixed/verifier" --matrix-provider-fixture "$run/portable.json" vulkan linea_mps_matrix_product
 test "$status" -eq 1; or exit 1
 ```
