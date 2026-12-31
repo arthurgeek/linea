@@ -10,7 +10,6 @@ struct ResidentProjectedHead {
     cache: gpu.ResidentAttentionCache,
     scale: Float32,
     arithmetic: tensor.MatrixArithmetic,
-    softmax: tensor.SoftmaxArithmetic,
 }
 
 impl ResidentProjectedHead {
@@ -19,7 +18,7 @@ impl ResidentProjectedHead {
             return .Err(.Shape)
         }
         let cache = gpu.ResidentAttentionCache.open(device, capacity, width, width)?
-        .Ok(.{ cache, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix_arithmetic).unwrap_or(numerics.matrix()), softmax = numerics.softmax() })
+        .Ok(.{ cache, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix_arithmetic).unwrap_or(numerics.matrix()) })
     }
 
     pub fn length(self: Self) -> UInt64 {
@@ -34,7 +33,7 @@ impl ResidentProjectedHead {
     /// query, key and value. Incremental model plans use the corresponding
     /// queued cache advance to keep subsequent layers resident.
     pub fn append(inout self: Self, device: gpu.Device, sink query: CachedHeadInput, sink key: CachedHeadInput, sink value: CachedHeadInput) -> Result[tensor.Matrix[Float32, gpu.Storage], gpu.GpuError] where carries() {
-        &self.cache.append(device, query, key, value, self.scale, self.arithmetic, softmax: .Some(self.softmax))
+        &self.cache.append(device, query, key, value, self.scale, self.arithmetic)
     }
 }
 

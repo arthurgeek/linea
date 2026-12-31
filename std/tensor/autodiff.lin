@@ -222,14 +222,6 @@ pub enum SoftmaxArithmetic {
     Accelerated,
 }
 
-/// Numerical algorithm for feature-row layer normalization. Accelerated
-/// execution may select an independently qualified fused row algorithm.
-@(copyable, derive(Release, Equatable))
-pub enum LayerNormArithmetic {
-    Strict,
-    Accelerated,
-}
-
 @(copyable, derive(Release))
 struct GradientNormalization {
     axis: UInt64,
@@ -286,7 +278,7 @@ enum GradientOp[let rank: UInt64] {
     AxisTotal(Option[UInt64]),
     Maximum(UInt64),
     NormalizeAxis(GradientNormalization),
-    LayerNorm((UInt64, UInt64, Float64, LayerNormArithmetic)),
+    LayerNorm((UInt64, UInt64, Float64)),
     CrossEntropy(GradientCrossEntropy),
     Matmul([UInt64; 4]),
     OpaqueMap,
@@ -1183,8 +1175,7 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
 
     /// Normalize the last dimension with population variance. Apply optional
     /// gain and bias with binary_broadcast so their adjoints sum across rows.
-    pub fn layer_norm(inout self: Self, input: UInt64, epsilon: T, arithmetic: Option[LayerNormArithmetic] = .None) -> Result[UInt64, GradientError] {
-        let selected = copy(arithmetic).unwrap_or(self.numerics.layer_norm())
+    pub fn layer_norm(inout self: Self, input: UInt64, epsilon: T) -> Result[UInt64, GradientError] {
         if input >= self.nodes.length() {
             return .Err(.UnknownNode)
         }
@@ -1197,7 +1188,7 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
             return .Err(.Shape)
         }
         if self.planning {
-            return &self.plan_node(source.shape, source.count, input, right: 0, operation: .LayerNorm((width, 0, epsilon.cpu_widen(), selected)))
+            return &self.plan_node(source.shape, source.count, input, right: 0, operation: .LayerNorm((width, 0, epsilon.cpu_widen())))
         }
         let rows = source.count / width
         let start = self.values.length()
@@ -1213,7 +1204,7 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
                 &self.values.push(normalized).unwrap()
             }
         }
-        let details = (width, saved, epsilon.cpu_widen(), selected)
+        let details = (width, saved, epsilon.cpu_widen())
         .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .LayerNorm(details)))
     }
 
@@ -2163,7 +2154,7 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
                 },
                 LayerNorm(details) => {
                     active[node.left] = true
-                    let (width, saved, _, _) = details
+                    let (width, saved, _) = details
                     let source = nodes[node.left].adjoint_start
                     for row in UInt64(0)..(node.count / width) {
                         let base = row * width

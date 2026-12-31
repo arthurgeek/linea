@@ -13,13 +13,12 @@ struct CpuMultiHeadCache {
     width: UInt64,
     visible: UInt64,
     scale: Float32,
-    arithmetic: MatrixArithmetic,
     ready: Bool,
     valid: Bool,
 }
 
 impl CpuMultiHeadCache {
-    pub fn open(capacity: UInt64, heads: UInt64, width: UInt64, numerics: Numerics = .Accelerated, matrix: Option[MatrixArithmetic] = .None) -> Result[Self, GradientError] {
+    pub fn open(capacity: UInt64, heads: UInt64, width: UInt64) -> Result[Self, GradientError] {
         let packed = element_count([capacity, heads, width]) else {
             return .Err(.Shape)
         }
@@ -38,7 +37,7 @@ impl CpuMultiHeadCache {
         defer let keys = mem.Vec.filled(staging, Float32(0.0)).map_err(gradient_oom)?
         defer let values = mem.Vec.filled(staging, Float32(0.0)).map_err(gradient_oom)?
         let result = mem.Vec.filled(features, Float32(0.0)).map_err(gradient_oom)?
-        .Ok(.{ heads = caches, keys, values, result, capacity, width, visible = 0, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix).unwrap_or(numerics.matrix()), ready = false, valid = true })
+        .Ok(.{ heads = caches, keys, values, result, capacity, width, visible = 0, scale = Float32(1.0 / Float64(width).sqrt()), ready = false, valid = true })
     }
 
     pub fn length(self: Self) -> UInt64 {
@@ -115,7 +114,7 @@ impl CpuMultiHeadCache {
             let q = query.subspan(start, width).unwrap()
             let k = keys.subspan(start, width).unwrap()
             let v = values.subspan(start, width).unwrap()
-            &self.heads[head].advance(q, k, v, self.scale, arithmetic: self.arithmetic)?
+            &self.heads[head].advance(q, k, v, self.scale)?
             let part = self.heads[head].output().unwrap()
             for column in UInt64(0)..width {
                 self.result[start + column] = part[column]
@@ -136,7 +135,7 @@ impl CpuMultiHeadCache {
 }
 
 test "CPU multihead attention reuses the same packed projection layout" {
-    defer var cache = CpuMultiHeadCache.open(capacity: 3, heads: 2, width: 2, numerics: .Strict).unwrap()
+    defer var cache = CpuMultiHeadCache.open(capacity: 3, heads: 2, width: 2).unwrap()
     let keys = [[Float32(1.0), 2.0, 3.0, -1.0], [4.0, 1.0, 0.0, 2.0]]
     let values = [[Float32(2.0), 1.0, 4.0, 5.0], [6.0, -1.0, 2.0, 0.0]]
     &cache.prefill(keys.as_slice().flatten(), values.as_slice().flatten()).unwrap()

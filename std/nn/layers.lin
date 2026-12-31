@@ -21,12 +21,12 @@ pub fn linear_layer(inout graph: tensor.GradientTape[Float32, 2], input: UInt64,
 }
 
 /// Normalize each feature row, optionally applying learned gain and bias.
-pub fn layer_norm(inout graph: tensor.GradientTape[Float32, 2], input: UInt64, epsilon: Float32, gain: Option[UInt64] = .None, bias: Option[UInt64] = .None, arithmetic: Option[tensor.LayerNormArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+pub fn layer_norm(inout graph: tensor.GradientTape[Float32, 2], input: UInt64, epsilon: Float32, gain: Option[UInt64] = .None, bias: Option[UInt64] = .None) -> Result[UInt64, tensor.GradientError] {
     let width = graph.node_shape(input)?[1]
     if gain.is_some() && graph.node_shape(copy(gain).unwrap())? != [UInt64(1), width] || bias.is_some() && graph.node_shape(copy(bias).unwrap())? != [UInt64(1), width] {
         return .Err(.Shape)
     }
-    let normalized = &graph.layer_norm(input, epsilon, arithmetic)?
+    let normalized = &graph.layer_norm(input, epsilon)?
     let scaled = match copy(gain) {
         Some(weight) => &graph.binary_broadcast(normalized, weight, .Multiply)?,
         None => normalized,

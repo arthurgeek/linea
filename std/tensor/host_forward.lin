@@ -371,7 +371,7 @@ impl CpuMatrixForwardPlan {
                             self.evaluate(step, indices, labels)?
                         }
                     },
-                    LayerNorm((source, epsilon, node, _)) => {
+                    LayerNorm((source, epsilon, node)) => {
                         if self.program.gradient(node).is_some() {
                             let (normalized, state) = host_layer_norm_state(*self.matrix_at(source), epsilon, save: true, workers: self.workers)?
                             defer let output = normalized
@@ -574,7 +574,7 @@ impl CpuMatrixForwardPlan {
                 host_softmax(*self.matrix_at(source), axis, excluded, self.workers)
             },
             AcceleratedMaskedRowSoftmax(args) => host_softmax(*self.matrix_at(args[0]), 1, self.program.mask(args[1]), self.workers, prefix: !self.training),
-            LayerNorm((source, epsilon, _, _)) => host_layer_norm(*self.matrix_at(source), epsilon, self.workers),
+            LayerNorm((source, epsilon, _)) => host_layer_norm(*self.matrix_at(source), epsilon, self.workers),
             MeanCrossEntropy(args) => {
                 let first = self.label_offsets[args[1]]
                 let input = self.matrix_at(args[0])

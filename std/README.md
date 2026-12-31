@@ -926,9 +926,9 @@ refused without changing the owner's result. `into_program` and
 `into_gradients` transfer the lower-level artifacts for advanced use.
 Graph and tensor recordings inherit `tensor.Numerics.Accelerated` by default.
 `nn.Numerics` is an alias of that same policy. Pass `numerics: .Strict` to
-record ordered matrix, GELU, softmax and layer normalization algorithms. A supplied `matrix_arithmetic: .Some(policy)`
+record ordered matrix, GELU and softmax algorithms. A supplied `matrix_arithmetic: .Some(policy)`
 overrides the matrix selection independently. The graph's `gelu()` and
-ordinary attention and normalization layers inherit the tape selection; their
+ordinary attention layers inherit the tape selection; their
 explicit operation overrides retain the underlying tensor contracts.
 The reference Transformer uses the persistent collection for training.
 `parameters.state_dict()` writes a named SafeTensors dictionary with each
@@ -1811,8 +1811,8 @@ product. There is no external matrix provider on this path.
 
 For a plain heap-backed CPU product, `left.batched_matmul_with_policy(right,
 policy: .Threads(4))` uses disjoint output-row views for the portable
-contraction. The optional `arithmetic: .Strict` argument requires the ordered
-algorithm. Both operands may share their storage. All workers are joined
+contraction. The host worker policy controls row partitioning. Both
+numerical policies use the same ordered contraction on this path. Both operands may share their storage. All workers are joined
 before returning the result, which uses the left operand's allocator.
 Heap-backed Float32 tensors and resident pending Float32 tensors also offer
 `left.seeded_batched_matmul(right, initial)`. Its checked output-shaped seed
@@ -2167,8 +2167,7 @@ inherit the tape's Accelerated policy by default. Both policies use the
 ordered Linea calculation. The GPU composes mask, maximum, exponential,
 compensated sum and normalization operations. The adjoint uses the saved
 probabilities, evaluates the weighted products independently and sums
-them in column order. The direct pending backward and masked forward APIs
-default to Accelerated and accept explicit `.Strict`.
+them in column order. The direct pending backward and masked forward APIs use this same ordered implementation.
 
 ## Record layer normalization
 
@@ -2495,7 +2494,8 @@ preserve the left allocation domain and checked dependency settlement.
 
 ### Resident layer normalization
 
-Call `pending.then_layer_norm(epsilon)` on a Float32 matrix to center each
+The device normalization operations use one ordered recurrence for both
+numerical policies. Call `pending.then_layer_norm(epsilon)` on a Float32 matrix to center each
 row and divide by the square root of its population variance plus epsilon.
 The fixed CPU and resident GPU forward operations use the same Float32
 arithmetic. Rows spanning zero keep their original summation when
@@ -2515,8 +2515,7 @@ It combines the scale with the inverse deviation before applying the
 row factor. Components that become subnormal during scaling can still
 lose precision or flush to zero on the device.
 
-`tensor.LayerNormArithmetic` is an independent normalization policy.
-Recorded layer normalization inherits `tensor.Numerics`. Both the
+Layer normalization uses the ordered calculation directly. Both the
 default Accelerated policy and explicit Strict policy use the ordered
 row calculation. The saved state supplies the actual forward statistics
 to backward.

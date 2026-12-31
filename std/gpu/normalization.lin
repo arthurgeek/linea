@@ -91,12 +91,11 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
     /// Normalize scores along axis. Nonzero mask entries are excluded.
     /// Excluded entries and fully masked lines yield positive zeros. Invalid
     /// visible lines yield NaN at kept entries. The mask must match the input shape.
-    pub fn then_masked_softmax(sink self: Self, mask: tensor.Tensor[Float32, rank, Resident[R, Float32]], axis: UInt64, arithmetic: tensor.SoftmaxArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok: self, mask) {
+    pub fn then_masked_softmax(sink self: Self, mask: tensor.Tensor[Float32, rank, Resident[R, Float32]], axis: UInt64) -> Result[Self, GpuError] where carries(.Ok: self, mask) {
         defer let pending_logits = self
         if axis >= rank || pending_logits.dimensions() != mask.dimensions() {
             return .Err(.Shape)
         }
-        let _ = arithmetic
         pending_logits.then_zip(mask, mask_logit)?.then_marked_softmax(axis)
     }
 
@@ -112,15 +111,10 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
         self.into_operand().start_softmax[1](axis, .Advance)
     }
 
-    internal fn then_softmax_with_policy(sink self: Self, axis: UInt64, arithmetic: tensor.SoftmaxArithmetic) -> Result[Self, GpuError] where carries(.Ok: self) {
-        let _ = arithmetic
-        self.then_softmax(axis)
-    }
-
     /// Apply the softmax Jacobian to this upstream gradient using saved
     /// probabilities. A zero probability ignores even a nonfinite gradient.
-    pub fn then_softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64, arithmetic: tensor.SoftmaxArithmetic = .Accelerated) -> Result[Self, GpuError] where carries(.Ok: self, probabilities) {
-        self.into_operand().start_softmax_backward(probabilities, axis, .Advance, arithmetic)
+    pub fn then_softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64) -> Result[Self, GpuError] where carries(.Ok: self, probabilities) {
+        self.into_operand().start_softmax_backward(probabilities, axis, .Advance)
     }
 }
 
@@ -157,18 +151,17 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, Float32, rank] 
     }
 
     /// Start a new chain with the same semantics as then_softmax_backward.
-    pub fn softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64, arithmetic: tensor.SoftmaxArithmetic = .Accelerated) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, probabilities) {
-        self.start_softmax_backward(probabilities, axis, .Retained, arithmetic)
+    pub fn softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, probabilities) {
+        self.start_softmax_backward(probabilities, axis, .Retained)
     }
 
-    fn start_softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64, mode: mem.AxisSubmission, arithmetic: tensor.SoftmaxArithmetic) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, probabilities) {
+    fn start_softmax_backward(sink self: Self, sink probabilities: PendingInput[R, Float32, rank], axis: UInt64, mode: mem.AxisSubmission) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, probabilities) {
         defer let upstream = self
         defer let saved = probabilities
         let shape = copy(upstream.shape)
         if axis >= rank || shape != saved.shape {
             return .Err(.Shape)
         }
-        let _ = arithmetic
         defer let incoming = upstream.save_again()?
         defer let weights = saved.save_again()?
         let weighted = upstream.queue_zip(saved, softmax_weighted_gradient, mode == .Retained)?
@@ -302,7 +295,7 @@ test "accelerated masked softmax preserves ordered finite row statistics" {
     let expected = tape.value_slice(softmax, shape).unwrap()
     defer let input = device.upload(logits.as_slice(), shape).unwrap()
     defer let masks = device.upload(mask.as_slice(), shape).unwrap()
-    defer let output = ready(input).unwrap().then_masked_softmax(masks, 1, .Accelerated).unwrap().wait().unwrap()
+    defer let output = ready(input).unwrap().then_masked_softmax(masks, 1).unwrap().wait().unwrap()
     defer let values = download(output).unwrap()
     for i in UInt64(0)..32 {
         testing.assert_eq(values[i].to_bits(), expected[i].to_bits(), "ordered softmax probability")?
@@ -811,7 +804,7 @@ test "accelerated softmax adjoint agrees with an independent row dot" {
     defer let p = device.upload(probabilities.as_slice(), shape).unwrap()
     defer let g = device.upload(gradients.as_slice(), shape).unwrap()
     defer let saved = ready(p).unwrap()
-    defer let result = ready(g).unwrap().then_softmax_backward(saved.retain_output().unwrap(), 1, .Accelerated).unwrap().wait().unwrap()
+    defer let result = ready(g).unwrap().then_softmax_backward(saved.retain_output().unwrap(), 1).unwrap().wait().unwrap()
     defer let actual = download(result).unwrap()
     for row in UInt64(0)..4 {
         var dot = Float64(0.0)
@@ -830,8 +823,7 @@ test "accelerated softmax adjoint agrees with an independent row dot" {
     }
 }
 
-// Every row deliberately refuses the native parallel-dot admission. The
-// exact ordered fallback must agree with the unfused production pipeline.
+// Check the device reduction against an independent host recurrence.
 test "softmax adjoint rejected rows preserve exact ordered rounding" {
     defer let device = compiled_test_device()?
     let probability_edges = [Float32.from_bits(721420288), Float32.from_bits(1), -0.25, Float32.from_bits(2143289345), Float32.from_bits(2139095040), 0.25, 0.25, 0.25, 2.0]
@@ -880,12 +872,30 @@ test "softmax adjoint rejected rows preserve exact ordered rounding" {
         defer let p = device.upload(probabilities.as_slice(), shape).unwrap()
         defer let g = device.upload(gradients.as_slice(), shape).unwrap()
         defer let saved = ready(p).unwrap()
-        defer let reference = ready(g).unwrap().then_softmax_backward(saved.retain_output().unwrap(), 1, .Strict).unwrap().wait().unwrap()
-        defer let result = ready(g).unwrap().then_softmax_backward(saved.retain_output().unwrap(), 1, .Accelerated).unwrap().wait().unwrap()
-        defer let expected = download(reference).unwrap()
+        defer let result = ready(g).unwrap().then_softmax_backward(saved.retain_output().unwrap(), 1).unwrap().wait().unwrap()
         defer let actual = download(result).unwrap()
-        for i in UInt64(0)..actual.length() {
-            testing.assert_eq(actual[i].to_bits(), expected[i].to_bits(), "rejected softmax row changed its ordered scalar result")?
+        for row in UInt64(0)..9 {
+            var total = Float32(0.0)
+            let start = row * width
+            for column in UInt64(0)..width {
+                let i = start + column
+                if probabilities[i] != 0.0 {
+                    total += gradients[i] * probabilities[i]
+                }
+            }
+            for column in UInt64(0)..width {
+                let i = start + column
+                let expected = if probabilities[i] == 0.0 {
+                    Float32(0.0)
+                } else {
+                    probabilities[i] * (gradients[i] - total)
+                }
+                if expected.is_nan() {
+                    testing.assert(actual[i].is_nan(), "lost a nonfinite adjoint")?
+                } else {
+                    testing.assert_eq(actual[i].to_bits(), expected.to_bits(), "ordered softmax adjoint changed")?
+                }
+            }
         }
     }
     .Ok(())
@@ -950,7 +960,7 @@ test "masked softmax preserves the ordered fold through holes and SIMD boundarie
     let expected = tape.value_slice(softmax, shape).unwrap()
     defer let input = device.upload(logits.as_slice(), shape).unwrap()
     defer let masks = device.upload(mask.as_slice(), shape).unwrap()
-    defer let result = ready(input).unwrap().then_masked_softmax(masks, 1, .Accelerated).unwrap().wait().unwrap()
+    defer let result = ready(input).unwrap().then_masked_softmax(masks, 1).unwrap().wait().unwrap()
     defer let actual = download(result).unwrap()
     for index in UInt64(0)..count {
         testing.assert_eq(actual[index].to_bits(), expected[index].to_bits(), "masked row changed probability bits")?
@@ -1037,18 +1047,16 @@ test "masked pending softmax omits excluded compensation terms and preserves vis
         } else {
             device.upload(mask.as_slice().flatten(), shape).unwrap()
         }
-        for policy in [tensor.SoftmaxArithmetic.Strict, .Accelerated] {
-            defer let result = ready(input).unwrap().then_masked_softmax(masks, axis, policy).unwrap().wait().unwrap()
-            defer let values = download(result).unwrap()
-            for row in UInt64(0)..9 {
-                for column in UInt64(0)..4 {
-                    let index = if vertical {
-                        column * 9 + row
-                    } else {
-                        row * 4 + column
-                    }
-                    testing.assert_eq(values[index].to_bits(), expected[row * 4 + column].to_bits(), "masked compensated probability changed")?
+        defer let result = ready(input).unwrap().then_masked_softmax(masks, axis).unwrap().wait().unwrap()
+        defer let values = download(result).unwrap()
+        for row in UInt64(0)..9 {
+            for column in UInt64(0)..4 {
+                let index = if vertical {
+                    column * 9 + row
+                } else {
+                    row * 4 + column
                 }
+                testing.assert_eq(values[index].to_bits(), expected[row * 4 + column].to_bits(), "masked compensated probability changed")?
             }
         }
     }
@@ -1063,17 +1071,15 @@ test "masked pending softmax omits excluded compensation terms and preserves vis
         [Float32(-90.0), 0.0, score],
     ]).unwrap()
     let unmasked_words = [UInt32(1011418994), 1065147361, 0, 0, 0, 0]
-    for policy in [tensor.SoftmaxArithmetic.Strict, .Accelerated] {
-        defer let result = ready(unmasked).unwrap().then_softmax_with_policy(1, policy).unwrap().wait().unwrap()
-        defer let values = download(result).unwrap()
-        for index in UInt64(0)..6 {
-            testing.assert_eq(values[index].to_bits(), unmasked_words[index], "unmasked pending semantics changed")?
-        }
-        for index in UInt64(6)..12 {
-            testing.assert(values[index].is_nan(), "unmasked exceptional row lost its NaN")?
-        }
-        testing.assert(values[12].to_bits() > 0 && values[12].to_bits() < 8388608, "unmasked subnormal weight lost")?
-        testing.assert(values[13] > 0.0 && values[14] > 0.0, "nonzero score was treated as an exclusion")?
+    defer let result = ready(unmasked).unwrap().then_softmax(1).unwrap().wait().unwrap()
+    defer let values = download(result).unwrap()
+    for index in UInt64(0)..6 {
+        testing.assert_eq(values[index].to_bits(), unmasked_words[index], "unmasked pending semantics changed")?
     }
+    for index in UInt64(6)..12 {
+        testing.assert(values[index].is_nan(), "unmasked exceptional row lost its NaN")?
+    }
+    testing.assert(values[12].to_bits() > 0 && values[12].to_bits() < 8388608, "unmasked subnormal weight lost")?
+    testing.assert(values[13] > 0.0 && values[14] > 0.0, "nonzero score was treated as an exclusion")?
     .Ok(())
 }

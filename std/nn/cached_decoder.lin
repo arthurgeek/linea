@@ -172,7 +172,7 @@ impl DecoderFactory[CpuDecoderStage, tensor.CpuMultiHeadCache] for CpuDecoderFac
     }
 
     fn cache(_self: Self, settings: DecoderBuildOptions) -> Result[tensor.CpuMultiHeadCache, TrainingError] where carries() {
-        .Ok(tensor.CpuMultiHeadCache.open(settings.capacity, settings.dimensions.heads, settings.dimensions.width / settings.dimensions.heads, numerics: settings.numerics, matrix: settings.arithmetic)?)
+        .Ok(tensor.CpuMultiHeadCache.open(settings.capacity, settings.dimensions.heads, settings.dimensions.width / settings.dimensions.heads)?)
     }
 }
 

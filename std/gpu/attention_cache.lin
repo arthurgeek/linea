@@ -70,7 +70,7 @@ impl ResidentAttentionCache {
     /// new prefix. One row is the incremental form; multiple rows prefill.
     /// Validation refusal leaves this cache untouched. After admission,
     /// the returned advance owns its buffers and this cache is invalid.
-    pub fn queue(inout self: Self, device: Device, sink query: CachePending, sink keys: CachePending, sink values: CachePending, scale: Float32, policy: tensor.MatrixArithmetic = .Accelerated, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[AttentionCacheAdvance, GpuError] where carries() {
+    pub fn queue(inout self: Self, device: Device, sink query: CachePending, sink keys: CachePending, sink values: CachePending, scale: Float32, policy: tensor.MatrixArithmetic = .Accelerated) -> Result[AttentionCacheAdvance, GpuError] where carries() {
         defer let q = query
         defer let k = keys
         defer let v = values
@@ -95,13 +95,7 @@ impl ResidentAttentionCache {
         }
         let scores = q.then_matmul_prefix(saved_keys, visible, .RowsTransposed, policy)?
         let scaled = scores.then_map_uniform_pair(scale_cache_score, scale, 0.0)?
-        let default_softmax: tensor.SoftmaxArithmetic = if policy == .Strict {
-            .Strict
-        } else {
-            .Accelerated
-        }
-        let normalization = copy(softmax).unwrap_or(default_softmax)
-        defer let probabilities = scaled.then_softmax_with_policy(1, normalization)?
+        defer let probabilities = scaled.then_softmax(1)?
         let saved_values: PendingInput[mem.GpuBuffer, Float32, 2] = .{
             job = value_store.retain_output().map_err(|sink code| runtime_error(code))?,
             shape = [geometry.capacity, geometry.value_width],
@@ -143,8 +137,8 @@ impl ResidentAttentionCache {
     // This synchronous convenience uses the same queued advance. Managed
     // multi-layer inference can retain the publication token and advance
     // the output's dependency without a per-layer host wait.
-    pub fn append(inout self: Self, device: Device, sink query: CachePending, sink keys: CachePending, sink values: CachePending, scale: Float32, policy: tensor.MatrixArithmetic = .Accelerated, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[CacheMatrix, GpuError] where carries() {
-        let advance = &self.queue(device, query, keys, values, scale, policy, softmax: softmax)?
+    pub fn append(inout self: Self, device: Device, sink query: CachePending, sink keys: CachePending, sink values: CachePending, scale: Float32, policy: tensor.MatrixArithmetic = .Accelerated) -> Result[CacheMatrix, GpuError] where carries() {
+        let advance = &self.queue(device, query, keys, values, scale, policy)?
         let (next, output) = advance.wait()?
         let old = mem.replace(&self, next)
         old.release()

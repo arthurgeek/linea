@@ -813,15 +813,13 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
         .Ok(.{ values })
     }
 
-    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: MatrixArithmetic) -> Result[Self, CpuError] {
-        let _ = policy
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, _policy: MatrixArithmetic) -> Result[Self, CpuError] {
         matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), 1, rows, inner, columns, cpu_identity[T])
     }
 }
 
 impl[A: Allocator, T: CpuArithmetic + Owned] BatchedMatmulStorage[T] for Cpu[A, T] {
-    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: MatrixArithmetic) -> Result[Self, CpuError] {
-        let _ = policy
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, _policy: MatrixArithmetic) -> Result[Self, CpuError] {
         matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), batches, rows, inner, columns, cpu_identity[T])
     }
 }
@@ -1683,11 +1681,10 @@ impl[T: CpuArithmetic + Owned + Shareable, let rank: UInt64, S: CpuValues[T]] Te
     /// Contract the last two axes with an explicit host worker policy.
     /// Both numerical policies use ordered contractions on the CPU.
     /// Workers own independent output rows.
-    pub fn batched_matmul_with_policy[R: CpuValues[T]](self: Self, right: Tensor[T, rank, R], policy: task.Policy = .Automatic, arithmetic: MatrixArithmetic = .Accelerated) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
+    pub fn batched_matmul_with_policy[R: CpuValues[T]](self: Self, right: Tensor[T, rank, R], policy: task.Policy = .Automatic) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
         let product = batched_product(self.dimensions(), right.dimensions()) else {
             return .Err(.Shape)
         }
-        let _ = arithmetic
         let storage = matmul_cpu_plain(self.data.cpu_allocator(), self.data.cpu_values(), right.data.cpu_values(), product.batches, product.rows, product.inner, product.columns, policy)?
         Tensor.from_storage(storage, product.shape)
     }
@@ -2331,7 +2328,7 @@ test "ordinary CPU matrix products retain independently ordered rows under autom
     defer let a = from_slice(left_values.as_slice(), [rows, inner]).unwrap()
     defer let b = from_slice(right_values.as_slice().subspan(0, inner * columns).unwrap(), [inner, columns]).unwrap()
     defer let actual = a.matmul(b).unwrap()
-    defer let expected = a.batched_matmul_with_policy(b, .Sequential, .Strict).unwrap()
+    defer let expected = a.batched_matmul_with_policy(b, .Sequential).unwrap()
     defer let strict = a.matmul(b, .Strict).unwrap()
     for i in UInt64(0)..actual.values().length() {
         testing.assert_eq(actual.values()[i].to_bits(), expected.values()[i].to_bits(), "ordinary product differs from ordered scalar rows")?
@@ -2340,7 +2337,7 @@ test "ordinary CPU matrix products retain independently ordered rows under autom
     defer let batch_a = from_slice(left_values.as_slice(), [UInt64(2), rows / 2, inner]).unwrap()
     defer let batch_b = from_slice(right_values.as_slice(), [UInt64(2), inner, columns]).unwrap()
     defer let batch_actual = batch_a.batched_matmul(batch_b).unwrap()
-    defer let batch_expected = batch_a.batched_matmul_with_policy(batch_b, .Sequential, .Strict).unwrap()
+    defer let batch_expected = batch_a.batched_matmul_with_policy(batch_b, .Sequential).unwrap()
     for i in UInt64(0)..batch_actual.values().length() {
         testing.assert_eq(batch_actual.values()[i].to_bits(), batch_expected.values()[i].to_bits(), "ordinary batched product differs from ordered scalar rows")?
     }

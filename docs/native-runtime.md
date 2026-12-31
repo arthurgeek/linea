@@ -119,7 +119,7 @@ Compare conformance results and reproducible outputs between successive builds.
 `std/tensor/numerics.lin` maps the public default to the selected policies.
 `std/nn/checkpoint.lin` preserves policy identity across restoration.
 `std/tensor/record_matrix.lin` and `std/nn/graph.lin` retain the recorded
-activation, masked-row and normalization policy. The masked-row tag currently
+activation and masked-row policy. The masked-row tag currently
 routes to the same composition. Strict live adjoints preserve the original
 accumulator order. Host replay only applies lifetime reclamation in Strict
 mode. `std/nn/attention.lin` selects the ordered single-plane composition.
@@ -132,8 +132,9 @@ the corresponding exact and tolerance contracts.
 arithmetic admission. Keep the rounding and live-seed distinction. Remove
 the provider-dependent arithmetic choice as the general device path takes
 over. `std/gpu/attention_cache.lin` and `multihead_cache.lin` propagate
-policies across cache operations. Normalization now uses the same computation
-for both modes. Tests that select a policy to verify propagation, exceptional
+matrix policies across cache operations. Normalization uses the same ordered
+computation for both modes. Recorded and direct layer normalization and CPU cache calls expose
+only the inputs that affect their execution. Tests that select a policy to verify propagation, exceptional
 values or reference tolerances are independent of production dispatch.
 
 ## Package and tooling boundaries

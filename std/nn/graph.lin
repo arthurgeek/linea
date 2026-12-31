@@ -660,7 +660,7 @@ impl LayerNorm {
         }
     }
 
-    pub fn forward[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], input: Value, arithmetic: Option[tensor.LayerNormArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(.Ok: graph.identity) {
+    pub fn forward[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph.identity) {
         let source = graph.node_id(input)?
         let gain: Option[UInt64] = match read self.gain {
             Some(value) => .Some(graph.node_id(parameters.resolve(value)?)?),
@@ -670,7 +670,7 @@ impl LayerNorm {
             Some(value) => .Some(graph.node_id(parameters.resolve(value)?)?),
             None => .None,
         }
-        let node = layer_norm(&graph.tape, source, self.epsilon, gain: gain, bias: bias, arithmetic: arithmetic)?
+        let node = layer_norm(&graph.tape, source, self.epsilon, gain: gain, bias: bias)?
         .Ok(graph.wrap(node))
     }
 }
@@ -811,11 +811,6 @@ test "graph numerics record inherited operations and independent overrides" {
             } else {
                 .Strict
             }
-            let normalization: tensor.LayerNormArithmetic = if selected {
-                .Accelerated
-            } else {
-                .Strict
-            }
             let softmax: tensor.SoftmaxArithmetic = if selected {
                 .Accelerated
             } else {
@@ -835,16 +830,7 @@ test "graph numerics record inherited operations and independent overrides" {
             defer let norm = LayerNorm.without_affine(0.00001)
             let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
             let input = &graph.input(values.as_slice(), [UInt64(2), 3]).unwrap()
-            let features = norm.forward(
-                &graph,
-                parameters,
-                input,
-                arithmetic: if overridden {
-                    .Some(normalization)
-                } else {
-                    .None
-                },
-            ).unwrap()
+            let features = norm.forward(&graph, parameters, input).unwrap()
             let activated = &graph.gelu(features).unwrap()
             let scale = &graph.input([Float32(1.0)].as_slice(), []).unwrap()
             let attended = &graph.causal_attention[1](
@@ -869,8 +855,7 @@ test "graph numerics record inherited operations and independent overrides" {
             let program = compiled.program()
             for index in UInt64(0)..program.steps().length() {
                 match copy(program.steps()[index].operation) {
-                    LayerNorm((_, _, _, policy)) => {
-                        testing.assert(policy == normalization, "normalization policy")?
+                    LayerNorm(_) => {
                         saw_normalization = true
                     },
                     Activate((kind, _)) => {

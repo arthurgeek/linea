@@ -146,7 +146,7 @@ fn exercise(device: gpu.Device, width: UInt64, causal: Bool) -> Bool {
     defer let masks = mem.Vec.from_fn(count, [width, causal] |index| exclusion(index / width, index % width, width, causal)).unwrap()
     defer let input = device.upload(values.as_slice(), shape).unwrap()
     defer let mask = device.upload(masks.as_slice(), shape).unwrap()
-    defer let normalized = gpu.ready(input).unwrap().then_masked_softmax(mask, 1, .Accelerated).unwrap().wait().unwrap()
+    defer let normalized = gpu.ready(input).unwrap().then_masked_softmax(mask, 1).unwrap().wait().unwrap()
     defer let probabilities = gpu.download(normalized).unwrap()
     reference_matches(values.as_slice(), masks.as_slice(), probabilities.as_slice(), rows, width)
 }

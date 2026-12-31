@@ -56,8 +56,8 @@ fn queue_row_mean[R: mem.GpuResidentBuffer](sink values: Pending[R, Float32, 2],
 impl[R: mem.GpuResidentBuffer] Pending[R, Float32, 2] {
     /// Normalize each row across features using population variance.
     /// Returns the pre-affine output and saved statistics for backward.
-    pub fn then_layer_norm(sink self: Self, epsilon: Float32, arithmetic: tensor.LayerNormArithmetic = .Accelerated) -> Result[(Self, LayerNormState[R]), GpuError] where carries(.Ok: self) {
-        self.into_operand().start_layer_norm(epsilon, .Advance, arithmetic)
+    pub fn then_layer_norm(sink self: Self, epsilon: Float32) -> Result[(Self, LayerNormState[R]), GpuError] where carries(.Ok: self) {
+        self.into_operand().start_layer_norm(epsilon, .Advance)
     }
 
     /// Apply the row normalization Jacobian to upstream gradients.
@@ -69,17 +69,16 @@ impl[R: mem.GpuResidentBuffer] Pending[R, Float32, 2] {
 
 impl[R: mem.GpuResidentBuffer] PendingInput[R, Float32, 2] {
     /// Start a new chain with the same semantics as then_layer_norm.
-    pub fn layer_norm(sink self: Self, epsilon: Float32, arithmetic: tensor.LayerNormArithmetic = .Accelerated) -> Result[(Pending[R, Float32, 2], LayerNormState[R]), GpuError] where carries(.Ok: self) {
-        self.start_layer_norm(epsilon, .Retained, arithmetic)
+    pub fn layer_norm(sink self: Self, epsilon: Float32) -> Result[(Pending[R, Float32, 2], LayerNormState[R]), GpuError] where carries(.Ok: self) {
+        self.start_layer_norm(epsilon, .Retained)
     }
 
-    fn start_layer_norm(sink self: Self, epsilon: Float32, mode: mem.AxisSubmission, arithmetic: tensor.LayerNormArithmetic) -> Result[(Pending[R, Float32, 2], LayerNormState[R]), GpuError] where carries(.Ok: self) {
+    fn start_layer_norm(sink self: Self, epsilon: Float32, mode: mem.AxisSubmission) -> Result[(Pending[R, Float32, 2], LayerNormState[R]), GpuError] where carries(.Ok: self) {
         defer let values = self
         let shape = copy(values.shape)
         if shape[1] == 0 || !(epsilon > 0.0 && epsilon.is_finite()) {
             return .Err(.Shape)
         }
-        let _ = arithmetic
         defer let saved_input = values.save_again()?
         let minimum_input = values.save_again()?
         defer let low = minimum_input.reduce_axes_keep_dims([UInt64(1)], Float32.from_bits(2139095040), tensor.layer_norm_min)?
@@ -301,64 +300,85 @@ test "ordered layer normalization preserves the square boundary and V9 width" {
     values[5 * width + 2] = b
     values[5 * width + 3] = -b
     defer let input = device.upload(values.as_slice(), [UInt64(6), width]).unwrap()
-    let (strict, strict_state) = ready(input).unwrap().then_layer_norm(1e-5, .Strict).unwrap()
-    defer let saved = strict_state
-    let (accelerated, accelerated_state) = ready(input).unwrap().then_layer_norm(1e-5, .Accelerated).unwrap()
-    defer let retained = accelerated_state
-    defer let reference = strict.wait().unwrap()
-    defer let output = accelerated.wait().unwrap()
-    defer let reference_inverse = saved.inverse.retain_output().unwrap().wait().unwrap()
-    defer let output_inverse = retained.inverse.retain_output().unwrap().wait().unwrap()
-    defer let expected_stats = download(reference_inverse).unwrap()
-    defer let actual_stats = download(output_inverse).unwrap()
-    for row in UInt64(0)..6 {
-        testing.assert_eq(actual_stats[row].to_bits(), expected_stats[row].to_bits(), "normalization changed the saved inverse")?
-    }
-    defer let expected = download(reference).unwrap()
+    let (pending, state) = ready(input).unwrap().then_layer_norm(1e-5).unwrap()
+    defer let saved = state
+    defer let output = pending.wait().unwrap()
+    defer let inverse = saved.inverse.retain_output().unwrap().wait().unwrap()
+    defer let stats = download(inverse).unwrap()
     defer let actual = download(output).unwrap()
-    for i in UInt64(0)..values.length() {
-        testing.assert_eq(actual[i].to_bits(), expected[i].to_bits(), "normalization changed ordered forward bits")?
+    let rows = tensor.fixed_matrix[6, 384, Float32](values.as_slice()).unwrap()
+    let gain = mem.filled[Float32, 384](1.0)
+    let bias = mem.filled[Float32, 384](0.0)
+    for row in UInt64(0)..6 {
+        let expected = tensor.layer_norm(rows[row], gain, bias, 1e-5).unwrap()
+        testing.assert_eq(stats[row].to_bits(), expected.inverse_deviation.to_bits(), "normalization changed the saved inverse")?
+        for column in UInt64(0)..width {
+            testing.assert_eq(actual[row * width + column].to_bits(), expected.normalized[column].to_bits(), "normalization changed ordered forward bits")?
+        }
     }
     .Ok(())
 }
 
-test "accelerated layer normalization retains ordered exceptional row and adjoint results" {
+test "resident layer normalization retains ordered exceptional row and adjoint results" {
     defer let device = compiled_test_device()?
     let large = Float32.from_bits(2139095039)
     let tiny = Float32.from_bits(1)
     let nan = Float32.from_bits(2141266757)
     let infinity = Float32.from_bits(2139095040)
-    defer let input = device.matrix([
+    let rows = [
         [Float32(1.0), 2.0, 3.0, -4.0, 5.0],
         [large, -large, 1e20, -1e20, 0.0],
         [tiny, -tiny, Float32.from_bits(8388608), Float32.from_bits(2155872256), 0.0],
         [nan, 1.0, infinity, -infinity, 0.0],
         [Float32(1e20), 1e20, 1e20, 1e20, 1e20],
-    ]).unwrap()
-    defer let seed = device.matrix([
+    ]
+    let gradients = [
         [Float32(0.2), -0.3, 0.4, -0.5, 0.6],
         [large, -large, 1e-10, -1e-10, 0.0],
         [Float32(1e-35), -1e-35, tiny, -tiny, 0.0],
         [Float32(1.0), 2.0, 3.0, 4.0, 5.0],
         [Float32(1e30), -1e30, 1e-20, -1e-20, 0.0],
-    ]).unwrap()
-    let (strict, strict_state) = ready(input).unwrap().then_layer_norm(0.25, .Strict).unwrap()
-    let (accelerated, accelerated_state) = ready(input).unwrap().then_layer_norm(0.25, .Accelerated).unwrap()
-    defer let strict_value = strict.wait().unwrap()
-    defer let accelerated_value = accelerated.wait().unwrap()
-    defer let strict_gradient = ready(seed).unwrap().then_layer_norm_backward(strict_state).unwrap().wait().unwrap()
-    defer let accelerated_gradient = ready(seed).unwrap().then_layer_norm_backward(accelerated_state).unwrap().wait().unwrap()
-    defer let strict_forward = download(strict_value).unwrap()
-    defer let accelerated_forward = download(accelerated_value).unwrap()
-    defer let strict_backward = download(strict_gradient).unwrap()
-    defer let accelerated_backward = download(accelerated_gradient).unwrap()
-    for i in UInt64(0)..25 {
-        if i < 5 {
-            testing.assert((strict_forward[i] - accelerated_forward[i]).abs() <= 0.00001, "admitted normalized value")?
-            testing.assert((strict_backward[i] - accelerated_backward[i]).abs() <= 0.00001, "admitted input derivative")?
-        } else {
-            testing.assert_eq(accelerated_forward[i].to_bits(), strict_forward[i].to_bits(), "exceptional forward bits")?
-            testing.assert_eq(accelerated_backward[i].to_bits(), strict_backward[i].to_bits(), "exceptional backward bits")?
+    ]
+    defer let input = device.matrix(rows).unwrap()
+    defer let seed = device.matrix(gradients).unwrap()
+    let (normalized, state) = ready(input).unwrap().then_layer_norm(0.25).unwrap()
+    defer let output = normalized.wait().unwrap()
+    defer let gradient = ready(seed).unwrap().then_layer_norm_backward(state).unwrap().wait().unwrap()
+    defer let actual = download(output).unwrap()
+    defer let adjoint = download(gradient).unwrap()
+    let gain = mem.filled[Float32, 5](1.0)
+    let bias = mem.filled[Float32, 5](0.0)
+    for row in UInt64(0)..5 {
+        let expected = tensor.layer_norm(rows[row], gain, bias, 0.25).unwrap()
+        let backward = tensor.layer_norm_backward(expected.normalized, expected.inverse_deviation, gain, gradients[row])
+        for column in UInt64(0)..5 {
+            let i = row * 5 + column
+            if row == 0 {
+                testing.assert((actual[i] - expected.normalized[column]).abs() <= 0.00001, "normalized value")?
+                testing.assert((adjoint[i] - backward.input[column]).abs() <= 0.00001, "input derivative")?
+            } else if row == 3 {
+                testing.assert(actual[i].is_nan() && adjoint[i].is_nan(), "nonfinite row")?
+            } else if row == 1 {
+                // The two large terms cancel in the direct sum. Scaling
+                // for width five maps them to +/-2^121 and rounds the
+                // other three to zero before the projected sum.
+                let limit = Float32.from_bits(2080374784)
+                let scale = large / limit
+                let projection = (limit * expected.normalized[0] - limit * expected.normalized[1]) / 5.0
+                let scaled = if column == 0 {
+                    limit
+                } else if column == 1 {
+                    -limit
+                } else {
+                    gradients[row][column] / scale
+                }
+                let derivative = (scaled - expected.normalized[column] * projection) * (expected.inverse_deviation * scale)
+                testing.assert_eq(actual[i].to_bits(), expected.normalized[column].to_bits(), "large forward bits")?
+                testing.assert_eq(adjoint[i].to_bits(), derivative.to_bits(), "scaled backward bits")?
+            } else {
+                testing.assert_eq(actual[i].to_bits(), expected.normalized[column].to_bits(), "exceptional forward bits")?
+                testing.assert_eq(adjoint[i].to_bits(), backward.input[column].to_bits(), "exceptional backward bits")?
+            }
         }
     }
     .Ok(())
@@ -371,9 +391,9 @@ test "layer normalization backward preserves subnormal upstream values across in
     let upstream = [[tiny, -tiny, Float32(0.0)], [tiny, -tiny, -Float32(0.0)]]
     defer let input = device.matrix(rows).unwrap()
     defer let seed = device.matrix(upstream).unwrap()
-    let (first, strict) = ready(input).unwrap().then_layer_norm(0.25, .Strict).unwrap()
+    let (first, strict) = ready(input).unwrap().then_layer_norm(0.25).unwrap()
     first.wait().unwrap().release()
-    let (second, portable) = ready(input).unwrap().then_layer_norm(0.25, .Accelerated).unwrap()
+    let (second, portable) = ready(input).unwrap().then_layer_norm(0.25).unwrap()
     second.wait().unwrap().release()
     defer let expected = ready(seed).unwrap().then_layer_norm_backward(strict).unwrap().wait().unwrap()
     defer let actual = ready(seed).unwrap().then_layer_norm_backward(portable).unwrap().wait().unwrap()

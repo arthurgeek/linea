@@ -53,13 +53,6 @@ impl Numerics {
         }
     }
 
-    pub fn layer_norm(self: Self) -> LayerNormArithmetic {
-        match self {
-            Strict => .Strict,
-            Accelerated => .Accelerated,
-        }
-    }
-
     pub fn gelu(self: Self) -> GradientActivation {
         match self {
             Strict => .Gelu,

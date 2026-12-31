@@ -14,7 +14,7 @@ pub enum MatrixOperation {
     Softmax((UInt64, UInt64, Option[UInt64])),
     AcceleratedMaskedRowSoftmax([UInt64; 2]),
     SoftmaxBackward((UInt64, UInt64, UInt64, SoftmaxArithmetic)),
-    LayerNorm((UInt64, Float32, UInt64, LayerNormArithmetic)),
+    LayerNorm((UInt64, Float32, UInt64)),
     LayerNormBackward(UInt64),
     MeanCrossEntropy([UInt64; 3]),
     MeanCrossEntropyBackward(UInt64),
@@ -53,7 +53,7 @@ impl MatrixOperation {
             Softmax((source, _, mask)) => [.Some(source), mask, .None],
             AcceleratedMaskedRowSoftmax(args) => [.Some(args[0]), .Some(args[1]), .None],
             SoftmaxBackward((incoming, probability, _, _)) => [.Some(incoming), .Some(probability), .None],
-            LayerNorm((source, _, _, _)) => [.Some(source), .None, .None],
+            LayerNorm((source, _, _)) => [.Some(source), .None, .None],
             LayerNormBackward(source) => [.Some(source), .None, .None],
             MeanCrossEntropy(args) => [.Some(args[0]), .None, .None],
             MeanCrossEntropyBackward(source) => [.Some(source), .None, .None],
@@ -546,7 +546,7 @@ impl MatrixProgram {
         defer var pending: mem.Vec[UInt64] = mem.Vec.new()
         for i in (self.bindings + 1)..self.code.length() {
             match copy(self.code[i].operation) {
-                LayerNorm((_, _, node, _)) => if self.gradient(node).is_some() {
+                LayerNorm((_, _, node)) => if self.gradient(node).is_some() {
                     &pending.push(i).settled().map_err(gradient_oom)?
                 },
                 LayerNormBackward(_) => {
@@ -1593,8 +1593,8 @@ impl GradientTape[Float32, 2] {
                     &program.emit(.MeanCrossEntropy([source, index, i]), node.shape)?
                 },
                 LayerNorm(details) => {
-                    let (_, _, epsilon, arithmetic) = details
-                    &program.emit(.LayerNorm((pair[0], Float32(epsilon), i, arithmetic)), node.shape)?
+                    let (_, _, epsilon) = details
+                    &program.emit(.LayerNorm((pair[0], Float32(epsilon), i)), node.shape)?
                 },
                 NormalizeAxis(rule) => {
                     let mask: Option[UInt64] = if rule.masked() {
@@ -2000,8 +2000,8 @@ test "gradient tape matrix program orders targets independently of floating poin
 test "gradient tape matrix program differentiates a shared normalization once" {
     defer var tape: GradientTape[Float32, 2] = GradientTape.new()
     let x = &tape.input_slice([Float32(3.0), 5.0].as_slice(), [UInt64(1), 2]).unwrap()
-    let first = &tape.layer_norm(x, 0.25, .Some(.Strict)).unwrap()
-    let next = &tape.layer_norm(first, 0.00001, .Some(.Accelerated)).unwrap()
+    let first = &tape.layer_norm(x, 0.25).unwrap()
+    let next = &tape.layer_norm(first, 0.00001).unwrap()
     let output = &tape.binary(next, first, .Add).unwrap()
     defer let program = tape.matrix_program(output).unwrap()
     &tape.reset()
@@ -2011,21 +2011,13 @@ test "gradient tape matrix program differentiates a shared normalization once" {
     for index in UInt64(0)..steps.length() {
         match copy(steps[index].operation) {
             LayerNorm(details) => {
-                let (_, epsilon, node, arithmetic) = details
+                let (_, epsilon, node) = details
                 let expected: Float32 = if node == first {
                     0.25
                 } else {
                     0.00001
                 }
                 testing.assert_eq(epsilon, expected, "epsilon changed")?
-                testing.assert(
-                    arithmetic == (if node == first {
-                        LayerNormArithmetic.Strict
-                    } else {
-                        .Accelerated
-                    }),
-                    "normalization arithmetic changed",
-                )?
                 forwards += 1
             },
             LayerNormBackward(dy) => {
@@ -2848,8 +2840,7 @@ test "tensor recording inherits numerical policy and independent operation overr
             var accelerated_adjoints = UInt64(0)
             for step in program.steps() {
                 match copy(step.operation) {
-                    LayerNorm((_, _, _, arithmetic)) => {
-                        testing.assert((arithmetic == .Accelerated) == expected, "inherited layer norm")?
+                    LayerNorm(_) => {
                         normalizations += 1
                     },
                     Activate((kind, _)) => {

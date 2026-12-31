@@ -1195,13 +1195,13 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
                 incoming.broadcast_zip(gradient.into_operand(), norm_multiply)?
             },
             LayerNorm(details) => {
-                let (source, epsilon, node, arithmetic) = details
+                let (source, epsilon, node) = details
                 let active = program.gradient(node).is_some()
                 if active && &norms.reserve(1).is_err() {
                     return .Err(.Allocation)
                 }
                 let input = (*jobs.slot(source)).retain_output()?
-                let (normalized, state) = input.layer_norm(epsilon, arithmetic)?
+                let (normalized, state) = input.layer_norm(epsilon)?
                 if active {
                     &norms.push(state).unwrap()
                 } else {
@@ -1230,10 +1230,10 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
                 let excluded = (*jobs.slot(args[1])).retain_output()?
                 logits.zip(excluded, mask_logit)?.then_marked_softmax(1)?
             },
-            SoftmaxBackward((gradient, probability, axis, arithmetic)) => {
+            SoftmaxBackward((gradient, probability, axis, _)) => {
                 defer let incoming = (*jobs.slot(gradient)).retain_output()?
                 let probabilities = (*jobs.slot(probability)).retain_output()?
-                incoming.softmax_backward(probabilities, axis, arithmetic)?
+                incoming.softmax_backward(probabilities, axis)?
             },
             Transpose(source) => {
                 if relocate_selected_product[R, Jobs](&jobs, retirements, source, i) {

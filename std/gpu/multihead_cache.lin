@@ -8,7 +8,6 @@ struct MultiHeadGeometry {
     width: UInt64,
     scale: Float32,
     arithmetic: tensor.MatrixArithmetic,
-    softmax: tensor.SoftmaxArithmetic,
 }
 
 /// Keep the cache in projection order so each append stores one contiguous
@@ -28,7 +27,7 @@ impl ResidentMultiHeadCache {
         let columns = heads * width
         let storage = ResidentAttentionCache.open(device, capacity, columns, columns)?
         .Ok(.{
-            geometry = .{ heads, width, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix).unwrap_or(numerics.matrix()), softmax = numerics.softmax() },
+            geometry = .{ heads, width, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix).unwrap_or(numerics.matrix()) },
             storage,
         })
     }
@@ -73,7 +72,7 @@ impl ResidentMultiHeadCache {
         let scores = queries.batched_matmul_right_transposed(key_rows, policy: geometry.arithmetic)?
         let flat = scores.reshape_or_release([geometry.heads, visible])?
         let scaled = flat.then_map_uniform_pair(scale_cache_score, geometry.scale, 0.0)?
-        let probabilities = scaled.then_softmax_with_policy(1, geometry.softmax)?
+        let probabilities = scaled.then_softmax(1)?
         defer let weights = probabilities.reshape_or_release([geometry.heads, UInt64(1), visible])?
         let value_rows = live_heads(stored.values, geometry, visible)?
         let result = weights.batched_matmul(value_rows, policy: geometry.arithmetic)?
