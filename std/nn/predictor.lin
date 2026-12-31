@@ -1,5 +1,6 @@
 import std.gpu
 import std.mem
+import std.num
 import std.tensor
 import std.testing
 
@@ -109,6 +110,41 @@ impl[Input: FeatureShape, let rows: UInt64] Predictor[Input, rows] {
     /// position of a sequence or pixel of an image.
     pub fn output_shape(self: Self) -> [UInt64; 2] {
         self.inference.output_shape()
+    }
+
+    /// Reuse the prepared inference plan to score another continuous batch.
+    /// A refused target leaves the previous snapshot available for retry.
+    pub fn evaluate_regression_batch[Output: FeatureShape](inout self: Self, inputs: Batch[Input, rows], targets: Batch[Output, rows]) -> Result[RegressionMetrics, TrainingError] {
+        if self.output_shape() != batch_shape[Output](rows)? {
+            return .Err(.Graph(.Shape))
+        }
+        let expected = copy(targets.values)
+        if expected.length() == 0 || inputs.values.length() == 0 {
+            return .Err(.InvalidState)
+        }
+        if !state_dict_finite(expected) {
+            return .Err(.Nonfinite)
+        }
+        &self.observe(
+            inputs.values,
+            [expected] |actual: mem.Slice[Float32]| -> Result[RegressionMetrics, TrainingError] {
+                if actual.length() != expected.length() {
+                    return .Err(.Graph(.Shape))
+                }
+                if !state_dict_finite(actual) {
+                    return .Err(.Nonfinite)
+                }
+                var absolute = num.Moments.new()
+                var squared = num.Moments.new()
+                for i in UInt64(0)..expected.length() {
+                    let residual = Float64(actual[i]) - Float64(expected[i])
+                    &absolute.add(residual.abs())
+                    &squared.add(residual * residual)
+                }
+                let mse = squared.mean()
+                .Ok(.{ count = expected.length(), mae = absolute.mean(), mse, rmse = mse.sqrt() })
+            },
+        )
     }
 
     /// Read the complete output in sample order. A one-row-per-example

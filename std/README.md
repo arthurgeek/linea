@@ -1137,7 +1137,10 @@ Use `nn.stepwise[2, 1, 1, nn.DenseRows[1, 1]](layer)` to apply the same
 feature module at both time steps. For such a model, `predictor.output_shape()`
 gives the physical row and channel counts. `&predictor.forward_values(batch)`
 returns every output in sample order, and `trainer.evaluate_regression_batch`
-compares every position with the corresponding target.
+compares every position with the corresponding target. For repeated scoring,
+use `&predictor.evaluate_regression_batch(inputs, targets)` to reuse the
+prepared plan. Combine reports with `metrics.combine(next)` to weight
+uneven batches by the number of scalar targets.
 For changing logical inputs, open one plan with `trainer.with_training_batch`
 or `trainer.with_regression_batch`. The callback can call `&session.step()`
 on the most recently bound batch or `&session.step_classification(batch, labels)` and
