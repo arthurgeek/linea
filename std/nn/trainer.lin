@@ -426,13 +426,14 @@ test "resident trainer refuses nonfinite loss before publishing any weight" {
     defer let invalid = device.matrix([[Float32.from_bits(2143289344)]]).unwrap()
     &trainer.losses.append(gpu.ready(invalid).unwrap()).unwrap()
     &trainer.loss_targets.push(1).unwrap()
-    var observer = IgnoreTrainingPhases {}
+    defer var observer = GradientProfile.new(1).unwrap()
     match &trainer.step(&bindings, &observer) {
         Err(Nonfinite) => (),
         Err(_) => return testing.assert(false, "wrong failure"),
         Ok(_) => return testing.assert(false, "accepted nonfinite loss"),
     }
     testing.assert((&trainer.step(&bindings, &observer)).is_err(), "failed trainer cannot retry")?
+    testing.assert((&observer.summary()).is_none() && observer.wants_gradient_norm(), "failed update published an observation")?
     for index in UInt64(0)..2 {
         defer let observed = gpu.download(bindings[index]).unwrap()
         testing.assert_eq(observed[0].to_bits(), Float32(index + 1).to_bits(), "unobserved weight was published")?
