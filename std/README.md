@@ -2289,7 +2289,11 @@ chain with `plan.apply(gradient)?` and submit its optimizer operations.
 Call `plan.wait()?` once at the observation boundary to read the shared
 multiplier as a Float64. The plan queues a private scalar for host
 readback so `wait()` may run while other device work still consumes the
-factor. Empty and all-zero groups return one. A zero
+factor. For a gradient profile, pass `observe_norm: true` and use
+`plan.wait_with_norm()?` to obtain the multiplier and optional pre-clip
+norm. The plan retains the peak and scaled sum of squares for two scalar
+readbacks, with no second pass over the gradients. The norm is absent for
+an empty group or a plan without observation. Empty and all-zero groups return one. A zero
 limit zeros nonzero finite gradients. Use `PendingGradientClip.identity()`
 to bypass clipping entirely. A negative or nonfinite limit fails at
 submission. Nonfinite gradients produce NaNs in the scaled outputs and

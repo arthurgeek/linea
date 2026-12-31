@@ -1068,12 +1068,13 @@ fn device_relative_square(maximum: Float32, value: Float32) -> Float32 {
 struct PendingGradientClip[R: mem.GpuResidentBuffer] {
     factor: Option[Pending[R, Float32, 1]],
     observation: Option[Pending[R, Float32, 1]],
+    statistics: Option[(PendingInput[R, Float32, 1], PendingInput[R, Float32, 1])],
 }
 
 impl[R: mem.GpuResidentBuffer] PendingGradientClip[R] {
     /// No reductions or device work for a disabled policy.
     pub fn identity() -> Self {
-        .{ factor = .None, observation = .None }
+        .{ factor = .None, observation = .None, statistics = .None }
     }
 
     /// Consume one gradient using the same factor as the rest of its group.
@@ -1097,10 +1098,18 @@ impl[R: mem.GpuResidentBuffer] PendingGradientClip[R] {
 
     /// Read the multiplier once. Invalid gradients poison every output.
     pub fn wait(sink self: Self) -> Result[Float64, UpdateError] {
-        let PendingGradientClip { factor, observation } = self
+        let (scale, _) = self.wait_with_norm()?
+        .Ok(scale)
+    }
+
+    /// The optional norm uses the same peak and scaled squares that produced
+    /// the factor. Read the saved scalars only after their consumer completes.
+    pub fn wait_with_norm(sink self: Self) -> Result[(Float64, Option[Float64]), UpdateError] {
+        let PendingGradientClip { factor, observation, statistics } = self
         defer let _shared = factor
+        defer let saved = statistics
         let pending = observation else {
-            return .Ok(1.0)
+            return .Ok((1.0, .None))
         }
         defer let result = pending.wait()?
         defer let host = download(result)?
@@ -1108,19 +1117,29 @@ impl[R: mem.GpuResidentBuffer] PendingGradientClip[R] {
         if !(scale >= -1.0 && scale <= 1.0) {
             return .Err(.NonFiniteGradient)
         }
-        .Ok(
-            if scale < 0.0 {
-                scale * scale
-            } else {
-                scale
+        let norm: Option[Float64] = match saved {
+            None => .None,
+            Some((peak, squares)) => {
+                defer let retained_squares = squares
+                defer let maximum = peak.wait()?
+                defer let sum = retained_squares.wait()?
+                defer let a = download(maximum)?
+                defer let b = download(sum)?
+                .Some(tensor.GradientNorm.from_scaled_squares(a[0], b[0]).value())
             },
-        )
+        }
+        let multiplier = if scale < 0.0 {
+            scale * scale
+        } else {
+            scale
+        }
+        .Ok((multiplier, norm))
     }
 }
 
 /// Borrow the gradients and submit both reductions before returning.
 /// No host scalar is needed to queue the clipped parameter updates.
-pub fn queue_gradient_clip[R: mem.GpuResidentBuffer, let rank: UInt64](gradients: mem.Slice[Pending[R, Float32, rank]], limit: Float32) -> Result[PendingGradientClip[R], UpdateError] where carries(.Ok: gradients) {
+pub fn queue_gradient_clip[R: mem.GpuResidentBuffer, let rank: UInt64](gradients: mem.Slice[Pending[R, Float32, rank]], limit: Float32, observe_norm: Bool = false) -> Result[PendingGradientClip[R], UpdateError] where carries(.Ok: gradients) {
     if !(limit >= 0.0 && limit.is_finite()) {
         return .Err(.Configuration)
     }
@@ -1129,12 +1148,20 @@ pub fn queue_gradient_clip[R: mem.GpuResidentBuffer, let rank: UInt64](gradients
     if peak.is_none() {
         return .Ok(PendingGradientClip.identity())
     }
-    let squares = gradient_tree(gradients, 0, gradients.length(), 0.0, peak)?.unwrap()
-    defer let factor = squares.zip_uniform(peak.unwrap(), clip_factor, limit)?
+    defer let squares = gradient_tree(gradients, 0, gradients.length(), 0.0, peak)?.unwrap()
+    defer let maximum = peak.unwrap()
+    defer let statistics = if observe_norm {
+        defer let saved_peak = maximum.retain_output()?
+        let saved_squares = squares.retain_output()?
+        Option.Some((saved_peak, saved_squares))
+    } else {
+        .None
+    }
+    defer let factor = squares.zip_uniform(maximum, clip_factor, limit)?
     // Consumers can still be reading the factor when the host asks for
     // its value. Give the host a private scalar before queuing any readers.
     let observation = factor.retain_output()?.map(identity_f32)?
-    .Ok(.{ factor = .Some(factor), observation = .Some(observation) })
+    .Ok(.{ factor = .Some(factor), observation = .Some(observation), statistics })
 }
 
 test "resident queued clipping includes every lane of a large aligned gradient" {
@@ -1168,13 +1195,14 @@ test "resident queued clipping shares one multiplier across independent shapes" 
     defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
     &group.push(ready(x).unwrap()).unwrap()
     &group.push(ready(y).unwrap()).unwrap()
-    let plan = queue_gradient_clip(group.as_slice(), 2.5).unwrap()
+    let plan = queue_gradient_clip(group.as_slice(), 2.5, observe_norm: true).unwrap()
     let b = plan.apply(&group.pop().unwrap()).unwrap()
     let a = plan.apply(&group.pop().unwrap()).unwrap()
     // Observe the scalar while both device consumers are still pending.
-    let scale = plan.wait().unwrap()
+    let (scale, norm) = plan.wait_with_norm().unwrap()
     defer let first = a.wait().unwrap()
     defer let second = b.wait().unwrap()
+    testing.assert((norm.unwrap() - 5.0).abs() < 1e-6, "reused pre-clip norm")?
     defer let u = download(first).unwrap()
     defer let v = download(second).unwrap()
     testing.assert((scale - 0.5).abs() < 1e-6, "global multiplier")?

@@ -60,7 +60,7 @@ impl GradientClipping {
 
 pub trait GradientObservation {
     /// Opt in to observing the norm of the averaged, unclipped gradient.
-    /// On a resident device this requires additional reductions and readback.
+    /// Resident clipping reuses its reductions and reads back two scalars.
     fn wants_gradient_norm(self: Self) -> Bool
 
     /// Called once per successfully published update, after all checks pass.
@@ -247,14 +247,15 @@ impl Trainer {
             &gradients.push(&updated.pop().unwrap()).unwrap()
         }
         &observer.observe(.Average)
-        let measured_norm: Option[Float64] = if observer.wants_gradient_norm() {
+        let measure = observer.wants_gradient_norm()
+        let disabled = !self.clip.enabled()
+        let measured_norm: Option[Float64] = if measure && disabled {
             .Some(gpu.wait_gradient_norm(gradients.as_slice())?.value())
         } else {
             .None
         }
-        let disabled = !self.clip.enabled()
         defer let factor: gpu.PendingGradientClip[mem.GpuBuffer] = match copy(self.clip) {
-            GlobalNorm(limit) => gpu.queue_gradient_clip(gradients.as_slice(), limit)?,
+            GlobalNorm(limit) => gpu.queue_gradient_clip(gradients.as_slice(), limit, observe_norm: measure)?,
             Disabled => gpu.PendingGradientClip.identity(),
         }
         &observer.observe(.Clip)
@@ -297,7 +298,7 @@ impl Trainer {
         // and the caller cannot report or publish a step until all checks pass.
         let loss = window_mean(&self.losses.settle()?, microbatches, targets: .Some(self.loss_targets.as_slice()))?
         &observer.observe(.Observe)
-        let multiplier = factor.wait()?
+        let (multiplier, clipped_norm) = factor.wait_with_norm()?
         if !finite.wait()? {
             return .Err(.Nonfinite)
         }
@@ -314,9 +315,14 @@ impl Trainer {
         mem.replace(&self.updates, updated).release()
         self.clip_multiplier = multiplier
         self.failed = false
-        match measured_norm {
-            Some(norm) => &observer.gradient_norm(norm, multiplier),
-            None => (),
+        if measure {
+            // An empty group produces no reduction and has length zero.
+            let norm = if disabled {
+                measured_norm.unwrap()
+            } else {
+                clipped_norm.unwrap_or(0.0)
+            }
+            &observer.gradient_norm(norm, multiplier)
         }
         &observer.update_published()
         .Ok(loss)

@@ -128,21 +128,21 @@ test "gradient profile distinguishes incomplete intervals and actual clipping" {
 }
 
 test "gradient profile window stops requesting reductions after the selected updates" {
-    defer var profile = GradientProfile.window(2, skip: 1).unwrap()
+    defer var profile = GradientProfile.window(100, skip: 1000).unwrap()
     var measured = UInt64(0)
-    for update in UInt64(0)..10 {
+    for update in UInt64(0)..1200 {
         if profile.wants_gradient_norm() {
             &profile.gradient_norm(Float64(update), 0.5)
             measured += 1
         }
         &profile.update_published()
     }
-    testing.assert_eq(measured, UInt64(2), "requested a reduction outside the window")?
+    testing.assert_eq(measured, UInt64(100), "requested a reduction outside the window")?
     let result = (&profile.summary()).unwrap()
-    testing.assert_eq(result.updates, UInt64(2), "wrong window size")?
-    testing.assert_eq(result.clipped, UInt64(2), "wrong clipped count")?
-    testing.assert_eq(result.minimum, Float64(1.0), "included skipped update")?
-    testing.assert_eq(result.maximum, Float64(2.0), "included later update")?
+    testing.assert_eq(result.updates, UInt64(100), "wrong window size")?
+    testing.assert_eq(result.clipped, UInt64(100), "wrong clipped count")?
+    testing.assert_eq(result.minimum, Float64(1000.0), "included skipped update")?
+    testing.assert_eq(result.maximum, Float64(1099.0), "included later update")?
     defer var disabled = GradientProfile.window(0).unwrap()
     testing.assert(!disabled.wants_gradient_norm() && (&disabled.summary()).is_none(), "disabled window")
 }

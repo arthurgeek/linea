@@ -1605,6 +1605,11 @@ clip once as above and pass each `gradient.then_clip(clip)?` result to
 the optimizer. Check the group before updating any parameters so a bad
 gradient cannot leave half the model updated.
 
+When profiling a resident trainer with global clipping, the optimizer
+already computes both reductions. The trainer reuses them and reads the
+two scalars only on selected updates. The profile reports the norm before
+clipping and the multiplier used for the update.
+
 ## Fit a line with resident AdamW
 
 Suppose you want a line `y = weight * x` to pass through (1, 3) and (2, 6).
