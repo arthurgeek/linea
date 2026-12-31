@@ -6,7 +6,7 @@ function qualification_compiler -a requested destination
     if test "$compiler" = "$launcher"
         set compiler ("$launcher" --print-compiler-path); or return 1
         set compiler (realpath "$compiler"); or return 1
-    else if string match -q '*/build/bin/linea' -- "$compiler"
+    else if string match -q '*/build/bin/linea' -- "$compiler"; and test (head -c 2 "$compiler") = '#!'
         echo 'Use the current checkout launcher or pass an explicit compiler executable.' >&2
         return 1
     end
