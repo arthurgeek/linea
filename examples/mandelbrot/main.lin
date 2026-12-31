@@ -55,6 +55,7 @@ impl From[ExecutionError] for DemoError {
             Cpu(reason) => .Tensor(reason),
             Gpu(reason) => .Device(reason),
             Allocation(reason) => .Allocation(reason),
+            Shape => .Tensor(.Shape),
             Gradient(reason) => .Execution(.Gradient(reason)),
             DeviceMismatch => .Execution(.DeviceMismatch),
         }
