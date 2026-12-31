@@ -1,9 +1,17 @@
 # 482. Linea owns computational algorithms
 
-Status: Accepted, 2026-12-31. Supersedes the handwritten Metal
-specializations in [0372](0372-recorded-gelu-admits-a-qualified-gaussian-cdf-algorithm.md),
-[0374](0374-recorded-layer-normalization-admits-qualified-row-algorithms.md)
-and [0404](0404-ordered-softmax-adjoint-fallback-parallelizes-rounded-products.md).
+Status: Accepted, 2026-12-31. Supersedes only the handwritten specializations
+in [0372](0372-recorded-gelu-admits-a-qualified-gaussian-cdf-algorithm.md),
+[0373](0373-recorded-causal-softmax-admits-qualified-row-algorithms.md),
+[0374](0374-recorded-layer-normalization-admits-qualified-row-algorithms.md),
+[0377](0377-native-compensated-sums-preserve-ordered-prefixes.md),
+[0378](0378-native-philox-uses-explicit-checked-entry-sources.md),
+[0397](0397-native-ordered-sums-preserve-scalar-prefixes.md),
+[0398](0398-native-ordered-sum-prefixes-group-loads.md),
+[0404](0404-ordered-softmax-adjoint-fallback-parallelizes-rounded-products.md),
+[0458](0458-excluded-softmax-weights-do-not-advance-compensation.md),
+[0475](0475-native-layer-normalization-preserves-ordered-forward-statistics.md)
+and [0476](0476-native-softmax-preserves-ordered-probability-statistics.md).
 Supersedes the Apple CPU provider and
 independently contracted CPU adjoints in [0364](0364-matrix-products-select-a-numerical-contract.md).
 Preserves its numerical contracts and the ordering requirements of

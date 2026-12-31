@@ -519,7 +519,7 @@ ones most likely to be superseded as the compiler grows.
 | [0435](0435-execution-contexts-reuse-ordinary-numerical-functions.md) | Execution contexts reuse ordinary numerical functions | Accepted; extends 0473 and 0474; extended by 0436, 0481 and 0439 |
 | [0436](0436-function-gradients-select-recorded-inputs.md) | Function gradients select recorded inputs | Accepted; extends 0435; extended by 0438 |
 | [0481](0481-shape-aware-matrices-share-execution-storage.md) | Shape-aware matrices share execution storage | Accepted; extends 0435 |
-| [0482](0482-linea-owns-computational-algorithms.md) | Linea owns computational algorithms | Accepted; supersedes the CPU provider and independent CPU adjoints in 0364 |
+| [0482](0482-linea-owns-computational-algorithms.md) | Linea owns computational algorithms | Accepted; supersedes the CPU provider and independent CPU adjoints in 0364 and handwritten specializations in 0372, 0373, 0374, 0377, 0378, 0397, 0398, 0404, 0458, 0475 and 0476 |
 | [0438](0438-scalar-recording-uses-verified-mir-and-the-gradient-tape.md) | Scalar recording uses verified MIR and the gradient tape | Accepted; extends 0436 |
 | [0439](0439-indexed-forward-plans-snapshot-authoritative-model-values.md) | Indexed forward plans snapshot authoritative model values | Accepted; extends 0435; extended by 0440, 0445, 0446 and 0448 |
 | [0440](0440-resident-row-stores-preserve-exclusive-destinations.md) | Resident row stores preserve exclusive destinations | Accepted; extends 0439; extended by 0441 |
