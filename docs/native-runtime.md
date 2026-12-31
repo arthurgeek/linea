@@ -11,6 +11,16 @@ covers declarations, templates without functions and the compiler authority
 tables. Generated artifacts, test oracles and third-party libraries are outside
 the production index.
 
+The boundary test walks the repository, including new source directories.
+Its exclusions cover independent test inputs, generated Tree-sitter output,
+the Zig dependency cache, local build products, other checkouts and the
+ignored measurement harness. It pins device generators, native sources,
+authority tables and complete library files containing foreign declarations
+or numerical policies. Zig token checks cover multiline declaration lookups
+and indirect references. The manifest requires review of changes to the
+pinned files. New embedded code still requires human review, particularly
+when its source is assembled dynamically.
+
 The feature revision contained 21,088 lines of production runtime C. This
 working tree contains 19,800 across the same 24 files, excluding tests and
 headers. All 16 standalone Metal files and four embedded shader entries
