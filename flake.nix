@@ -170,7 +170,6 @@
             pkgs.zls
             # MiniGPT experiment and checkpoint recovery tests.
             pkgs.fish
-            pkgs.python3
 
             # Backend toolchain. `mlir-opt` lowers the dialects the compiler
             # prints to the LLVM dialect and `mlir-translate` turns that into
@@ -234,11 +233,13 @@
           shellHook = commonShellHook false;
         });
 
-        # Independent readers for the generated wire contracts. Ordinary
-        # compiler builds and the standard library need no Python packages.
+        # Independent readers for the generated wire contracts.
         devShells.schema-reference = pkgs.mkShell {
           packages = [
-            (pkgs.python3.withPackages (p: [ p.jsonschema p.openapi-spec-validator p.pyyaml ]))
+            pkgs.jq
+            pkgs.yq-go
+            pkgs.kin-openapi
+            pkgs.jsonschema
           ];
         };
 
