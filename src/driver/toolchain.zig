@@ -899,7 +899,7 @@ pub fn metalShaderSet(
         break candidate;
     };
     defer gpa.free(directory);
-    defer cwd.deleteTree(io, directory) catch {};
+    defer removePrivateTree(io, directory);
     var count: usize = 0;
     for (entries, outputs) |entry, *output| {
         const selected = try std.fmt.allocPrint(gpa, "{s}.{s}.spv", .{ path, entry });
@@ -1183,6 +1183,14 @@ fn lowerWithOrdinaryCallPolicy(gpa: std.mem.Allocator, io: std.Io, mid: Intermed
     }
 }
 
+// Cancellation must not prevent disposal of an owned input or its staging
+// tree. Restore the previous protection before returning to the caller.
+fn removePrivateTree(io: std.Io, directory: []const u8) void {
+    const previous = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(previous);
+    std.Io.Dir.cwd().deleteTree(io, directory) catch {};
+}
+
 /// An exclusively created input file borrowed by one child as regular stdin.
 /// Only the owned random name is removed; unrelated output siblings are never
 /// reserved implicitly. Positional writes leave its cursor at the initial zero.
@@ -1200,18 +1208,67 @@ const ToolInput = struct {
         var name_buffer: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buffer, "linea-tool-input-{s}", .{std.fmt.hex(random)});
         const file = try directory.createFile(io, name, .{ .read = true, .exclusive = true });
-        errdefer directory.deleteFile(io, name) catch {};
-        errdefer file.close(io);
+        const input: ToolInput = .{ .directory = directory, .file = file, .name = name_buffer, .name_len = @intCast(name.len) };
+        errdefer input.remove(io);
         try file.writePositionalAll(io, text, 0);
-        return .{ .directory = directory, .file = file, .name = name_buffer, .name_len = @intCast(name.len) };
+        return input;
+    }
+
+    fn remove(self: ToolInput, io: std.Io) void {
+        const previous = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(previous);
+        self.file.close(io);
+        self.directory.deleteFile(io, self.name[0..self.name_len]) catch {};
     }
 
     fn deinit(self: ToolInput, io: std.Io) void {
-        self.file.close(io);
-        self.directory.deleteFile(io, self.name[0..self.name_len]) catch {};
+        self.remove(io);
         self.directory.close(io);
     }
 };
+
+test "cancelled tools settle owned inputs and staging directories" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const stage = try std.fs.path.join(std.testing.allocator, &.{ root, "stage" });
+    defer std.testing.allocator.free(stage);
+    try std.Io.Dir.cwd().createDir(io, stage, .default_dir);
+    const prefix = try std.fs.path.join(std.testing.allocator, &.{ root, "shader" });
+    defer std.testing.allocator.free(prefix);
+    const input = try ToolInput.init(io, prefix, "source");
+    const Worker = struct {
+        fn run(in: ToolInput, tree: []const u8, ready: *std.Io.Event, blocked: *std.Io.Event, observed: *bool) void {
+            const worker_io = std.testing.io;
+            ready.set(worker_io);
+            blocked.wait(worker_io) catch {
+                // Re-arm the cancellation at the exact point where cleanup
+                // starts. It must still be pending after both deletions.
+                worker_io.recancel();
+                in.deinit(worker_io);
+                removePrivateTree(worker_io, tree);
+                worker_io.checkCancel() catch {
+                    observed.* = true;
+                };
+            };
+        }
+    };
+    var ready: std.Io.Event = .unset;
+    var blocked: std.Io.Event = .unset;
+    var observed = false;
+    var group: std.Io.Group = .init;
+    group.concurrent(io, Worker.run, .{ input, stage, &ready, &blocked, &observed }) catch |err| {
+        input.deinit(io);
+        return err;
+    };
+    ready.waitUncancelable(io);
+    group.cancel(io);
+    try std.testing.expect(observed);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, input.name[0..input.name_len], .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stage", .{}));
+}
 
 pub const DescribedTarget = union(enum) {
     target: @import("target_info.zig").TargetInfo,
