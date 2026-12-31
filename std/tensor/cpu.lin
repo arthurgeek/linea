@@ -575,8 +575,11 @@ struct Cpu[A: Allocator = mem.SystemAllocator, T: CpuArithmetic + Owned = Float3
 impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
     // Allocate once and write into initialized slots. This avoids a
     // capacity check and a length update for each element in a dense map.
-    fn allocate_output(self: Self, count: UInt64) -> Result[mem.Vec[T, A], CpuError] where carries(.Ok: self) {
-        let values: mem.Vec[T, A] = mem.Vec.filled_in(self.values.allocator(), count, T.cpu_zero()) else |error| {
+    fn allocate_output(self: Self, count: UInt64, initial: T) -> Result[mem.Vec[T, A], CpuError] where carries(.Ok: self) {
+        if !cpu_extent_fits[T](count) {
+            return .Err(.Shape)
+        }
+        let values: mem.Vec[T, A] = mem.Vec.filled_in(self.values.allocator(), count, initial) else |error| {
             return .Err(.Allocation(error))
         }
         .Ok(values)
@@ -696,10 +699,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] BroadcastStorage[T] for Cpu[A, T] {
             return self.copy_strided(plan, 0)
         }
         if count == 1 {
-            let values = mem.Vec.filled_in(self.values.allocator(), length, self.values[0]) else |error| {
-                return .Err(.Allocation(error))
-            }
-            return .Ok(.{ values })
+            return .Ok(.{ values = self.allocate_output(length, self.values[0])? })
         }
         // Leading broadcast dimensions repeat the whole compact source.
         // A repeated trailing or interior dimension interleaves its lanes.
@@ -844,7 +844,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
 
     fn map[B: MapBody](self: Self, body: B) -> Result[Self, CpuError] where B.Element == T {
         let source = self.values.as_slice()
-        var values = self.allocate_output(source.length())?
+        var values = self.allocate_output(source.length(), T.cpu_zero())?
         for index in UInt64(0)..source.length() {
             values[index] = body.call(source[index])
         }
@@ -857,7 +857,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
         }
         let left = self.values.as_slice()
         let other = right.values.as_slice()
-        var values = self.allocate_output(left.length())?
+        var values = self.allocate_output(left.length(), T.cpu_zero())?
         for index in UInt64(0)..left.length() {
             values[index] = body.call(left[index], other[index])
         }
@@ -1140,10 +1140,14 @@ fn matmul_cpu_plain[A: Allocator, T: CpuArithmetic + Owned + Shareable](allocato
     .Ok(.{ values })
 }
 
+fn cpu_extent_fits[T: CpuArithmetic](count: UInt64) -> Bool {
+    count <= UInt64.max / T.cpu_bytes()
+}
+
 // Allocate all output slots before invoking a caller's body. No later push
 // grows the vector, and errors release the empty vector before returning.
 fn allocate_in[A: Allocator, T: CpuArithmetic + Owned](allocator: A, count: UInt64) -> Result[mem.Vec[T, A], CpuError] where carries(.Ok: allocator) {
-    if count > UInt64.max / T.cpu_bytes() {
+    if !cpu_extent_fits[T](count) {
         return .Err(.Shape)
     }
     var values: mem.Vec[T, A] = mem.Vec.new_in(allocator)
