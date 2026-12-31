@@ -2,9 +2,11 @@ import std.mem
 import std.text
 import std.testing
 
+use mem.Lender
+
 // Discovery runs before a task loop can exist. Read bounded control files
 // through the descriptor primitives, closing both descriptors on every path.
-fn read_control(directory: Str, name: Str, limit: UInt64) -> Option[text.String[mem.SystemAllocator]] where carries() {
+fn open_control(directory: Str, name: Str) -> Option[Int32] {
     defer let path = mem.terminated(mem.system(), directory.as_bytes()) else |_| {
         return .None
     }
@@ -20,8 +22,15 @@ fn read_control(directory: Str, name: Str, limit: UInt64) -> Option[text.String[
     if fd < 0 {
         return .None
     }
-    let bytes = read_control_bytes(Int32(fd), limit)
-    let _ = mem.close_fd(Int32(fd))
+    .Some(Int32(fd))
+}
+
+fn read_control(directory: Str, name: Str, limit: UInt64) -> Option[text.String[mem.SystemAllocator]] where carries() {
+    let fd = open_control(directory, name) else {
+        return .None
+    }
+    let bytes = read_control_bytes(fd, limit)
+    let _ = mem.close_fd(fd)
     let contents = bytes else {
         return .None
     }
@@ -221,34 +230,86 @@ fn control_mount(group: Str, line: Str) -> Option[ControlMount] where carries() 
     .Some(.{ directory, boundary, root_length = n })
 }
 
-fn resolve_control_mount(groups: Str, mounts: Str) -> Option[ControlMount] where carries() {
-    var group: Str = ""
+fn control_group(groups: Str) -> Option[Str] where borrows(.Some: groups) {
     for line in groups.lines() {
         if line.starts_with("0::") {
-            group = line.slice(3, line.length()).unwrap()
+            let group = line.slice(3, line.length()).unwrap()
+            if absolute_control_path(group) {
+                return .Some(group)
+            }
             break
         }
     }
-    if !absolute_control_path(group) {
-        return .None
-    }
-    var best: Option[ControlMount] = .None
-    var shortest = UInt64.max
-    for line in mounts.lines() {
-        defer let candidate = control_mount(group, line) else {
-            continue
-        }
-        if candidate.root_length >= shortest {
-            continue
-        }
-        shortest = candidate.root_length
-        mem.replace(&best, .Some(candidate)).release()
-    }
-    best
+    .None
 }
 
-internal fn quota_count(groups: Str, mounts: Str, capacity: UInt64) -> UInt64 {
-    defer var mount = resolve_control_mount(groups, mounts) else {
+// A mount record is bounded independently of the mount table. An invalid
+// record cannot hide a later valid mount, even if its name is not UTF-8.
+fn consider_mount(inout best: Option[ControlMount], group: Str, record: mem.Slice[UInt8]) {
+    let line = Str.from_bytes(record) else |_| {
+        return
+    }
+    defer let candidate = control_mount(group, line) else {
+        return
+    }
+    match read best {
+        Some(previous) => if previous.root_length <= candidate.root_length {
+            return
+        },
+        None => {},
+    }
+    mem.replace(&best, .Some(candidate)).release()
+}
+
+fn scan_mounts[A: mem.Allocator](allocator: A, fd: Int32, group: Str) -> Option[ControlMount] where carries() {
+    defer var block = allocator.acquire(4096) else |_| {
+        return .None
+    }
+    defer var line = allocator.acquire(12287) else |_| {
+        return .None
+    }
+    defer var best: Option[ControlMount] = .None
+    var used: UInt64 = 0
+    loop {
+        let n = mem.read_fd(&block, fd, 0, 4096)
+        if n < 0 {
+            return .None
+        }
+        if n == 0 {
+            if used < line.length() {
+                consider_mount(&best, group, line.as_slice().subspan(start: 0, count: used).unwrap())
+            }
+            return best
+        }
+        for i in UInt64(0)..UInt64(n) {
+            let byte = block.load_byte(i)
+            if byte == 10 {
+                if used < line.length() {
+                    consider_mount(&best, group, line.as_slice().subspan(start: 0, count: used).unwrap())
+                }
+                used = 0
+            } else if used < line.length() {
+                &line.store_byte(used, byte)
+                used += 1
+            }
+        }
+    }
+}
+
+internal fn quota_count(directory: Str, capacity: UInt64) -> UInt64 {
+    defer let groups = read_control(directory, "cgroup", 65536) else {
+        return capacity
+    }
+    let records = groups.view()
+    let group = control_group(records) else {
+        return capacity
+    }
+    let fd = open_control(directory, "mountinfo") else {
+        return capacity
+    }
+    let found = scan_mounts(mem.system(), fd, group)
+    let _ = mem.close_fd(fd)
+    defer var mount = found else {
         return capacity
     }
     var count = capacity
@@ -296,11 +357,29 @@ test "CPU quotas round up and reject invalid control records" {
 }
 
 fn check_mount(groups: Str, mounts: Str, directory: Str, root: Str) -> Result[(), testing.Failure] where carries() {
-    defer let mount = resolve_control_mount(groups, mounts) else {
+    let group = control_group(groups) else {
+        return testing.assert(directory == "", "missing control group")
+    }
+    var found: Option[ControlMount] = .None
+    for line in mounts.lines() {
+        consider_mount(&found, group, line.as_bytes())
+    }
+    defer let mount = found else {
         return testing.assert(directory == "", "missing cgroup mount")
     }
     testing.assert_eq(mount.directory.view(), directory, "wrong cgroup directory")?
     testing.assert_eq(mount.directory.view().slice(0, mount.boundary).unwrap(), root, "wrong mount boundary")
+}
+
+test "CPU quota discovery isolates malformed mount records and allocation failures" {
+    var found: Option[ControlMount] = .None
+    consider_mount(&found, "/job", [UInt8(255)].as_slice())
+    consider_mount(&found, "/job", "21 20 0:27 / /cpus rw - cgroup2 cgroup rw".as_bytes())
+    defer let mount = found.unwrap()
+    testing.assert_eq(mount.directory.view(), "/cpus/job", "invalid bytes hid a valid mount")?
+    defer let arena = mem.Arena.open(mem.system(), 0)
+    defer let refused = scan_mounts(arena.handle(), -1, "/job")
+    testing.assert(refused.is_none(), "accepted a failed allocation")
 }
 
 test "CPU quota discovery resolves visible cgroup mounts" {

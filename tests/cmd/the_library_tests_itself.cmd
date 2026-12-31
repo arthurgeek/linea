@@ -11,7 +11,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   >     }
   >     cat shard >> out || exit 1
   > done
-  $ awk -v parts=48 -v expected=2955 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=48 -v expected=2956 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -272,6 +272,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    default.bool text and option default to empty values
   ok    default.generic code starts from a default
   ok    default.numbers default to zero
+  ok    env.CPU quota discovery isolates malformed mount records and allocation failures
   ok    env.CPU quota discovery resolves visible cgroup mounts
   ok    env.CPU quotas round up and reject invalid control records
   ok    env.a count says where the arguments stop
@@ -2967,4 +2968,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2734 passed, 0 failed
+  non-GPU: 2735 passed, 0 failed
