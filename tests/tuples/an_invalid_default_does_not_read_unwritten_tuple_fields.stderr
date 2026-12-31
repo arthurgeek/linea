@@ -1,0 +1,5 @@
+error[T-Default]: a default is worked out where the parameter is declared, so it is a constant expression
+ --> tests/tuples/an_invalid_default_does_not_read_unwritten_tuple_fields.lin:5:67
+  |
+5 | fn pair[let n: UInt64](sink row: [Float32; n], epsilon: Float32 = initial_epsilon()) -> ([Float32; n], Float32) {
+  |                                                                   ^^^^^^^^^^^^^^^^^ this is not a constant

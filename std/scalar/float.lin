@@ -311,18 +311,6 @@ impl Float64 {
     // Return the natural logarithm. Zero produces negative infinity; negative
     // inputs produce NaN.
     pub fn ln(self: Self) -> Float64 {
-        if self == 0.0 {
-            return Float64.from_bits(18442240474082181120)
-        }
-        if self.is_nan() || self < 0.0 {
-            return Float64.from_bits(9221120237041090560)
-        }
-        if self == 1.0 {
-            return 0.0
-        }
-        if !self.is_finite() {
-            return self
-        }
         linea_math_ln(self)
     }
 
@@ -340,19 +328,6 @@ impl Float64 {
     // Return e raised to self. Finite precision follows the platform math
     // library; a result past the largest finite value is infinity.
     pub fn exp(self: Self) -> Float64 {
-        if self.is_nan() {
-            return Float64.from_bits(9221120237041090560)
-        }
-        if self == 0.0 {
-            return 1.0
-        }
-        if !self.is_finite() {
-            return if self < 0.0 {
-                0.0
-            } else {
-                self
-            }
-        }
         linea_math_exp(self)
     }
 

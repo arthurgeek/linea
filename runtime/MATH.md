@@ -33,7 +33,10 @@ strict floating-point compilation and contraction disabled.
 Gradient norms use the ordered compensated Float64 sum in `std/tensor/optimizer.lin`.
 
 `zig build test-native-math` and `zig build test-native-math --release=safe`
-exercise exact special values, rounding, hostile caller environments, and
-independent reference samples. See [reference generation](../tests/tools/README.md)
+exercise exact special values, hostile caller environments, and independent
+reference samples. The conformance transcript in
+`tests/cmd/rounding_reference.cmd` checks all 2,248 rounding results against
+the same MPFR table through compiled Linea at both optimization levels.
+See [reference generation](../tests/tools/README.md)
 for the optional offline oracle. Its dependencies are absent from runtime and
 ordinary development builds.

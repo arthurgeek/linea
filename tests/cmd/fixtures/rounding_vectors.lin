@@ -1,0 +1,54 @@
+import std.env
+import std.fs
+import std.text
+
+// The MPFR generator emits three 16-digit words per record. Use its
+// committed bits directly so the native and Linea suites share one oracle.
+fn word(field: Str) -> UInt64 {
+    let digits = field.split_once("UINT64_C(0x").unwrap().1
+    let hex = digits.split_once(")").unwrap().0
+    if hex.length() != 16 {
+        panic("expected a binary64 reference word")
+    }
+    var value: UInt64 = 0
+    for byte in hex.as_bytes() {
+        value = (value << 4) | UInt64(text.hex_digit_value(*byte).unwrap())
+    }
+    value
+}
+
+fn main() -> UInt8 {
+    let path = fs.Path.from_arg(env.args(), 1).unwrap()
+    defer let source = fs.read_text(path, max_bytes: 1048576).unwrap()
+    var counts: [UInt64; 4] = [0, 0, 0, 0]
+    for record in source.lines() {
+        let line = record.trim_ascii()
+        if !line.starts_with(r"{") {
+            continue
+        }
+        var fields = line.split(",").unwrap()
+        let tag = (&fields.next()).unwrap()
+        let operation = tag.slice(1, tag.length()).unwrap().parse[UInt64]().unwrap()
+        if operation < 1 || operation > 4 {
+            continue
+        }
+        let value = Float64.from_bits(word((&fields.next()).unwrap()))
+        let _exponent = (&fields.next()).unwrap()
+        let expected = word((&fields.next()).unwrap())
+        let rounded = match operation {
+            1 => value.floor(),
+            2 => value.ceil(),
+            3 => value.trunc(),
+            _ => value.round(),
+        }
+        if rounded.to_bits() != expected {
+            return 1
+        }
+        counts[operation - 1] += 1
+    }
+    if counts == [UInt64(562), 562, 562, 562] {
+        0
+    } else {
+        1
+    }
+}

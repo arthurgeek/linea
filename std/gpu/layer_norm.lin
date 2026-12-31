@@ -367,8 +367,10 @@ test "accelerated layer normalization retains ordered exceptional row and adjoin
 test "layer normalization backward preserves subnormal upstream values across independently prepared states" {
     defer let device = compiled_test_device()?
     let tiny = Float32.from_bits(1)
-    defer let input = device.matrix([[Float32(1.0), 2.0, 3.0]]).unwrap()
-    defer let seed = device.matrix([[tiny, -tiny, Float32(0.0)]]).unwrap()
+    let rows = [[Float32(1.0), 2.0, 3.0], [Float32(0.0), 0.0, 0.0]]
+    let upstream = [[tiny, -tiny, Float32(0.0)], [tiny, -tiny, -Float32(0.0)]]
+    defer let input = device.matrix(rows).unwrap()
+    defer let seed = device.matrix(upstream).unwrap()
     let (first, strict) = ready(input).unwrap().then_layer_norm(0.25, .Strict).unwrap()
     first.wait().unwrap().release()
     let (second, portable) = ready(input).unwrap().then_layer_norm(0.25, .Accelerated).unwrap()
@@ -377,8 +379,20 @@ test "layer normalization backward preserves subnormal upstream values across in
     defer let actual = ready(seed).unwrap().then_layer_norm_backward(portable).unwrap().wait().unwrap()
     defer let expected_values = download(expected).unwrap()
     defer let actual_values = download(actual).unwrap()
-    for i in UInt64(0)..3 {
-        testing.assert_eq(expected_values[i].to_bits(), actual_values[i].to_bits(), "preserved strict adjoint")?
+    // The first row's projected mean rounds to zero and its inverse is
+    // about 1.044. The constant row has inverse 2 and no correction.
+    let bits = [[UInt32(1), 2147483649, 0], [UInt32(2), 2147483650, 2147483648]]
+    let gain = [Float32(1.0), 1.0, 1.0]
+    let bias = [Float32(0.0), 0.0, 0.0]
+    for row in UInt64(0)..2 {
+        let forward = tensor.layer_norm(rows[row], gain, bias, 0.25).unwrap()
+        let cpu = tensor.layer_norm_backward(forward.normalized, forward.inverse_deviation, gain, upstream[row])
+        for i in UInt64(0)..3 {
+            let index = row * 3 + i
+            testing.assert_eq(cpu.input[i].to_bits(), bits[row][i], "CPU subnormal adjoint")?
+            testing.assert_eq(expected_values[index].to_bits(), bits[row][i], "strict subnormal adjoint")?
+            testing.assert_eq(actual_values[index].to_bits(), expected_values[index].to_bits(), "preserved strict adjoint")?
+        }
     }
     .Ok(())
 }

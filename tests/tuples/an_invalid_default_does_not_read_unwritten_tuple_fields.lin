@@ -1,0 +1,16 @@
+fn initial_epsilon() -> Float32 {
+    0.25
+}
+
+fn pair[let n: UInt64](sink row: [Float32; n], epsilon: Float32 = initial_epsilon()) -> ([Float32; n], Float32) {
+    (row, epsilon)
+}
+
+fn main() -> UInt8 {
+    let (row, epsilon) = pair([Float32(1.0)])
+    if row[0] == 1.0 && epsilon == 0.25 {
+        0
+    } else {
+        1
+    }
+}

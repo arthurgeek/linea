@@ -10628,13 +10628,14 @@ test "read match observations alias their source fields" {
 }
 
 test "float math lowers every trusted operation with its checked arity" {
-    const names = [_][]const u8{ "sqrt", "floor", "ceil", "trunc", "round", "pow", "sin", "cos", "ln", "exp" };
-    for (names) |name| {
+    const Operation = @import("../support/float_math.zig").Operation;
+    for (std.enums.values(Operation)) |operation| {
+        const name = @tagName(operation);
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
         var sink = Sink.init(gpa);
-        const binary = std.mem.eql(u8, name, "pow");
+        const binary = operation.arity() == 2;
         const text = try std.fmt.allocPrint(
             gpa,
             "extern fn linea_math_{s}(value: Float64{s}) -> Float64\nfn main() -> UInt8 {{ let _answer = linea_math_{s}(4.0{s}); 0 }}",
@@ -10661,6 +10662,15 @@ test "float math lowers every trusted operation with its checked arity" {
             try testing.expectEqual(!binary, data.float_math.rhs == .none);
         }
         try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+    }
+}
+
+test "float math leaves retired rounding names outside the intrinsic boundary" {
+    const symbols = @import("../support/runtime_symbols.zig");
+    for ([_][]const u8{ "linea_math_floor", "linea_math_ceil", "linea_math_trunc", "linea_math_round" }) |name| {
+        try testing.expect(!symbols.holds(name));
+        try testing.expect(symbols.signatureOf(name) == null);
+        try testing.expectEqual(symbols.MigrationContract.unknown, symbols.migrationContractOf(name));
     }
 }
 
