@@ -1,4 +1,5 @@
 import std.mem
+import std.hash
 import std.io
 import std.testing
 import std.text
@@ -162,8 +163,8 @@ pub fn check_numbered_files[F: fn(index: UInt64) -> Bool](prefix: Path, suffix: 
 /// A recoverable file in the destination's directory. Each successful write
 /// atomically replaces this writer's previous version. Closing without
 /// publication preserves the latest complete version for recovery.
-/// The writer holds the staged inode open and checks its name at each
-/// operation. Callers must exclude concurrent changes to that private name
+/// The writer holds the staged inode open and verifies its name and SHA-256
+/// before replacement or publication. Callers must exclude concurrent changes to that private name
 /// or its contents during an operation. A competing destination is always
 /// protected by the final no-replace rename. A synchronization failure after
 /// a rename reports published and retains the new version.
@@ -173,6 +174,11 @@ struct StagedFile {
     destination: OwnedPath,
     private_name: mem.Buffer[mem.SystemAllocator],
     descriptor: Option[Int32],
+    digest: [UInt8; 32],
+}
+
+fn invalid_staging() -> FsFailure {
+    FsFailure.new(.Io(io.IoError { operation = .Publish, category = .InvalidInput, code = .None, progress = 0 }))
 }
 
 impl StagedFile {
@@ -212,7 +218,7 @@ impl StagedFile {
             complete(target, FsFailure.new(.Io(copy(error))))?
             return .Err(FsFailure.new(.Io(error)))
         }
-        .Ok(.{ target, destination, private_name, descriptor = .None })
+        .Ok(.{ target, destination, private_name, descriptor = .None, digest = mem.filled(0) })
     }
 
     /// The recovery name is relative to the original destination's parent.
@@ -232,11 +238,18 @@ impl StagedFile {
             },
             None => .CreateNew,
         }
+        var digest = hash.Sha256.new()
+        for read part in parts {
+            if !&digest.update(part) {
+                return .Err(invalid_staging())
+            }
+        }
         var next: Option[Int32] = .None
         let result = save_atomic_at(allocator, self.target.parent, self.private_name, parts, policy, .Exact(384), true, &next)
         let held = next else {
             return result
         }
+        self.digest = digest.finish()
         let old = mem.replace(&self.descriptor, .Some(held))
         var failure = match result {
             Ok(_) => FsFailure { published = true, ..FsFailure.empty() },
@@ -249,14 +262,56 @@ impl StagedFile {
         failure.result()
     }
 
-    fn confirm(self: Self, fd: Int32) -> Result[(), FsFailure] {
+    fn check_identity(self: Self, fd: Int32) -> Result[(), FsFailure] {
         let answer = self.private_name.same_file_at(fd, self.target.parent)
         if answer < 0 {
             return .Err(FsFailure.new(.Io(io.IoError.from_os(.Metadata, Int32(-answer)))))
         }
         if answer != 1 {
-            let error = io.IoError { operation = .Publish, category = .InvalidInput, code = .None, progress = 0 }
-            return .Err(FsFailure.new(.Io(error)))
+            return .Err(invalid_staging())
+        }
+        .Ok(())
+    }
+
+    fn confirm(self: Self, fd: Int32) -> Result[(), FsFailure] {
+        self.check_identity(fd)?
+        // The retained writer is write-only. Reopen through the held parent
+        // and verify the reader before trusting its contents.
+        let opened = mem.open_at_fd(self.private_name, self.target.parent, .ReadExisting, 0)
+        if opened < 0 {
+            return .Err(FsFailure.new(.Io(io.IoError.from_os(.Open, Int32(-opened)))))
+        }
+        let reader = Int32(opened)
+        var failure = match self.confirm_contents(reader) {
+            Ok(_) => FsFailure.empty(),
+            Err(error) => error,
+        }
+        failure.close = close_descriptor(reader)
+        failure.result()
+    }
+
+    fn confirm_contents(self: Self, reader: Int32) -> Result[(), FsFailure] {
+        self.check_identity(reader)?
+        defer var bytes = mem.system().acquire(65536).map_err(|sink error| FsFailure.new(.Allocation(error)))?
+        var digest = hash.Sha256.new()
+        let capacity = bytes.length()
+        var offset = UInt64(0)
+        loop {
+            let count = mem.read_fd_at(&bytes, reader, 0, capacity, offset)
+            if count < 0 {
+                return .Err(FsFailure.new(.Io(io.IoError.from_os(.Read, Int32(-count)))))
+            }
+            if count == 0 {
+                break
+            }
+            let length = UInt64(count)
+            if !&digest.update(bytes.as_slice().subspan(0, length).unwrap()) {
+                return .Err(invalid_staging())
+            }
+            offset += length
+        }
+        if digest.finish() != self.digest {
+            return .Err(invalid_staging())
         }
         .Ok(())
     }
@@ -265,9 +320,9 @@ impl StagedFile {
     pub fn publish(sink self: Self) -> Result[(), FsFailure] {
         let ownership = match read self.descriptor {
             Some(fd) => self.confirm(fd),
-            None => .Err(FsFailure.new(.Io(io.IoError { operation = .Publish, category = .InvalidInput, code = .None, progress = 0 }))),
+            None => .Err(invalid_staging()),
         }
-        let StagedFile { target, destination, private_name, descriptor } = self
+        let StagedFile { target, destination, private_name, descriptor, digest: _ } = self
         destination.release()
         defer let name = private_name
         var failure = match ownership {
@@ -291,7 +346,7 @@ impl StagedFile {
 
 impl Release for StagedFile {
     fn release(sink self: Self) {
-        let StagedFile { target, destination, private_name, descriptor } = self
+        let StagedFile { target, destination, private_name, descriptor, digest: _ } = self
         destination.release()
         private_name.release()
         match read descriptor {
@@ -892,6 +947,29 @@ test "staged files reject a removed or substituted recovery entry" {
     testing.assert(check_new_files(path).is_ok(), "the destination was created")?
     defer let preserved = read_file(private, max_bytes: 8).settled().unwrap()
     testing.assert_eq(preserved.as_slice(), "foreign".as_bytes(), "modified unrelated content")
+}
+
+test "staged files reject truncation and equal-length in-place changes" {
+    for changed in ["short", "modified"] {
+        defer let owned = scratch_path()
+        let path = Path.from_str(owned.view()).unwrap()
+        defer remove_scratch(path)
+        var file = StagedFile.new(path).unwrap()
+        defer var recovery = "/tmp/".to_owned().unwrap()
+        &recovery.append(file.recovery_name()).unwrap()
+        let private = Path.from_str(recovery.view()).unwrap()
+        defer remove_scratch(private)
+        &file.write(["orig".as_bytes(), "inal".as_bytes()].as_slice()).unwrap()
+        let _ = write_file(private, changed.as_bytes(), .Replace).unwrap()
+        let refused = &file.write(["next".as_bytes()].as_slice()).is_err()
+        let rejected = file.publish().is_err()
+        testing.assert(refused, "replacement ignored a content change")?
+        testing.assert(rejected, "published altered contents")?
+        testing.assert(check_new_files(path).is_ok(), "created a public destination")?
+        defer let untouched = read_file(private, max_bytes: 8).settled().unwrap()
+        testing.assert_eq(untouched.as_slice(), changed.as_bytes(), "modified the foreign contents")?
+    }
+    .Ok(())
 }
 
 test "a failed staged replacement retains its committed version" {

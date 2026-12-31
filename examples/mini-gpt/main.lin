@@ -110,10 +110,14 @@ fn publish_training(trained: DecoderSession, destination: Str, export_path: Opti
             } else {
                 match file.publish() {
                     Err(error) => {
-                        io.eprintln("could not publish {destination}.best.safetensors ({error})")
+                        if error.published {
+                            io.eprintln("published {destination}.best.safetensors with uncertain durability ({error})")
+                        } else {
+                            io.eprintln("could not publish {destination}.best.safetensors ({error})")
+                        }
                         incomplete = true
                     },
-                    Ok(_) => (),
+                    Ok(_) => io.eprintln("published {destination}.best.safetensors"),
                 }
             }
         },

@@ -183,10 +183,33 @@ impl TrainingArtifacts {
         .{ winner = .None, best_failed = false, periodic_failed = false }
     }
 
+    fn encode(inout active: nn.IndexedTrainingSession, config: TrainingConfig, digest: [UInt8; 32], schedule: TrainingEvents, cursor: nn.WindowSampler, update: UInt64) -> Result[safetensors.Encoded, TrainError] {
+        let snapshot = &active.snapshot()?
+        defer let state = config.state(cursor, update)
+        .Ok(snapshot.indexed_checkpoint(config.contract(digest, schedule.identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock))?)
+    }
+
     fn stage(inout self: Self, schedule: TrainingEvents, encoded: safetensors.Encoded) -> Result[(), TrainError] {
         let first = self.winner.is_none()
         defer let path = schedule.best_name()?
-        fs.StagedFile.stage(&self.winner, fs.Path.from_str(path.view())?, encoded.parts().as_slice())?
+        let destination = fs.Path.from_str(path.view())?
+        let staged = fs.StagedFile.stage(&self.winner, destination, encoded.parts().as_slice())
+        match read staged {
+            Err(error) => {
+                match read self.winner {
+                    Some(file) => {
+                        if error.published {
+                            io.eprintln("best checkpoint retained beside {path.view()} as {file.recovery_name()} after publication failed to synchronize")
+                        } else {
+                            io.eprintln("previous best checkpoint retained beside {path.view()} as {file.recovery_name()}")
+                        }
+                    },
+                    None => io.eprintln("best checkpoint staging failed before publication"),
+                }
+            },
+            Ok(_) => (),
+        }
+        staged?
         if first {
             match read self.winner {
                 Some(file) => io.eprintln("best checkpoint staged beside {path.view()} as {file.recovery_name()}"),
@@ -315,9 +338,13 @@ impl DecoderSession {
             if !checkpoint && !improved {
                 continue
             }
-            let snapshot = &active.snapshot()?
-            defer let state = config.state(proposed, update)
-            defer let encoded = snapshot.indexed_checkpoint(config.contract(digest, schedule.identity), state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock))?
+            defer let encoded = TrainingArtifacts.encode(&active, config, digest, schedule, proposed, update) else |error| {
+                io.eprintln("could not prepare checkpoint at update {update} ({error})")
+                error.release()
+                artifacts.periodic_failed = artifacts.periodic_failed || checkpoint
+                artifacts.best_failed = artifacts.best_failed || improved
+                continue
+            }
             if checkpoint {
                 match schedule.save_periodic(update, encoded) {
                     Err(error) => {

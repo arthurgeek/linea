@@ -188,11 +188,12 @@ to `run.best.safetensors`. The first improvement creates a private file beside
 the destination and prints its recovery name on stderr. Each improvement
 atomically replaces that file. Keep its private name and contents untouched
 while training runs. The writer holds the staged file open and rejects a
-missing or substituted entry before replacement or publication. Destination
+missing, substituted or modified entry before replacement or publication.
+It checks both the inode and the SHA-256 of the staged bytes. Destination
 conflicts preserve the competing file. A synchronization error after rename
-can leave a published file with uncertain durability. After an interruption,
-use the staged file
-with `describe` or `--resume`. On completion MiniGPT attempts the final
+can leave a published file with uncertain durability. MiniGPT reports the
+retained recovery name even when the first staging rename cannot be synced.
+After an interruption, use the staged file with `describe` or `--resume`. On completion MiniGPT attempts the final
 checkpoint, best checkpoint and weights export independently. It reports
 each failure and returns a nonzero status for partial publication. If another
 writer claims the best path, the winning archive stays at its recovery name.

@@ -112,7 +112,9 @@ identify the unsupported schema before creating a new training output.
   2
   $ grep -Ec '^best checkpoint staged beside direct[.]best[.]safetensors as [.]linea-save-[0-9a-f]{32}$' direct.stage
   1
-  $ test ! -e "$(awk '{print $NF}' direct.stage)"
+  $ test ! -e "$(awk '/^best checkpoint staged/ {print $NF}' direct.stage)"
+  $ grep -c '^published direct.best.safetensors$' direct.stage
+  1
   $ cmp direct.best.safetensors first
   $ ./demo train corpus improving --device cpu --steps 2 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --initialization-seed 2 --checkpoint-every 1 --evaluate-every 1 --keep-best > improving.log 2> improving.stage
   $ cmp improving.best.safetensors improving.step2.safetensors
