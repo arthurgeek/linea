@@ -1228,11 +1228,15 @@ Use `model.forward(batch)` for the finite outputs before classification.
 For repeated batches of the same shape, prepare `model.batch_predictor[rows]()`
 once and call `&predictor.forward(batch)`. Both operations return independent
 predictions whose logical shape comes from the model.
+The one-shot `model.predict(input)` prepares a new plan for that input.
 For repeated classification, prepare `model.predictor()` once and call
 `&predictor.predict(input)` with a new feature row. Use
 `model.batch_predictor[rows]()` and `&predictor.predict_batch(inputs)` for
 a fixed-size batch. Both plans retain a snapshot of the model and borrow
 the trainer until released. Recreate the predictor after changing weights.
+On a GPU, host classification uploads each new input and downloads the
+logits into reusable storage. For subsequent device operations, use
+`predict_resident` to keep the class indices on the device.
 A failed replay invalidates the plan.
 `all_correct()` tests whether the report classified its entire batch.
 `predict(input, ties:)` executes a new single input without inventing a
