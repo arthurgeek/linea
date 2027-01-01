@@ -1,3 +1,4 @@
+import std.env
 import std.fs
 import std.io
 import std.mem
@@ -8,6 +9,7 @@ fn main() -> UInt8 {
     let path = fs.Path.from_str("original/checkpoint").unwrap()
     defer var file = fs.StagedFile.new(path).unwrap()
     &file.write(["first".as_bytes()].as_slice()).unwrap()
+    io.println(file.recovery_name()).unwrap()
     io.println("ready").unwrap()
     defer var bytes = mem.system().acquire(1).unwrap()
     var input = io.stdin()
@@ -17,7 +19,17 @@ fn main() -> UInt8 {
     if file.recovery_status() != .Verified {
         return 2
     }
-    &file.write(["second".as_bytes()].as_slice()).unwrap()
-    file.publish().unwrap()
-    0
+    let contents = env.args().at(1).unwrap_or("second")
+    &file.write([contents.as_bytes()].as_slice()).unwrap()
+    match file.publish() {
+        Ok(_) => 0,
+        Err(failure) => match read failure.primary {
+            Some(Io(error)) => if !failure.published && error.category == .AlreadyExists {
+                3
+            } else {
+                4
+            },
+            _ => 4,
+        },
+    }
 }
