@@ -876,9 +876,10 @@ long linea_gpu_open_backend(unsigned long request) {
         VkPhysicalDeviceProperties2 properties = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &controls };
         d->api.GetPhysicalDeviceProperties2(d->physical, &properties);
-        if (controls.shaderRoundingModeRTEFloat32 && controls.shaderSignedZeroInfNanPreserveFloat32)
-            d->float_mode = controls.shaderDenormPreserveFloat32 ? f32_native : f32_guarded;
+        if (requested_float32_mode != 1 && controls.shaderRoundingModeRTEFloat32 && controls.shaderSignedZeroInfNanPreserveFloat32)
+            d->float_mode = controls.shaderDenormPreserveFloat32 && requested_float32_mode == 0 ? f32_native : f32_guarded;
     }
+    if (requested_float32_mode == 2 && d->float_mode != f32_guarded) goto fail;
     const char *float_controls2 = VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME;
     const char *shader_fma = VK_KHR_SHADER_FMA_EXTENSION_NAME;
     VkPhysicalDeviceShaderFmaFeaturesKHR fma = {

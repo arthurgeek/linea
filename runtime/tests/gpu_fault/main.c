@@ -1503,21 +1503,36 @@ static void float_images(void) {
         VkBool32 rte, special, denorm;
         int queried, enabled;
         const uint32_t *expected;
+        const char *mode;
     } devices[] = {
-        {VK_API_VERSION_1_1, 0, 1, 1, 1, 0, 0, image_words},
-        {VK_API_VERSION_1_1, 1, 1, 1, 0, 1, 1, guarded},
-        {VK_API_VERSION_1_1, 1, 1, 1, 1, 1, 1, native},
-        {VK_API_VERSION_1_2, 0, 1, 1, 0, 1, 0, guarded},
-        {VK_API_VERSION_1_2, 1, 1, 1, 1, 1, 0, native},
-        {VK_API_VERSION_1_2, 0, 0, 1, 1, 1, 0, image_words},
-        {VK_API_VERSION_1_2, 0, 1, 0, 1, 1, 0, image_words},
+        {VK_API_VERSION_1_1, 0, 1, 1, 1, 0, 0, image_words, NULL},
+        {VK_API_VERSION_1_1, 1, 1, 1, 0, 1, 1, guarded, NULL},
+        {VK_API_VERSION_1_1, 1, 1, 1, 1, 1, 1, native, NULL},
+        {VK_API_VERSION_1_2, 0, 1, 1, 0, 1, 0, guarded, NULL},
+        {VK_API_VERSION_1_2, 1, 1, 1, 1, 1, 0, native, NULL},
+        {VK_API_VERSION_1_2, 0, 0, 1, 1, 1, 0, image_words, NULL},
+        {VK_API_VERSION_1_2, 0, 1, 0, 1, 1, 0, image_words, NULL},
+        {VK_API_VERSION_1_2, 0, 1, 1, 1, 1, 0, image_words, "software"},
+        {VK_API_VERSION_1_2, 0, 1, 1, 1, 1, 0, guarded, "guarded"},
+        {VK_API_VERSION_1_2, 0, 0, 1, 1, 1, 0, NULL, "guarded"},
     };
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); ++i) {
         reset(); state.device_version = devices[i].version;
         state.float_extension = devices[i].extension; state.subset_extension = 1;
         state.rte = devices[i].rte; state.preserve_special = devices[i].special;
         state.preserve_denorm = devices[i].denorm;
-        long d = device(), a = buffer(d), b = buffer(d);
+        if (devices[i].mode) REQUIRE(setenv("LINEA_GPU_NATIVE_FLOAT_MODE", devices[i].mode, 1) == 0);
+        long d = linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN);
+        if (devices[i].mode) REQUIRE(unsetenv("LINEA_GPU_NATIVE_FLOAT_MODE") == 0);
+        if (!devices[i].expected) {
+            REQUIRE(d == -ENODEV);
+            clean();
+            continue;
+        }
+        REQUIRE(d > 0);
+        REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 2) == (devices[i].expected == native ? 2u : devices[i].expected == guarded ? 1u : 0u));
+        if (devices[i].mode) REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 6) == (devices[i].expected == guarded ? 2u : 1u));
+        long a = buffer(d), b = buffer(d);
         REQUIRE(state.controls_queries == (unsigned)devices[i].queried);
         REQUIRE(state.enabled_float_extension == devices[i].enabled);
         REQUIRE(state.enabled_subset == 1);
