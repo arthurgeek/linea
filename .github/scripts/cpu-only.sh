@@ -147,6 +147,8 @@ rm "$probe"
 trap - EXIT
 if [[ $(uname -s) == Linux ]]; then
   echo 'Checking Linea parallelism against the Linux affinity mask and CPU quota'
+  LINEA_RUNTIME="$cpu_scratch/install/lib/liblinea_rt_checked.a" \
+    "$compiler" test std --deny-skips --filter 'CPU quota'
   parallelism="$cpu_scratch/parallelism"
   LINEA_RUNTIME="$cpu_scratch/install/lib/liblinea_rt_checked.a" \
     "$compiler" build runtime/tests/cpu_only/parallelism.lin -o "$parallelism"
@@ -163,6 +165,7 @@ if [[ $(uname -s) == Linux ]]; then
   }' /proc/self/status)
   test "$actual" -ge 1
   test "$actual" -le "$capacity"
+  echo "Linux affinity allows $capacity CPUs, pinned CPU $first_cpu returned 1, unrestricted Linea parallelism $actual"
   # Independently check the live limit on runners with a unified root mount.
   if grep -qx '0::/' /proc/self/cgroup && [[ -r /sys/fs/cgroup/cpu.max ]]; then
     read -r quota period < /sys/fs/cgroup/cpu.max
@@ -172,6 +175,8 @@ if [[ $(uname -s) == Linux ]]; then
     fi
     test "$actual" -eq "$capacity"
     echo "Live cgroup quota $quota/$period, Linea parallelism $actual"
+  else
+    echo 'Live cgroup quota check unavailable without a readable unified root'
   fi
 fi
 if test -n "$gpu_control_compiler"; then
