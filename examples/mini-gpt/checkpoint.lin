@@ -18,6 +18,8 @@ let application_schema = "linea-causal-decoder-6"
 @(copyable, derive(Release, Equatable, json.Encode, json.Decode[mem.SystemAllocator]))
 struct DecoderTrainingState {
     architecture: DecoderGeometry,
+    // Schema 6 records this mirror for compatibility. The indexed contract
+    // supplies the batch and valid() checks the mirror against it.
     batch: nn.BatchGeometry,
     split: UInt64,
     initialization_seed: UInt64,
@@ -36,7 +38,7 @@ struct DecoderTrainingState {
 }
 
 impl DecoderTrainingState {
-    fn config(self: Self, numerics: nn.Numerics, arithmetic: tensor.MatrixArithmetic, clipping: nn.GradientClipping) -> Result[TrainingConfig, nn.CheckpointError] {
+    fn config(self: Self, contract: nn.IndexedCheckpointContract) -> Result[TrainingConfig, nn.CheckpointError] {
         let workers = match self.worker_mode {
             0 => task.Policy.Automatic,
             1 => .Sequential,
@@ -47,15 +49,15 @@ impl DecoderTrainingState {
             .{
                 geometry = copy(self.architecture),
                 split = self.split,
-                batch = copy(self.batch),
+                batch = copy(contract.batch),
                 initialization_seed = self.initialization_seed,
                 initial_weights = copy(self.initial_weights),
                 sampling_seed = self.sampling_seed,
                 dropout_seed = self.dropout_seed,
                 dropout = Float32.from_bits(self.dropout_bits),
-                numerics,
-                arithmetic,
-                clipping = copy(clipping),
+                numerics = contract.numerics,
+                arithmetic = contract.matrix_arithmetic,
+                clipping = copy(contract.clipping),
                 workers,
                 replay_depth = self.replay_depth,
             },
@@ -74,8 +76,8 @@ impl DecoderTrainingState {
 }
 
 fn archived_config(header: nn.IndexedCheckpointHeader[DecoderTrainingState]) -> Result[TrainingConfig, nn.CheckpointError] {
-    let config = header.state.config(header.numerics, header.matrix_arithmetic, header.clipping)?
-    if header.batch != config.batch || !header.state.valid(config, header.updates) || !config.valid() || header.index_count != config.rows() || header.label_count != config.rows() {
+    let config = header.state.config(header.contract())?
+    if !config.valid() || !config.matches_progress(header) {
         return .Err(.Contract)
     }
     .Ok(config)
@@ -313,6 +315,17 @@ test "weights export metadata restores identical parameters with a fresh clock" 
     // The final gain's two moment tensors precede progress and the digest.
     let raw = saved_bytes.as_slice()
     let end = raw.length() - 8 * 8 - 32
+    // A different effective batch is valid in isolation and leaves both
+    // physical row counts intact. It must agree with the application state.
+    defer var conflicting = mem.Vec.from_fn(raw.length(), [raw] |index| raw[index]).unwrap()
+    conflicting[end + 7 * 8] = 2
+    defer let mismatch = safetensors.Archive.open(conflicting.as_slice()).unwrap()
+    let progress = nn.inspect_indexed_progress(mismatch).unwrap()
+    testing.assert_eq(progress.batch.effective(), UInt64(2), "fixture requires valid progress")?
+    defer let description = inspect_model(mismatch)
+    testing.assert(description.is_err(), "inspection accepted conflicting batch geometry")?
+    defer let continuation = resume_decoder(config, dataset, mismatch, "fixture/initialized", .Exact)
+    testing.assert(continuation.is_err(), "resume accepted conflicting batch geometry")?
     // Corrupt each progress word independently. Inspection must agree with
     // exact resume even when the archive still has a valid tensor layout.
     for field in UInt64(0)..8 {

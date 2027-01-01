@@ -87,6 +87,11 @@ impl TrainingConfig {
         self.batch.physical() * self.geometry.context
     }
 
+    // Both callers validate the geometry before multiplying the row counts.
+    fn matches_progress(self: Self, header: nn.IndexedCheckpointHeader[DecoderTrainingState]) -> Bool {
+        self.batch == header.batch && header.index_count == self.rows() && header.label_count == self.rows() && header.state.valid(self, header.updates)
+    }
+
     fn accepts(self: Self, dataset: Dataset) -> Bool {
         self.valid() && self.geometry.vocabulary == dataset.vocabulary && self.split == dataset.split && dataset.training().length() > self.geometry.context && dataset.validation().length() > self.geometry.context
     }
@@ -406,7 +411,7 @@ fn resume_decoder(config: TrainingConfig, dataset: Dataset, archive: safetensors
         return .Err(.Configuration)
     }
     defer let header = nn.inspect_indexed_checkpoint[DecoderTrainingState](archive, application_schema)?
-    if (continuation == .Exact && header.execution_identity.view() != identity) || !header.state.valid(config, header.updates) {
+    if (continuation == .Exact && header.execution_identity.view() != identity) || !config.matches_progress(header) {
         return .Err(.Continuation)
     }
     architecture(config.geometry).check_archive(archive, parameter_names, .Indexed, archive_limit)?

@@ -191,6 +191,9 @@ Continuation still requires compatible data, execution and configuration.
 Exact resume checks the dataset, execution identity, model, optimizer,
 physical and effective batch sizes, schedule and sampling state. The
 `3-indexed` checkpoint uses application schema `linea-causal-decoder-6`.
+The indexed progress record supplies the physical and effective batch sizes.
+Inspection and resume both check them against the application state and
+require the index and label counts to equal the physical batch times context.
 The sampler records accepted windows separately from raw draws, including
 rejections. Resume checks the accepted count against the update clock and
 effective batch. It checks the digest and reconstructs the cursor from the
@@ -239,7 +242,6 @@ Resume uses the archived update count. Atomic publication still requires new fil
 available if its subsequent weights export fails.
 
 
-Both formats encode the architecture and batch geometry in the same types.
 For a diagnostic training segment, add `--profile-gradients` to report
 the minimum, nearest-rank p50, p90, p99 and maximum global L2 norm of the
 averaged gradient before clipping. The summary counts published updates
