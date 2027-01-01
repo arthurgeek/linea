@@ -2398,7 +2398,25 @@ fn provider_evidence_matches(evidence: ProviderEvidence, record: borrow json.Val
     if !provider_policy_matches(evidence, policy) || evidence.native_backend != (backend == "metal") || evidence.products != products || evidence.admitted + evidence.rejected > products {
         return false
     }
-    manifest_value(record, "observed_native_admissions") == .Some(evidence.admitted) && manifest_value(record, "observed_native_rejections") == .Some(evidence.rejected) && claimed.as_str() == .Some(provider_label(evidence, policy))
+    let expected = if products == 0 {
+        "scalar_contract"
+    } else {
+        provider_label(evidence, policy)
+    }
+    manifest_value(record, "observed_native_admissions") == .Some(evidence.admitted) && manifest_value(record, "observed_native_rejections") == .Some(evidence.rejected) && claimed.as_str() == .Some(expected)
+}
+
+test "scalar qualification checks dispatch identity and rejects hidden matrix work" {
+    let header = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0},"traceEvents":["#
+    let dispatch = r#"{"cat":"gpu.dispatch","name":"linea_map","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":-1}}"#
+    defer let claim = json.parse(r#"{"effective_provider":"scalar_contract","observed_native_admissions":0,"observed_native_rejections":0}"#).unwrap()
+    defer let trace = fmt.render_owned("{header}{dispatch}]}}").unwrap()
+    testing.assert(provider_claim_matches(trace.view(), borrow claim, "accelerated", products: 0), "valid scalar dispatch")?
+    defer let duplicate = fmt.render_owned("{header}{dispatch},{dispatch}]}}").unwrap()
+    testing.assert(!provider_claim_matches(duplicate.view(), borrow claim, "accelerated", products: 0), "duplicate scalar dispatch")?
+    let product = r#"{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":4,"command_id":5,"stage":0,"classifier_outcome":-1,"push":[4,2,2,2]}}"#
+    defer let mixed = fmt.render_owned("{header}{dispatch},{product}]}}").unwrap()
+    testing.assert(!provider_claim_matches(mixed.view(), borrow claim, "accelerated", products: 0), "unreported product")
 }
 
 test "provider evidence rejects invented admissions and incomplete submissions" {
@@ -2639,7 +2657,7 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
             return .None
         }
         let family = workload.get("family")?.as_str()?
-        if family == "dense" || family == "batched" || family == "attention" {
+        let products = if family == "dense" || family == "batched" || family == "attention" {
             let warmup = manifest_value(borrow workload, "warmup")?
             let measured = manifest_value(borrow workload, "measured")?
             let group = manifest_value(borrow workload, "group")?
@@ -2663,15 +2681,17 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
             } else {
                 UInt64(1)
             }
-            let products = (warmup + measured) * group * products_per_sample
-            let evidence = runtime_provider_document_evidence(borrow document)?
-            let _ = trace_provider(borrow document, evidence)?
-            if !provider_evidence_matches(evidence, borrow record, workload.get("matrix_policy")?.as_str()?, products, backend) {
-                return .None
-            }
-            if workload.get("provider_request")?.as_str() == .Some("mps") && (purpose == "primary" || purpose == "provider-control") && manifest_value(borrow record, "observed_native_admissions") != .Some(products) {
-                return .None
-            }
+            (warmup + measured) * group * products_per_sample
+        } else {
+            UInt64(0)
+        }
+        let evidence = runtime_provider_document_evidence(borrow document)?
+        let _ = trace_provider(borrow document, evidence)?
+        if !provider_evidence_matches(evidence, borrow record, workload.get("matrix_policy")?.as_str()?, products, backend) {
+            return .None
+        }
+        if products > 0 && workload.get("provider_request")?.as_str() == .Some("mps") && (purpose == "primary" || purpose == "provider-control") && manifest_value(borrow record, "observed_native_admissions") != .Some(products) {
+            return .None
         }
     }
     .Some(identity)
