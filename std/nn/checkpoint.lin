@@ -40,9 +40,13 @@ test "supervised sample clocks admit variable batches but no samples before the 
     testing.assert(!valid_supervised_clock("untrained-v1", 1, 1), "untrained model with a clock")
 }
 
+fn moment_matches_clock(value: Float32, updates: UInt64) -> Bool {
+    updates != 0 || value == 0.0
+}
+
 fn initial_moments(values: mem.Slice[Float32]) -> Bool {
     for index in UInt64(0)..values.length() {
-        if values[index] != 0.0 {
+        if !moment_matches_clock(values[index], 0) {
             return false
         }
     }
@@ -113,6 +117,11 @@ fn decode_checkpoint_state[T: Owned + json.Decode[mem.SystemAllocator]](text: St
     )
 }
 
+let indexed_checkpoint_version = "3-indexed"
+
+// Eight UInt64 progress words and the 32-byte data digest.
+let indexed_record_bytes = UInt64(8 * 8 + 32)
+
 /// Check that a complete indexed checkpoint remains readable under the
 /// caller's byte limit. Reserve the largest admissible JSON header, including
 /// metadata, aliases, tensor descriptors and padding, before allocating
@@ -125,7 +134,7 @@ pub fn indexed_checkpoint_fits(parameters: UInt64, elements: UInt64, limit: UInt
     if parameters == 0 || parameters > (members - 3) / 4 || elements < parameters {
         return false
     }
-    let fixed = 8 + limits.max_input_bytes + 96 + parameters * 72
+    let fixed = 8 + limits.max_input_bytes + indexed_record_bytes + parameters * 72
     limit >= fixed && elements <= (limit - fixed) / 12
 }
 
@@ -245,8 +254,7 @@ impl[T: Owned + Release] Release for IndexedCheckpointHeader[T] {
     }
 }
 
-/// Checked progress records shared by admission and offline conversion.
-/// Seven-word archives require a caller-provided historical effective batch.
+/// Checked progress for a current indexed checkpoint.
 @(copyable, derive(Release))
 pub struct IndexedProgress {
     updates: UInt64,
@@ -257,25 +265,14 @@ pub struct IndexedProgress {
     clipping: GradientClipping,
 }
 
-pub fn inspect_indexed_progress(archive: safetensors.Archive, legacy_effective: Option[UInt64] = .None) -> Result[IndexedProgress, CheckpointError] {
-    let version = archive.metadata("nn.training_checkpoint.version")
-    var words: [UInt64; 8] = mem.filled(0)
-    if version == .Some("2-indexed") {
-        let effective = copy(legacy_effective) else {
-            return .Err(.Contract)
-        }
-        let source = archive.elements[UInt64, 1]("training.progress", [UInt64(7)])?
-        for i in UInt64(0)..7 {
-            words[i] = source.at(i).unwrap()
-        }
-        words[7] = effective
-    } else if version == .Some("3-indexed") {
-        let source = archive.elements[UInt64, 1]("training.progress", [UInt64(8)])?
-        for i in UInt64(0)..8 {
-            words[i] = source.at(i).unwrap()
-        }
-    } else {
+pub fn inspect_indexed_progress(archive: safetensors.Archive) -> Result[IndexedProgress, CheckpointError] {
+    if archive.metadata("nn.training_checkpoint.version") != .Some(indexed_checkpoint_version) {
         return .Err(.Contract)
+    }
+    let source = archive.elements[UInt64, 1]("training.progress", [UInt64(8)])?
+    var words: [UInt64; 8] = mem.filled(0)
+    for i in UInt64(0)..8 {
+        words[i] = source.at(i).unwrap()
     }
     if words[1] == 0 || words[2] == 0 {
         return .Err(.Contract)
@@ -298,7 +295,7 @@ pub fn inspect_indexed_progress(archive: safetensors.Archive, legacy_effective: 
 /// model and state validator pass full restore.
 pub fn inspect_indexed_checkpoint[T: Owned + json.Decode[mem.SystemAllocator]](archive: safetensors.Archive, application_schema: Str) -> Result[IndexedCheckpointHeader[T], CheckpointError] where carries() {
     let records = archive.tensor_count()
-    if application_schema.length() == 0 || records < 6 || (records - 2) % 4 != 0 || archive.metadata("nn.training_checkpoint.version") != .Some("3-indexed") || archive.metadata("nn.training_checkpoint.application_schema") != .Some(copy(application_schema)) {
+    if application_schema.length() == 0 || records < 6 || (records - 2) % 4 != 0 || archive.metadata("nn.training_checkpoint.application_schema") != .Some(copy(application_schema)) {
         return .Err(.Contract)
     }
     let aliases = checkpoint_alias_count(archive, 7)?
@@ -499,10 +496,10 @@ impl SupervisedTrainer {
         if !validate(state, self.optimizer.states()[0].steps()) {
             return .Err(.Contract)
         }
-        let payload = self.checkpoint_payload(96)?
+        let payload = self.checkpoint_payload(indexed_record_bytes)?
         defer let application = encode_checkpoint_state(state)?
         &archive.reserve_payload(payload)?
-        &archive.set_metadata("nn.training_checkpoint.version", "3-indexed")?
+        &archive.set_metadata("nn.training_checkpoint.version", indexed_checkpoint_version)?
         &archive.set_metadata("nn.training_checkpoint.numerics", numerical_contract(contract.numerics))?
         &archive.set_metadata("nn.training_checkpoint.application_schema", contract.application_schema)?
         &archive.set_metadata("nn.training_checkpoint.execution_identity", contract.execution_identity)?

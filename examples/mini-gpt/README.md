@@ -175,7 +175,8 @@ training selects the corresponding matrix arithmetic and a resumed run
 retains its archived matrix policy.
 
 The `describe` command checks the serialized extent, named layout and
-tensor values. Its admission line distinguishes model restoration, a
+tensor values. A checkpoint with zero updates must have zero first and
+second moments. Its admission line distinguishes model restoration, a
 checkpoint with training state, and the conservative bound for writing
 a new checkpoint. A readable archive can exceed the latter bound because
 new checkpoints must reserve space for the largest allowed header.
@@ -192,8 +193,11 @@ internal consistency. Verifying the actual historical rejection count
 requires the original corpus and a replay of the sampler.
 
 Use `--numerical-continuation` with `--resume` to change the execution
-device or arithmetic policy. The next checkpoint records the actual
-execution identity and policies used for its updates.
+device or arithmetic policy. The next checkpoint records the execution
+identity and policies selected for the new segment. Keep the source
+checkpoint for the previous segment's identity. A provider identity
+describes the resolved device configuration. Individual product decisions
+are available in a full trace.
 
 Use `--checkpoint-every N` to save an additional checkpoint at each global
 update divisible by N. With destination `run`, update 500 writes

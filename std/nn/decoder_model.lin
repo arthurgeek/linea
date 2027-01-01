@@ -142,9 +142,8 @@ impl DecoderArchitecture {
 
     /// Admit the complete named layout before allocating a single model
     /// parameter. The reader has already validated non-overlapping extents.
-    /// Only the legacy indexed layout used by offline converters has seven
-    /// progress words. Model restoration still requires the current format.
-    /// Values, optimizer rules and the clock are still checked by restoration.
+    /// Indexed archives must contain valid current progress records.
+    /// Restoration also checks values, optimizer rules and clock agreement.
     pub fn check_archive(self: Self, archive: safetensors.Archive, names: DecoderNames, kind: DecoderArchive, limit: UInt64) -> Result[(), CheckpointError] {
         self.check_slots(archive, names, kind, limit, .None)
     }
@@ -163,21 +162,20 @@ impl DecoderArchitecture {
             return .Err(.Contract)
         }
         let indexed = kind == .Indexed
-        if indexed {
-            let words = if archive.metadata("nn.training_checkpoint.version") == .Some("2-indexed") {
-                UInt64(7)
-            } else {
-                UInt64(8)
-            }
+        let updates = if indexed {
             // The planning bound reserves the largest admissible header.
             // An existing archive has a known, fully validated extent.
-            if !indexed_checkpoint_fits(slots, elements, UInt64.max) || archive.tensor_count() != slots * 4 + 2 || archive.payload_bytes() != 32 + words * 8 + slots * 72 + elements * 12 {
+            if !indexed_checkpoint_fits(slots, elements, UInt64.max) || archive.tensor_count() != slots * 4 + 2 || archive.payload_bytes() != indexed_record_bytes + slots * 72 + elements * 12 {
                 return .Err(.Contract)
             }
-            let _ = archive.bytes("training.progress", "U64", [words])?
+            let progress = inspect_indexed_progress(archive)?
             let _ = archive.bytes("training.data_sha256", "U8", [UInt64(32)])?
-        } else if elements > limit / 4 || archive.tensor_count() != slots || archive.payload_bytes() != elements * 4 {
-            return .Err(.Contract)
+            Option.Some(progress.updates)
+        } else {
+            if elements > limit / 4 || archive.tensor_count() != slots || archive.payload_bytes() != elements * 4 {
+                return .Err(.Contract)
+            }
+            .None
         }
         let aliases = checkpoint_alias_count(
             archive,
@@ -201,8 +199,8 @@ impl DecoderArchitecture {
             None => (.None, .None),
         }
         let (matrix, gain) = check
-        check_decoder_slot(archive, names.tokens, shapes.tokens, indexed, matrix)?
-        check_decoder_slot(archive, names.positions, shapes.positions, indexed, matrix)?
+        check_decoder_slot(archive, names.tokens, shapes.tokens, updates, matrix)?
+        check_decoder_slot(archive, names.positions, shapes.positions, updates, matrix)?
         let blocks = copy(names.blocks)
         for layer in UInt64(0)..self.dimensions.layers {
             for (local, shape, group) in [
@@ -214,12 +212,12 @@ impl DecoderArchitecture {
                 (copy(names.contraction), copy(shapes.contraction), copy(matrix)),
             ] {
                 defer let name = fmt.render_owned("{blocks}.{layer}.{local}")?
-                check_decoder_slot(archive, name.view(), shape, indexed, group)?
+                check_decoder_slot(archive, name.view(), shape, updates, group)?
             }
         }
-        check_decoder_slot(archive, names.final_norm, shapes.gain, indexed, gain)?
+        check_decoder_slot(archive, names.final_norm, shapes.gain, updates, gain)?
         if !self.tied {
-            check_decoder_slot(archive, names.output, shapes.tokens, indexed, matrix)?
+            check_decoder_slot(archive, names.output, shapes.tokens, updates, matrix)?
         }
         .Ok(())
     }
@@ -291,8 +289,8 @@ fn check_decoder_weight(archive: safetensors.Archive, name: Str, shape: [UInt64;
     .Ok(())
 }
 
-fn check_decoder_slot(archive: safetensors.Archive, name: Str, shape: [UInt64; 2], indexed: Bool, expected: Option[tensor.ParameterGroup]) -> Result[(), CheckpointError] {
-    if !indexed {
+fn check_decoder_slot(archive: safetensors.Archive, name: Str, shape: [UInt64; 2], updates: Option[UInt64], expected: Option[tensor.ParameterGroup]) -> Result[(), CheckpointError] {
+    let clock = copy(updates) else {
         return check_decoder_weight(archive, name, shape, expected.is_some())
     }
     defer let weight = state_tensor_name("model.", name)?
@@ -313,7 +311,7 @@ fn check_decoder_slot(archive: safetensors.Archive, name: Str, shape: [UInt64; 2
         let values = archive.elements[Float32, 1](moment.view(), [elements])?
         if expected.is_some() {
             for value in values {
-                if !tensor.valid_moment(value, field == "second") {
+                if !tensor.valid_moment(value, field == "second") || !moment_matches_clock(value, clock) {
                     return .Err(.Contract)
                 }
             }

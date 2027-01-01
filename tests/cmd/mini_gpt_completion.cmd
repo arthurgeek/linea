@@ -59,6 +59,17 @@ identify the unsupported schema before creating a new training output.
   4 error: UnsupportedSchema(checkpoint schema linea-causal-decoder-5, supported schemas linea-causal-decoder-6 and linea-causal-decoder-weights-4)
   4 error: UnsupportedSchema(checkpoint schema linea-causal-decoder-weights-3, supported schemas linea-causal-decoder-6 and linea-causal-decoder-weights-4)
 
+The application schema alone cannot authorize an obsolete indexed format.
+
+  $ cp first old-progress
+  $ offset=$(LC_ALL=C grep -abo '3-indexed' old-progress | head -1 | cut -d: -f1)
+  $ printf 2 | dd of=old-progress bs=1 seek="$offset" conv=notrunc 2>dd.log
+  $ ./demo describe old-progress > refusal 2>&1
+  [1]
+  $ ./demo train corpus stale --device cpu --steps 1 --resume old-progress --numerical-continuation > refusal 2>&1
+  [1]
+  $ test ! -e stale
+
   $ ./demo describe first | sed -n '1,2p'
   vocabulary bytes (256 symbols)
   context 4 layers 2 width 4 heads 2 feed 8 tied true
@@ -74,6 +85,31 @@ identify the unsupported schema before creating a new training output.
   $ ./demo train corpus resumed --device cpu --steps 1 --resume first > resumed.log
   $ grep '^saved ' resumed.log
   saved 2 updates to resumed
+
+Changing either arithmetic policy requires explicit numerical continuation.
+An omitted matrix policy must retain its archived value. The resulting
+checkpoint must support exact continuation under the new policy pair.
+
+  $ ./demo train corpus wrong-numerics --device cpu --steps 1 --resume first --numerics strict > refusal 2>&1
+  [1]
+  $ ./demo train corpus wrong-matrix --device cpu --steps 1 --resume first --matrix-arithmetic strict > refusal 2>&1
+  [1]
+  $ test ! -e wrong-numerics && test ! -e wrong-matrix
+  $ ./demo train corpus changed --device cpu --steps 1 --resume first --numerics strict --numerical-continuation > changed.log
+  $ ./demo describe changed | grep -c 'source execution .* numerics strict matrix accelerated$'
+  1
+  $ ./demo train corpus resumed-change --device cpu --steps 1 --resume changed > changed.log
+  $ ./demo train corpus explicit-change --device cpu --steps 1 --resume changed --numerics strict --matrix-arithmetic accelerated > changed.log
+  $ cmp resumed-change explicit-change
+  $ ./demo describe resumed-change | grep -c 'training checkpoint, source updates 3,'
+  1
+  $ ./demo train corpus wrong-policy --device cpu --steps 1 --resume changed --numerics accelerated > refusal 2>&1
+  [1]
+  $ test ! -e wrong-policy
+  $ ./demo train corpus wrong-data --device cpu --steps 1 --resume changed --numerical-continuation --effective-batch 4 > refusal 2>&1
+  [1]
+  $ test ! -e wrong-data
+
   $ ./demo train corpus clash --device cpu --steps 1 --resume first --checkpoint-every 2 --export ./clash.step2.safetensors > refusal 2>&1
   [1]
   $ grep -c '^execution ' refusal

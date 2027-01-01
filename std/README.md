@@ -1486,7 +1486,10 @@ For indexed training, `indexed_checkpoint` accepts an explicit
 `IndexedCheckpointContract` and typed application state with a validation
 callback. The `3-indexed` format records `BatchGeometry` for both physical and effective
 batches, corpus identity, clipping, numerical and matrix policies, execution
-identity and the completed optimizer clock. `inspect_indexed_checkpoint` decodes the owned application
+identity and the completed optimizer clock. `inspect_indexed_progress`
+checks the version and all eight progress words before returning the
+recorded clock, geometry, matrix policy and clipping. Older formats are
+rejected. `inspect_indexed_checkpoint` decodes the owned application
 state and declared contract before constructing a model. A successful
 inspection does not establish compatibility: `restore_indexed_checkpoint`
 checks the canonical weights, aliases, shapes, groups and moments against

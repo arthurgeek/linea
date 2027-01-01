@@ -310,6 +310,21 @@ test "weights export metadata restores identical parameters with a fresh clock" 
     testing.assert(header.state.initial_weights == config.initial_weights, "training checkpoint lost imported weights identity")?
     defer let resumed = resume_decoder(config, dataset, saved_archive, "fixture/initialized", .Exact).unwrap()
     testing.assert_eq(resumed.completed, UInt64(0), "restored import advanced the training clock")?
+    // The final gain's two moment tensors precede progress and the digest.
+    // Change only a finite moment, leaving the zero clock intact.
+    let raw = saved_bytes.as_slice()
+    let end = raw.length() - 8 * 8 - 32
+    for distance in [UInt64(1), 2] {
+        defer var altered = mem.Vec.from_fn(raw.length(), [raw] |index| raw[index]).unwrap()
+        let offset = end - distance * config.geometry.width * 4
+        altered[offset + 2] = 128
+        altered[offset + 3] = 63
+        defer let damaged = safetensors.Archive.open(altered.as_slice()).unwrap()
+        defer let rejected = resume_decoder(config, dataset, damaged, "fixture/initialized", .Exact)
+        testing.assert(rejected.is_err(), "zero-update checkpoint restored a nonzero moment")?
+        defer let inspected = inspect_model(damaged, verify_values: true)
+        testing.assert(inspected.is_err(), "zero-update checkpoint admitted a nonzero moment")?
+    }
     defer let imported = initialize_from_weights(config, dataset, saved_archive, indexed_info).unwrap()
     testing.assert_eq(imported.completed, UInt64(0), "importing a checkpoint must start a new clock")?
     testing.assert_eq(imported.cursor.draws(), UInt64(0), "importing a checkpoint must start a new sampler")?
