@@ -145,6 +145,35 @@ rm "$extra"
 verify
 rm "$probe"
 trap - EXIT
+if [[ $(uname -s) == Linux ]]; then
+  echo 'Checking Linea parallelism against the Linux affinity mask and CPU quota'
+  parallelism="$cpu_scratch/parallelism"
+  LINEA_RUNTIME="$cpu_scratch/install/lib/liblinea_rt_checked.a" \
+    "$compiler" build runtime/tests/cpu_only/parallelism.lin -o "$parallelism"
+  first_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, ids, /[-,]/); print ids[1] }' /proc/self/status)
+  test "$(taskset -c "$first_cpu" "$parallelism")" = 1
+  actual=$("$parallelism")
+  capacity=$(awk '/^Cpus_allowed_list:/ {
+    count = split($2, ranges, ",")
+    for (i = 1; i <= count; i++) {
+      n = split(ranges[i], bounds, "-")
+      total += n == 1 ? 1 : bounds[2] - bounds[1] + 1
+    }
+    print total
+  }' /proc/self/status)
+  test "$actual" -ge 1
+  test "$actual" -le "$capacity"
+  # Independently check the live limit on runners with a unified root mount.
+  if grep -qx '0::/' /proc/self/cgroup && [[ -r /sys/fs/cgroup/cpu.max ]]; then
+    read -r quota period < /sys/fs/cgroup/cpu.max
+    if [[ $quota != max ]]; then
+      bound=$(( (quota + period - 1) / period ))
+      if (( bound < capacity )); then capacity=$bound; fi
+    fi
+    test "$actual" -eq "$capacity"
+    echo "Live cgroup quota $quota/$period, Linea parallelism $actual"
+  fi
+fi
 if test -n "$gpu_control_compiler"; then
   echo 'Checking provider selection across compiler and runtime variants'
   for variant in 0 1; do
