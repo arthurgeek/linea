@@ -214,6 +214,9 @@ fi
 echo 'Running CPU-only benchmark examples'
 env LINEA_RUNTIME="$cpu_scratch/install/lib/liblinea_rt_checked.a" \
   "$cpu_scratch/install/bin/linea" test --deny-skips --filter CPU examples/benchmark_execution
+echo 'Checking numerical qualification and evidence rejection without GPU tools'
+env LINEA_RUNTIME="$cpu_scratch/install/lib/liblinea_rt_checked.a" \
+  "$compiler" test --deny-skips -O2 build/qualification/numerical-bench-summary.lin
 echo 'Checking compiler cache and device admission in Debug'
 zig build -Dgpu=false -j1 --cache-dir "$cpu_scratch/cache" \
   --prefix "$cpu_scratch/install" test \
