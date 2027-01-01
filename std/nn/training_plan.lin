@@ -192,7 +192,7 @@ impl ResidentTrainingPlan {
         if offset > UInt64.max - targets {
             return .Err(.InvalidState)
         }
-        var observer = IgnoreTrainingPhases {}
+        var observer = NoGradientObservation {}
         let result = &self.step_impl(
             device,
             targets,
@@ -238,11 +238,11 @@ impl ResidentTrainingPlan {
 
     /// Complete one effective update. The caller supplies only its sampled
     /// index and label data, logical random-stream offset and target weight.
-    pub fn step[E: Owned + Release + From[TrainingError], F: inout fn(index: UInt64, inout indices: mem.Vec[UInt32, mem.SystemAllocator], inout labels: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[BatchContribution, E], O: TrainingObserver](inout self: Self, device: gpu.Device, physical: UInt64, microbatches: UInt64, inout sample: F, inout observer: O) -> Result[Float32, E] {
+    pub fn step[E: Owned + Release + From[TrainingError], F: inout fn(index: UInt64, inout indices: mem.Vec[UInt32, mem.SystemAllocator], inout labels: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[BatchContribution, E], O: GradientObservation](inout self: Self, device: gpu.Device, physical: UInt64, microbatches: UInt64, inout sample: F, inout observer: O) -> Result[Float32, E] {
         &self.step_impl(device, physical, microbatches, &sample, &observer, fixed: false)
     }
 
-    fn step_impl[E: Owned + Release + From[TrainingError], F: inout fn(index: UInt64, inout indices: mem.Vec[UInt32, mem.SystemAllocator], inout labels: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[BatchContribution, E], O: TrainingObserver](inout self: Self, device: gpu.Device, physical: UInt64, microbatches: UInt64, inout sample: F, inout observer: O, fixed: Bool) -> Result[Float32, E] {
+    fn step_impl[E: Owned + Release + From[TrainingError], F: inout fn(index: UInt64, inout indices: mem.Vec[UInt32, mem.SystemAllocator], inout labels: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[BatchContribution, E], O: GradientObservation](inout self: Self, device: gpu.Device, physical: UInt64, microbatches: UInt64, inout sample: F, inout observer: O, fixed: Bool) -> Result[Float32, E] {
         if self.failed || device.instance() != self.device_instance || physical == 0 || microbatches == 0 || microbatches > self.capacity {
             return .Err(E.from(TrainingError.InvalidState))
         }
@@ -258,14 +258,12 @@ impl ResidentTrainingPlan {
         let indices_count = self.indices.length()
         let labels_count = self.labels.length()
         {
-            &observer.observe(.Other)
             let input_count = self.execution.program().input_count()
             defer let transposes = if microbatches > 1 {
                 self.execution.prepare_input_transposes(self.bindings.as_slice().subspan(0, input_count).unwrap(), eligible: .Some(self.parameter_mask.as_slice())).map_err(|sink error| E.from(TrainingError.Device(error)))?
             } else {
                 mem.Vec.new()
             }
-            &observer.observe(.Graph)
             var prior: Option[gpu.SelectedMatrixReplay[mem.GpuBuffer]] = .None
             var prior_targets = UInt64(0)
             defer match prior {
@@ -277,13 +275,11 @@ impl ResidentTrainingPlan {
                     let previous_replay = mem.replace(&prior, .None).unwrap()
                     let workspace = &self.trainer.collect(previous_replay, self.retained.as_slice(), prior_targets)?
                     &self.execution.recycle(workspace).map_err(|sink error| E.from(TrainingError.Device(error)))?
-                    &observer.observe(.Collect)
                 }
                 let batch = &sample(index, &self.indices, &self.labels)?
                 if self.indices.length() != indices_count || self.labels.length() != labels_count || batch.targets == 0 {
                     return .Err(E.from(TrainingError.InvalidState))
                 }
-                &observer.observe(.Sample)
                 let program = self.execution.program()
                 defer let labels: mem.Vec[gpu.ClassTargets[mem.GpuBuffer]] = if fixed {
                     mem.Vec.new()
@@ -298,7 +294,6 @@ impl ResidentTrainingPlan {
                 defer let inputs = gpu.bind_pending_recorded(device, self.bindings.as_slice(), *program, physical, batch.window_offset).map_err(|sink error| E.from(TrainingError.Device(error)))?
                 let seed = gpu.ready(self.seed).map_err(|sink error| E.from(TrainingError.Device(error)))?
                 let replay = &self.execution.queue(inputs, seed, targets: .Some(bound_targets), indices: self.indices.as_slice(), prepared_transposes: .Some(transposes.as_slice())).map_err(|sink error| E.from(TrainingError.Device(error)))?
-                &observer.observe(.Graph)
                 let previous = mem.replace(&prior, .Some(replay))
                 match previous {
                     Some(previous_replay) => {
@@ -309,14 +304,11 @@ impl ResidentTrainingPlan {
                     None => (),
                 }
                 prior_targets = batch.targets
-                &observer.observe(.Collect)
             }
             let retired = &self.trainer.collect(mem.replace(&prior, .None).unwrap(), self.retained.as_slice(), prior_targets)?
             &self.execution.recycle(retired).map_err(|sink error| E.from(TrainingError.Device(error)))?
         }
-        &observer.observe(.Collect)
         let loss = &self.trainer.step(&self.bindings, &observer)?
-        &observer.observe(.Settle)
         self.failed = false
         .Ok(loss)
     }
@@ -437,32 +429,28 @@ impl CpuTrainingPlan {
     /// Record one effective batch, differentiate it and publish its update.
     /// The model declaration supplies the loss, while the plan owns recording
     /// identities and reusable graph/optimizer resources.
-    pub fn step[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), O: TrainingObserver](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, targets: UInt64, inout forward: F, inout observer: O) -> Result[Float32, TrainingError] where retains(self: self) {
+    pub fn step[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), O: GradientObservation](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, targets: UInt64, inout forward: F, inout observer: O) -> Result[Float32, TrainingError] where retains(self: self) {
         if model.constructing || targets == 0 || !optimizer.matches_model(model) {
             return .Err(.InvalidState)
         }
-        &self.collect_batch(model, targets, &forward, &observer)?
+        &self.collect_batch(model, targets, &forward)?
         &self.publish_batch(&model, &optimizer, &observer)
     }
 
-    fn collect_batch[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), O: TrainingObserver](inout self: Self, model: Parameters, targets: UInt64, inout forward: F, inout observer: O) -> Result[(), TrainingError] where retains(self: self) {
+    fn collect_batch[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](inout self: Self, model: Parameters, targets: UInt64, inout forward: F) -> Result[(), TrainingError] where retains(self: self) {
         &self.graph.reset()?
         model.bind_into(&self.graph, &self.bindings)?
         let loss = &forward(&self.graph, self.bindings)?
-        &observer.observe(.Graph)
         let value = self.graph.values(loss, [])?[0]
         if !value.is_finite() {
             return .Err(.Nonfinite)
         }
-        &observer.observe(.Observe)
         self.graph.backward_into(loss, &self.gradients)?
-        &observer.observe(.Backward)
         &self.trainer.collect(self.graph, self.bindings, self.gradients, value, targets)?
-        &observer.observe(.Collect)
         .Ok(())
     }
 
-    fn publish_batch[O: TrainingObserver](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, inout observer: O) -> Result[Float32, TrainingError] {
+    fn publish_batch[O: GradientObservation](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, inout observer: O) -> Result[Float32, TrainingError] {
         &self.trainer.step_model(&model, &optimizer, &observer)
     }
 
@@ -509,7 +497,7 @@ test "resident training plan owns non-prefix bindings and reuses both replay dep
         defer var training = plan.training(device, model, states, .Disabled, 2, mem.Vec.new(), mem.Vec.new(), replay_depth: depth).unwrap()
         defer var reference = group.state_in(mem.system(), [UInt64(1), 1]).unwrap()
         defer var expected = tensor.matrix([[current]]).unwrap()
-        var observer = IgnoreTrainingPhases {}
+        var observer = NoGradientObservation {}
         for _ in UInt64(0)..2 {
             let observed = (&training.step(
                 device,
@@ -578,7 +566,7 @@ test "resident training plan validates a replacement model and device" {
             testing.assert(rejected.is_err(), "changed alias, shape or unsupported replay depth accepted")?
         } else {
             defer var training = plan.training(device, current, states, .Disabled, 1, mem.Vec.new(), mem.Vec.new()).unwrap()
-            var observer = IgnoreTrainingPhases {}
+            var observer = NoGradientObservation {}
             let value = (&training.step(
                 device,
                 1,
@@ -615,7 +603,7 @@ test "CPU training plan reuses graph bindings and publishes tied updates" {
     defer var plan = CpuTrainingPlan.new(&scope, .Sequential, .Accelerated, .Disabled).unwrap()
     defer var expected = tensor.matrix([[Float32(2.0)]]).unwrap()
     defer var reference = group.state_in(mem.system(), [UInt64(1), 1]).unwrap()
-    var observer = IgnoreTrainingPhases {}
+    var observer = NoGradientObservation {}
     defer var unrelated = Parameters.new()
     let _ = &unrelated.register("unrelated", [UInt64(1), 1], group, mem.Vec.filled(1, Float32(2.0)).unwrap()).unwrap()
     defer var wrong = ModelOptimizer.new(unrelated).unwrap()

@@ -33,7 +33,7 @@ fn check(device: gpu.Device, depth: UInt64) -> Result[Bool, nn.TrainingError] {
     defer var training = plan.training(device, model, states, .Disabled, 2, mem.Vec.new(), mem.Vec.new(), replay_depth: depth)?
     let start = device.take_storage_observation()?
     io.println("start,{depth},{start.live_bytes},{start.active_submissions}").unwrap()
-    var observer = nn.IgnoreTrainingPhases {}
+    var observer = nn.NoGradientObservation {}
     // Only the bound weights, their optimizer state, the seed and
     // collection buffers should survive each complete update.
     var previous = Float32(1.0)
@@ -133,7 +133,7 @@ fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32, i
     if start.interval_peak_allocated_bytes > peak {
         peak = start.interval_peak_allocated_bytes
     }
-    var observer = nn.IgnoreTrainingPhases {}
+    var observer = nn.NoGradientObservation {}
     for update in UInt64(0)..6 {
         let observed = &training.step_accumulated(
             inout [] |offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32], inout labels: mem.Vec[UInt32]| -> Result[(), StepError] {

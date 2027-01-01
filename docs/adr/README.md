@@ -515,17 +515,18 @@ ones most likely to be superseded as the compiler grows.
 | [0457](0457-reuse-structural-parameter-name-storage.md) | Reuse structural parameter name storage | Accepted; extends 0454 |
 | [0478](0478-native-metal-prefers-qualified-mps-products.md) | Native Metal prefers qualified MPS products | Accepted; extends 0369 and 0393 |
 | [0479](0479-checked-float-tail-initialization-publishes-after-workers.md) | Checked float-tail initialization publishes after workers | Accepted; extends 0121 and 0390 |
-| [0480](0480-prepared-indexed-training-accumulates-physical-batches.md) | Prepared indexed training accumulates physical batches | Accepted; extends 0389 and 0477; extended by 0446 |
+| [0480](0480-prepared-indexed-training-accumulates-physical-batches.md) | Prepared indexed training accumulates physical batches | Accepted; extends 0389 and 0477; extended by 0446; phase timing superseded by 0483 |
 | [0435](0435-execution-contexts-reuse-ordinary-numerical-functions.md) | Execution contexts reuse ordinary numerical functions | Accepted; extends 0473 and 0474; extended by 0436, 0481 and 0439 |
 | [0436](0436-function-gradients-select-recorded-inputs.md) | Function gradients select recorded inputs | Accepted; extends 0435; extended by 0438 |
 | [0481](0481-shape-aware-matrices-share-execution-storage.md) | Shape-aware matrices share execution storage | Accepted; extends 0435 |
 | [0482](0482-linea-owns-computational-algorithms.md) | Linea owns computational algorithms | Accepted; supersedes the CPU provider and independent CPU adjoints in 0364 and handwritten specializations in 0372, 0373, 0374, 0377, 0378, 0397, 0398, 0404, 0458, 0475 and 0476 |
+| [0483](0483-training-observes-published-gradients.md) | Training observes published gradients | Accepted; supersedes phase timing in 0480 and 0446 |
 | [0438](0438-scalar-recording-uses-verified-mir-and-the-gradient-tape.md) | Scalar recording uses verified MIR and the gradient tape | Accepted; extends 0436 |
 | [0439](0439-indexed-forward-plans-snapshot-authoritative-model-values.md) | Indexed forward plans snapshot authoritative model values | Accepted; extends 0435; extended by 0440, 0445, 0446 and 0448 |
 | [0440](0440-resident-row-stores-preserve-exclusive-destinations.md) | Resident row stores preserve exclusive destinations | Accepted; extends 0439; extended by 0441 |
 | [0441](0441-logical-prefix-products-own-resident-attention-publication.md) | Logical prefix products own resident attention publication | Accepted; extends 0440; extended by 0445 |
 | [0445](0445-decoder-segments-share-cache-publication-and-recorded-execution.md) | Decoder segments share cache publication and recorded execution | Accepted; extends 0439 and 0441 |
-| [0446](0446-prepared-training-records-one-objective-on-each-backend.md) | Prepared training records one objective on each backend | Accepted; extends 0480 and 0439; extended by 0452 |
+| [0446](0446-prepared-training-records-one-objective-on-each-backend.md) | Prepared training records one objective on each backend | Accepted; extends 0480 and 0439; extended by 0452; phase timing superseded by 0483 |
 | [0448](0448-indexed-window-scoring-observes-per-target-losses.md) | Indexed window scoring observes per-target losses | Accepted; extends 0439 |
 | [0452](0452-strict-recorded-contractions-preserve-live-adjoint-seeds.md) | Strict recorded contractions preserve live adjoint seeds | Accepted; extends 0364 and 0446 |
 | [0361](0361-profiling-origins-link-recorded-and-executed-operations.md) | Profiling origins link recorded and executed operations | Accepted |

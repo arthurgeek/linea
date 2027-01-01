@@ -1023,7 +1023,7 @@ sample buffers and one or two replay slots. Depths outside that range are
 refused by the high-level trainer; the lower-level matrix execution plan
 supports its own bounded capacity.
 `ResidentTrainingPlan.step` accepts a sampler callback returning the batch
-window offset and target count, plus a phase observer. The plan schedules
+window offset and target count, plus a gradient observer. The plan schedules
 replays, prepares eligible transposes, collects gradients, settles and
 recycles every workspace, and publishes the update. `download` stages the
 complete host weights before restoring the optimizer and publishing the
@@ -1359,8 +1359,8 @@ optimizer update, including the restored clock. Recording begins with
 the first update and batch; both plans advance recorded random addresses
 by the relative sample offset on each replay. CPU and GPU both accumulate
 target-weighted gradients before applying one mean, clipping operation
-and optimizer update. `step_accumulated` accepts a training observer
-for phase diagnostics. Use `IgnoreTrainingPhases` for ordinary execution. An error invalidates
+and optimizer update. `step_accumulated` accepts a `GradientObservation`.
+Use `NoGradientObservation` for ordinary execution. An error invalidates
 the prepared segment, preventing reuse or export of a partial update.
 A resident session supports replay depth one or two and lends its plan
 through `resident_plan()` for read-only diagnostics and explicit warmup.
@@ -1575,8 +1575,7 @@ Use `&active.snapshot()?` at a completed update to borrow a synchronized
 trainer for validation or an indexed checkpoint. The next step reuses the
 plan. On a resident device this operation reads both weights and optimizer
 moments, so request it only at observation boundaries.
-Both trainers accept a static `TrainingObserver` for phase measurements.
-The optional gradient observation runs once per published update. Pass an
+Both trainers notify the gradient observer once per published update. Pass an
 `nn.GradientProfile.new(updates)` observer to `fit_decoder_observed` to
 collect the global norm before clipping and count multipliers below one.
 Use `skip: n` to ignore the first n observations and reserve space only
@@ -1586,7 +1585,7 @@ through subsequent updates and stops requesting norm reductions after it.
 `new` checks the full interval and rejects extra observations.
 `summary()` returns nearest-rank percentiles for a complete interval only.
 Use a zero-length profile to disable measurement. Device profiling adds
-reductions and scalar readbacks. Ordinary phase observers opt out by default.
+reductions and scalar readbacks. Ordinary training skips these measurements.
 An unsuccessful candidate publication leaves model weights, moments and
 optimizer clocks unchanged. A failed trainer cannot be reused.
 

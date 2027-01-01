@@ -192,19 +192,15 @@ impl RecordedCpuTrainingPlan {
         .Ok(())
     }
 
-    fn collect_batch[O: TrainingObserver](inout self: Self, model: Parameters, ids: mem.Slice[UInt32], labels: mem.Slice[UInt32], physical: UInt64, window_offset: UInt64, targets: UInt64, inout observer: O) -> Result[(), TrainingError] {
+    fn collect_batch(inout self: Self, model: Parameters, ids: mem.Slice[UInt32], labels: mem.Slice[UInt32], physical: UInt64, window_offset: UInt64, targets: UInt64) -> Result[(), TrainingError] {
         &self.replay.run(ids, labels, physical, window_offset)?
-        &observer.observe(.Graph)
         let loss = self.replay.output_at(self.retained[0]).unwrap().values()[0]
-        &observer.observe(.Observe)
-        &observer.observe(.Backward)
         let gradients = self.retained.as_slice().subspan(1, model.length()).unwrap()
         &self.trainer.collect_recorded(model, self.replay, gradients, loss, targets)?
-        &observer.observe(.Collect)
         .Ok(())
     }
 
-    fn publish_batch[O: TrainingObserver](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, inout observer: O) -> Result[Float32, TrainingError] {
+    fn publish_batch[O: GradientObservation](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, inout observer: O) -> Result[Float32, TrainingError] {
         &self.trainer.step_model(&model, &optimizer, &observer)
     }
 
@@ -298,7 +294,7 @@ impl IndexedTrainingSession {
         if self.batch.microbatches() != 1 {
             return .Err(E.from(TrainingError.InvalidState))
         }
-        var observer = IgnoreTrainingPhases {}
+        var observer = NoGradientObservation {}
         &self.step_accumulated(
             inout [inout sample] |offset, _microbatch, inout ids, inout targets| -> Result[(), E] {
                 &sample(offset, &ids, &targets)
@@ -308,7 +304,7 @@ impl IndexedTrainingSession {
     }
 
     /// Accumulate every physical batch before publishing one optimizer update.
-    pub fn step_accumulated[E: Owned + Release + From[TrainingError], S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E], O: TrainingObserver](inout self: Self, inout sample: S, inout observer: O) -> Result[Float32, E] where retains(self: self) {
+    pub fn step_accumulated[E: Owned + Release + From[TrainingError], S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E], O: GradientObservation](inout self: Self, inout sample: S, inout observer: O) -> Result[Float32, E] where retains(self: self) {
         let effective = self.batch.effective()
         if self.training.completed >= self.last || self.training.completed - self.first > (UInt64.max - (effective - self.batch.physical())) / effective {
             return .Err(E.from(TrainingError.InvalidState))
@@ -326,7 +322,6 @@ impl IndexedTrainingSession {
                     if self.indices.length() != self.index_count || self.labels.length() != self.label_count {
                         return .Err(E.from(TrainingError.InvalidState))
                     }
-                    &observer.observe(.Sample)
                     let ids = self.indices.as_slice()
                     let labels = self.labels.as_slice()
                     &cpu.collect_batch(
@@ -336,7 +331,6 @@ impl IndexedTrainingSession {
                         self.batch.physical(),
                         offset * effective + microbatch * self.batch.physical(),
                         self.label_count,
-                        &observer,
                     ).map_err(|sink error| E.from(error))?
                 }
                 let value = &cpu.publish_batch(&self.training.session.model, &self.training.session.optimizer, &observer).map_err(|sink error| E.from(error))?
@@ -588,7 +582,7 @@ impl[M: Module, let rows: UInt64, Target: FeatureShape] ModuleTrainingSession[M,
         let active = mem.exchange(&self.training.backend, .None) else {
             return .Err(.InvalidState)
         }
-        var observer = IgnoreTrainingPhases {}
+        var observer = NoGradientObservation {}
         let empty: [UInt32; 0] = []
         let classes = match read self.labels {
             Some(values) => values.as_slice(),
@@ -604,7 +598,7 @@ impl[M: Module, let rows: UInt64, Target: FeatureShape] ModuleTrainingSession[M,
                         &cpu.refresh_features(copy(self.target_slot).unwrap(), copy(continuous).unwrap())?
                     }
                 }
-                &cpu.collect_batch(self.training.session.model, empty.as_slice(), classes, rows, self.training.session.optimizer.samples_seen(), rows, &observer)?
+                &cpu.collect_batch(self.training.session.model, empty.as_slice(), classes, rows, self.training.session.optimizer.samples_seen(), rows)?
                 let value = &cpu.publish_batch(&self.training.session.model, &self.training.session.optimizer, &observer)?
                 self.training.multiplier = cpu.clip_multiplier()
                 mem.exchange(&self.training.backend, .Some(.Cpu(cpu))).release()
@@ -1461,7 +1455,7 @@ fn accumulated_indexed_fixture(device: Option[gpu.Device], physical: UInt64, dep
     if recordings != 1 {
         return .Err(.InvalidState)
     }
-    var observer = IgnoreTrainingPhases {}
+    var observer = NoGradientObservation {}
     for index in UInt64(0)..2 {
         let observed = &prepared.step_accumulated(&sample, &observer)
         if refuse {

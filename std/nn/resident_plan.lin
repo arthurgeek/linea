@@ -198,7 +198,7 @@ test "resident plan maps a parameter after a constant input" {
     defer var expected = tensor.matrix([[Float32(3.0)]]).unwrap()
     defer let seed = device.matrix([[Float32(1.0)]]).unwrap()
     defer var trainer = Trainer.new(device, states.as_slice(), .GlobalNorm(100.0), 1, binding_slots: .Some(mapping.as_slice())).unwrap()
-    var observer = IgnoreTrainingPhases {}
+    var observer = NoGradientObservation {}
     let no_indices: [UInt32; 0] = []
     for _ in UInt64(0)..2 {
         var inputs: mem.Vec[OwnedPendingMatrix] = mem.Vec.new()

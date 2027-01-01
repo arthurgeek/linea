@@ -85,7 +85,7 @@ impl SupervisedTrainer {
             &sample(0, &inputs, &labels)?
         }
         let shape = [rows, columns]
-        var observer = IgnoreTrainingPhases {}
+        var observer = NoGradientObservation {}
         var scope = GraphScope.new()
         defer var graph = &scope.record(planning: true, numerics: numerics)
         defer let bindings = parameters.bind(&graph).map_err(|sink error| E.from(TrainingError.Graph(error)))?
@@ -125,7 +125,7 @@ impl SupervisedTrainer {
                         &cpu.refresh_features(slot, inputs.as_slice().flatten()).map_err(|sink error| E.from(error))?
                     }
                     &cpu.refresh_weights(parameters).map_err(|sink error| E.from(error))?
-                    &cpu.collect_batch(parameters, empty.as_slice(), labels.as_slice(), rows, start + index * rows, rows, &observer).map_err(|sink error| E.from(error))?
+                    &cpu.collect_batch(parameters, empty.as_slice(), labels.as_slice(), rows, start + index * rows, rows).map_err(|sink error| E.from(error))?
                     let _ = &cpu.publish_batch(&parameters, &states, &observer).map_err(|sink error| E.from(error))?
                 }
             },

@@ -62,13 +62,6 @@ impl GradientProfile {
     }
 }
 
-impl TrainingObserver for GradientProfile {
-    fn observe(inout self: Self, phase: TrainingPhase) {
-        let _ = borrow self
-        let _ = phase
-    }
-}
-
 impl GradientObservation for GradientProfile {
     fn wants_gradient_norm(self: Self) -> Bool {
         self.remaining_skip == 0 && self.expected != 0 && (!self.bounded || self.norms.length() < self.expected)

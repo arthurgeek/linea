@@ -19,22 +19,6 @@ pub enum TrainingError {
     PredictorInvalidated,
 }
 
-@copyable
-pub enum TrainingPhase {
-    Sample,
-    Graph,
-    Backward,
-    Collect,
-    Settle,
-    Other,
-    Average,
-    Clip,
-    Scale,
-    Optimize,
-    Check,
-    Observe,
-}
-
 /// Select global gradient clipping independently of optimizer finiteness checks.
 @(copyable, derive(Release))
 pub enum GradientClipping {
@@ -88,18 +72,8 @@ default impl[T] GradientObservation for T {
     }
 }
 
-pub trait TrainingObserver: GradientObservation {
-    fn observe(inout self: Self, phase: TrainingPhase)
-}
-
-pub struct IgnoreTrainingPhases {}
-
-impl TrainingObserver for IgnoreTrainingPhases {
-    fn observe(inout self: Self, phase: TrainingPhase) {
-        let _ = borrow self
-        let _ = phase
-    }
-}
+/// A training step that does not collect gradient observations.
+pub struct NoGradientObservation {}
 
 alias ResidentWeights = mem.Vec[tensor.Matrix[Float32, gpu.Storage], mem.SystemAllocator]
 alias OptimizerSlots = mem.Vec[Option[gpu.OptimizerState[2]]]
@@ -219,7 +193,7 @@ impl Trainer {
     /// Publish one optimizer update only after every new weight and moment
     /// is finite and all completion handles have reported success. An error
     /// leaves this trainer failed rather than allowing a partial-state retry.
-    pub fn step[O: TrainingObserver](inout self: Self, inout bindings: ResidentWeights, inout observer: O) -> Result[Float32, TrainingError] {
+    pub fn step[O: GradientObservation](inout self: Self, inout bindings: ResidentWeights, inout observer: O) -> Result[Float32, TrainingError] {
         if self.failed || self.loss_targets.length() == 0 || bindings.length() < self.slots.length() {
             return .Err(.InvalidState)
         }
@@ -249,7 +223,6 @@ impl Trainer {
         while updated.length() > 0 {
             &gradients.push(&updated.pop().unwrap()).unwrap()
         }
-        &observer.observe(.Average)
         let measure = observer.wants_gradient_norm()
         let disabled = !self.clip.enabled()
         let measured_norm: Option[Float64] = if measure && disabled {
@@ -261,12 +234,10 @@ impl Trainer {
             GlobalNorm(limit) => gpu.queue_gradient_clip(gradients.as_slice(), limit, observe_norm: measure)?,
             Disabled => gpu.PendingGradientClip.identity(),
         }
-        &observer.observe(.Clip)
         defer var checks = gpu.FiniteCheck.new()
         while gradients.length() > 0 {
             let i = gradients.length() - 1
             defer let gradient = factor.apply(&gradients.pop().unwrap())?
-            &observer.observe(.Scale)
             // With clipping disabled retain the independent gradient check.
             // The updated weight and original gradient share a checked pair.
             defer let saved_gradient = if disabled {
@@ -282,7 +253,6 @@ impl Trainer {
             let (pending, saved) = start.step_scheduled(input, gradient)?
             defer let moments = saved
             defer let weights = pending
-            &observer.observe(.Optimize)
             defer let previous = mem.replace(&checks, gpu.FiniteCheck.new())
             let weight_check = match saved_gradient {
                 Some(gradient) => {
@@ -294,16 +264,13 @@ impl Trainer {
             }
             let next = moments.check_moments(weight_check)?
             mem.replace(&checks, next).release()
-            &observer.observe(.Check)
             &self.staged_slots.push(.Some(moments)).unwrap()
             &updated.push(weights).unwrap()
         }
         defer let finite = checks.submit()?
-        &observer.observe(.Check)
         // The loss read can overlap the queued update. No weights are installed
         // and the caller cannot report or publish a step until all checks pass.
         let loss = window_mean(&self.losses.settle()?, microbatches, targets: .Some(self.loss_targets.as_slice()))?
-        &observer.observe(.Observe)
         let (multiplier, clipped_norm) = factor.wait_with_norm()?
         if !finite.wait()? {
             return .Err(.Nonfinite)
@@ -604,7 +571,7 @@ impl[A: Allocator] CpuTrainer[A] {
     }
 
     /// Publish the collected model update atomically and return the loss.
-    pub fn step_model[O: TrainingObserver](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, inout observer: O) -> Result[Float32, TrainingError] {
+    pub fn step_model[O: GradientObservation](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, inout observer: O) -> Result[Float32, TrainingError] {
         if model.constructing || self.failed || self.loss_targets == 0 || model.length() != self.names.length() || !optimizer.matches_model(model) {
             return .Err(.InvalidState)
         }
@@ -632,7 +599,7 @@ impl[A: Allocator] CpuTrainer[A] {
         .Ok(loss)
     }
 
-    pub fn step[O: TrainingObserver](inout self: Self, inout weights: mem.Vec[mem.Vec[Float32, mem.SystemAllocator], mem.SystemAllocator], inout states: mem.Vec[tensor.OptimizerState[2, mem.SystemAllocator], mem.SystemAllocator], inout sums: mem.Vec[tensor.GradientBatch[2, mem.SystemAllocator], mem.SystemAllocator], inout observer: O) -> Result[(), TrainingError] {
+    pub fn step[O: GradientObservation](inout self: Self, inout weights: mem.Vec[mem.Vec[Float32, mem.SystemAllocator], mem.SystemAllocator], inout states: mem.Vec[tensor.OptimizerState[2, mem.SystemAllocator], mem.SystemAllocator], inout sums: mem.Vec[tensor.GradientBatch[2, mem.SystemAllocator], mem.SystemAllocator], inout observer: O) -> Result[(), TrainingError] {
         if self.loss_targets != 0 {
             return .Err(.InvalidState)
         }
@@ -642,7 +609,7 @@ impl[A: Allocator] CpuTrainer[A] {
         .Ok(())
     }
 
-    fn publish[O: TrainingObserver](inout self: Self, inout weights: mem.Vec[mem.Vec[Float32, mem.SystemAllocator], mem.SystemAllocator], inout states: mem.Vec[tensor.OptimizerState[2, mem.SystemAllocator], mem.SystemAllocator], inout sums: mem.Vec[tensor.GradientBatch[2, mem.SystemAllocator], mem.SystemAllocator], inout observer: O) -> Result[(), TrainingError] {
+    fn publish[O: GradientObservation](inout self: Self, inout weights: mem.Vec[mem.Vec[Float32, mem.SystemAllocator], mem.SystemAllocator], inout states: mem.Vec[tensor.OptimizerState[2, mem.SystemAllocator], mem.SystemAllocator], inout sums: mem.Vec[tensor.GradientBatch[2, mem.SystemAllocator], mem.SystemAllocator], inout observer: O) -> Result[(), TrainingError] {
         let count = states.length()
         if self.failed || count == 0 || weights.length() != count || sums.length() != count {
             return .Err(.InvalidState)
@@ -659,7 +626,6 @@ impl[A: Allocator] CpuTrainer[A] {
         while sums.length() > 0 {
             &self.means.push((&sums.pop()).unwrap().mean()).unwrap()
         }
-        &observer.observe(.Average)
         let measure = observer.wants_gradient_norm()
         var norm = tensor.GradientNorm.new()
         if measure || self.clip.enabled() {
@@ -671,25 +637,19 @@ impl[A: Allocator] CpuTrainer[A] {
             Disabled => .None,
             GlobalNorm(limit) => .Some(norm.clip(limit)?),
         }
-        &observer.observe(.Clip)
         for i in UInt64(0)..count {
             let index = count - 1 - i
             match copy(clip) {
                 Some(factor) => factor.apply_to(&self.means[index]),
                 None => (),
             }
-            &observer.observe(.Scale)
             states[i].stage_scheduled(weights[i].as_slice(), self.means[index], &self.workspaces[i], self.workers)?
-            if i + 1 < count {
-                &observer.observe(.Optimize)
-            }
         }
         // Every shape, rate, clock, allocation and numerical candidate has
         // succeeded. Publish the entire group without any fallible work.
         for i in UInt64(0)..count {
             &states[i].publish_candidates(&weights[i], self.workspaces[i])
         }
-        &observer.observe(.Optimize)
         self.clip_multiplier = match clip { Some(factor) => factor.multiplier(), None => 1.0 }
         self.failed = false
         if measure {
@@ -727,7 +687,7 @@ test "CPU trainer collects tied model adjoints and target-weighted losses" {
         let loss = graph.values(objective, []).unwrap()[0]
         &trainer.collect(graph, parameters, gradients, loss, targets).unwrap()
     }
-    var observer = IgnoreTrainingPhases {}
+    var observer = NoGradientObservation {}
     defer var unrelated = Parameters.new()
     let _ = &unrelated.register("other", shape, group, mem.Vec.filled(1, Float32(1.0)).unwrap()).unwrap()
     testing.assert((&trainer.step_model(&unrelated, &optimizer, &observer)).is_err(), "mismatched parameter schema accepted")?
@@ -833,7 +793,7 @@ test "CPU trainer scratch allocation failures never publish a partial group" {
             defer var sums: mem.Vec[tensor.GradientBatch[2]] = mem.Vec.new()
             cpu_publication_fixture(.None, &weights, &states, &sums)
             defer var trainer = CpuTrainer.new_in(allocator, .Sequential, .GlobalNorm(1.0)).unwrap()
-            var observer = IgnoreTrainingPhases {}
+            var observer = NoGradientObservation {}
             match &trainer.step(&weights, &states, &sums, &observer) {
                 Ok(_) => .Ok(()),
                 Err(reason) => {
@@ -863,7 +823,7 @@ test "CPU trainer scratch allocation failures never publish a partial group" {
     defer var states: mem.Vec[tensor.OptimizerState[2]] = mem.Vec.new()
     defer var sums: mem.Vec[tensor.GradientBatch[2]] = mem.Vec.new()
     cpu_publication_fixture(.None, &weights, &states, &sums)
-    var observer = IgnoreTrainingPhases {}
+    var observer = NoGradientObservation {}
     &trainer.step(&weights, &states, &sums, &observer).unwrap()
     let attempts = allocator.attempts()
     let retained = allocator.live_bytes()
@@ -968,7 +928,7 @@ test "resident trainer disabled clipping still rejects nonfinite gradients" {
         mem.replace(&trainer.sums[0], .Some(gpu.GradientBatch.start(gpu.ready(gradient).unwrap(), 1).unwrap())).release()
         &trainer.losses.append(gpu.ready(loss).unwrap()).unwrap()
         &trainer.loss_targets.push(1).unwrap()
-        var observer = IgnoreTrainingPhases {}
+        var observer = NoGradientObservation {}
         let result = &trainer.step(&bindings, &observer)
         defer let actual = gpu.download(bindings[0]).unwrap()
         if bad {
