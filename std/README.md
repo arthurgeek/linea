@@ -532,6 +532,25 @@ on the host. For example, center rows with `mean_keep_dims([UInt64(1)])`
 and `zip_broadcast` before taking a sum. Keep intermediate results in the
 context and use `snapshot()` only when the host needs their values.
 
+With `weights` of shape 2 × 1, this calculation projects three rows,
+scales their contributions and reads a single total. All intermediates
+stay in the selected context.
+
+```linea
+defer let rows = context.matrix([[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]])?
+defer let weights = context.matrix([[Float32(1.0)], [2.0]])?
+defer let projected = rows.matmul(weights, on: context)?
+defer let scaled = projected.scale(0.5)?
+defer let combined = projected.add(scaled)?
+defer let total = combined.sum()?
+let result = total.item()?
+```
+
+The result is 49.5. When the row count varies, pass a slice of the same
+two-column rows to `context.matrix_batch`. The product still has one
+column. Use `plan.run_batch(product)` for a compiled pointwise function
+and `product.snapshot()` to read a variable-length result.
+
 ## Overwrite a resident matrix range
 
 Use `gpu.overwrite_rows(&destination, source, first)` to copy all rows from
