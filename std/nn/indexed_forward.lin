@@ -27,6 +27,7 @@ struct ForwardBindings {
 struct IndexedForwardPlan {
     execution: gpu.MatrixExecutionPlan[mem.GpuBuffer],
     bindings: ResidentWeights,
+    pending: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]],
     mutable_inputs: mem.Vec[UInt64],
     snapshot: ForwardSnapshot,
     targets: mem.Vec[gpu.ClassTargets[mem.GpuBuffer]],
@@ -88,7 +89,7 @@ impl IndexedForwardPlan {
         let selection = gpu.MatrixSelection.compile(program, retained)?
         defer let execution: gpu.MatrixExecutionPlan[mem.GpuBuffer] = gpu.MatrixExecutionPlan.new_in(selection, mem.system(), 1)?
         let seed = device.matrix([[Float32(1.0)]])?
-        .Ok(.{ execution, bindings, mutable_inputs = changing, snapshot = copy(bindings_map.snapshot), targets, seed, device_instance = device.instance(), failed = false })
+        .Ok(.{ execution, bindings, pending = mem.Vec.new(), mutable_inputs = changing, snapshot = copy(bindings_map.snapshot), targets, seed, device_instance = device.instance(), failed = false })
     }
 
     pub fn output_shape(self: Self) -> [UInt64; 2] {
@@ -175,15 +176,18 @@ impl IndexedForwardPlan {
         // Target-free inference stays reusable through binding preparation.
         self.failed = self.targets.length() != 0
         gpu.refresh_class_targets(&self.targets, labels)?
-        defer let pending = if replacements.length() == 0 {
+        // A failed binding or submission must release any partial inputs.
+        // On success the replay takes every input and leaves only capacity.
+        defer &self.pending.clear()
+        if replacements.length() == 0 {
             replacements.release()
-            gpu.bind_pending_recorded(device, self.bindings.as_slice(), *program, 1, 0)?
+            gpu.bind_pending_into(device, self.bindings.as_slice(), *program, 1, 0, &self.pending)?
         } else {
-            gpu.bind_pending_rebound(self.bindings.as_slice(), self.mutable_inputs.as_slice(), replacements)?
+            gpu.bind_pending_rebound(self.bindings.as_slice(), self.mutable_inputs.as_slice(), replacements, &self.pending)?
         }
         let seed = gpu.ready(self.seed)?
         self.failed = true
-        .Ok((&self.execution.queue(pending, seed, targets: .Some(self.targets.as_slice()), indices: indices, prepared_transposes: .None))?)
+        .Ok((&self.execution.queue_with_bindings(&self.pending, seed, targets: .Some(self.targets.as_slice()), indices: indices, prepared_transposes: .None))?)
     }
 
     /// Observe failures from untaken outputs and retired intermediates before
@@ -675,6 +679,8 @@ test "resident indexed forward takes two selected outputs and recycles one repla
         defer let root = (&replay.take(slots[0])).unwrap().wait().unwrap()
         defer let intermediate = (&replay.take(slots[1])).unwrap().wait().unwrap()
         &plan.finish_selected(replay).unwrap()
+        testing.assert_eq(plan.pending.length(), UInt64(0), "pending inputs survived replay")?
+        testing.assert(plan.pending.spare_capacity() >= plan.bindings.length(), "replay discarded binding storage")?
         defer let values = gpu.download(root).unwrap()
         defer let hidden = gpu.download(intermediate).unwrap()
         for index in UInt64(0)..hidden.length() {

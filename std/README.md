@@ -1299,9 +1299,12 @@ For repeated classification, prepare `model.predictor()` once and call
 `model.batch_predictor[rows]()` and `&predictor.predict_batch(inputs)` for
 a fixed-size batch. Both plans retain a snapshot of the model and borrow
 the trainer until released. Recreate the predictor after changing weights.
-On a GPU, host classification uploads each new input and downloads the
-logits into reusable storage. For subsequent device operations, use
-`predict_resident` to keep the class indices on the device.
+Both classification methods upload each new host input on a GPU.
+The prepared plan reuses its pending input storage and replay workspace.
+Host classification downloads logits into reusable storage.
+For subsequent device operations, use `predict_resident` to keep the
+class indices on the device. Each result owns its indices independently
+of the next replay.
 A failed replay invalidates the plan.
 `all_correct()` tests whether the report classified its entire batch.
 `predict(input, ties:)` executes a new single input without inventing a

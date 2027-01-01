@@ -267,6 +267,20 @@ impl MatrixSelection {
         sink workspace: MatrixReplayWorkspace[R, A],
     ) -> Result[SelectedMatrixReplay[R, A], GpuError] where carries(.Ok: inputs, seed, prepared_transposes, workspace) {
         defer var bindings = inputs
+        self.queue_with_bindings(&bindings, seed, targets, indices, prepared_transposes, workspace)
+    }
+
+    // Move the pending inputs into the replay, leaving their vector empty
+    // and its allocation available to the next submission.
+    fn queue_with_bindings[R: mem.GpuResidentBuffer, A: Allocator](
+        self: Self,
+        inout bindings: mem.Vec[Pending[R, Float32, 2], A],
+        sink seed: Pending[R, Float32, 2],
+        targets: Option[mem.Slice[ClassTargets[R]]],
+        indices: mem.Slice[UInt32],
+        prepared_transposes: Option[mem.Slice[Option[MatrixInputTranspose[R]]]],
+        sink workspace: MatrixReplayWorkspace[R, A],
+    ) -> Result[SelectedMatrixReplay[R, A], GpuError] where carries(.Ok: bindings, seed, prepared_transposes, workspace) {
         defer let upstream = seed
         let MatrixReplayWorkspace { lease, outputs: output_storage, completions: completion_storage } = workspace
         defer let ticket = lease
@@ -421,7 +435,11 @@ impl[R: mem.GpuResidentBuffer, A: Allocator] MatrixExecutionPlan[R, A] {
     /// Claim a plan-owned slot before accepting any work. A replay holds
     /// its slot until every original command settles, including taken outputs.
     pub fn queue(inout self: Self, sink inputs: mem.Vec[Pending[R, Float32, 2], A], sink seed: Pending[R, Float32, 2], targets: Option[mem.Slice[ClassTargets[R]]], indices: mem.Slice[UInt32], prepared_transposes: Option[mem.Slice[Option[MatrixInputTranspose[R]]]]) -> Result[SelectedMatrixReplay[R, A], GpuError] where carries(.Ok: self.workspaces, inputs, seed, prepared_transposes) {
-        defer let bindings = inputs
+        defer var bindings = inputs
+        &self.queue_with_bindings(&bindings, seed, targets, indices, prepared_transposes)
+    }
+
+    internal fn queue_with_bindings(inout self: Self, inout bindings: mem.Vec[Pending[R, Float32, 2], A], sink seed: Pending[R, Float32, 2], targets: Option[mem.Slice[ClassTargets[R]]], indices: mem.Slice[UInt32], prepared_transposes: Option[mem.Slice[Option[MatrixInputTranspose[R]]]]) -> Result[SelectedMatrixReplay[R, A], GpuError] where carries(.Ok: self.workspaces, bindings, seed, prepared_transposes) {
         defer let upstream = seed
         defer let ticket = self.leases.claim() else {
             return .Err(.Busy)
@@ -430,7 +448,7 @@ impl[R: mem.GpuResidentBuffer, A: Allocator] MatrixExecutionPlan[R, A] {
             Some(spare) => spare,
             None => MatrixReplayWorkspace.new_in(self.workspaces.allocator()),
         }
-        defer var replay = self.selection.queue_in(bindings, upstream, targets, indices, prepared_transposes, workspace)?
+        defer var replay = self.selection.queue_with_bindings(&bindings, upstream, targets, indices, prepared_transposes, workspace)?
         mem.exchange(&replay.lease, .Some(ticket)).release()
         // Retain a witness for each selected output before handing any out.
         // The workspace is recycled only after these original commands complete.
@@ -2558,11 +2576,16 @@ fn dropout_window_key(key: tensor.RandomKey, shape: [UInt64; 2], physical: UInt6
 
 /// Bind immutable resident leaves and replay-specific random masks.
 pub fn bind_pending_recorded(device: Device, bindings: mem.Slice[tensor.Matrix[Float32, Storage]], program: tensor.MatrixProgram, physical: UInt64, offset: UInt64) -> Result[mem.Vec[Pending[mem.GpuBuffer, Float32, 2], mem.SystemAllocator], GpuError] {
+    defer var inputs: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    bind_pending_into(device, bindings, program, physical, offset, &inputs)?
+    .Ok(inputs)
+}
+
+internal fn bind_pending_into(device: Device, bindings: mem.Slice[tensor.Matrix[Float32, Storage]], program: tensor.MatrixProgram, physical: UInt64, offset: UInt64, inout inputs: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]]) -> Result[(), GpuError] {
     if physical == 0 {
         return .Err(.Shape)
     }
     let steps = program.steps()
-    defer var inputs: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
     if &inputs.reserve(program.binding_count()).is_err() {
         return .Err(.Allocation)
     }
@@ -2595,19 +2618,18 @@ pub fn bind_pending_recorded(device: Device, bindings: mem.Slice[tensor.Matrix[F
     if binding != bindings.length() {
         return .Err(.Shape)
     }
-    .Ok(inputs)
+    .Ok(())
 }
 
 // Fixed forward recordings have no stochastic masks. Substitute selected
 // resident inputs while borrowing every immutable binding exactly once,
 // preserving the pending producer's dependency chain.
-internal fn bind_pending_rebound(bindings: mem.Slice[tensor.Matrix[Float32, Storage]], mutable_inputs: mem.Slice[UInt64], sink replacements: mem.Vec[Pending[mem.GpuBuffer, Float32, 2], mem.SystemAllocator]) -> Result[mem.Vec[Pending[mem.GpuBuffer, Float32, 2], mem.SystemAllocator], GpuError] {
+internal fn bind_pending_rebound(bindings: mem.Slice[tensor.Matrix[Float32, Storage]], mutable_inputs: mem.Slice[UInt64], sink replacements: mem.Vec[Pending[mem.GpuBuffer, Float32, 2], mem.SystemAllocator], inout inputs: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]]) -> Result[(), GpuError] {
     defer let supplied = replacements
     if supplied.length() != mutable_inputs.length() {
         return .Err(.Shape)
     }
     defer var changing = supplied.drain()
-    defer var inputs: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
     if &inputs.reserve(bindings.length()).is_err() {
         return .Err(.Allocation)
     }
@@ -2626,7 +2648,7 @@ internal fn bind_pending_rebound(bindings: mem.Slice[tensor.Matrix[Float32, Stor
     if position != mutable_inputs.length() {
         return .Err(.Shape)
     }
-    .Ok(inputs)
+    .Ok(())
 }
 
 pub fn bind_class_targets(device: Device, program: tensor.MatrixProgram, targets: mem.Slice[UInt32]) -> Result[mem.Vec[ClassTargets[mem.GpuBuffer], mem.SystemAllocator], GpuError] {
