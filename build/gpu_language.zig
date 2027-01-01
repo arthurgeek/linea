@@ -183,6 +183,11 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         for (0..variants) |variant| {
             const run = command(b, compiler, runtime, "run", path);
             if (variant != 0) run.addArgs(&.{ "--", "another-argument" });
+            if (std.mem.endsWith(u8, path, "resident_compaction.lin")) {
+                _ = run.addPrefixedOutputFileArg("LINEA_PROFILE_RUNTIME_SUMMARY=", "compaction-storage.json");
+                run.setEnvironmentVariable("LINEA_PROFILE_STORAGE_INTERVALS", "1");
+                run.addArgs(&.{ "--", "--storage" });
+            }
             step.dependOn(&run.step);
         }
     }

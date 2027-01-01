@@ -98,9 +98,17 @@ fn observe(device: gpu.Device, stage: Str) -> Result[UInt64, gpu.GpuError] {
     .Ok(live)
 }
 
-fn check_storage(device: gpu.Device, input: tensor.Vector[UInt32, gpu.Storage[UInt32]], mask: tensor.Vector[Bool, gpu.Storage[Bool]]) -> Result[Bool, gpu.GpuError] {
+fn check_storage(device: gpu.Device, input: tensor.Vector[UInt32, gpu.Storage[UInt32]], mask: tensor.Vector[Bool, gpu.Storage[Bool]], words: mem.Slice[UInt32]) -> Result[Bool, gpu.GpuError] {
     let size = input.dimensions()[0]
     let start = observe(device, "inputs")?
+    // Measure the backing size of each allocation on this device. Vulkan
+    // may round up even the four-byte count to its memory requirements.
+    let (vector_bytes, count_bytes) = {
+        defer let vector = device.upload(words, [size])?
+        let with_vector = device.take_storage_observation()?.live_bytes
+        defer let count = device.upload([UInt32(0)].as_slice(), [UInt64(1)])?
+        (with_vector - start, device.take_storage_observation()?.live_bytes - with_vector)
+    }
     defer let pending = gpu.compact_pending(input, mask)?
     let _ = observe(device, "pending")?
     defer let resident = pending.complete()?
@@ -108,13 +116,39 @@ fn check_storage(device: gpu.Device, input: tensor.Vector[UInt32, gpu.Storage[UI
     defer let material = resident.materialize()?
     let materialized = observe(device, "materialized")?
     defer let direct = gpu.compact_resident(input, mask)?
-    let _ = observe(device, "resident")?
+    let second = observe(device, "resident")?
     defer let exact = gpu.compact(input, mask)?
-    let _ = observe(device, "compact")?
+    let compacted = observe(device, "compact")?
     let capacity = (*direct.words()).dimensions()
     let result = exact.dimensions()
     let size_ok = material.dimensions() == [size] && result == [size] && capacity == [size]
-    .Ok(size_ok && retained >= start + size * 4 + 4 && materialized >= retained + size * 4)
+    let expected_retained = start + vector_bytes + count_bytes
+    let expected_material = expected_retained + vector_bytes
+    let expected_second = expected_material + vector_bytes + count_bytes
+    let expected = [expected_retained, expected_material, expected_second, expected_second + vector_bytes]
+    .Ok(size_ok && [retained, materialized, second, compacted] == expected)
+}
+
+// An arena charges backing blocks rather than individually reclaimable
+// views. Reserve the same sizes in a separate arena to account for its
+// growth and alignment without hard-coding a platform block size.
+fn arena_storage(device: gpu.Device, words: mem.Slice[UInt32], flags: mem.Slice[Bool], limit: UInt64) -> Result[[UInt64; 4], gpu.GpuError] {
+    defer var arena = gpu.Arena.open(device, limit)?
+    let size = [words.length()]
+    let _ = arena.handle().upload(words, size)?
+    let _ = arena.handle().upload(flags, size)?
+    var expected: [UInt64; 4] = mem.filled(0)
+    for stage in UInt64(0)..4 {
+        let _ = arena.handle().upload(words, size)?
+        if stage != 1 {
+            let _ = arena.handle().upload([UInt32(0)].as_slice(), [UInt64(1)])?
+        }
+        if stage == 3 {
+            let _ = arena.handle().upload(words, size)?
+        }
+        expected[stage] = device.take_storage_observation()?.live_bytes
+    }
+    .Ok(expected)
 }
 
 fn storage_cases(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
@@ -125,15 +159,17 @@ fn storage_cases(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     {
         defer let input = device.upload(words.as_slice(), [size])?
         defer let mask = device.upload(flags.as_slice(), [size])?
-        if !check_storage(device, input, mask)? {
+        if !check_storage(device, input, mask, words.as_slice())? {
             return .Ok(false)
         }
     }
-    defer var arena = gpu.Arena.open(device, 16777216)?
+    let limit = UInt64(16777216)
+    let expected = arena_storage(device, words.as_slice(), flags.as_slice(), limit)?
+    defer var arena = gpu.Arena.open(device, limit)?
     {
         let input = arena.handle().upload(words.as_slice(), [size])?
         let mask = arena.handle().upload(flags.as_slice(), [size])?
-        let start = observe(device, "arena inputs")?
+        let _ = observe(device, "arena inputs")?
         defer let pending = gpu.compact_pending(input, mask)?
         let _ = observe(device, "arena pending")?
         defer let resident = pending.complete()?
@@ -141,13 +177,13 @@ fn storage_cases(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
         defer let material = resident.materialize()?
         let materialized = observe(device, "arena materialized")?
         defer let direct = gpu.compact_resident(input, mask)?
-        let _ = observe(device, "arena resident")?
+        let second = observe(device, "arena resident")?
         defer let exact = gpu.compact(input, mask)?
-        let _ = observe(device, "arena compact")?
+        let compacted = observe(device, "arena compact")?
         let capacity = (*direct.words()).dimensions()
         let result = exact.dimensions()
         let size_ok = material.dimensions() == [size] && result == [size] && capacity == [size]
-        if !size_ok || retained < start + size * 4 + 4 || materialized < retained + size * 4 {
+        if !size_ok || [retained, materialized, second, compacted] != expected {
             return .Ok(false)
         }
     }
