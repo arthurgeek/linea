@@ -3727,7 +3727,7 @@ fn checkProgramInternal(
     } else null;
     var type_arena: ?std.heap.ArenaAllocator = null;
     var typing = if (retained) |prefix| blk: {
-        const continued = try @import("../sema/typecheck.zig").typecheckWithPrefix(gpa, &expanded, &res, passes_sink, &prefix.checked, relocation.?, prepare_completions);
+        const continued = try @import("../sema/typecheck.zig").typecheckWithPrefix(gpa, scratch, &expanded, &res, passes_sink, &prefix.checked, relocation.?, prepare_completions);
         type_arena = continued.arena;
         break :blk continued.typing;
     } else if (prepare_completions)

@@ -369,7 +369,7 @@ pub fn exclusive(text: []const u8) bool {
 }
 
 pub fn deadlineSeconds(text: []const u8) u32 {
-    // The library transcript compiles 96 disjoint sets of roots serially.
+    // The library transcript compiles disjoint sets of roots serially.
     // Its budget is independent of the ten-minute ordinary command limit.
     return if (exclusive(text)) 10800 else default_timeout_seconds;
 }

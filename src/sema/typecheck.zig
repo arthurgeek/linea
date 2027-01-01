@@ -238,6 +238,7 @@ pub const ContinuedTyping = struct {
 /// Continue from attached library identities. The prefix must outlive the result.
 pub fn typecheckWithPrefix(
     backing: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     program: *const ExpandedProgram,
     resolution: *const Resolution,
     sink: *Sink,
@@ -264,7 +265,7 @@ pub fn typecheckWithPrefix(
         };
         for (@constCast(retained.seed.binding_owners)) |*owner| owner.* = mapping.id(DeclId, owner.*);
     }
-    const typing = try typecheckInternal(gpa, backing, program, resolution, sink, null, &retained, prepare_completions);
+    const typing = try typecheckInternal(gpa, scratch, program, resolution, sink, null, &retained, prepare_completions);
     return .{ .arena = arena, .typing = typing };
 }
 
@@ -50333,7 +50334,7 @@ test "checked library prefix retains nominal and parameter identities" {
     try testing.expectEqual(resolved.resolution.bindingCount(), prefix.seed.binding_owners.len);
     try testing.expectEqual(resolved.expanded.ast.exprCount(), prefix.seed.expression_owners.len);
     try testing.expectEqual(@as(u32, 2), prefix.typing.associated_selections.count());
-    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    var continued = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
     defer continued.deinit();
     try testing.expectEqual(@as(u32, 0), sink.error_count);
     try testing.expectEqualSlices(TypeId, prefix.typing.expr_types, continued.typing.expr_types);
@@ -51078,7 +51079,7 @@ test "checked prefix retains independent logical type application arguments" {
     defer prefix.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expect(prefix.typing.type_application_arguments.len != 0);
-    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    var continued = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
     defer continued.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expectEqualSlices(TypeId, prefix.typing.type_application_arguments, continued.typing.type_application_arguments);
@@ -51146,7 +51147,7 @@ test "method bound provenance checked prefix owns independent admission runs" {
     var prefix = try typecheckLibraryPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink);
     defer prefix.deinit();
     try testing.expect(!sink.hasErrors());
-    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    var continued = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
     defer continued.deinit();
     try testing.expect(!sink.hasErrors());
     var found = false;
@@ -51271,7 +51272,7 @@ test "construction contexts survive prefix continuation with independent ownersh
     defer prefix.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expectEqual(@as(u32, 10), prefix.typing.construction_contexts.count());
-    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    var continued = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
     defer continued.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expectEqual(prefix.typing.construction_contexts.count(), continued.typing.construction_contexts.count());
@@ -51788,7 +51789,7 @@ test "precondition checked prefix retains independent adopted requirement metada
     defer prefix.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expectEqual(@as(usize, 1), prefix.typing.adopted_preconditions.count());
-    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    var continued = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
     defer continued.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expectEqual(prefix.typing.adopted_preconditions.count(), continued.typing.adopted_preconditions.count());
@@ -52252,7 +52253,7 @@ test "callable bound sources survive checked prefix continuation independently" 
     defer prefix.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expectEqual(@as(u32, 2), prefix.typing.callable_bound_sources.count());
-    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    var continued = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
     defer continued.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expectEqual(prefix.typing.callable_bound_sources.count(), continued.typing.callable_bound_sources.count());
@@ -52413,7 +52414,7 @@ test "synthetic Self sources survive independent checked prefix continuation" {
     defer prefix.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expect(prefix.typing.written_parameter_sources.count() != 0);
-    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    var continued = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
     defer continued.deinit();
     try testing.expect(!sink.hasErrors());
     try testing.expectEqual(prefix.typing.written_parameter_sources.count(), continued.typing.written_parameter_sources.count());
@@ -52449,7 +52450,7 @@ test "representation source tracking retains known and unknown prefix availabili
         const previous = prefix.typing.representationSourceOwners().?;
         try testing.expectEqual(qualified, previous.count() != 0);
         const identity: relocation_mod.Relocation = .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) };
-        var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, identity, false);
+        var continued = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, identity, false);
         defer continued.deinit();
         try testing.expect(!sink.hasErrors());
         const copied = continued.typing.representationSourceOwners().?;
@@ -52463,7 +52464,7 @@ test "representation source tracking retains known and unknown prefix availabili
         // because the continuation itself has no newly written request.
         var unknown = prefix;
         unknown.typing.representation_source_owners = null;
-        var continued_unknown = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &unknown, identity, false);
+        var continued_unknown = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &unknown, identity, false);
         defer continued_unknown.deinit();
         try testing.expect(!sink.hasErrors());
         try testing.expect(continued_unknown.typing.representationSourceOwners() == null);
@@ -52554,7 +52555,7 @@ test "representation source prefix continuation owns known and unknown availabil
             var messages = std.heap.ArenaAllocator.init(backing);
             defer messages.deinit();
             var reports = Sink.init(messages.allocator());
-            var actual = try typecheckWithPrefix(backing, expanded, resolution, &reports, saved, mapping, false);
+            var actual = try typecheckWithPrefix(backing, backing, expanded, resolution, &reports, saved, mapping, false);
             defer actual.deinit();
             try testing.expect(!reports.hasErrors());
             if (saved.typing.representationSourceOwners()) |expected| {
@@ -52576,7 +52577,7 @@ test "representation source prefix continuation owns known and unknown availabil
         var saved = prefix;
         if (unavailable) saved.typing.representation_source_owners = null;
         var canonical_reports = Sink.init(gpa);
-        var canonical = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &canonical_reports, &saved, relocation, false);
+        var canonical = try typecheckWithPrefix(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &canonical_reports, &saved, relocation, false);
         defer canonical.deinit();
         try testing.expect(!canonical_reports.hasErrors());
         var baseline_heap = testing.FailingAllocator.init(testing.allocator, .{});

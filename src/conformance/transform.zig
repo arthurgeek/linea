@@ -2616,7 +2616,7 @@ fn typedRewriteFixture(gpa: std.mem.Allocator, entry: []const u8, files: []const
             .source = relocation_mod.Mark.of(&library.sources.program.ast),
             .destination = relocation_mod.Mark.of(&program.ast),
         };
-        const answer = try @import("../sema/typecheck.zig").typecheckWithPrefix(gpa, &expanded, &resolution, &sink, &library.checked, relocation, false);
+        const answer = try @import("../sema/typecheck.zig").typecheckWithPrefix(gpa, gpa, &expanded, &resolution, &sink, &library.checked, relocation, false);
         type_arena = answer.arena;
         break :continued answer.typing;
     } else try typecheck(gpa, &expanded, &resolution, &sink);
