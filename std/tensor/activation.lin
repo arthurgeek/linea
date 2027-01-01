@@ -235,15 +235,20 @@ pub fn gelu_with_derivative(value: Float32) -> (Float32, Float32) where carries(
     (gelu_from_tail(value, factor, exponential, derivative: false), gelu_from_tail(value, factor, exponential, derivative: true))
 }
 
+// Consume each preactivation and its bias before overwriting both slots.
+internal fn biased_gelu_in_place[let width: UInt64](inout values: [Float32; width], inout bias_and_slopes: [Float32; width]) {
+    for i in UInt64(0)..width {
+        let (value, derivative) = gelu_with_derivative(values[i] + bias_and_slopes[i])
+        values[i] = value
+        bias_and_slopes[i] = derivative
+    }
+}
+
 /// Apply exact GELU and its derivative to a fixed row after adding bias.
 pub fn biased_gelu_with_derivative[let width: UInt64](input: [Float32; width], bias: [Float32; width]) -> ([Float32; width], [Float32; width]) {
-    var output: [Float32; width] = mem.filled(0.0)
-    var slope: [Float32; width] = mem.filled(0.0)
-    for i in UInt64(0)..width {
-        let (value, derivative) = gelu_with_derivative(input[i] + bias[i])
-        output[i] = value
-        slope[i] = derivative
-    }
+    var output = copy(input)
+    var slope = copy(bias)
+    biased_gelu_in_place(&output, &slope)
     (output, slope)
 }
 
@@ -265,7 +270,11 @@ test "Biased GELU matches scalar bits for mixed lanes and a partial packet" {
         expected_slopes[i] = expected_slope.to_bits()
     }
     testing.assert_eq(output_bits, expected_values, "Biased GELU value changed")?
-    testing.assert_eq(slope_bits, expected_slopes, "Biased GELU slope changed")
+    testing.assert_eq(slope_bits, expected_slopes, "Biased GELU slope changed")?
+    let empty: [Float32; 0] = []
+    let (values, slopes) = biased_gelu_with_derivative(empty, empty)
+    testing.assert_eq(values, empty, "empty GELU row")?
+    testing.assert_eq(slopes, empty, "empty GELU slopes")
 }
 
 test "GELU bounded exponential matches the general expression at both tail boundaries" {

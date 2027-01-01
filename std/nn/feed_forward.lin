@@ -51,17 +51,19 @@ struct ForwardRows[let rows: UInt64, let width: UInt64, let expanded: UInt64] {
 
 pub fn feed_forward_rows[let rows: UInt64, let width: UInt64, let expanded: UInt64](weights: FeedForward[width, expanded], input: [[Float32; width]; rows], gelu: Bool = false) -> ForwardRows[rows, width, expanded] {
     var activation = tensor.fixed_linear(input, weights.up)
-    var slope: [[Float32; expanded]; rows] = mem.filled(mem.filled[Float32, expanded](0.0))
+    // Each row starts with its bias and ends with its local derivatives.
+    var slope: [[Float32; expanded]; rows] = mem.filled(weights.up_bias)
     for row in UInt64(0)..rows {
         if gelu {
-            let (values, gradients) = tensor.biased_gelu_with_derivative(activation[row], weights.up_bias)
-            activation[row] = values
-            slope[row] = gradients
+            tensor.biased_gelu_in_place(&activation[row], &slope[row])
         } else {
             for unit in UInt64(0)..expanded {
-                activation[row][unit] = tensor.bias_relu(activation[row][unit], weights.up_bias[unit])
-                if activation[row][unit] > 0.0 {
-                    slope[row][unit] = 1.0
+                let value = tensor.bias_relu(activation[row][unit], slope[row][unit])
+                activation[row][unit] = value
+                slope[row][unit] = if value > 0.0 {
+                    1.0
+                } else {
+                    0.0
                 }
             }
         }

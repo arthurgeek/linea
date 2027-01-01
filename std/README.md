@@ -1810,8 +1810,9 @@ negative zero and preserves positive infinity. NaNs propagate.
 
 For a fixed Float32 row with bias, `tensor.biased_gelu_with_derivative(row, bias)`
 returns the activated row and its local slopes. It adds the bias before
-evaluating the same Gaussian tail and processes the shared intermediate
-values in contiguous arrays.
+evaluating the same Gaussian tail. Fixed feed-forward layers reuse each
+projected row for its activation and the corresponding bias row for its
+local slopes.
 
 ## Multiply fixed matrices
 
