@@ -649,29 +649,16 @@ impl Cpu[mem.SystemAllocator] {
     }
 }
 
-// Limiting lanes still execute before gelu_finish selects their result.
-fn host_gelu_tail_magnitude(value: Float32) -> Float32 where carries() {
-    let magnitude = value.abs()
-    if magnitude >= 16.0 {
-        0.0
-    } else {
-        magnitude
-    }
-}
-
-// Each worker owns two equally sized views. Keep the input, Gaussian
-// factor and exponential in the lane until both results have been written.
-fn host_gelu_part(inout result: @simd mem.View[Float32], inout slopes: @simd mem.View[Float32]) {
+// Each worker owns two equally sized views. The paired rule returns a
+// tuple, which explicit SIMD loops cannot currently unpack.
+fn host_gelu_part(inout result: mem.View[Float32], inout slopes: mem.View[Float32]) {
     if result.length() != slopes.length() {
         panic("internal invariant broken: paired GELU views have different lengths")
     }
     for i in UInt64(0)..slopes.length() {
-        let value = slopes[i]
-        let amount = host_gelu_tail_magnitude(value)
-        let factor = gaussian_tail_factor(amount)
-        let exponential = gelu_exponential(amount)
-        result[i] = gelu_finish(value, factor, exponential, derivative: false)
-        slopes[i] = gelu_finish(value, factor, exponential, derivative: true)
+        let (value, derivative) = gelu_with_derivative(slopes[i])
+        result[i] = value
+        slopes[i] = derivative
     }
 }
 
@@ -715,9 +702,7 @@ fn host_gelu_values(input: @simd mem.Slice[Float32], inout output: @simd mem.Vie
         panic("internal invariant broken: GELU input and output have different lengths")
     }
     for index in UInt64(0)..input.length() {
-        let value = input[index]
-        let amount = host_gelu_tail_magnitude(value)
-        output[index] = gelu_finish(value, gaussian_tail_factor(amount), gelu_exponential(amount), derivative: false)
+        output[index] = gelu(input[index])
     }
 }
 

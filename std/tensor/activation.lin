@@ -199,9 +199,19 @@ fn gelu_limit(value: Float32, derivative: Bool) -> Float32 where carries() {
     }
 }
 
-fn gelu_component(value: Float32, derivative: Bool) -> Float32 where carries() {
+// Zero denotes a limiting case. Keep the original value for its signed
+// result and exclude large magnitudes before evaluating the exponential.
+fn gelu_tail_magnitude(value: Float32) -> Float32 where carries() {
     let a = value.abs()
-    if a >= 16.0 || value == 0.0 {
+    if a >= 16.0 {
+        return 0.0
+    }
+    a
+}
+
+fn gelu_component(value: Float32, derivative: Bool) -> Float32 where carries() {
+    let a = gelu_tail_magnitude(value)
+    if a == 0.0 {
         return gelu_limit(value, derivative: derivative)
     }
     gelu_from_tail(value, gaussian_tail_factor(a), gelu_exponential(a), derivative: derivative)
@@ -219,8 +229,8 @@ pub fn gelu_backward(upstream: Float32, input: Float32) -> Float32 where carries
 
 /// Gaussian error linear unit x Phi(x) and derivative Phi(x) + x phi(x).
 pub fn gelu_with_derivative(value: Float32) -> (Float32, Float32) where carries() {
-    let a = value.abs()
-    if a >= 16.0 || value == 0.0 {
+    let a = gelu_tail_magnitude(value)
+    if a == 0.0 {
         return (gelu_limit(value, derivative: false), gelu_limit(value, derivative: true))
     }
     let factor = gaussian_tail_factor(a)
@@ -230,39 +240,14 @@ pub fn gelu_with_derivative(value: Float32) -> (Float32, Float32) where carries(
 
 /// Apply exact GELU and its derivative to a fixed row after adding bias.
 pub fn biased_gelu_with_derivative[let width: UInt64](input: [Float32; width], bias: [Float32; width]) -> ([Float32; width], [Float32; width]) {
-    gelu_row(input + bias)
-}
-
-// Separate stages keep the factor and exponential shared between the
-// two results while admitting each loop as an independent lane computation.
-fn gelu_row[let width: UInt64](biased: [Float32; width]) -> ([Float32; width], [Float32; width]) {
-    var factors: [Float32; width] = mem.filled(0.0)
-    var exponentials: [Float32; width] = mem.filled(0.0)
     var output: [Float32; width] = mem.filled(0.0)
     var slope: [Float32; width] = mem.filled(0.0)
     for i in UInt64(0)..width {
-        factors[i] = gaussian_tail_factor(biased[i].abs())
-    }
-    for i in UInt64(0)..width {
-        // The fixed-width stages evaluate every lane before the final
-        // limit selection, including magnitudes outside the bounded path.
-        exponentials[i] = gelu_exponent_argument(biased[i].abs()).exp()
-    }
-    for i in UInt64(0)..width {
-        output[i] = gelu_finish(biased[i], factors[i], exponentials[i], derivative: false)
-    }
-    for i in UInt64(0)..width {
-        slope[i] = gelu_finish(biased[i], factors[i], exponentials[i], derivative: true)
+        let (value, derivative) = gelu_with_derivative(input[i] + bias[i])
+        output[i] = value
+        slope[i] = derivative
     }
     (output, slope)
-}
-
-fn gelu_finish(value: Float32, factor: Float32, exponential: Float32, derivative: Bool) -> Float32 where carries() {
-    if value.abs() >= 16.0 || value == 0.0 {
-        gelu_limit(value, derivative: derivative)
-    } else {
-        gelu_from_tail(value, factor, exponential, derivative: derivative)
-    }
 }
 
 test "Biased GELU matches scalar bits for mixed lanes and a partial packet" {

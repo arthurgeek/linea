@@ -1847,7 +1847,7 @@ test "CPU replay preserves GELU activation and slope across worker tails" {
         }
     }
     for value in samples.as_slice() {
-        let magnitude = host_gelu_tail_magnitude(*value)
+        let magnitude = gelu_tail_magnitude(*value)
         let exponent = gelu_exponent_argument(magnitude)
         testing.assert(exponent.is_nan() || (exponent >= -72.0 && exponent <= 0.0), "paired lane exceeded the bounded exponential range")?
         testing.assert_eq(gelu_exponential(magnitude).to_bits(), exponent.exp().to_bits(), "paired exponential changed")?
