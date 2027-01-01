@@ -60,7 +60,13 @@ fn check(device: gpu.Device, depth: UInt64) -> Result[Bool, nn.TrainingError] {
     .Ok(states.states()[0].steps() == 4 && model.values(0).unwrap()[0] < 0.5)
 }
 
-fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32) -> Result[Bool, nn.TrainingError] {
+let context = UInt64(64)
+
+let heads = UInt64(4)
+
+let mask_bytes = heads * context * context * 4
+
+fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32, inout peak: UInt64) -> Result[Bool, nn.TrainingError] {
     let device = match read execution {
         Some(selected) => borrow selected,
         None => return .Ok(false),
@@ -78,7 +84,7 @@ fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32) -
         final_norm = "norm",
         output = "output",
     }
-    let dimensions = nn.DecoderDimensions { context = 64, vocabulary = 65, width = 16, heads = 4, layers }
+    let dimensions = nn.DecoderDimensions { context, vocabulary = 65, width = 16, heads, layers }
     let architecture = nn.DecoderArchitecture { dimensions = copy(dimensions), feed = 64, tied = true, activation = .Gelu, epsilon = 1e-5 }
     let group = tensor.ParameterGroup.adamw(learning_rate: 0.001, weight_decay: 0.0).unwrap()
     let source = nn.SeededParameterSource.new(1337, first_stream: 2048)
@@ -93,11 +99,11 @@ fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32) -
     let rule = tensor.Dropout.new(rate).unwrap()
     let session = nn.SupervisedTrainer.new(parameters)?
     var scope = nn.TrainingScope.new()
-    defer var training = session.prepare_decoder(&scope, definition, batch, rule, 11, 3, execution, replay_depth: 2)?
+    defer var training = session.prepare_decoder(&scope, definition, batch, rule, 11, 6, execution, replay_depth: 2)?
     let start = device.take_storage_observation()?
     // The causal mask spans every head and window in a physical batch.
     // Equal extents share that one mask across the decoder layers.
-    let mask = batch.physical() * dimensions.heads * dimensions.context * dimensions.context
+    let mask = batch.physical() * mask_bytes / 4
     // Float32 weights and two moments, mask, attention scale, adjoint
     // seed and one loss per physical batch.
     let words = elements * 3 + mask + 2 + batch.microbatches()
@@ -106,7 +112,7 @@ fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32) -
         return .Ok(false)
     }
     var observer = nn.IgnoreTrainingPhases {}
-    for update in UInt64(0)..3 {
+    for update in UInt64(0)..6 {
         let observed = &training.step_accumulated(
             inout [] |offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32], inout labels: mem.Vec[UInt32]| -> Result[(), StepError] {
                 for index in UInt64(0)..ids.length() {
@@ -118,14 +124,17 @@ fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32) -
             &observer,
         ).unwrap()
         let sample = device.take_storage_observation()?
-        io.println("update,{layers},{rate},{update},{sample.live_bytes},{sample.interval_peak_live_bytes},{sample.active_submissions}").unwrap()
+        io.println("update,{layers},{rate},{update},{sample.live_bytes},{sample.interval_peak_live_bytes},{sample.active_submissions},{sample.allocated_bytes},{sample.interval_peak_allocated_bytes}").unwrap()
+        if sample.interval_peak_allocated_bytes > peak {
+            peak = sample.interval_peak_allocated_bytes
+        }
         if !observed.is_finite() || sample.active_submissions != 0 || sample.live_bytes != start.live_bytes {
             return .Ok(false)
         }
     }
     let finished = training.finish()?
     defer let restored = finished.into_trainer()?
-    .Ok(restored.optimizer_state().states()[0].steps() == 3)
+    .Ok(restored.optimizer_state().states()[0].steps() == 6)
 }
 
 // The hardware gate enables storage intervals and compact runtime capture.
@@ -146,17 +155,40 @@ fn main() -> Result[UInt8, nn.TrainingError] {
             return .Ok(2)
         }
     }
-    for layers in [UInt64(1), 6] {
-        for rate in [Float32(0.0), 0.2] {
-            let before = device.take_storage_observation()?
-            if !check_decoder(execution, layers, rate)? {
-                return .Ok(4)
+    // Warm both shapes and dropout configurations twice before checking
+    // that the pool stays within a fixed budget. Return to the initial shape.
+    var peak = UInt64(0)
+    var retained_limit = UInt64(0)
+    var peak_limit = UInt64(0)
+    for cycle in UInt64(0)..3 {
+        for layers in [UInt64(1), 6, 1] {
+            for rate in [Float32(0.0), 0.2] {
+                let before = device.take_storage_observation()?
+                if !check_decoder(execution, layers, rate, &peak)? {
+                    return .Ok(4)
+                }
+                let after = device.take_storage_observation()?
+                io.println("released,{cycle},{layers},{rate},{before.live_bytes},{after.live_bytes},{after.active_submissions},{after.allocated_bytes}").unwrap()
+                if after.live_bytes != before.live_bytes || after.active_submissions != 0 {
+                    return .Ok(5)
+                }
+                if after.interval_peak_allocated_bytes > peak {
+                    peak = after.interval_peak_allocated_bytes
+                }
+                if cycle == 2 && (after.allocated_bytes > retained_limit || peak > peak_limit) {
+                    return .Ok(6)
+                }
             }
-            let after = device.take_storage_observation()?
-            io.println("released,{layers},{rate},{before.live_bytes},{after.live_bytes},{after.active_submissions}").unwrap()
-            if after.live_bytes != before.live_bytes || after.active_submissions != 0 {
-                return .Ok(5)
-            }
+        }
+        let retained = device.take_storage_observation()?.allocated_bytes
+        io.println("totals,{cycle},{retained},{peak}").unwrap()
+        // Asynchronous retirement can change which scratch buffers are
+        // reusable. Allow one full mask of variation across the entire
+        // measured cycle, never an allowance per update or per layer.
+        if cycle == 1 {
+            retained_limit = retained + mask_bytes
+            peak_limit = peak + mask_bytes
+            io.println("limits,{retained_limit},{peak_limit}").unwrap()
         }
     }
     .Ok(0)
