@@ -146,6 +146,9 @@ verify
 rm "$probe"
 trap - EXIT
 if [[ $(uname -s) == Linux ]]; then
+  echo 'Checking staged file ownership and publication on Linux'
+  LINEA_RUNTIME="$cpu_scratch/install/lib/liblinea_rt_checked.a" \
+    "$compiler" test std --deny-skips --filter 'staged'
   echo 'Checking Linea parallelism against the Linux affinity mask and CPU quota'
   LINEA_RUNTIME="$cpu_scratch/install/lib/liblinea_rt_checked.a" \
     "$compiler" test std --deny-skips --filter 'CPU quota'
