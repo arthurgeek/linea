@@ -834,17 +834,21 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     } else {
         return .None
     }
+    let warmup = manifest_value(borrow config, "warmup")?
+    let group = manifest_value(borrow config, "group")?
+    if warmup > 1000 || observations == 0 || observations > 1000 || group == 0 || group > 64 || (family != "dense" && group != 1) {
+        return .None
+    }
     let policy = config.get("matrix_policy")?.as_str()?
     if policy != "strict" && policy != "accelerated" {
         return .None
     }
     let purpose = config.get("purpose")?.as_str()?
     let request = config.get("provider_request")?.as_str()?
-    let backend = match config.get("gpu_backend") {
-        Some(field) => field.as_str()?,
-        None => "vulkan",
-    }
-    if purpose != expected_purpose || !compatible_matrix_provider(backend, request) {
+    let backend = config.get("gpu_backend")?.as_str()?
+    let requested_float = config.get("requested_float32_mode")?.as_str()?
+    let resolved_float = config.get("resolved_float32_mode")?.as_str()?
+    if purpose != expected_purpose || !compatible_matrix_provider(backend, request) || !resolved_float_matches(backend, requested_float, resolved_float) {
         return .None
     }
     if purpose == "strict-control" {
@@ -2664,9 +2668,6 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
             let warmup = manifest_value(borrow workload, "warmup")?
             let measured = manifest_value(borrow workload, "measured")?
             let group = manifest_value(borrow workload, "group")?
-            if warmup > 1000 || measured == 0 || measured > 1000 || group == 0 || group > 64 {
-                return .None
-            }
             let products_per_sample = if workload.get("family")?.as_str() == .Some("attention") {
                 match workload.get("attention_layout") {
                     Some(layout) => {
@@ -2717,16 +2718,36 @@ test "numerical report validation rejects incomplete or nonfinite results" {
 }
 
 test "qualified benchmark manifest refuses altered timing and mismatched measurement geometry" {
-    let manifest = r#"{"schema":4,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"inner\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"5b95533443743dc74835ecad86453ca6ad9b2a3de0d1177ecfc02632730cda7a","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reference_runtime_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"c961f28ecbb1dfa3ce34fc4a61c527d6c158ec1f2e0296a499c878affa341808\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
+    let manifest = r#"{"schema":4,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"warmup\":8,\"group\":1,\"gpu_backend\":\"metal\",\"requested_float32_mode\":\"auto\",\"resolved_float32_mode\":\"guarded\",\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"inner\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"5b95533443743dc74835ecad86453ca6ad9b2a3de0d1177ecfc02632730cda7a","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reference_runtime_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"c961f28ecbb1dfa3ce34fc4a61c527d6c158ec1f2e0296a499c878affa341808\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
     let csv = "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n"
     let report = "elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n"
     defer let valid = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1, report).unwrap()
-    // Both sides may be individually admissible and still describe different
-    // execution settings. Changing only the request must invalidate the pair.
-    let (before, after) = manifest.split_once(r#"\"provider_request\":\"auto\""#).unwrap()
-    defer let other = fmt.render_owned("{before}\\\"provider_request\\\":\\\"mps\\\"{after}").unwrap()
-    defer let candidate = qualified_identity(other.view(), csv, "mm-1-1-2", "linea", 1, report).unwrap()
-    testing.assert(!same_qualified_identity(valid, candidate), "pair changed provider request")?
+    // Both implementations must supply the complete configuration. Never
+    // substitute a default backend or infer the batch from elapsed samples.
+    for field in [r#"\"warmup\":8,"#, r#"\"group\":1,"#, r#"\"gpu_backend\":\"metal\","#, r#"\"requested_float32_mode\":\"auto\","#, r#"\"resolved_float32_mode\":\"guarded\","#] {
+        let (prefix, suffix) = manifest.split_once(field).unwrap()
+        defer var incomplete = String.new()
+        "{prefix}{suffix}".fmt(&incomplete).unwrap()
+        defer let rejected = qualified_identity(incomplete.view(), csv, "mm-1-1-2", "linea", 1, report)
+        testing.assert(rejected.is_none(), "incomplete execution configuration")?
+    }
+    // A reference can be individually admissible and still describe a
+    // different workload. Compare the complete configuration across sides.
+    let (before, after) = manifest.split_once(r#""implementation":"linea""#).unwrap()
+    defer let reference = fmt.render_owned("{before}\"implementation\":\"torch\"{after}").unwrap()
+    defer let matching = qualified_identity(reference.view(), csv, "mm-1-1-2", "torch", 1, report).unwrap()
+    testing.assert(same_qualified_identity(valid, matching), "matching workload refused")?
+    for (field, change) in [
+        (r#"\"provider_request\":\"auto\""#, r#"\"provider_request\":\"mps\""#),
+        (r#"\"group\":1"#, r#"\"group\":2"#),
+        (r#"\"warmup\":8"#, r#"\"warmup\":4"#),
+        (r#"\"resolved_float32_mode\":\"guarded\""#, r#"\"resolved_float32_mode\":\"software\""#),
+    ] {
+        let (prefix, suffix) = reference.view().split_once(field).unwrap()
+        defer let other = fmt.render_owned("{prefix}{change}{suffix}").unwrap()
+        defer let candidate = qualified_identity(other.view(), csv, "mm-1-1-2", "torch", 1, report).unwrap()
+        testing.assert(!same_qualified_identity(valid, candidate), "pair changed execution settings")?
+    }
     // The embedded text and the files still agree. A stale digest alone must fail.
     for digest in ["5b95533443743dc74835ecad86453ca6ad9b2a3de0d1177ecfc02632730cda7a", "c961f28ecbb1dfa3ce34fc4a61c527d6c158ec1f2e0296a499c878affa341808"] {
         let (prefix, suffix) = manifest.split_once(digest).unwrap()
