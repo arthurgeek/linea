@@ -20,6 +20,19 @@ struct GradientBatch[let rank: UInt64, A: Allocator = mem.SystemAllocator] {
 }
 
 impl[let rank: UInt64, A: Allocator] GradientBatch[rank, A] {
+    // The previous mean is scratch. Overwrite every lane before applying
+    // the same weighting and finite checks as a newly allocated batch.
+    internal fn restart(sink storage: Tensor[Float32, rank, Cpu[A]], values: mem.Slice[Float32], count: UInt64) -> Result[Self, OptimizerError] where carries(.Ok: storage) {
+        defer var gradient = storage
+        if gradient.data.values.length() != values.length() {
+            return .Err(.Shape)
+        }
+        for i in UInt64(0)..values.length() {
+            gradient.data.values[i] = values[i]
+        }
+        GradientBatch.start(gradient, count)
+    }
+
     pub fn start(sink gradient: Tensor[Float32, rank, Cpu[A]], count: UInt64) -> Result[Self, OptimizerError] where carries(.Ok: gradient) {
         defer var sum = gradient
         if count == 0 {

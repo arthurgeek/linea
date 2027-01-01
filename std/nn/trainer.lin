@@ -488,7 +488,8 @@ impl[A: Allocator] CpuTrainer[A] {
     }
 
     /// Collect the current graph's uniquely bound parameter adjoints and
-    /// target-weighted loss. The sum-vector capacity is reused across updates.
+    /// target-weighted loss. Reuse the previous update's mean buffers for
+    /// the first contribution of each matching parameter.
     pub fn clip_multiplier(self: Self) -> Float64 {
         self.clip_multiplier
     }
@@ -538,12 +539,20 @@ impl[A: Allocator] CpuTrainer[A] {
     }
 
     fn collect_gradient(inout self: Self, slot: UInt64, values: mem.Slice[Float32], shape: [UInt64; 2], targets: UInt64, first: Bool) -> Result[(), TrainingError] {
-        if first {
-            let part = tensor.from_slice(values, shape)?
-            &self.sums.push(tensor.GradientBatch.start(part, targets)?).unwrap()
-        } else {
+        if !first {
             &self.sums[slot].add_slice(values, shape, targets)?
+            return .Ok(())
         }
+        // Publication leaves the means in reverse parameter order.
+        if self.means.length() != 0 {
+            defer let previous = &self.means.pop().unwrap()
+            if previous.dimensions() == shape {
+                &self.sums.push(tensor.GradientBatch.restart(previous, values, targets)?).unwrap()
+                return .Ok(())
+            }
+        }
+        let part = tensor.from_slice(values, shape)?
+        &self.sums.push(tensor.GradientBatch.start(part, targets)?).unwrap()
         .Ok(())
     }
 
@@ -627,7 +636,10 @@ impl[A: Allocator] CpuTrainer[A] {
         if self.loss_targets != 0 {
             return .Err(.InvalidState)
         }
-        &self.publish(&weights, &states, &sums, &observer)
+        &self.means.clear()
+        &self.publish(&weights, &states, &sums, &observer)?
+        &self.means.clear()
+        .Ok(())
     }
 
     fn publish[O: TrainingObserver](inout self: Self, inout weights: mem.Vec[mem.Vec[Float32, mem.SystemAllocator], mem.SystemAllocator], inout states: mem.Vec[tensor.OptimizerState[2, mem.SystemAllocator], mem.SystemAllocator], inout sums: mem.Vec[tensor.GradientBatch[2, mem.SystemAllocator], mem.SystemAllocator], inout observer: O) -> Result[(), TrainingError] {
@@ -661,13 +673,13 @@ impl[A: Allocator] CpuTrainer[A] {
         }
         &observer.observe(.Clip)
         for i in UInt64(0)..count {
-            defer var gradient = &self.means.pop().unwrap()
+            let index = count - 1 - i
             match copy(clip) {
-                Some(factor) => factor.apply_to(&gradient),
+                Some(factor) => factor.apply_to(&self.means[index]),
                 None => (),
             }
             &observer.observe(.Scale)
-            states[i].stage_scheduled(weights[i].as_slice(), gradient, &self.workspaces[i], self.workers)?
+            states[i].stage_scheduled(weights[i].as_slice(), self.means[index], &self.workspaces[i], self.workers)?
             if i + 1 < count {
                 &observer.observe(.Optimize)
             }
@@ -735,7 +747,12 @@ test "CPU trainer collects tied model adjoints and target-weighted losses" {
     let loss = &trainer.step_model(&model, &optimizer, &observer).unwrap()
     testing.assert_eq(loss, Float32(2.5), "target-weighted loss")?
     testing.assert_eq(optimizer.states()[0].steps(), UInt64(1), "tied parameter updated once")?
-    testing.assert_eq(optimizer.states()[0].first_moment()[0], Float32(1.75), "target-weighted shared gradient")
+    testing.assert_eq(optimizer.states()[0].first_moment()[0], Float32(1.75), "target-weighted shared gradient")?
+    testing.assert_eq(trainer.means.length(), UInt64(1), "missing reusable gradient storage")?
+    &trainer.collect(graph, parameters, gradients, 3.0, 2).unwrap()
+    testing.assert_eq(trainer.means.length(), UInt64(0), "first contribution did not reuse the retained mean")?
+    testing.assert_eq(&trainer.step_model(&model, &optimizer, &observer).unwrap(), Float32(3.0), "previous loss carried over")?
+    testing.assert_eq(optimizer.states()[0].first_moment()[0], Float32(1.0), "previous gradient carried over")
 }
 
 test "CPU trainer applies one global clipping norm to independent parameters" {

@@ -1562,6 +1562,9 @@ Both plans expose the last successfully published clipping multiplier.
 target-weighted loss into reusable host accumulation storage.
 `step_model` checks the named model schema and scheduled optimizer groups,
 then publishes the complete update atomically and returns the mean loss.
+The trainer keeps one gradient buffer per distinct parameter between model
+updates. The next collection overwrites each matching buffer before applying
+the new target count. Releasing the trainer releases these buffers.
 The lower-level `step` accepts externally accumulated gradients.
 `prepare_decoder` returns a live indexed session for repeated updates.
 Use `&active.snapshot()?` at a completed update to borrow a synchronized
