@@ -482,6 +482,12 @@ test "matrix qualification binds the complete operation geometry" {
     testing.assert(!matrix_workload_valid(borrow dense, "mm-1-4-2", "dense"), "substituted contraction extent")?
     testing.assert(!matrix_workload_valid(borrow dense, "mm-1-3-2-1", "dense"), "extra dimension")?
     testing.assert(matrix_workload_valid(borrow batched, "batched-mm-transposed", "batched"), "batched product")?
+    testing.assert(matrix_workload_valid(borrow batched, "batched-mm", "batched"), "ordinary batched product")?
+    defer let values = json.parse(r#"{"rows":256,"inner":256,"columns":64,"batches":6,"output_elements":98304}"#).unwrap()
+    defer let gradient = json.parse(r#"{"rows":64,"inner":256,"columns":256,"batches":6,"output_elements":98304}"#).unwrap()
+    testing.assert(matrix_workload_valid(borrow values, "batched-values", "batched"), "batched values")?
+    testing.assert(matrix_workload_valid(borrow gradient, "batched-grad", "batched"), "batched gradient")?
+    testing.assert(!matrix_workload_valid(borrow values, "batched-grad", "batched"), "equal-sized output substituted")?
     testing.assert(!matrix_workload_valid(borrow batched, "batched-values", "batched"), "different batched product")?
     testing.assert(!matrix_workload_valid(borrow batched, "mm-256-64-256", "dense"), "hidden batch count")
 }
@@ -511,6 +517,8 @@ test "GELU qualification binds physical windows and both output partitions" {
     testing.assert(gelu_workload_valid(borrow single, false), "single output geometry")?
     testing.assert(gelu_workload_valid(borrow paired, true), "paired output geometry")?
     testing.assert(gelu_workload_valid(borrow larger, true), "larger paired output geometry")?
+    defer let missing_windows = json.parse(r#"{"rows":2048,"columns":1536,"batches":1,"output_elements":6291456}"#).unwrap()
+    testing.assert(!gelu_workload_valid(borrow missing_windows, true), "missing physical window count")?
     testing.assert(!gelu_workload_valid(borrow single, true), "missing gradient output")?
     testing.assert(!gelu_workload_valid(borrow paired, false), "unexpected second output")?
     testing.assert(!gelu_workload_valid(borrow stale, true), "eight windows cannot claim thirty-two")
@@ -591,6 +599,15 @@ test "normalization qualification binds physical geometry and the causal mask" {
     testing.assert(normalization_workload_valid(borrow valid, "causal-softmax"), "physical 32 causal geometry")?
     testing.assert(!normalization_workload_valid(borrow valid, "softmax"), "unmasked operation differs")?
     testing.assert(!normalization_workload_valid(borrow wrong, "causal-softmax"), "physical 8 cannot claim physical 32 work")
+}
+
+test "qualification distinguishes row and column reductions with equal input storage" {
+    defer let rows = json.parse(r#"{"rows":8192,"columns":384,"batches":1,"inner":0,"output_elements":8192,"reduction_block":0}"#).unwrap()
+    defer let columns = json.parse(r#"{"rows":8192,"columns":384,"batches":1,"inner":0,"output_elements":384,"reduction_block":64}"#).unwrap()
+    testing.assert(reduction_workload_valid(borrow rows, "sum-8192-384"), "row reductions")?
+    testing.assert(reduction_workload_valid(borrow columns, "sum-columns-8192-384"), "blocked column reductions")?
+    testing.assert(!reduction_workload_valid(borrow rows, "sum-columns-8192-384"), "wrong output axis")?
+    testing.assert(!reduction_workload_valid(borrow columns, "sum-8192-384"), "blocked column reduction reused as row reduction")
 }
 
 // Multi-result evidence follows the logical output order and binds each
