@@ -1075,14 +1075,14 @@ internal fn valid_adam_update(rule: AdamW, rate: Float32) -> Bool {
     valid_adam(rule.moments) && rule.decay.is_finite() && rule.decay >= 0.0 && valid_update_rate(rate)
 }
 
-fn adam_root_input(v: Float32, correction: Float32) -> Float64 {
+// Preserve the Float32 quotient when representable. Otherwise keep its
+// two factors separate so the square root can still be computed safely.
+internal fn corrected_variance(v: Float32, correction: Float32) -> (Float32, Float32) {
     let corrected = v / correction
-    // A finite moment can overflow only during bias correction.
-    // Keep the usual rounding for representable quotients.
     if corrected == Float32.from_bits(2139095040) && v.is_finite() {
-        Float64(v) / Float64(correction)
+        (v, correction)
     } else {
-        Float64(corrected)
+        (corrected, 1.0)
     }
 }
 
@@ -1097,7 +1097,8 @@ internal fn adam_decay_step(weight: Float32, direction: Float32, decay_factor: F
 fn adam_step(weight: Float32, gradient: Float32, inout first: Float32, inout second: Float32, update: ParameterUpdate, params: Adam, decay: Float32) -> Float32 {
     first = moving_mean(first, gradient, params.beta1)
     second = moving_square(second, gradient, params.beta2)
-    let root = Float32(adam_root_input(second, update.second).sqrt())
+    let (numerator, divisor) = corrected_variance(second, update.second)
+    let root = Float32((Float64(numerator) / Float64(divisor)).sqrt())
     let direction = adam_direction(root + params.epsilon, first, update.first)
     adam_decay_step(weight, direction, 1.0 - update.rate * decay, update.rate)
 }

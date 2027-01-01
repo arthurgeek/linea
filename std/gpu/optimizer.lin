@@ -103,11 +103,11 @@ fn adam_denominator(moment: Float32, correction: Float32, epsilon: Float32) -> F
     if !(moment >= 0.0 && moment.is_finite()) {
         return Float32.from_bits(2143289344)
     }
-    let square = moment / correction
-    let root = if square == Float32.from_bits(2139095040) && moment < Float32.from_bits(2139095040) {
-        adam_root(moment) / adam_root(correction)
+    let (numerator, divisor) = tensor.corrected_variance(moment, correction)
+    let root = if divisor == 1.0 {
+        adam_root(numerator)
     } else {
-        adam_root(square)
+        adam_root(numerator) / adam_root(divisor)
     }
     root + epsilon
 }
