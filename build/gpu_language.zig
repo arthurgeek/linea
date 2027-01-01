@@ -372,6 +372,17 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const evaluation = hardwareTests(b, compiler, runtime, "std", "resident indexed window scoring", &.{
         "nn.resident indexed window scoring excludes nonfinite padding but refuses scored rows",
     });
+    const recovery = [_]*std.Build.Step.Run{
+        hardwareTests(b, compiler, runtime, "std", "sampled classification retries", &.{
+            "nn.sampled classification retries across an epoch with the same complete checkpoint",
+        }),
+        hardwareTests(b, compiler, runtime, "std", "external callback progress", &.{
+            "nn.external callback progress is independent of committed training progress",
+        }),
+        hardwareTests(b, compiler, runtime, "std", "explicit execution device requests", &.{
+            "gpu.explicit execution device requests report the actual selected backend",
+        }),
+    };
     const tape_gate = b.step("test-gpu-decoder-tape", "Verify accumulated adjoints and dropout replay on hardware");
     const gpu_training = b.step("test-gpu-mini-gpt", "Verify canonical MiniGPT training, evaluation and generation on hardware");
     const storage_build = command(b, compiler, runtime, "build", training_storage);
@@ -382,7 +393,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     storage.addFileArg(storage_build.addOutputFileArg("resident-training-storage"));
     storage.has_side_effects = true;
     gpu_training.dependOn(&storage.step);
-    for ([_]*std.Build.Step.Run{ mini_gpt, observations, replay, tape, cached, generation, evaluation }) |fixture| {
+    for ([_]*std.Build.Step.Run{ mini_gpt, observations, replay, tape, cached, generation, evaluation } ++ recovery) |fixture| {
         fixture.addArg("-O3");
         gpu_training.dependOn(&fixture.step);
     }
