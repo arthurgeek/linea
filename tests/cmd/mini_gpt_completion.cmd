@@ -11,6 +11,14 @@ and generation. The corpus is long enough for both regions at context 4.
   [64]
   $ grep -c -- '--profile-windows requires --profile' refusal
   1
+  $ ./demo evaluate missing-model missing-corpus --context 65536 > refusal 2>&1
+  [64]
+  $ grep -c 'invalid evaluation context or sample count' refusal
+  1
+  $ ./demo evaluate missing-model missing-corpus --samples 1 --profile --profile-windows 2 > refusal 2>&1
+  [64]
+  $ grep -c -- '--profile-windows exceeds --samples' refusal
+  1
   $ ./demo generate missing-model prompt --temperature 0 > refusal 2>&1
   [64]
   $ grep -c 'invalid generation sampling policy' refusal
@@ -35,6 +43,14 @@ and generation. The corpus is long enough for both regions at context 4.
   $ ./demo train corpus first --device cpu --steps 1 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --export weights > first.log
   $ grep '^saved ' first.log
   saved 1 updates to first
+  $ ./demo evaluate first missing-corpus --device gpu --profile --profile-windows 2 > refusal 2>&1
+  [64]
+  $ grep -c -- '--profile-windows exceeds the physical batch size' refusal
+  1
+  $ ./demo evaluate first missing-corpus --device gpu --context 5 > refusal 2>&1
+  [64]
+  $ grep -c 'invalid evaluation context or sample count' refusal
+  1
   $ grep '^exported ' first.log
   exported model weights to weights
 
@@ -280,7 +296,9 @@ Ignore SIGPIPE in the child so the command can report the write failure.
   $ grep -c '^validation targets 2 ' short.log
   1
   $ ./demo evaluate resumed short --device cpu --context 5 > refusal 2>&1
-  [1]
+  [64]
+  $ grep -c 'invalid evaluation context or sample count' refusal
+  1
   $ grep -c '"training_corpus_sha256":"[0-9a-f]*","corpus_sha256":"[0-9a-f]*"' other.json
   1
   $ ./demo train other wrong-corpus --device cpu --steps 1 --resume first > refusal 2>&1

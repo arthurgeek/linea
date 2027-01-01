@@ -112,8 +112,9 @@ Both training regions must contain at least one more symbol than the model conte
 For evaluation only the selected region must exceed the requested context.
 Evaluation scores every held-out target once, including the overlapping
 final window. Use `--context` to shorten the context or `--samples` for
-deterministic windows with replacement. The training probe uses a separate
-seed and the same query positions. The gap is validation minus training loss
+deterministic windows with replacement. Sampled evaluation requires a nonzero
+`--seed`. The training probe uses a separate nonzero `--training-seed` and
+the same query positions. The gap is validation minus training loss
 in bits per byte. Both accepted encodings map exactly one byte to each token.
 The receipt identifies the archive kind and schema, source and evaluation
 execution, physical and effective batches, validation geometry, token identity
@@ -128,7 +129,8 @@ compact row statistics and, where needed, individual uncertain rows.
 
 Use `--profile` to observe the first validation window, or add
 `--profile-windows N` to pool the first N selected windows, up to the
-physical batch size. Scoring still uses the entire requested selection.
+physical batch size. For sampled evaluation, N must also fit within
+`--samples`. Scoring still uses the entire requested selection.
 Add `--profile-distributed` to take one central window from each of N
 consecutive groups of the selected windows. The first groups receive any
 remainder. For sampled evaluation this uses the seeded draw order.

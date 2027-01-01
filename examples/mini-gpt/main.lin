@@ -361,9 +361,6 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     }
     let config = resolve_policy(info.config, request, archived: true)
     let context = span.unwrap_or(config.geometry.context)
-    if context == 0 || context > config.geometry.context {
-        return .Err(.Configuration)
-    }
     let (tokens, digest, start) = load_evaluation(corpus, config.geometry.vocabulary, split)?
     defer let validation = tokens
     let end = start + validation.length()
@@ -384,6 +381,9 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
         return .Err(.OverlappingTrainingProbe)
     }
     defer let windows = nn.EvaluationWindows.new(validation.as_slice(), context, samples: samples, seed: seed)?
+    if profile && profile_windows > windows.length() {
+        return .Err(.Configuration)
+    }
     defer let training: Option[Dataset] = match probe {
         Some(path) => {
             defer let source = load_dataset(path, config)?
@@ -405,9 +405,6 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     defer let device = request.device.open()?
     defer let identity = nn.execution_identity("decoder-execution-1", device, config.workers)?
     defer let model = restore_model(config, archive, info.kind)?
-    if profile && (profile_windows > windows.length() || profile_windows > config.batch.physical()) {
-        return .Err(.Configuration)
-    }
     let regions = nn.EvaluationRegions.new(validation.as_slice(), training: reference)?
     let result = evaluate_decoder(config, model.parameters, model.layers, regions, windows, device, training_seed: training_seed)?
     let mean = result.loss
@@ -763,6 +760,9 @@ fn main() -> Result[UInt8, AppError] {
             defer let bytes = fs.read_file(fs.Path.from_str(values.checkpoint.view())?, max_bytes: archive_limit).settled()?
             defer let archive = safetensors.Archive.open(bytes.as_slice())?
             defer let info = inspect_model(archive, verify_values: false)?
+            let _ = invocation.validate_limits(info.config.geometry, info.config.batch.physical()) else |error| {
+                return .Ok(schema.report(args, error))
+            }
             execute(sink [sink invocation, policy, read archive, read info, read bytes] || evaluate_command(invocation, policy, archive, info, bytes.as_slice()))
         },
         Generate(values) => {

@@ -202,10 +202,10 @@ test "canonical CLI resolves evaluation and generation requests" {
     testing.assert(evaluation.split == 100 && evaluation.probe == .Some("train.txt") && evaluation.training_seed == .Some(UInt64(23)) && !evaluation.profile, "probe defaults changed")?
     testing.assert_eq(evaluation.profile_windows, UInt64(1), "profile default")?
     testing.assert(!evaluation.scored_attention, "default attention population")?
-    let explicit = ["evaluate", "model", "data file", "--training-probe", "original", "--split", "20", "--training-seed", "0", "--provenance", "receipt file", "--profile", "--profile-windows", "2", "--profile-distributed", "--profile-scored-attention"]
+    let explicit = ["evaluate", "model", "data file", "--training-probe", "original", "--split", "20", "--training-seed", "5", "--provenance", "receipt file", "--profile", "--profile-windows", "2", "--profile-distributed", "--profile-scored-attention"]
     defer let explicit_matches = parse_cli_test(explicit.as_slice())
     let probe = EvaluationInvocation.decode(*derived_evaluation(explicit_matches)).unwrap()
-    testing.assert(probe.split == 20 && probe.probe == .Some("original") && probe.training_seed == .Some(UInt64(0)) && probe.profile, "explicit probe settings changed")?
+    testing.assert(probe.split == 20 && probe.probe == .Some("original") && probe.training_seed == .Some(UInt64(5)) && probe.profile, "explicit probe settings changed")?
     testing.assert(probe.profile_windows == 2 && probe.distributed && probe.scored_attention, "explicit profile windows")?
     testing.assert_eq([profile_index(0, 3, 10), profile_index(1, 3, 10), profile_index(2, 3, 10)], [UInt64(2), 5, 8], "distributed profile midpoints")?
     testing.assert_eq(profile_index(0, 1, UInt64.max), UInt64.max / 2, "single midpoint")?
@@ -242,6 +242,17 @@ test "canonical CLI rejects invalid command relationships and sampling" {
     defer let eval_matches = parse_cli_test(evaluate.as_slice())
     let evaluation = EvaluationInvocation.decode(*derived_evaluation(eval_matches))
     testing.assert(match evaluation { Err(InvalidValue(text)) => text == "--training-seed requires --training-probe", _ => false }, "probe seed without probe accepted")?
+    for words in [
+        ["evaluate", "model", "corpus", "--context", "0", "--samples", "1"],
+        ["evaluate", "model", "corpus", "--context", "65536", "--samples", "1"],
+        ["evaluate", "model", "corpus", "--context", "2", "--samples", "18446744073709551615"],
+        ["evaluate", "model", "corpus", "--seed", "0", "--samples", "1"],
+        ["evaluate", "model", "corpus", "--training-probe", "training", "--training-seed", "0"],
+    ] {
+        defer let matches = parse_cli_test(words.as_slice())
+        let result = EvaluationInvocation.decode(*derived_evaluation(matches))
+        testing.assert(match result { Err(InvalidValue(_)) => true, _ => false }, "invalid evaluation accepted")?
+    }
     for words in [
         ["train", "corpus", "model", "--resume", "model1", "--init-from", "model2"],
         ["train", "corpus", "model", "--numerical-continuation", "--steps", "3", "--tied"],

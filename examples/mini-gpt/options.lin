@@ -109,12 +109,7 @@ impl TrainingOverrides {
     fn validate_invocation(self: Self, resume: Bool, initialize: Bool) -> Result[(), cli.CliError] {
         var base = fresh_config()
         if resume || initialize {
-            base.geometry.context = 1
-            base.geometry.depth = 1
-            base.geometry.width = copy(self.heads).unwrap_or(1)
-            base.geometry.heads = 1
-            base.geometry.feed = 1
-            base.geometry.vocabulary = DecoderVocabulary { first = 3, second = 0, third = 0, fourth = 0 }
+            base.geometry = DecoderGeometry.minimum(width: copy(self.heads).unwrap_or(1))
             if resume {
                 // Either absent batch dimension can be inherited. Use
                 // the smallest physical batch and a compatible effective batch.
@@ -286,6 +281,17 @@ struct EvaluationInvocation {
 }
 
 impl EvaluationInvocation {
+    fn validate_limits(self: Self, geometry: DecoderGeometry, batch_limit: UInt64) -> Result[(), cli.CliError] {
+        let context = copy(self.span).unwrap_or(geometry.context)
+        if batch_limit == 0 || context == 0 || context > geometry.context || self.samples > UInt64.max / context {
+            return .Err(.InvalidValue("invalid evaluation context or sample count"))
+        }
+        if self.profile && self.profile_windows > batch_limit {
+            return .Err(.InvalidValue("--profile-windows exceeds the physical batch size"))
+        }
+        .Ok(())
+    }
+
     fn decode(values: EvaluationArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
         let corpus = values.corpus.view()
         let span = copy(values.context)
@@ -314,12 +320,25 @@ impl EvaluationInvocation {
         if probe_seed.is_some() && probe.is_none() {
             return .Err(.InvalidValue("--training-seed requires --training-probe"))
         }
+        if samples > 0 && seed == 0 {
+            return .Err(.InvalidValue("--seed must be nonzero for sampled evaluation"))
+        }
+        if probe_seed == .Some(UInt64(0)) {
+            return .Err(.InvalidValue("--training-seed must be nonzero"))
+        }
+        if values.profile && samples > 0 && profile_windows > samples {
+            return .Err(.InvalidValue("--profile-windows exceeds --samples"))
+        }
         let training_seed: Option[UInt64] = if probe.is_some() {
             .Some(probe_seed.unwrap_or(23))
         } else {
             .None
         }
-        .Ok(.{ corpus, span, samples, seed, split, probe, training_seed, profile = values.profile, profile_windows, distributed = values.distributed, scored_attention = values.scored_attention, provenance = option_view(values.provenance) })
+        var minimum = DecoderGeometry.minimum()
+        minimum.context = copy(span).unwrap_or(1)
+        let invocation: Self = .{ corpus, span, samples, seed, split, probe, training_seed, profile = values.profile, profile_windows, distributed = values.distributed, scored_attention = values.scored_attention, provenance = option_view(values.provenance) }
+        invocation.validate_limits(minimum, minimum.physical_window_limit())?
+        .Ok(invocation)
     }
 }
 

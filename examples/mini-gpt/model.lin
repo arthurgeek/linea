@@ -21,6 +21,12 @@ struct DecoderGeometry {
 }
 
 impl DecoderGeometry {
+    // Lower bound for storage checks while the archive dimensions are unknown.
+    fn minimum(width: UInt64 = 1) -> Self {
+        let vocabulary = DecoderVocabulary { first = 3, second = 0, third = 0, fourth = 0 }
+        .{ vocabulary, context = 1, depth = 1, width, heads = 1, feed = 1, tied = true }
+    }
+
     fn standard(vocabulary: DecoderVocabulary = byte_vocabulary, tied: Bool = true) -> Self {
         .{ vocabulary = copy(vocabulary), context = 256, depth = 6, width = 384, heads = 6, feed = 1536, tied }
     }
