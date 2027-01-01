@@ -1463,6 +1463,12 @@ parameter values. `nn.CachedDecoder.prepare` accepts a
 `DecoderRecording` definition and prepares its selected full-prefix graph
 and single-row segments using those same indexed forward plans. Prefill once,
 then append one token at a time while the fixed-capacity prefix has room.
+For a custom decoder, use `SupervisedTrainer.fit_indexed` with a recording
+callback. The independent two-head fixture in `nn/cached_decoder.lin` calls
+`record_prefill` and applies cross-entropy to the last row with one target
+per prefix. It checks the resulting parameters and both optimizer moments
+on CPU and GPU. The `prepare_decoder` shortcut uses the built-in causal
+decoder and supplies its window and dropout schedule.
 Inspect `CachedDecoder.storage()` to count live recordings, parameter
 snapshots and their Float32 payload, and reserved and visible K/V storage.
 The prefill recording is released after use. These counts exclude temporary

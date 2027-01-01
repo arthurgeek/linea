@@ -754,6 +754,37 @@ fn check_test_cached_decoder(device: Option[gpu.Device], packed: Bool = false) -
     .Ok(())
 }
 
+// The same independent definition can train through the general indexed
+// interface. Here the target is the next token after the entire prefix.
+fn train_test_decoder(device: Option[gpu.Device]) -> Result[SupervisedTrainer, TrainingError] {
+    var model = Parameters.new()
+    defer let definition = test_cached_definition(&model).unwrap()
+    let held = borrow definition
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], _update: UInt64| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        defer var projections: mem.Vec[UInt64] = mem.Vec.new()
+        let logits = held.record_prefill(&graph, bindings, ids, &projections)?
+        &graph.cross_entropy(logits, targets)
+    }
+    var sample = inout [] |offset: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), FixedStepError] {
+        ids[0] = UInt32(offset)
+        ids[1] = 2
+        ids[2] = 1
+        targets[0] = UInt32(2 - offset)
+        .Ok(())
+    }
+    var progress = inout [] |_offset: UInt64, loss: Float32, _multiplier: Float64| -> Result[(), FixedStepError] {
+        if !loss.is_finite() {
+            return .Err(.Training(.Nonfinite))
+        }
+        .Ok(())
+    }
+    let trainer = SupervisedTrainer.new(model)?
+    let fitted = trainer.fit_indexed(3, 1, 1, &sample, &forward, &progress, updates: 2, device: device) else |error| {
+        return match error { Training(reason) => .Err(reason) }
+    }
+    fitted.into_trainer()
+}
+
 test "cached CPU decoder composes two heads over an independent model definition" {
     defer let cpu: Option[gpu.Device] = .None
     check_test_cached_decoder(cpu)
@@ -791,7 +822,20 @@ test "cached resident decoder composes two heads over an independent model defin
         Err(_) => return testing.assert(false, "GPU opening failed"),
     }
     defer let execution: Option[gpu.Device] = .Some(device)
-    check_test_cached_decoder(execution)
+    check_test_cached_decoder(execution)?
+    defer let cpu: Option[gpu.Device] = .None
+    defer let expected = train_test_decoder(cpu).unwrap()
+    defer let actual = train_test_decoder(execution).unwrap()
+    let weights = actual.parameters()
+    for slot in UInt64(0)..weights.length() {
+        let state = borrow actual.optimizer_state().states()[slot]
+        let reference = borrow expected.optimizer_state().states()[slot]
+        testing.assert_eq(state.steps(), UInt64(2), "decoder update clock")?
+        testing.assert_close(weights.values(slot).unwrap(), expected.parameters().values(slot).unwrap(), .NativeF32(0.00001), "decoder weights")?
+        testing.assert_close(state.first_moment(), reference.first_moment(), .NativeF32(0.00001), "decoder first moment")?
+        testing.assert_close(state.second_moment(), reference.second_moment(), .NativeF32(0.00001), "decoder second moment")?
+    }
+    .Ok(())
 }
 
 test "packed tied CPU decoder preserves cached append and rolling position reset" {
