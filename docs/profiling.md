@@ -102,16 +102,23 @@ on the executing logical continuation. A zero identity means no recorded
 origin. A missing event due to trace capacity is distinguishable from a zero
 identity. Independently started tasks need explicit origin propagation.
 
-To export the nearest authored application call for each GPU dispatch along
-with its immediate library call and the recorded invocation chain:
+The checkout's `build/qualification/profile-gpu.fish` verifies the recorded
+matrix fixture. It requires unique dispatch identities, the live call and
+its ancestors, and the recording origin. It removes each of those spans in
+turn and requires rejection even when all dispatches and drop counts agree.
+This check covers the fixture only.
+
+The following historical export uses the separate local analyzer described
+below. To export the nearest authored application call for each GPU dispatch
+along with its immediate library call and the recorded invocation chain:
 
 ```fish
 ./profile-dispatches trace.json --ancestry > ancestry.csv
 ```
 
 The reader follows recorded parent identities, even when a child completed
-before its parent. An incomplete chain is labeled explicitly when a parent
-span was omitted. The ancestry export requires traces containing the additive
+before its parent. Require complete ancestry for attribution. A partial
+export with an omitted span is diagnostic only. The ancestry export requires traces containing the additive
 invocation identity fields. The additional origin columns identify the
 recording site, independently of the live call chain. `origin_present` is
 true only when the referenced host invocation is retained. To group actual

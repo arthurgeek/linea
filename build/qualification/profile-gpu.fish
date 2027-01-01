@@ -71,6 +71,21 @@ set -l provenance '
           and $a.origin_call_id == $origin[0].args.call_id)
 '
 jq -e "$provenance" "$recorded" > /dev/null; or exit 1
+# Preserve the dispatches and drop counters. A missing source span must fail
+# even when the command list alone is complete.
+for field in call_id parent_call_id origin_call_id
+    set -l missing "$destination/missing-$field.json"
+    jq -e --arg field "$field" '
+        first(.traceEvents[] | select(.cat == "gpu.dispatch" or .cat == "gpu.metal.command")
+            | .args[$field] | select(. > 0)) as $id
+        | .traceEvents |= map(select(.cat != "host.call" or .args.call_id != $id))
+    ' "$recorded" > "$missing"; or exit 1
+    jq -e "$provenance" "$missing" > /dev/null
+    if test $status -ne 1
+        echo "Expected a missing $field span to fail provenance validation." >&2
+        exit 1
+    end
+end
 # Replace a product with a copy of another. Keep the event count, kernel
 # counts, host links and drop counters intact.
 set -l duplicate "$destination/duplicate-dispatch.json"
