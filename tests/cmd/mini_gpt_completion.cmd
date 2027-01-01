@@ -171,6 +171,9 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   1
   $ grep -c '"evaluation_start_byte":94,"evaluation_end_byte":104,"training_end_byte":94' eval.json
   1
+  $ grep -Fq '"training_corpus_sha256":"cfb85488b390ba5b86d238f299d101f211766b71bb262993f7698d70e8322e70","corpus_sha256":"cfb85488b390ba5b86d238f299d101f211766b71bb262993f7698d70e8322e70"' eval.json
+  $ grep -Fq '"validation":{"span":4,"windows":3,"targets":9,"sample_seed":null,"source":{"first":1121951607896496156,"second":415170161411685666,"third":2312788510192499822,"fourth":16637631549688478972}' eval.json
+  $ grep -Fq '"source":{"first":12623815758030594547,"second":15489721441298727854,"third":15870812584451137098,"fourth":14824348716454067647}' eval.json
   $ cp corpus duplicate
   $ ./demo evaluate resumed duplicate --device cpu --training-probe corpus > refusal 2>&1
   [1]

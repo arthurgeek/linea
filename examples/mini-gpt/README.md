@@ -113,7 +113,11 @@ seed and the same query positions. The gap is validation minus training loss
 in bits per byte. Both accepted encodings map exactly one byte to each token.
 The receipt identifies the archive kind and schema, source and evaluation
 execution, physical and effective batches, validation geometry, token identity
-and probe seed. It also records the most recent numerical continuation.
+and probe seed. The full corpus hash supports overlap detection. The
+validation and probe identities hash the respective regions as little-endian
+UInt32 tokens, including when the evaluation samples only part of a region.
+The source policy describes the most recent training
+segment. Earlier execution identities require the preceding checkpoints.
 GPU profiling reports when cancellation or overflow requires full host
 verification of a residual and its branch. Otherwise the profiler reads
 compact row statistics and, where needed, individual uncertain rows.
