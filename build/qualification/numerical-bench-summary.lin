@@ -2372,7 +2372,9 @@ fn adamw_fusion_fixture(trace: Str, backend: Str) -> Bool {
 }
 
 fn provider_label(evidence: ProviderEvidence, policy: Str) -> Str {
-    if evidence.mps > 0 {
+    if evidence.products == 0 {
+        "scalar_contract"
+    } else if evidence.mps > 0 {
         "mps_admitted"
     } else if policy == "strict" {
         "explicit_strict"
@@ -2398,11 +2400,7 @@ fn provider_evidence_matches(evidence: ProviderEvidence, record: borrow json.Val
     if !provider_policy_matches(evidence, policy) || evidence.native_backend != (backend == "metal") || evidence.products != products || evidence.admitted + evidence.rejected > products {
         return false
     }
-    let expected = if products == 0 {
-        "scalar_contract"
-    } else {
-        provider_label(evidence, policy)
-    }
+    let expected = provider_label(evidence, policy)
     manifest_value(record, "observed_native_admissions") == .Some(evidence.admitted) && manifest_value(record, "observed_native_rejections") == .Some(evidence.rejected) && claimed.as_str() == .Some(expected)
 }
 
@@ -2411,6 +2409,9 @@ test "scalar qualification checks dispatch identity and rejects hidden matrix wo
     let dispatch = r#"{"cat":"gpu.dispatch","name":"linea_map","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":-1}}"#
     defer let claim = json.parse(r#"{"effective_provider":"scalar_contract","observed_native_admissions":0,"observed_native_rejections":0}"#).unwrap()
     defer let trace = fmt.render_owned("{header}{dispatch}]}}").unwrap()
+    let evidence = runtime_provider_evidence(trace.view()).unwrap()
+    testing.assert_eq(provider_label(evidence, "accelerated"), "scalar_contract", "scalar trace reported a fallback")?
+    testing.assert_eq(provider_label(evidence, "strict"), "scalar_contract", "scalar trace reported a matrix policy")?
     testing.assert(provider_claim_matches(trace.view(), borrow claim, "accelerated", products: 0), "valid scalar dispatch")?
     defer let duplicate = fmt.render_owned("{header}{dispatch},{dispatch}]}}").unwrap()
     testing.assert(!provider_claim_matches(duplicate.view(), borrow claim, "accelerated", products: 0), "duplicate scalar dispatch")?
