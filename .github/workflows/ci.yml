@@ -231,7 +231,7 @@ jobs:
       - name: The library's own tests pass
         if: ${{ github.event_name == 'push' }}
         run: |
-          nix develop --command bash -ec 'for part in {1..96}; do echo "Library shard $part/96"; zig build run -- test std --shard "$part/96"; done'
+          nix develop --command bash -ec 'for part in {1..192}; do echo "Library shard $part/192"; zig build run -- test std --shard "$part/192"; done'
 
       # The examples', for the same reason and against the same hole: the suite
       # runs one of these as a case and compares its transcript, so a run that
@@ -550,7 +550,7 @@ jobs:
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nix develop --command bash -ec 'for part in {1..96}; do echo "Library shard $part/96"; zig build run --release=safe -- test std --shard "$part/96"; done'
+          nix develop --command bash -ec 'for part in {1..192}; do echo "Library shard $part/192"; zig build run --release=safe -- test std --shard "$part/192"; done'
 
       - name: Keep the newest checked libraries
         if: ${{ !cancelled() && steps.outcomes_restore.outcome == 'success' && steps.outcomes_restore.outputs.cache-hit != 'true' }}

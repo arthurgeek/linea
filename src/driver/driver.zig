@@ -1902,8 +1902,8 @@ test "slow: library shards select every declared test in transcript order" {
     const transcript = try std.Io.Dir.cwd().readFileAlloc(testing.io, "tests/cmd/the_library_tests_itself.cmd", gpa, .unlimited);
     var lines = std.mem.splitScalar(u8, transcript, '\n');
     var next: usize = 0;
-    for (0..96) |index| {
-        const part = (runner.Shard{ .index = index, .count = 96 }).select(selected);
+    for (0..192) |index| {
+        const part = (runner.Shard{ .index = index, .count = 192 }).select(selected);
         try testing.expect(part.len != 0);
         for (part) |case| {
             while (lines.next()) |line| {

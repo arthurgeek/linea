@@ -639,7 +639,7 @@ test "test shards partition filtered names in transcript order" {
         try testing.expect(Shard.parse(invalid) == null);
 }
 
-test "test shards preserve every serial compilation root across 48 and 96 parts" {
+test "test shards preserve every serial compilation root across 48, 96 and 192 parts" {
     // Reverse the input, filter out interleaved cases and leave a remainder
     // so that both shard widths are exercised.
     var names: [277][24]u8 = undefined;
@@ -660,7 +660,7 @@ test "test shards preserve every serial compilation root across 48 and 96 parts"
     const selected = try selectCases(testing.allocator, &cases, "keep");
     defer testing.allocator.free(selected);
     const ordered = (Shard{ .index = 0, .count = 1 }).select(serial);
-    for ([_]usize{ 48, 96 }) |count| {
+    for ([_]usize{ 48, 96, 192 }) |count| {
         var next: usize = 0;
         for (0..count) |index| {
             const part = (Shard{ .index = index, .count = count }).select(selected);
