@@ -70,6 +70,8 @@ pub const Entries = struct {
     }
 };
 
+const StorageClass = enum(u32) { push_constant = 9, storage_buffer = 12, _ };
+
 /// Determine the logical resource associated with a translated variable.
 /// SPIRV-Cross retains resource names, prefixing reserved MSL names with an
 /// underscore. Check original SPIR-V decorations rather than interpreting
@@ -90,7 +92,7 @@ fn logicalBinding(image: []const u8, variable: []const u8) !?u2 {
     const named = id orelse return null;
     var binding: ?u2 = null;
     var set: ?u32 = null;
-    var push_constant = false;
+    var storage: ?StorageClass = null;
     instructions = .{ .remaining = image[spirv.header_bytes..] };
     while (try instructions.next()) |inst| switch (inst.op()) {
         .decorate => {
@@ -107,14 +109,17 @@ fn logicalBinding(image: []const u8, variable: []const u8) !?u2 {
                 else => {},
             }
         },
-        .variable => if (inst.bytes.len >= 16 and inst.word(2) == named and inst.word(3) == 9) {
-            if (push_constant) return null;
-            push_constant = true;
+        .variable => if (inst.bytes.len >= 16 and inst.word(2) == named) {
+            if (storage != null) return null;
+            storage = @enumFromInt(inst.word(3));
         },
         else => {},
     };
-    if (push_constant) return if (set == null and binding == null) 3 else null;
-    return if (set == @as(?u32, 0)) binding else null;
+    return switch (storage orelse return null) {
+        .push_constant => if (set == null and binding == null) 3 else null,
+        .storage_buffer => if (set == @as(?u32, 0)) binding else null,
+        else => null,
+    };
 }
 
 /// Only the requested entry's complete parameter list can describe its ABI.
@@ -187,6 +192,10 @@ pub fn bindingLayout(image: []const u8, source: []const u8, name: []const u8) !?
         while (first > 0 and (std.ascii.isAlphanumeric(parameter[first - 1]) or parameter[first - 1] == '_')) first -= 1;
         if (first == last) return null;
         const logical = (try logicalBinding(image, parameter[first..last])) orelse return null;
+        var declaration = std.mem.tokenizeAny(u8, parameter[0..first], " \t\r\n");
+        const address_space = declaration.next() orelse return null;
+        const expected_space: []const u8 = if (logical == 3) "constant" else "device";
+        if (!std.mem.eql(u8, address_space, expected_space)) return null;
         const shift: u5 = @as(u5, logical) * 8;
         if ((bindings >> shift) & 255 != 0) return null;
         bindings |= (@as(u32, native) + 1) << shift;
@@ -223,14 +232,17 @@ test "native binding reflection handles compact reordered and omitted resources"
         (4 << 16) | 5, 1, 0x75706e69, 0x74, // input
         (4 << 16) | 5, 2, 0x7074756f, 0x7475, // output
         (4 << 16) | 5, 3, 0x68676972, 0x74, // right
-        (4 << 16) | 5,  4,  0x6e756f63, 0x74, // count
-        (4 << 16) | 71, 1,  33,         0,
-        (4 << 16) | 71, 1,  34,         0,
-        (4 << 16) | 71, 2,  33,         1,
-        (4 << 16) | 71, 2,  34,         0,
-        (4 << 16) | 71, 3,  33,         2,
-        (4 << 16) | 71, 3,  34,         0,
-        (4 << 16) | 59, 20, 4,          9,
+        (4 << 16) | 5,  4, 0x6e756f63, 0x74, // count
+        (4 << 16) | 71, 1, 33,         0,
+        (4 << 16) | 71, 1, 34,         0,
+        (4 << 16) | 71, 2, 33,         1,
+        (4 << 16) | 71, 2, 34,         0,
+        (4 << 16) | 71, 3, 33,         2,
+        (4 << 16) | 71, 3, 34,         0,
+        (4 << 16) | 59, 20, 1, 12, // StorageBuffer
+        (4 << 16) | 59, 20, 2, 12,
+        (4 << 16) | 59, 20, 3, 12,
+        (4 << 16) | 59, 20, 4, 9,
     };
     var blob: [words.len * 4]u8 = undefined;
     for (words, 0..) |word, i| std.mem.writeInt(u32, blob[i * 4 ..][0..4], word, .little);
@@ -240,6 +252,14 @@ test "native binding reflection handles compact reordered and omitted resources"
     const compact = "kernel void linea_map(device T& _output [[buffer(0)]], constant C& count [[buffer(1)]])";
     try t.expectEqual(@as(?u32, 0x02000103), try bindingLayout(&blob, source, "linea_map"));
     try t.expectEqual(@as(?u32, 0x02000100), try bindingLayout(&blob, compact, "linea_map"));
+    // Decorations and names alone cannot establish a resource's address space.
+    try t.expectEqual(null, try bindingLayout(&blob, "kernel void linea_map(constant T& _output [[buffer(0)]], device C& count [[buffer(1)]])", "linea_map"));
+    try t.expectEqual(null, try bindingLayout(&blob, "kernel void linea_map(device T& _output [[buffer(0)]], device C& count [[buffer(1)]])", "linea_map"));
+    try t.expectEqual(null, try bindingLayout(&blob, "kernel void linea_map(constant T& _output [[buffer(0)]], constant C& count [[buffer(1)]])", "linea_map"));
+    var wrong_storage = blob;
+    // The output declaration is followed by the right operand and count.
+    std.mem.writeInt(u32, wrong_storage[blob.len - 9 * 4 ..][0..4], 6, .little); // Private
+    try t.expectEqual(null, try bindingLayout(&wrong_storage, compact, "linea_map"));
     try t.expectEqual(null, try bindingLayout(&blob, compact ++ "\n" ++ source, "linea_map"));
     // A second decoration must not silently replace the original resource.
     // Push constants cannot also claim a descriptor binding.
