@@ -96,8 +96,9 @@ long linea_gpu_wait(unsigned long submission) {
     return -ENODEV;
 }
 
-void linea_gpu_submission_drop(unsigned long submission) {
+long linea_gpu_submission_drop(unsigned long submission) {
     (void)submission;
+    return -ENODEV;
 }
 
 long linea_gpu_buffer_like(unsigned long buffer) {

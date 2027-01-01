@@ -65,7 +65,8 @@ long linea_gpu_wait(unsigned long submission);
 /* Retain a reference to the submission and to its result buffer. An arena
  * result retains its arena through the caller's existing ownership contract. */
 long linea_gpu_submission_retain_output(unsigned long submission, unsigned long buffer);
-void linea_gpu_submission_drop(unsigned long submission);
+/* Consume one reference and return the settled status, including failure. */
+long linea_gpu_submission_drop(unsigned long submission);
 
 /* Library adapters keep addresses confined to checked mem operations. */
 long linea_gpu_buffer_like(unsigned long buffer);

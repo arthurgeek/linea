@@ -2768,9 +2768,10 @@ long linea_gpu_submission_retain_output(unsigned long submission, unsigned long 
     return 0;
 }
 
-void linea_gpu_submission_drop(unsigned long submission) {
-    (void)linea_gpu_wait(submission);
+long linea_gpu_submission_drop(unsigned long submission) {
+    const long status = linea_gpu_wait(submission);
     submission_release((struct gpu_submission *)(uintptr_t)submission);
+    return status;
 }
 
 static int buffer_overlap(const struct gpu_buffer *a, const struct gpu_buffer *b) {

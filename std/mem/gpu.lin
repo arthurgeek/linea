@@ -199,9 +199,7 @@ extern fn linea_gpu_outer_words(columns: UInt64, rows: UInt64, output: UInt64, k
 
 extern fn linea_gpu_matmul_function() -> UInt64
 
-extern fn linea_gpu_wait(submission: UInt64) -> Int64
-
-extern fn linea_gpu_submission_drop(submission: UInt64)
+extern fn linea_gpu_submission_drop(submission: UInt64) -> Int64
 
 // Select the compiled device image of an ordinary numerical function. Zero
 // means the function has no implementation for the device execution profile.
@@ -771,8 +769,7 @@ struct GpuCompletion[B: GpuResidentBuffer] {
 impl[B: GpuResidentBuffer] GpuCompletion[B] {
     internal fn wait(sink self: Self) -> Result[(), Int64] {
         let GpuCompletion { handle, storage: _ } = self
-        let status = linea_gpu_wait(handle)
-        linea_gpu_submission_drop(handle)
+        let status = linea_gpu_submission_drop(handle)
         if status < 0 {
             .Err(status)
         } else {
@@ -784,7 +781,7 @@ impl[B: GpuResidentBuffer] GpuCompletion[B] {
 impl[B: GpuResidentBuffer] Release for GpuCompletion[B] {
     fn release(sink self: Self) {
         let GpuCompletion { handle, storage: _ } = self
-        linea_gpu_submission_drop(handle)
+        let _ = linea_gpu_submission_drop(handle)
     }
 }
 
@@ -1345,7 +1342,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let next = match previous.sized_like(count * result_bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
-                linea_gpu_submission_drop(handle)
+                let _ = linea_gpu_submission_drop(handle)
                 previous.release()
                 return .Err(code)
             },
@@ -1370,7 +1367,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let next = match previous.sized_like(count * result_bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
-                linea_gpu_submission_drop(handle)
+                let _ = linea_gpu_submission_drop(handle)
                 previous.release()
                 return .Err(code)
             },
@@ -1615,7 +1612,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let next = match previous.sized_like(output_bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
-                linea_gpu_submission_drop(handle)
+                let _ = linea_gpu_submission_drop(handle)
                 previous.release()
                 return .Err(code)
             },
@@ -1637,7 +1634,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let next = match previous.sized_like(bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
-                linea_gpu_submission_drop(handle)
+                let _ = linea_gpu_submission_drop(handle)
                 previous.release()
                 return .Err(code)
             },
@@ -1823,8 +1820,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
 
     internal fn wait(sink self: Self) -> Result[B, Int64] where carries(.Ok: self) {
         let GpuJob { handle, output } = self
-        let answer = linea_gpu_wait(handle)
-        linea_gpu_submission_drop(handle)
+        let answer = linea_gpu_submission_drop(handle)
         if answer < 0 {
             output.release()
             .Err(answer)
@@ -1915,7 +1911,7 @@ internal fn submit_gpu_uniform_maps(inout maps: Vec[GpuUniformMap]) -> Result[()
 impl[B: GpuResidentBuffer] Release for GpuJob[B] {
     fn release(sink self: Self) {
         let GpuJob { handle, output } = self
-        linea_gpu_submission_drop(handle)
+        let _ = linea_gpu_submission_drop(handle)
         output.release()
     }
 }
@@ -1983,7 +1979,7 @@ fn gpu_job[B: GpuResidentBuffer](sink output: B, handle: Int64) -> Result[GpuJob
 
 fn finish_join[B: GpuResidentBuffer](sink previous: B, sink other: B, sink next: B, handle: UInt64, right_handle: UInt64, submitted: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: next) {
     if submitted < 0 {
-        linea_gpu_submission_drop(right_handle)
+        let _ = linea_gpu_submission_drop(right_handle)
     }
     other.release()
     finish_after(previous, next, handle, submitted)
@@ -1991,7 +1987,7 @@ fn finish_join[B: GpuResidentBuffer](sink previous: B, sink other: B, sink next:
 
 fn finish_after[B: GpuResidentBuffer](sink previous: B, sink output: B, predecessor: UInt64, submitted: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
     if submitted < 0 {
-        linea_gpu_submission_drop(predecessor)
+        let _ = linea_gpu_submission_drop(predecessor)
     }
     previous.release()
     gpu_job(output, submitted)
@@ -2005,8 +2001,7 @@ internal fn gpu_store_words[S: GpuResidentBuffer, D: GpuResidentBuffer](source: 
         return .Err(submitted)
     }
     let handle = UInt64(submitted)
-    let status = linea_gpu_wait(handle)
-    linea_gpu_submission_drop(handle)
+    let status = linea_gpu_submission_drop(handle)
     if status < 0 {
         .Err(status)
     } else {
@@ -2020,7 +2015,7 @@ internal fn gpu_store_scalar(sink source: GpuJob[GpuBuffer], destination: GpuBuf
     let GpuJob { handle, output } = source
     let submitted = linea_gpu_store_scalar_after(handle, gpu_identity(output), gpu_identity(destination), index)
     if submitted < 0 {
-        linea_gpu_submission_drop(handle)
+        let _ = linea_gpu_submission_drop(handle)
         output.release()
         return .Err(submitted)
     }

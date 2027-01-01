@@ -5972,7 +5972,7 @@ test "CPU-only compiler gates only certified device acquisition" {
     defer map.deinit();
     for ([_]struct { symbol: []const u8, external: bool, parameter: bool = false, acquisition: bool = false }{
         .{ .symbol = "linea_gpu_open", .external = true, .acquisition = true },
-        .{ .symbol = "linea_gpu_wait", .external = true, .parameter = true },
+        .{ .symbol = "linea_gpu_submission_drop", .external = true, .parameter = true },
         .{ .symbol = "linea_gpu_open", .external = false },
     }) |boundary| {
         var builder = Mir.Builder.init(gpa);

@@ -4328,7 +4328,9 @@ static void pending_and_aliases(void) {
         REQUIRE(linea_gpu_buffer_write((unsigned long)c, &word, 4) == -EBUSY);
         if (kind >= 2) REQUIRE(linea_gpu_buffer_write((unsigned long)b, &word, 4) == -EBUSY);
         owners(d, a, b, c); /* Only the pending submission now owns resources. */
-        release_completion(); REQUIRE(linea_gpu_wait((unsigned long)job) == (kind == 3 ? -EIO : 0)); linea_gpu_submission_drop((unsigned long)job); clean();
+        release_completion();
+        REQUIRE(linea_gpu_submission_drop((unsigned long)job) == (kind == 3 ? -EIO : 0));
+        clean();
     }
     /* A zero map produces a settled job without creating GPU execution. */
     reset(); long d = device(), a = buffer(d), c = buffer(d);
