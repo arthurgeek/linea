@@ -173,8 +173,17 @@ even when reversing their order changes the answer. The seed need not be an
 identity. Set `exclusive: true` to use the preceding prefix at each position.
 
 `gpu.compact(input, selected)` keeps the UInt32 words marked by a resident
-Boolean vector of the same length on the same device. It scans the mask,
-reads one count to size the result and writes the kept words in source order.
+Boolean vector of the same length on the same device. The input supplies the
+allocator for a capacity-sized vector and a resident count. Once submitted,
+the work protects the mask until its last use. A separate mask arena may be
+reset or released. The input arena must outlive the pending work and its results.
+
+Use `gpu.compact_pending(input, selected)` to enqueue the selection and
+`pending.complete()` to wait, or `gpu.compact_resident(input, selected)` to
+do both. The first `count` words contain the selection in source order.
+`resident.materialize()` reads one count and allocates an exactly sized
+device copy. `gpu.compact` includes that copy. An arena keeps both allocations
+until reset, which makes the storage reusable within that arena.
 The [readings example](../../examples/gpu_readings.lin) applies a predicate
 to resident readings, then compacts their identifiers using the resulting mask.
 The host receives the aggregate and the selected identifiers.

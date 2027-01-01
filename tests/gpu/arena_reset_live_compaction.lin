@@ -1,0 +1,13 @@
+import std.gpu
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    defer var source = gpu.Arena.open(device, 65536).unwrap()
+    defer let masks = gpu.Arena.open(device, 65536).unwrap()
+    let input = source.handle().upload([UInt32(1)].as_slice(), [UInt64(1)]).unwrap()
+    let selected = masks.handle().upload([true].as_slice(), [UInt64(1)]).unwrap()
+    defer let result = gpu.compact_resident(input, selected).unwrap()
+    &source.reset().unwrap()
+    let _ = (*result.words()).dimensions()
+    0
+}
