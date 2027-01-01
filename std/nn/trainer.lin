@@ -836,7 +836,30 @@ test "CPU trainer scratch allocation failures never publish a partial group" {
         |error: UInt8| error == 1,
     )
     testing.assert(checked.is_ok(), "allocation refusal published part of the group or leaked")?
-    testing.assert(checked.unwrap() >= 5, "did not exercise every candidate allocation")
+    testing.assert(checked.unwrap() >= 5, "did not exercise every candidate allocation")?
+
+    // Refresh only the gradient inputs. Refuse any request for new
+    // publication scratch once the first update has sized the workspace.
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer var trainer = CpuTrainer.new_in(allocator.handle(), .Sequential, .GlobalNorm(1.0)).unwrap()
+    defer var weights: mem.Vec[mem.Vec[Float32]] = mem.Vec.new()
+    defer var states: mem.Vec[tensor.OptimizerState[2]] = mem.Vec.new()
+    defer var sums: mem.Vec[tensor.GradientBatch[2]] = mem.Vec.new()
+    cpu_publication_fixture(.None, &weights, &states, &sums)
+    var observer = IgnoreTrainingPhases {}
+    &trainer.step(&weights, &states, &sums, &observer).unwrap()
+    let attempts = allocator.attempts()
+    allocator.fail_at(.Some(attempts + 1))
+    for _ in UInt64(0)..states.length() {
+        let gradient = tensor.matrix([[Float32(1.0)]]).unwrap()
+        &sums.push(tensor.GradientBatch.start(gradient, 1).unwrap()).unwrap()
+    }
+    &trainer.step(&weights, &states, &sums, &observer).unwrap()
+    testing.assert_eq(allocator.attempts(), attempts, "reallocated publication scratch")?
+    for slot in UInt64(0)..states.length() {
+        testing.assert_eq(states[slot].steps(), UInt64(2), "reused workspace skipped a parameter")?
+    }
+    .Ok(())
 }
 
 test "resident trainer reports target-weighted unequal microbatch losses" {
