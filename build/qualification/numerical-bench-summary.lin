@@ -47,6 +47,10 @@ fn compatible_matrix_provider(backend: Str, request: Str) -> Bool {
     (backend == "metal" || backend == "vulkan") && (request == "auto" || request == "mps" || (backend == "metal" && request == "generated") || (backend == "vulkan" && request == "vulkan"))
 }
 
+fn resolved_provider_matches(backend: Str, requested: Str, resolved: Str) -> Bool {
+    compatible_matrix_provider(backend, requested) && compatible_matrix_provider(backend, resolved) && resolved != "auto" && (requested == "auto" || requested == resolved)
+}
+
 test "matrix provider requests match their backend" {
     for backend in ["metal", "vulkan"] {
         testing.assert(compatible_matrix_provider(backend, "auto"), "auto")?
@@ -1796,14 +1800,8 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     let mps_observed = admitted + rejected
     let requested = device.get("requested_matrix_provider")?.as_str()?
     let float_mode = device.get("float32_mode")?.as_str()?
-    if !compatible_matrix_provider(backend, requested) || (float_mode != "software" && float_mode != "guarded" && float_mode != "native") {
-        return .None
-    }
-    if requested == "generated" && (backend != "metal" || mps_observed != 0) || requested == "vulkan" && (mps_observed != 0) {
-        return .None
-    }
     let resolved = device.get("resolved_matrix_provider")?.as_str()?
-    if !compatible_matrix_provider(backend, resolved) || resolved == "auto" || (requested != "auto" && requested != resolved) {
+    if !resolved_provider_matches(backend, requested, resolved) || (float_mode != "software" && float_mode != "guarded" && float_mode != "native") {
         return .None
     }
     if resolved != "mps" && mps_observed != 0 {
@@ -2281,6 +2279,10 @@ fn classifier_algorithms(document: borrow json.Value) -> Option[Str] {
     var scalar = false
     var packed = false
     for read event in events {
+        let category = event.get("cat")?.as_str()?
+        if category != "gpu.dispatch" && category != "gpu.metal.command" {
+            continue
+        }
         let entry = event.get("name")?.as_str()?
         if entry != "linea_matmul_classify" && entry != "linea_matmul_classify_accelerated" {
             continue
@@ -2319,14 +2321,17 @@ fn runtime_configuration_matches(document: borrow json.Value, workload: borrow j
     let requested_float = workload.get("requested_float32_mode")?.as_str()?
     let resolved_float = workload.get("resolved_float32_mode")?.as_str()?
     let backend = workload.get("gpu_backend")?.as_str()?
-    .Some(compatible_matrix_provider(backend, request) && (requested_float == "auto" || requested_float == "software" || requested_float == "guarded") && (resolved_float == "software" || resolved_float == "guarded" || resolved_float == "native") && (backend == "vulkan" || (backend == "metal" && resolved_float != "native" && (requested_float == "auto" || requested_float == resolved_float))) && device.get("backend")?.as_str() == .Some(backend) && device.get("requested_matrix_provider")?.as_str() == .Some(request) && device.get("requested_float32_mode")?.as_str() == .Some(requested_float) && device.get("float32_mode")?.as_str() == .Some(resolved_float))
+    let resolved = device.get("resolved_matrix_provider")?.as_str()?
+    .Some(resolved_provider_matches(backend, request, resolved) && (requested_float == "auto" || requested_float == "software" || requested_float == "guarded") && (resolved_float == "software" || resolved_float == "guarded" || resolved_float == "native") && (backend == "vulkan" || (backend == "metal" && resolved_float != "native" && (requested_float == "auto" || requested_float == resolved_float))) && device.get("backend")?.as_str() == .Some(backend) && device.get("requested_matrix_provider")?.as_str() == .Some(request) && device.get("requested_float32_mode")?.as_str() == .Some(requested_float) && device.get("float32_mode")?.as_str() == .Some(resolved_float))
 }
 
 test "classifier evidence records the actual algorithm and rejects inference from geometry" {
-    defer let packed = json.parse(r#"{"traceEvents":[{"name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"packed_uint4","elements_per_thread":4}}]}"#).unwrap()
-    defer let scalar = json.parse(r#"{"traceEvents":[{"name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"scalar","elements_per_thread":1}}]}"#).unwrap()
-    defer let false_pack = json.parse(r#"{"traceEvents":[{"name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"packed_uint4","elements_per_thread":1}}]}"#).unwrap()
-    defer let inferred = json.parse(r#"{"traceEvents":[{"name":"linea_matmul_classify_accelerated","args":{"groups_x":1,"groups_y":1}}]}"#).unwrap()
+    defer let packed = json.parse(r#"{"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"packed_uint4","elements_per_thread":4}}]}"#).unwrap()
+    defer let scalar = json.parse(r#"{"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"scalar","elements_per_thread":1}}]}"#).unwrap()
+    defer let false_pack = json.parse(r#"{"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"packed_uint4","elements_per_thread":1}}]}"#).unwrap()
+    defer let inferred = json.parse(r#"{"traceEvents":[{"cat":"gpu.dispatch","name":"linea_matmul_classify_accelerated","args":{"groups_x":1,"groups_y":1}}]}"#).unwrap()
+    defer let unrelated = json.parse(r#"{"traceEvents":[{"cat":"metadata"},{"cat":"host","name":"linea_matmul_classify_accelerated","args":{"classifier_algorithm":"packed_uint4","elements_per_thread":4}}]}"#).unwrap()
+    testing.assert_eq(classifier_algorithms(borrow unrelated), .Some("none"), "only GPU dispatches contribute")?
     testing.assert_eq(classifier_algorithms(borrow packed), .Some("packed_uint4"), "actual packed algorithm")?
     testing.assert_eq(classifier_algorithms(borrow scalar), .Some("scalar"), "actual scalar algorithm")?
     testing.assert(classifier_algorithms(borrow false_pack).is_none(), "contradictory algorithm")?
@@ -2334,7 +2339,8 @@ test "classifier evidence records the actual algorithm and rejects inference fro
 }
 
 test "runtime configuration binds requested provider and resolved floating point mode" {
-    defer let trace = json.parse(r#"{"linea":{"gpu_devices":[{"backend":"metal","requested_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded"}]}}"#).unwrap()
+    let valid = r#"{"linea":{"gpu_devices":[{"backend":"metal","requested_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded","resolved_matrix_provider":"mps"}]}}"#
+    defer let trace = json.parse(valid).unwrap()
     let configurations = [
         r#"{"gpu_backend":"metal","provider_request":"mps","requested_float32_mode":"auto","resolved_float32_mode":"guarded"}"#,
         r#"{"gpu_backend":"metal","provider_request":"mps","requested_float32_mode":"guarded","resolved_float32_mode":"guarded"}"#,
@@ -2344,9 +2350,19 @@ test "runtime configuration binds requested provider and resolved floating point
         r#"{"gpu_backend":"vulkan","provider_request":"mps","requested_float32_mode":"auto","resolved_float32_mode":"guarded"}"#,
         r#"{"gpu_backend":"metal","provider_request":"mps"}"#,
     ]
+    defer let workload = json.parse(configurations[0]).unwrap()
+    let (prefix, suffix) = valid.split_once(",\"resolved_matrix_provider\":\"mps\"").unwrap()
+    defer let missing_text = fmt.render_owned("{prefix}{suffix}").unwrap()
+    defer let missing = json.parse(missing_text.view()).unwrap()
+    testing.assert(runtime_configuration_matches(borrow missing, borrow workload).is_none(), "missing resolution")?
+    for resolution in ["auto", "unknown", "generated", "vulkan"] {
+        defer let invalid_text = fmt.render_owned("{prefix},\"resolved_matrix_provider\":\"{resolution}\"{suffix}").unwrap()
+        defer let invalid = json.parse(invalid_text.view()).unwrap()
+        testing.assert(!runtime_configuration_matches(borrow invalid, borrow workload).unwrap_or(false), "invalid resolution")?
+    }
     for index in UInt64(0)..configurations.length() {
-        defer let workload = json.parse(configurations[index]).unwrap()
-        testing.assert_eq(runtime_configuration_matches(borrow trace, borrow workload).unwrap_or(false), index == 0, "runtime arithmetic configuration")?
+        defer let candidate = json.parse(configurations[index]).unwrap()
+        testing.assert_eq(runtime_configuration_matches(borrow trace, borrow candidate).unwrap_or(false), index == 0, "runtime arithmetic configuration")?
     }
 }
 
