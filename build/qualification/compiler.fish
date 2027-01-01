@@ -1,6 +1,10 @@
 # Capture the executable that will actually run. A development shell exposes
 # a launcher, whose bytes are independent of the compiler it selects.
 function qualification_compiler -a requested destination
+    if set -q LINEA_PROFILE_RUNTIME_SUMMARY; or set -q LINEA_PROFILE_RUNTIME_TRACE
+        echo 'Clear inherited LINEA_PROFILE_RUNTIME_SUMMARY and LINEA_PROFILE_RUNTIME_TRACE before qualification.' >&2
+        return 1
+    end
     if test -L "$requested"
         echo 'Use a regular compiler executable or the checkout launcher.' >&2
         return 1
