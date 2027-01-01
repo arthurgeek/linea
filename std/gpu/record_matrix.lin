@@ -1220,7 +1220,7 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
                 match mask {
                     Some(slot) => {
                         let excluded = (*jobs.slot(slot)).retain_output()?
-                        logits.zip(excluded, mask_logit)?.then_marked_softmax(axis)?
+                        logits.masked_softmax(excluded, axis)?
                     },
                     None => logits.softmax(axis)?,
                 }
@@ -1228,7 +1228,7 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
             AcceleratedMaskedRowSoftmax(args) => {
                 defer let logits = (*jobs.slot(args[0])).retain_output()?
                 let excluded = (*jobs.slot(args[1])).retain_output()?
-                logits.zip(excluded, mask_logit)?.then_marked_softmax(1)?
+                logits.masked_softmax(excluded, 1)?
             },
             SoftmaxBackward((gradient, probability, axis, _)) => {
                 defer let incoming = (*jobs.slot(gradient)).retain_output()?

@@ -119,6 +119,11 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
 }
 
 impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, Float32, rank] {
+    // Both recorded mask policies preserve the same device dependencies.
+    fn masked_softmax(sink self: Self, sink mask: Self, axis: UInt64) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, mask) {
+        self.zip(mask, mask_logit)?.then_marked_softmax(axis)
+    }
+
     /// Start a new chain with the same semantics as then_softmax.
     pub fn softmax(sink self: Self, axis: UInt64) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self) {
         self.start_softmax[0](axis, .Retained)
