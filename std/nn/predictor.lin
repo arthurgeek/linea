@@ -603,7 +603,11 @@ fn check_large_resident_predictions() -> Result[(), testing.Failure] {
                 inputs[row][col] = Float32((row * 11 + col * 17 + index * 31) % 73) / 64.0 - 0.5
             }
         }
-        let ties: ClassificationTie = if index % 2 == 0 { .First } else { .Last }
+        let ties: ClassificationTie = if index % 2 == 0 {
+            .First
+        } else {
+            .Last
+        }
         let expected = (&host.predict_batch(inputs, ties: ties)).unwrap()
         defer let classes = (&device.predict_resident(inputs, ties: ties)).unwrap()
         testing.assert_eq(classes.download_checked().unwrap(), expected, "large resident prediction changed a class")?
