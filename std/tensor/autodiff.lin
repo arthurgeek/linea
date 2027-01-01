@@ -2333,7 +2333,7 @@ impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, ran
         }
         let start = self.values.length()
         &self.reserve_node(plan.count)?
-        if plan.count != 0 && inner != 0 && self.host_policy.worker_limit() > 1 && plan.count / columns / product_minimum_rows(self.host_policy, inner, columns) >= 2 {
+        if product_partition(self.host_policy, plan.count, inner, columns).is_some() {
             let first = self.values.as_slice().subspan(a, plan.batches * rows * inner).unwrap()
             let second = self.values.as_slice().subspan(b, plan.batches * inner * columns).unwrap()
             match matmul_cpu_plain(mem.system(), first, second, plan.batches, rows, inner, columns, self.host_policy) {

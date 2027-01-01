@@ -83,6 +83,19 @@ fn product_minimum_rows(policy: task.Policy, inner: UInt64, columns: UInt64) -> 
     }
 }
 
+// The eager product and gradient tape both need at least two complete
+// worker grains. Decide before allocating a separate result for the tape.
+fn product_partition(policy: task.Policy, output_count: UInt64, inner: UInt64, columns: UInt64) -> Option[UInt64] {
+    if output_count == 0 || inner == 0 || columns == 0 || policy.worker_limit() <= 1 {
+        return .None
+    }
+    let minimum = product_minimum_rows(policy, inner, columns)
+    if output_count / columns / minimum < 2 {
+        return .None
+    }
+    .Some(minimum)
+}
+
 test "CPU replay partitions complete rows with independent grain sizes" {
     let policy = CpuPartition { minimum_elements = 12, elements_per_worker = 5 }
     let below = policy.resolve(11, 3, .Threads(3))
@@ -102,5 +115,10 @@ test "CPU replay partitions complete rows with independent grain sizes" {
     testing.assert(cpu_copy_rows.resolve(1, 1, .Threads(3)).policy == .Threads(3), "copy worker policy changed")?
     let optimizer = cpu_optimizer.resolve(1, 1, .Threads(3))
     testing.assert(optimizer.policy == .Threads(3) && optimizer.minimum_units_per_worker == 4096, "optimizer worker policy changed")?
-    testing.assert_eq(product_minimum_rows(.Automatic, 100, 100), UInt64(101), "automatic contraction grain")
+    testing.assert_eq(product_minimum_rows(.Automatic, 100, 100), UInt64(101), "automatic contraction grain")?
+    testing.assert(product_partition(.Threads(2), 0, 0, 0).is_none(), "empty output selected workers")?
+    testing.assert(product_partition(.Threads(2), 8, 0, 4).is_none(), "empty contraction selected workers")?
+    testing.assert(product_partition(.Sequential, 8, 3, 4).is_none(), "sequential product selected workers")?
+    testing.assert(product_partition(.Threads(2), 4, 3, 4).is_none(), "one row selected workers")?
+    testing.assert_eq(product_partition(.Threads(2), 8, 3, 4), .Some(UInt64(1)), "two complete rows lost their partition")
 }

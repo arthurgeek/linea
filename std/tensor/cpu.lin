@@ -1021,17 +1021,13 @@ impl[let rank: UInt64] Tensor[Float32, rank, Cpu[mem.SystemAllocator]] {
 // task combinator falls back to the caller if worker preparation is refused.
 fn matmul_cpu_plain[A: Allocator, T: CpuArithmetic + Owned + Shareable](allocator: A, left: mem.Slice[T], right: mem.Slice[T], batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: task.Policy) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
     let output_count = checked_product_count[T, T](left, right, batches, rows, inner, columns)?
-    let workers = policy.worker_limit()
-    if workers == 0 {
+    if policy == .Threads(0) {
         panic("tensor.batched_matmul_with_policy: worker limit must be positive")
     }
-    if output_count == 0 || !T.cpu_interleave_products() || inner == 0 || workers == 1 {
+    if !T.cpu_interleave_products() {
         return matmul_cpu_storage(allocator, left, right, batches, rows, inner, columns, cpu_identity[T])
     }
-    let output_rows = output_count / columns
-    let minimum = product_minimum_rows(policy, inner, columns)
-    let parallel = workers > 1 && output_rows / minimum >= 2
-    if !parallel {
+    let minimum = product_partition(policy, output_count, inner, columns) else {
         return matmul_cpu_storage(allocator, left, right, batches, rows, inner, columns, cpu_identity[T])
     }
     let allocated: Result[mem.Vec[T, A], mem.Oom] = mem.Vec.allocate(allocator, output_count)
