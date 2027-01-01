@@ -23,12 +23,9 @@ impl[let rank: UInt64] GradientTape[Float32, rank] {
         let parallel = !self.planning && input < self.nodes.length() && cpu_gelu.resolve(self.nodes[input].count, 1, self.host_policy).parallel()
         match kind {
             Relu => &self.record_pointwise(input, relu_with_derivative, .Activation(.Relu)),
-            Gelu => if parallel {
-                &self.parallel_gelu(input, kind)
-            } else {
-                &self.record_pointwise(input, gelu_with_derivative, .Activation(kind))
-            },
-            GeluAccelerated => if parallel {
+            // Both GELU policies record the requested kind and use the
+            // same Gaussian-CDF rule for the value and local derivative.
+            _ => if parallel {
                 &self.parallel_gelu(input, kind)
             } else {
                 &self.record_pointwise(input, gelu_with_derivative, .Activation(kind))

@@ -283,9 +283,8 @@ fn mark_gelu_pairs(code: mem.Slice[MatrixStep], bindings: UInt64, uses: mem.Slic
     for i in (bindings + 1)..count {
         let source = match copy(code[i].operation) {
             Activate((kind, slot)) => match kind {
-                Gelu => slot,
-                GeluAccelerated => slot,
-                _ => continue,
+                Relu => continue,
+                _ => slot,
             },
             _ => continue,
         }
@@ -1741,12 +1740,11 @@ impl GradientTape[Float32, 2] {
                     let dx = match rule {
                         Local => return .Err(.UnsupportedDerivative),
                         Activation(kind) => match kind {
-                            Gelu => &program.emit(.GeluBackward([dy, a]), node.shape)?,
-                            GeluAccelerated => &program.emit(.GeluBackward([dy, a]), node.shape)?,
                             Relu => {
                                 let slope = &program.emit(.Slope((kind, a)), node.shape)?
                                 &program.emit(.Multiply([dy, slope]), node.shape)?
                             },
+                            _ => &program.emit(.GeluBackward([dy, a]), node.shape)?,
                         },
                         InvertedDropout(_) => {
                             let slope = match copy(program.code[slots[i]].operation) {
@@ -2274,8 +2272,7 @@ fn replay_fixture[let width: UInt64](program: MatrixProgram, inout replay: Gradi
                 let (kind, source) = details
                 match kind {
                     Relu => &replay.map(source, relu_slope).unwrap(),
-                    Gelu => &replay.map(source, gelu_slope).unwrap(),
-                    GeluAccelerated => &replay.map(source, gelu_slope).unwrap(),
+                    _ => &replay.map(source, gelu_slope).unwrap(),
                 }
             },
             GeluBackward(pair) => {

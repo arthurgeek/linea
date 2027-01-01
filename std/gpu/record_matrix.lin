@@ -1306,8 +1306,7 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
                 let saved = (*jobs.slot(source)).retain_output()?
                 match kind {
                     Relu => saved.map(tensor.relu_slope)?,
-                    Gelu => saved.map(tensor.gelu_slope)?,
-                    GeluAccelerated => saved.map(tensor.gelu_slope)?,
+                    _ => saved.map(tensor.gelu_slope)?,
                 }
             },
             GeluBackward(pair) => {

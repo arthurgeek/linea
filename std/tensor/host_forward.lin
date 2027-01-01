@@ -516,8 +516,7 @@ impl CpuMatrixForwardPlan {
             MeanCrossEntropyBackward(_) => .Err(.UnsupportedDerivative),
             Slope((kind, source)) => match kind {
                 Relu => self.matrix_at(source).map(relu_slope).map_err(gradient_error),
-                Gelu => self.matrix_at(source).map(gelu_slope).map_err(gradient_error),
-                GeluAccelerated => self.matrix_at(source).map(gelu_slope).map_err(gradient_error),
+                _ => self.matrix_at(source).map(gelu_slope).map_err(gradient_error),
             },
             GeluBackward(pair) => host_gelu_backward(*self.matrix_at(pair[0]), *self.matrix_at(pair[1]), self.workers),
             Add(pair) => host_binary(*self.matrix_at(pair[0]), *self.matrix_at(pair[1]), .Add, self.workers),
@@ -562,8 +561,7 @@ impl CpuMatrixForwardPlan {
                 let input = self.matrix_at(source)
                 match kind {
                     Relu => input.map(relu).map_err(gradient_error),
-                    Gelu => host_gelu(*input, self.workers),
-                    GeluAccelerated => host_gelu(*input, self.workers),
+                    _ => host_gelu(*input, self.workers),
                 }
             },
             Softmax((source, axis, mask)) => {
