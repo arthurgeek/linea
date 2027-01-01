@@ -139,20 +139,33 @@ let indexed_checkpoint_version = "3-indexed"
 // Eight UInt64 progress words and the 32-byte data digest.
 let indexed_record_bytes = UInt64(8 * 8 + 32)
 
+// Both the planner and the decoder's offline validator use this layout.
+// The former must also reserve the largest allowed header. The latter has
+// the actual header and checks the complete archive extent separately.
+fn indexed_payload(parameters: UInt64, elements: UInt64) -> Option[(UInt64, UInt64)] {
+    let MaxMembers(members) = copy(json.ParseLimits.default().max_object_members)
+    // Four records per slot, progress and digest, plus __metadata__.
+    if parameters == 0 || parameters > (members - 3) / 4 || elements < parameters {
+        return .None
+    }
+    let fixed = indexed_record_bytes + parameters * 72
+    if elements > (UInt64.max - fixed) / 12 {
+        return .None
+    }
+    .Some((parameters * 4 + 2, fixed + elements * 12))
+}
+
 /// Check that a complete indexed checkpoint remains readable under the
 /// caller's byte limit. Reserve the largest admissible JSON header, including
 /// metadata, aliases, tensor descriptors and padding, before allocating
 /// any tensors. Three Float32 arrays per unique element hold the weight and
 /// both moments. Each slot also writes nine UInt64 optimizer group words.
 pub fn indexed_checkpoint_fits(parameters: UInt64, elements: UInt64, limit: UInt64) -> Bool {
-    let limits = json.ParseLimits.default()
-    let MaxMembers(members) = copy(limits.max_object_members)
-    // Four records per slot, progress and digest, plus __metadata__.
-    if parameters == 0 || parameters > (members - 3) / 4 || elements < parameters {
+    let (_, bytes) = indexed_payload(parameters, elements) else {
         return false
     }
-    let fixed = 8 + limits.max_input_bytes + indexed_record_bytes + parameters * 72
-    limit >= fixed && elements <= (limit - fixed) / 12
+    let header = 8 + json.ParseLimits.default().max_input_bytes
+    limit >= header && bytes <= limit - header
 }
 
 // Count only the exact metadata namespace reserved by a current format.
@@ -780,6 +793,14 @@ test "indexed checkpoint validates typed application and execution state before 
     testing.assert(invalid_write.is_err(), "invalid application state was encoded")?
     defer let bytes = original.indexed_checkpoint(contract, state, validate).unwrap().into_bytes().unwrap()
     defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    let (records, payload) = indexed_payload(1, 6).unwrap()
+    testing.assert_eq(records, archive.tensor_count(), "indexed record count drifted")?
+    testing.assert_eq(payload, archive.payload_bytes(), "indexed payload extent drifted")?
+    let limit = 8 + json.ParseLimits.default().max_input_bytes + payload
+    testing.assert(indexed_checkpoint_fits(1, 6, limit), "exact planning bound rejected")?
+    testing.assert(!indexed_checkpoint_fits(1, 6, limit - 1), "one-byte short planning bound admitted")?
+    testing.assert(indexed_payload(1, UInt64.max).is_none(), "overflowed indexed extent admitted")?
+    testing.assert(indexed_payload(2, 1).is_none(), "more slots than elements admitted")?
     defer let inspected = inspect_indexed_checkpoint[IndexedCheckpointFixture](archive, contract.application_schema).unwrap()
     testing.assert_eq(inspected.updates, UInt64(1), "inspected clock changed")?
     testing.assert_eq(inspected.parameter_count, UInt64(1), "inspected canonical parameter count changed")?

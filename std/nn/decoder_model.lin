@@ -163,9 +163,10 @@ impl DecoderArchitecture {
         }
         let indexed = kind == .Indexed
         let updates = if indexed {
-            // The planning bound reserves the largest admissible header.
-            // An existing archive has a known, fully validated extent.
-            if !indexed_checkpoint_fits(slots, elements, UInt64.max) || archive.tensor_count() != slots * 4 + 2 || archive.payload_bytes() != indexed_record_bytes + slots * 72 + elements * 12 {
+            let (records, bytes) = indexed_payload(slots, elements) else {
+                return .Err(.Contract)
+            }
+            if archive.tensor_count() != records || archive.payload_bytes() != bytes {
                 return .Err(.Contract)
             }
             let progress = inspect_indexed_progress(archive)?
