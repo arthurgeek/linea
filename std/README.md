@@ -1232,6 +1232,10 @@ error, mean squared error and root mean squared error, exposed as `mae`,
 Float64 residuals over all target entries and reject nonfinite values.
 Use `model.forward(batch)` for the finite outputs before classification.
 For repeated batches of the same shape, prepare `model.batch_predictor[rows]()`
+After a failed resident step, recovery reads the committed weights and
+optimizer state, releases the failed plan and opens a fresh device with
+the same execution identity. A failed readback, failed open or changed
+identity returns `Unavailable` with the committed clock.
 once and call `&predictor.forward(batch)`. Both operations return independent
 predictions whose logical shape comes from the model.
 The one-shot `model.predict(input)` prepares a new plan for that input.
