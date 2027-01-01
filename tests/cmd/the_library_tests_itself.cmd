@@ -3,15 +3,15 @@ The library tests itself. Only the named GPU outcomes vary with hardware;
 GPU marks a separately validated pass or skip. The summary counts non-GPU passes;
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
-  $ for part in $(seq 1 48); do
-  >     linea test "$LINEA_ROOT"/std --shard "$part/48" > shard || {
-  >         echo "library shard $part/48 failed" >&2
+  $ for part in $(seq 1 96); do
+  >     linea test "$LINEA_ROOT"/std --shard "$part/96" > shard || {
+  >         echo "library shard $part/96 failed" >&2
   >         cat shard >&2
   >         exit 1
   >     }
   >     cat shard >> out || exit 1
   > done
-  $ awk -v parts=48 -v expected=2959 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v parts=96 -v expected=2966 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -467,6 +467,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.skipping a directory's children leaves them out
   ok    fs.staged files preserve the last complete version on a publication conflict
   ok    fs.staged files reject a removed or substituted recovery entry
+  ok    fs.staged files reject truncation and equal-length in-place changes
   ok    fs.temporary names have a fixed ascii extent and a single terminator
   ok    fs.writing a file reports the bytes written
   ok    gpu.AdamW denominator separates invalid variance from finite bias correction overflow
@@ -481,7 +482,6 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits
   GPU   gpu.accelerated GELU replay preserves guarded values and bounds ordinary rounding
   GPU   gpu.accelerated causal softmax replay honors supplied mask and exceptional adjoint
-  GPU   gpu.accelerated layer normalization retains ordered exceptional row and adjoint results
   GPU   gpu.accelerated masked softmax preserves ordered finite row statistics
   GPU   gpu.accelerated softmax adjoint agrees with an independent row dot
   GPU   gpu.an arena handle copies rows directly without changing their bits
@@ -514,6 +514,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.gpu completion without a result preserves both queued consumers
   GPU   gpu.gpu completion without a result settles an unconsumed operation
   GPU   gpu.grouped gradient means preserve order shape and independently rounded values
+  GPU   gpu.indexed generation reads each argument and writes only the result
   GPU   gpu.layer normalization backward preserves subnormal upstream values across independently prepared states
   GPU   gpu.learning rate uses completed resident Adam steps without downloading moments
   GPU   gpu.managed attention cache prefill append reset and retained publication
@@ -616,6 +617,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.resident global clipping scales before squaring and avoids a vanishing multiplier
   GPU   gpu.resident gradient peak preserves first NaN in the historical fold order
   GPU   gpu.resident gradient peak preserves unaligned subnormal magnitude
+  GPU   gpu.resident layer normalization retains ordered exceptional row and adjoint results
   GPU   gpu.resident matrix normalization branches preserve their source through both pullbacks
   GPU   gpu.resident matrix program replays exact mean division and empty group adjoints
   GPU   gpu.resident matrix program replays planned axis sums and seeded adjoints
@@ -1937,6 +1939,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    nn.empty module stack is an identity with no parameters or random streams
   ok    nn.evaluation windows reject invalid geometry and keep sampled starts
   ok    nn.exact GELU differentiates biased negative input and zero
+  GPU   nn.external callback progress is independent of committed training progress
   ok    nn.failed recovery reports the last committed clock separately from preparation
   ok    nn.four sixteen-channel heads retain separate causal probabilities and gradients
   ok    nn.gradient profile distinguishes incomplete intervals and actual clipping
@@ -2015,6 +2018,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   nn.resident training plan validates a replacement model and device
   ok    nn.runtime causal head geometry matches static forward and seeded adjoints
   ok    nn.runtime-head Transformer block keeps static model values and gradients
+  GPU   nn.sampled classification retries across an epoch with the same complete checkpoint
   ok    nn.scalar sampled regression agrees with fixed and streamed targets
   ok    nn.scoped changing CPU batches agree exactly with direct supervised fit
   GPU   nn.scoped changing GPU batches agree exactly with direct supervised fit
@@ -2323,6 +2327,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    task.paired view workers split unequal units and preserve fallback order
   ok    task.releasing a client leaves its owner serving
   ok    task.releasing an owner joins its task
+  ok    task.run_on joins the result and inherits the requested loop
   ok    tensor.AdamW parameter group constructors validate defaults and explicit schedules
   ok    tensor.Biased GELU matches scalar bits for mixed lanes and a partial packet
   ok    tensor.CPU argmax refuses a plan for a different storage length
@@ -2336,6 +2341,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU concat copies complete and empty blocks with one output allocation
   ok    tensor.CPU concat validates each source length independently
   ok    tensor.CPU constructors infer matrices and copy slices without borrowing their data
+  ok    tensor.CPU constructors preserve every float word across bulk copies and tails
   ok    tensor.CPU forward plan accepts an unused output-shaped seed and retains input output
   ok    tensor.CPU forward plan applies broadcast strides without changing operand order
   ok    tensor.CPU forward plan copies irregular grouped rows and slices without reordering elements
@@ -2420,6 +2426,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.broadcast plan distinguishes the source length from the expanded length
   ok    tensor.broadcast zip expands a vector on the left over matrix rows
   ok    tensor.broadcast zip places an equal-shape result in the left allocator without copies
+  ok    tensor.bulk causal softmax preserves eager bits across worker and plane boundaries
   ok    tensor.bulk masked softmax preserves eager bits across packet boundaries and irregular masks
   ok    tensor.categorical sampling bounds a runtime choice before truncating mass
   ok    tensor.categorical sampling ranks ties and renormalizes the nucleus
@@ -2563,6 +2570,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.learning rate follows restored steps when minimizing a scalar quadratic
   ok    tensor.learning rate preserves the final nonzero cosine sample at large counts
   ok    tensor.learning rate reaches the peak once and clamps after cosine decay
+  ok    tensor.masked softmax folds exclusive scalar products and preserves observed scores
   ok    tensor.matrix product adjoints combine both uses of the same matrix
   ok    tensor.matrix product adjoints preserve batch isolation and contraction order
   ok    tensor.matrix program axis sums preserve ordered totals singleton zero and empty axes
@@ -2971,4 +2979,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2738 passed, 0 failed
+  non-GPU: 2743 passed, 0 failed

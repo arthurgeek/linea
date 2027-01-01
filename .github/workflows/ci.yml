@@ -231,7 +231,7 @@ jobs:
       - name: The library's own tests pass
         if: ${{ github.event_name == 'push' }}
         run: |
-          nix develop --command bash -ec 'for part in {1..48}; do echo "Library shard $part/48"; zig build run -- test std --shard "$part/48"; done'
+          nix develop --command bash -ec 'for part in {1..96}; do echo "Library shard $part/96"; zig build run -- test std --shard "$part/96"; done'
 
       # The examples', for the same reason and against the same hole: the suite
       # runs one of these as a case and compares its transcript, so a run that
@@ -314,9 +314,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sanitize == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # A 16-way library partition reached 13.9 GB in the third shard.
-    # Smaller compilation roots reduce peak memory at the cost of extra
-    # sequential builds. Keep ordinary case and runtime jobs independently bounded.
+    # Keep ordinary case and runtime jobs independently bounded.
     timeout-minutes: ${{ matrix.part == 'transcripts' && 300 || 75 }}
     strategy:
       fail-fast: false
@@ -552,7 +550,7 @@ jobs:
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nix develop --command bash -ec 'for part in {1..48}; do echo "Library shard $part/48"; zig build run --release=safe -- test std --shard "$part/48"; done'
+          nix develop --command bash -ec 'for part in {1..96}; do echo "Library shard $part/96"; zig build run --release=safe -- test std --shard "$part/96"; done'
 
       - name: Keep the newest checked libraries
         if: ${{ !cancelled() && steps.outcomes_restore.outcome == 'success' && steps.outcomes_restore.outputs.cache-hit != 'true' }}

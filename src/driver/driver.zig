@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
+const slow_tests = @import("../support/slow_tests.zig");
 
 /// Syntax-only dumps stay Debug-only. Semantic/native inspection is available
 /// in every compiler mode and is grouped separately in command help.
@@ -1884,6 +1885,40 @@ test "a command rejects an option that belongs to another" {
     };
     while (it.next()) |_| {}
     try testing.expectEqualStrings("check", it.problem.?.wrong_command.used_with);
+}
+
+test "slow: library shards select every declared test in transcript order" {
+    try slow_tests.skipUnlessRun();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var table: FileTable = .empty;
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const program = try loadFromDisk(gpa, testing.io, &table, &sink, &interner, "std", .tests, true, .entry);
+    const settled = try checkProgram(gpa, testing.allocator, &program, &interner, &sink, .tests);
+    try testing.expect(!sink.hasErrors());
+    const selected = try runner.selectCases(gpa, settled.res.tests, "");
+    const transcript = try std.Io.Dir.cwd().readFileAlloc(testing.io, "tests/cmd/the_library_tests_itself.cmd", gpa, .unlimited);
+    var lines = std.mem.splitScalar(u8, transcript, '\n');
+    var next: usize = 0;
+    for (0..96) |index| {
+        const part = (runner.Shard{ .index = index, .count = 96 }).select(selected);
+        try testing.expect(part.len != 0);
+        for (part) |case| {
+            while (lines.next()) |line| {
+                const prefix = "  ok    ";
+                if (!std.mem.startsWith(u8, line, prefix) and !std.mem.startsWith(u8, line, "  GPU   ")) continue;
+                try testing.expectEqualStrings(line[prefix.len..], case.qualified_name);
+                next += 1;
+                break;
+            } else return error.MissingLibraryTest;
+        }
+    }
+    try testing.expectEqual(settled.res.tests.len, next);
+    while (lines.next()) |line| {
+        try testing.expect(!std.mem.startsWith(u8, line, "  ok    ") and !std.mem.startsWith(u8, line, "  GPU   "));
+    }
 }
 
 test "a qualified payloadless variant records every namespace expression" {

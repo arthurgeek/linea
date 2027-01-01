@@ -639,10 +639,10 @@ test "test shards partition filtered names in transcript order" {
         try testing.expect(Shard.parse(invalid) == null);
 }
 
-test "test shards preserve every serial compilation root across 48 parts" {
+test "test shards preserve every serial compilation root across 48 and 96 parts" {
     // Reverse the input, filter out interleaved cases and leave a remainder
     // so that both shard widths are exercised.
-    var names: [107][24]u8 = undefined;
+    var names: [277][24]u8 = undefined;
     var cases: [names.len]Test = undefined;
     for (&cases, &names, 0..) |*case, *name, i| {
         const ordinal = cases.len - 1 - i;
@@ -660,18 +660,21 @@ test "test shards preserve every serial compilation root across 48 parts" {
     const selected = try selectCases(testing.allocator, &cases, "keep");
     defer testing.allocator.free(selected);
     const ordered = (Shard{ .index = 0, .count = 1 }).select(serial);
-    var next: usize = 0;
-    for (0..48) |index| {
-        const part = (Shard{ .index = index, .count = 48 }).select(selected);
-        for (part) |case| {
-            try testing.expect(next < ordered.len);
-            try testing.expectEqual(ordered[next].decl, case.decl);
-            try testing.expectEqual(ordered[next].expects_trap, case.expects_trap);
-            try testing.expectEqualStrings(ordered[next].qualified_name, case.qualified_name);
-            next += 1;
+    for ([_]usize{ 48, 96 }) |count| {
+        var next: usize = 0;
+        for (0..count) |index| {
+            const part = (Shard{ .index = index, .count = count }).select(selected);
+            try testing.expect(part.len != 0);
+            for (part) |case| {
+                try testing.expect(next < ordered.len);
+                try testing.expectEqual(ordered[next].decl, case.decl);
+                try testing.expectEqual(ordered[next].expects_trap, case.expects_trap);
+                try testing.expectEqualStrings(ordered[next].qualified_name, case.qualified_name);
+                next += 1;
+            }
         }
+        try testing.expectEqual(serial.len, next);
     }
-    try testing.expectEqual(serial.len, next);
 }
 
 test "case filters preserve source order and release selection allocations" {

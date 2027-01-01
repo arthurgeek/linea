@@ -277,7 +277,7 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         \\        run: |
         \\          .github/scripts/resource-log.sh follow & follower=$!
         \\          trap 'kill "$follower" 2>/dev/null || true' EXIT
-        \\          nix develop --command bash -ec 'for part in {1..48}; do echo "Library shard $part/48"; zig build run --release=safe -- test std --shard "$part/48"; done'
+        \\          nix develop --command bash -ec 'for part in {1..96}; do echo "Library shard $part/96"; zig build run --release=safe -- test std --shard "$part/96"; done'
     , try stepText(unit, "The library's own tests pass"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, "zig build example-tests "));
     try testing.expectEqualStrings(

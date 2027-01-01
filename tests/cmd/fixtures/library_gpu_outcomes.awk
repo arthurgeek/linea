@@ -118,7 +118,10 @@ BEGIN {
     gpu["gpu.dropout queued forward and backward share one mask or bypass both"] = 1
     gpu["gpu.accelerated GELU replay preserves guarded values and bounds ordinary rounding"] = 1
     gpu["gpu.accelerated causal softmax replay honors supplied mask and exceptional adjoint"] = 1
-    gpu["gpu.accelerated layer normalization retains ordered exceptional row and adjoint results"] = 1
+    gpu["nn.sampled classification retries across an epoch with the same complete checkpoint"] = 1
+    gpu["nn.external callback progress is independent of committed training progress"] = 1
+    gpu["gpu.indexed generation reads each argument and writes only the result"] = 1
+    gpu["gpu.resident layer normalization retains ordered exceptional row and adjoint results"] = 1
     gpu["gpu.dependent uniform zip preserves the rounded intermediate and weight"] = 1
     gpu["gpu.uniform zip program preserves three published rounded results"] = 1
     gpu["gpu.grouped gradient means preserve order shape and independently rounded values"] = 1
