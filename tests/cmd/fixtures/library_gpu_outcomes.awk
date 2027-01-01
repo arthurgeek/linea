@@ -227,6 +227,12 @@ BEGIN {
     for (name in gpu) named_gpu++
 }
 pending_blank && !/^[0-9]+ passed, / { bad = 1 }
+pending_skip {
+    pending_skip = 0
+    if ($0 == "        GPU device unavailable") next
+    bad = 1
+}
+/^        GPU device unavailable$/ { bad = 1 }
 substr($0, 7) in gpu {
     name = substr($0, 7)
     if (seen[name]++ || ($1 != "ok" && $1 != "SKIP")) {
@@ -241,13 +247,11 @@ substr($0, 7) in gpu {
     print "GPU   " name
     next
 }
-/^        GPU device unavailable$/ && pending_skip { pending_skip = 0; next }
 /^ok    / { observed++; observed_pass++ }
 /^(SKIP|FAIL)  / { bad = 1 }
 /^$/ {
     if (pending_blank) bad = 1
     pending_blank = 1
-    pending_skip = 0
     next
 }
 /^[0-9]+ passed, [0-9]+ failed(, [0-9]+ skipped)?$/ {
@@ -260,10 +264,10 @@ substr($0, 7) in gpu {
     if ($3 != 0 || total_skipped != skipped_gpu || observed != passed + total_skipped || observed_pass != passed) bad = 1
     next
 }
-{ pending_skip = 0; print }
+{ print }
 END {
     for (name in gpu) if (seen[name] != 1) bad = 1
-    if (summaries != (parts ? parts : 1) || observed != expected || pending_blank || bad) exit 1
+    if (summaries != (parts ? parts : 1) || observed != expected || pending_blank || pending_skip || bad) exit 1
     print ""
     print "non-GPU: " passed - (named_gpu - skipped_gpu) " passed, 0 failed"
 }
