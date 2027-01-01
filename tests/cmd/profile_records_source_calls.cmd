@@ -26,6 +26,14 @@ The nested call carries an invocation identity and the identity of its parent.
   $ test -n "$parent"
   $ grep '"name":"[^"]*leaf[^"]*"' nested.json | grep -q '"parent_call_id":'"$parent"'[,}]'
 
+The program status is independent of trace completeness. A full buffer
+must disclose the lost host event so the trace cannot imply full attribution.
+
+  $ LINEA_PROFILE_CAPACITY=1 linea profile -O3 nested.lin --trace bounded.json
+  [5]
+  $ grep -q '"dropped_events":1,"dropped_host_events":1,"dropped_gpu_events":0' bounded.json
+  $ grep -q '"dropped_events":0,"dropped_host_events":0,"dropped_gpu_events":0' nested.json
+
 An origin survives the recording call and can associate later invocation
 scopes with its source. Ordinary optimized code contains no runtime calls
 for these diagnostic operations.

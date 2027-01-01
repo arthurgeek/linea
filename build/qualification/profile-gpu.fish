@@ -15,7 +15,7 @@ set -l compiler (qualification_compiler "$argv[1]" "$destination"); or exit 2
 set -l trace "$destination/calibration.json"
 env LINEA_PROFILE_CAPACITY=64 LINEA_PROFILE_LABELS=1 "$compiler" profile -O3 runtime/tests/gpu_runtime/profile_calibration.lin --gpu --trace "$trace"; or exit 1
 jq -e --argjson required "$require_calibration" --argjson credits "$expected_credits" '
-    [.traceEvents[] | select(.cat == "gpu.dispatch")] as $gpu
+    [.traceEvents[] | select(.cat == "gpu.dispatch" or .cat == "gpu.metal.command")] as $gpu
     | [.linea.shader_images[].shader_hash] as $images
     | [.traceEvents[] | select(.cat == "gpu.calibration" and .args.valid)] as $clock
     | .linea.schema == 2 and .linea.dropped_host_events > 0
@@ -52,12 +52,21 @@ echo "GPU trace capacity and identity verified in $trace"
 set -l recorded "$destination/recorded.json"
 env LINEA_PROFILE_CAPACITY=4096 "$compiler" profile -O3 runtime/tests/gpu_runtime/profile_recorded_matrix.lin --gpu --trace "$recorded"; or exit 1
 jq -e '
-    [.traceEvents[] | select(.cat == "gpu.dispatch")] as $gpu
+    [.traceEvents[] | select(.cat == "gpu.dispatch" or .cat == "gpu.metal.command")] as $gpu
+    | [.traceEvents[] | select(.cat == "host.call" and .args.call_id > 0) | .args] as $spans
+    | ($spans | INDEX(.call_id | tostring)) as $calls
     | [.traceEvents[] | select(.cat == "host.call" and (.args.caller | contains("record_product")) and (.args.callee | contains(".matmul")))] as $origin
-    | .linea.dropped_host_events == 0 and .linea.dropped_gpu_events == 0
+    | .linea.runtime_gpu_only == false and .linea.dropped_events == 0
+      and .linea.dropped_host_events == 0 and .linea.dropped_gpu_events == 0
+      and ($spans | length) == ($calls | length)
+      and all($spans[]; .parent_call_id == 0 or
+          (.parent_call_id < .call_id and $calls[.parent_call_id | tostring] != null))
       and ($origin | length) == 1 and ($gpu | length) == 5
-      and ([$gpu[] | select(.name == "linea_matmul")] | length) == 3
-      and all($gpu[]; .args.origin_call_id == $origin[0].args.call_id)
+      and ([$gpu[] | select(.name == "linea_batched_matmul")] | length) == 3
+      and ([$gpu[] | select(.name == "linea_broadcast")] | length) == 2
+      and all($gpu[]; .args as $a | $calls[$a.call_id | tostring] as $live
+          | $live != null and $live.parent_call_id == $a.parent_call_id
+          and $a.origin_call_id == $origin[0].args.call_id)
 ' "$recorded" > /dev/null; or exit 1
 echo "Recorded GPU provenance verified in $recorded"
 
@@ -66,7 +75,8 @@ echo "Recorded GPU provenance verified in $recorded"
 set -l identities "$destination/identities.json"
 env LINEA_PROFILE_TIMESTAMPS=0 LINEA_PROFILE_CAPACITY=4096 LINEA_PROFILE_LABELS=1 "$compiler" profile -O3 runtime/tests/gpu_runtime/profile_calibration.lin --gpu --trace "$identities"; or exit 1
 jq -e --slurpfile baseline "$trace" '
-    [.traceEvents[] | select(.cat == "gpu.dispatch")] as $gpu
+    def dispatch: select(.cat == "gpu.dispatch" or .cat == "gpu.metal.command");
+    [.traceEvents[] | dispatch] as $gpu
     | [.traceEvents[] | select(.cat == "gpu.calibration")] as $clock
     | def geometry: [.name, .args.shader_hash, .args.groups_x, .args.groups_y, .args.workgroup_width, .args.push, .args.indirect];
     .linea.gpu_requested and .linea.gpu_timestamps_requested == false
@@ -75,7 +85,7 @@ jq -e --slurpfile baseline "$trace" '
       and ($clock | length) == 0
       and all($gpu[]; .args.valid_ticks == false and .args.timestamp_bits == 0
           and .args.device_id > 0 and .args.command_id > 0 and .args.submission_id > 0)
-      and ([$gpu[] | geometry] | sort) == ([$baseline[0].traceEvents[] | select(.cat == "gpu.dispatch") | geometry] | sort)
+      and ([$gpu[] | geometry] | sort) == ([$baseline[0].traceEvents[] | dispatch | geometry] | sort)
 ' "$identities" > /dev/null; or exit 1
 echo "GPU identity-only trace verified in $identities"
 

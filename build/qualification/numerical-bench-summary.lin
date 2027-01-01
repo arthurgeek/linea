@@ -51,6 +51,31 @@ fn resolved_provider_matches(backend: Str, requested: Str, resolved: Str) -> Boo
     compatible_matrix_provider(backend, requested) && compatible_matrix_provider(backend, resolved) && resolved != "auto" && (requested == "auto" || requested == resolved)
 }
 
+fn resolved_float_matches(backend: Str, requested: Str, resolved: Str) -> Bool {
+    if backend != "metal" && backend != "vulkan" {
+        return false
+    }
+    if requested != "auto" && requested != resolved {
+        return false
+    }
+    resolved == "software" || resolved == "guarded" || (backend == "vulkan" && resolved == "native" && requested == "auto")
+}
+
+test "Float32 execution modes honor explicit requests on both backends" {
+    for backend in ["metal", "vulkan"] {
+        for mode in ["software", "guarded"] {
+            testing.assert(resolved_float_matches(backend, mode, mode), "explicit mode")?
+            testing.assert(resolved_float_matches(backend, "auto", mode), "automatic resolution")?
+            testing.assert(!resolved_float_matches(backend, mode, "native"), "explicit mode became native")?
+        }
+        testing.assert(!resolved_float_matches(backend, "software", "guarded"), "software became guarded")?
+        testing.assert(!resolved_float_matches(backend, "guarded", "software"), "guarded became software")?
+        testing.assert(!resolved_float_matches(backend, "native", "native"), "native request is unsupported")?
+        testing.assert_eq(resolved_float_matches(backend, "auto", "native"), backend == "vulkan", "native capability")?
+    }
+    .Ok(())
+}
+
 test "matrix provider requests match their backend" {
     for backend in ["metal", "vulkan"] {
         testing.assert(compatible_matrix_provider(backend, "auto"), "auto")?
@@ -371,6 +396,85 @@ test "attention qualification rejects stale physical geometry and gradient-only 
     testing.assert(!attention_workload_valid(borrow gradient_only), "missing forward output")
 }
 
+fn matrix_workload_valid(config: borrow json.Value, operation: Str, family: Str) -> Bool {
+    let rows = manifest_value(config, "rows").unwrap_or(0)
+    let inner = manifest_value(config, "inner").unwrap_or(0)
+    let columns = manifest_value(config, "columns").unwrap_or(0)
+    let batches = manifest_value(config, "batches").unwrap_or(0)
+    if rows == 0 || inner == 0 || columns == 0 || batches == 0 || rows > 16384 || inner > 16384 || columns > 16384 || batches > 384 {
+        return false
+    }
+    if manifest_value(config, "output_elements") != .Some(rows * columns * batches) {
+        return false
+    }
+    if family == "batched" {
+        if operation == "batched-mm" || operation == "batched-mm-transposed" {
+            return rows == 256 && inner == 64 && columns == 256
+        }
+        if operation == "batched-values" {
+            return rows == 256 && inner == 256 && columns == 64
+        }
+        return operation == "batched-grad" && rows == 64 && inner == 256 && columns == 256
+    }
+    if family != "dense" || batches != 1 {
+        return false
+    }
+    var fields = operation.split("-").unwrap()
+    if &fields.next() != .Some("mm") {
+        return false
+    }
+    for extent in [rows, inner, columns] {
+        let field = &fields.next() else {
+            return false
+        }
+        if field.parse[UInt64]().unwrap_or(0) != extent {
+            return false
+        }
+    }
+    (&fields.next()).is_none()
+}
+
+test "matrix qualification binds the complete operation geometry" {
+    defer let dense = json.parse(r#"{"rows":1,"inner":3,"columns":2,"batches":1,"output_elements":2}"#).unwrap()
+    defer let missing = json.parse(r#"{"rows":1,"columns":2,"batches":1,"output_elements":2}"#).unwrap()
+    defer let batched = json.parse(r#"{"rows":256,"inner":64,"columns":256,"batches":6,"output_elements":393216}"#).unwrap()
+    testing.assert(matrix_workload_valid(borrow dense, "mm-1-3-2", "dense"), "dense product")?
+    testing.assert(!matrix_workload_valid(borrow missing, "mm-1-3-2", "dense"), "missing contraction extent")?
+    testing.assert(!matrix_workload_valid(borrow dense, "mm-1-4-2", "dense"), "substituted contraction extent")?
+    testing.assert(!matrix_workload_valid(borrow dense, "mm-1-3-2-1", "dense"), "extra dimension")?
+    testing.assert(matrix_workload_valid(borrow batched, "batched-mm-transposed", "batched"), "batched product")?
+    testing.assert(!matrix_workload_valid(borrow batched, "batched-values", "batched"), "different batched product")?
+    testing.assert(!matrix_workload_valid(borrow batched, "mm-256-64-256", "dense"), "hidden batch count")
+}
+
+fn gelu_workload_valid(config: borrow json.Value, paired: Bool) -> Bool {
+    let physical = manifest_value(config, "physical_windows") else {
+        return false
+    }
+    if physical == 0 || physical > 64 {
+        return false
+    }
+    let rows = physical * 256
+    let outputs = if paired {
+        UInt64(2)
+    } else {
+        1
+    }
+    let shape_matches = manifest_value(config, "rows") == .Some(rows) && manifest_value(config, "columns") == .Some(UInt64(1536)) && manifest_value(config, "batches") == .Some(UInt64(1))
+    shape_matches && manifest_value(config, "output_elements") == .Some(rows * 1536 * outputs)
+}
+
+test "GELU qualification binds physical windows and both output partitions" {
+    defer let single = json.parse(r#"{"physical_windows":8,"rows":2048,"columns":1536,"batches":1,"output_elements":3145728}"#).unwrap()
+    defer let paired = json.parse(r#"{"physical_windows":8,"rows":2048,"columns":1536,"batches":1,"output_elements":6291456}"#).unwrap()
+    defer let stale = json.parse(r#"{"physical_windows":32,"rows":2048,"columns":1536,"batches":1,"output_elements":6291456}"#).unwrap()
+    testing.assert(gelu_workload_valid(borrow single, false), "single output geometry")?
+    testing.assert(gelu_workload_valid(borrow paired, true), "paired output geometry")?
+    testing.assert(!gelu_workload_valid(borrow single, true), "missing gradient output")?
+    testing.assert(!gelu_workload_valid(borrow paired, false), "unexpected second output")?
+    testing.assert(!gelu_workload_valid(borrow stale, true), "eight windows cannot claim thirty-two")
+}
+
 fn normalization_workload_valid(config: borrow json.Value, operation: Str) -> Bool {
     let physical = manifest_value(config, "physical_windows") else {
         return false
@@ -660,17 +764,11 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     if rows == 0 || columns == 0 || batches == 0 || rows > row_limit || columns > 16384 || batches > 384 {
         return .None
     }
-    let elements = rows * columns * batches
-    let gelu = family == "gelu_pair" || (family == "scalable" && (operation == "gelu" || operation == "gelu-backward"))
+    let gelu = (family == "gelu_pair" && operation == "gelu-pair") || (family == "scalable" && (operation == "gelu" || operation == "gelu-backward"))
     let attention = family == "attention" && operation == "attention"
     let scalar = gelu || normalization || reduction
     if gelu {
-        let physical = manifest_value(borrow config, "physical_windows")?
-        if physical == 0 || physical > 64 || rows != physical * 256 || columns != 1536 || batches != 1 || expected != elements * (if family == "gelu_pair" {
-            UInt64(2)
-        } else {
-            1
-        }) {
+        if !gelu_workload_valid(borrow config, family == "gelu_pair") {
             return .None
         }
     } else if attention {
@@ -686,7 +784,7 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
             return .None
         }
     } else if family == "dense" || family == "batched" {
-        if expected != elements {
+        if !matrix_workload_valid(borrow config, operation, family) {
             return .None
         }
     } else {
@@ -1212,6 +1310,11 @@ fn trace_provider(document: borrow json.Value, evidence: ProviderEvidence) -> Op
     let backend = device.get("backend")?.as_str()?
     let requested = device.get("requested_matrix_provider")?.as_str()?
     let resolved = device.get("resolved_matrix_provider")?.as_str()?
+    let requested_float = device.get("requested_float32_mode")?.as_str()?
+    let float_mode = device.get("float32_mode")?.as_str()?
+    if !resolved_float_matches(backend, requested_float, float_mode) {
+        return .None
+    }
     if manifest_value(device, "device_id") != .Some(evidence.device_id) || evidence.native_backend != (backend == "metal") || !resolved_provider_matches(backend, requested, resolved) {
         return .None
     }
@@ -1225,11 +1328,14 @@ test "full trace binds the provider footer to the submitting device" {
     let prefix = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":["#
     let suffix = r#"]},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":-1,"push":[4,2,2,2]}}]}"#
     let headers = [
-        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan"}"#,
-        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto"}"#,
-        r#"{"device_id":2,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan"}"#,
-        r#"{"device_id":1,"backend":"metal","requested_matrix_provider":"auto","resolved_matrix_provider":"generated"}"#,
-        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"mps","resolved_matrix_provider":"vulkan"}"#,
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan","requested_float32_mode":"auto","float32_mode":"guarded"}"#,
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan","float32_mode":"guarded"}"#,
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan","requested_float32_mode":"auto"}"#,
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan","requested_float32_mode":"software","float32_mode":"guarded"}"#,
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto","requested_float32_mode":"auto","float32_mode":"guarded"}"#,
+        r#"{"device_id":2,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan","requested_float32_mode":"auto","float32_mode":"guarded"}"#,
+        r#"{"device_id":1,"backend":"metal","requested_matrix_provider":"auto","resolved_matrix_provider":"generated","requested_float32_mode":"auto","float32_mode":"guarded"}"#,
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"mps","resolved_matrix_provider":"vulkan","requested_float32_mode":"auto","float32_mode":"guarded"}"#,
     ]
     for index in UInt64(0)..headers.length() {
         let header = copy(headers[index])
@@ -1851,16 +1957,6 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     }
     let admitted = mps[2]
     let rejected = mps[1] + barrier[1]
-    let mps_observed = admitted + rejected
-    let requested = device.get("requested_matrix_provider")?.as_str()?
-    let float_mode = device.get("float32_mode")?.as_str()?
-    let resolved = device.get("resolved_matrix_provider")?.as_str()?
-    if !resolved_provider_matches(backend, requested, resolved) || (float_mode != "software" && float_mode != "guarded" && float_mode != "native") {
-        return .None
-    }
-    if resolved != "mps" && mps_observed != 0 {
-        return .None
-    }
     let products = ordered[1] + ordered[2] + accelerated[1] + accelerated[2] + tiled[0] + portable[0] + standalone
     if products == 0 || (expected.is_some() && expected != .Some(products)) {
         return .None
@@ -1874,6 +1970,7 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
         native_backend = backend == "metal",
         accelerated_only = has_rows || accelerated[1] != 0 || accelerated[2] != 0,
     }
+    let _ = trace_provider(borrow document, evidence)?
     if !provider_policy_matches(evidence, policy) {
         return .None
     }
@@ -1881,8 +1978,13 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
 }
 
 test "compact provider provenance rejects incomplete aggregate outcomes" {
-    let valid = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let valid = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     let evidence = runtime_provider_summary(valid, "accelerated").unwrap()
+    let (float_prefix, float_suffix) = valid.split_once(",\"requested_float32_mode\":\"auto\"").unwrap()
+    defer let missing_float = fmt.render_owned("{float_prefix}{float_suffix}").unwrap()
+    defer let mismatched_float = fmt.render_owned("{float_prefix},\"requested_float32_mode\":\"software\"{float_suffix}").unwrap()
+    testing.assert(runtime_provider_summary(missing_float.view(), "accelerated").is_none(), "missing float request")?
+    testing.assert(runtime_provider_summary(mismatched_float.view(), "accelerated").is_none(), "conflicting float resolution")?
     let (prefix, suffix) = valid.split_once("\"portable_product\":").unwrap()
     let extra = r#""row_product":{"unknown":"7","rejected":"0","admitted":"0"},"seeded_product":{"unknown":"3","rejected":"0","admitted":"0"},"#
     defer let standalone = fmt.render_owned("{prefix}{extra}\"portable_product\":{suffix}").unwrap()
@@ -1906,12 +2008,12 @@ test "compact provider provenance rejects incomplete aggregate outcomes" {
     testing.assert(runtime_provider_summary(auto_mps.view(), "accelerated").is_some(), "auto can resolve to MPS")?
     defer let auto_generated = fmt.render_owned("{before}\"requested_matrix_provider\":\"auto\",\"resolved_matrix_provider\":\"generated\"{after}").unwrap()
     testing.assert(runtime_provider_summary(auto_generated.view(), "accelerated").is_none(), "resolved generated cannot admit MPS")?
-    let rejected_mps = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"generated","resolved_matrix_provider":"generated","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"2000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"0"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"0"}}}]}}"#
+    let rejected_mps = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"generated","resolved_matrix_provider":"generated","requested_float32_mode":"auto","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"2000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"0"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"0"}}}]}}"#
     let (rejected_before, rejected_after) = rejected_mps.split_once("\"requested_matrix_provider\":\"generated\",\"resolved_matrix_provider\":\"generated\"").unwrap()
     defer let valid_rejected = fmt.render_owned("{rejected_before}\"requested_matrix_provider\":\"mps\",\"resolved_matrix_provider\":\"mps\"{rejected_after}").unwrap()
     testing.assert(runtime_provider_summary(valid_rejected.view(), "accelerated").is_some(), "MPS rejection evidence is complete")?
     testing.assert(runtime_provider_summary(rejected_mps, "accelerated").is_none(), "generated cannot execute even rejected MPS work")?
-    let interop = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"vulkan","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"native","vulkan_uuid":"0000000000000000000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"0","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"500","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let interop = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"vulkan","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"native","vulkan_uuid":"0000000000000000000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"0","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"500","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(interop, "accelerated").is_some(), "interop retires rejected MPS work through a signal-only Metal barrier")?
     testing.assert_eq(evidence.products, UInt64(1000), "logical products")?
     testing.assert(runtime_provider_summary(valid, "accelerated", expected: .Some(UInt64(1000))).is_some(), "complete selected work")?
@@ -1919,19 +2021,19 @@ test "compact provider provenance rejects incomplete aggregate outcomes" {
     testing.assert_eq(evidence.mps, UInt64(500), "actual MPS admissions")?
     testing.assert_eq(evidence.rejected, UInt64(500), "strict fallback")?
     testing.assert(runtime_provider_summary(valid, "strict").is_none(), "strict request cannot admit accelerated products")?
-    let wrong_topology = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"500"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let wrong_topology = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"0"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"500"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(wrong_topology, "accelerated", expected: .Some(UInt64(1000))).is_none(), "accelerated classifier cannot select a tiled product")?
-    let unknown_classifier = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"1","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let unknown_classifier = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"1","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(unknown_classifier, "accelerated").is_none(), "unknown_classifier")?
-    let wrong_outcome = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"499"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let wrong_outcome = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"499"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(wrong_outcome, "accelerated").is_none(), "wrong_outcome")?
     let missing_device = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[]}}"#
     testing.assert(runtime_provider_summary(missing_device, "accelerated").is_none(), "missing_device")?
-    let dropped = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":1,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let dropped = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":1,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(dropped, "accelerated").is_none(), "dropped")?
-    let no_summary = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":false,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let no_summary = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":false,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(no_summary, "accelerated").is_none(), "no_summary")?
-    let empty_registry = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"0000000000000000","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
+    let empty_registry = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","resolved_matrix_provider":"mps","requested_float32_mode":"auto","float32_mode":"guarded","metal_registry_id":"0000000000000000","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_barrier":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     testing.assert(runtime_provider_summary(empty_registry, "accelerated").is_none(), "empty_registry")
 }
 
@@ -2388,7 +2490,7 @@ fn runtime_configuration_matches(document: borrow json.Value, workload: borrow j
     let resolved_float = workload.get("resolved_float32_mode")?.as_str()?
     let backend = workload.get("gpu_backend")?.as_str()?
     let resolved = device.get("resolved_matrix_provider")?.as_str()?
-    .Some(resolved_provider_matches(backend, request, resolved) && (requested_float == "auto" || requested_float == "software" || requested_float == "guarded") && (resolved_float == "software" || resolved_float == "guarded" || resolved_float == "native") && (backend == "vulkan" || (backend == "metal" && resolved_float != "native" && (requested_float == "auto" || requested_float == resolved_float))) && device.get("backend")?.as_str() == .Some(backend) && device.get("requested_matrix_provider")?.as_str() == .Some(request) && device.get("requested_float32_mode")?.as_str() == .Some(requested_float) && device.get("float32_mode")?.as_str() == .Some(resolved_float))
+    .Some(resolved_provider_matches(backend, request, resolved) && resolved_float_matches(backend, requested_float, resolved_float) && device.get("backend")?.as_str() == .Some(backend) && device.get("requested_matrix_provider")?.as_str() == .Some(request) && device.get("requested_float32_mode")?.as_str() == .Some(requested_float) && device.get("float32_mode")?.as_str() == .Some(resolved_float))
 }
 
 test "classifier evidence records the actual algorithm and rejects inference from geometry" {
@@ -2587,7 +2689,7 @@ test "numerical report validation rejects incomplete or nonfinite results" {
 }
 
 test "qualified benchmark manifest refuses altered timing and mismatched measurement geometry" {
-    let manifest = r#"{"schema":4,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reference_runtime_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
+    let manifest = r#"{"schema":4,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"inner\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reference_runtime_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
     let csv = "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n"
     defer let valid = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1)
     testing.assert(valid.is_some(), "valid manifest accepted")?
