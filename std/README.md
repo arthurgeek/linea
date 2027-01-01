@@ -1166,8 +1166,23 @@ For command-line programs, flatten an `gpu.DeviceOptions` field into your
 arguments with `@cli.flatten`. Call `options.device.request()` to resolve
 `--cpu`, `--gpu` or `--device` to one request. The default is CPU and
 conflicting selections return a CLI error before training starts.
-`fit` and `fit_batches` consume and return the updated trainer. `evaluate`
-returns the typed classification report and `evaluate_batches` returns
+Choose the training call by how the data reaches the trainer. Each call
+uses the same model and optimizer. For a built-in loss, class labels select
+cross-entropy and continuous targets select mean squared error.
+
+| Data | Built-in loss | Custom continuous loss |
+|---|---|---|
+| Fixed arrays of sample rows | `fit` | `fit_objective` for feature matrices |
+| One checked logical batch | `fit_batch` | `fit_objective_batch` |
+| Callback fills row arrays | `fit_batches` | Return logical batches with `fit_stream` |
+| Callback lends logical batches | `fit_source` | `fit_stream` |
+| Epoch sampler selects rows | `fit_sampled` | `fit_sampled_with` |
+
+Use a scoped training session when the application controls each step.
+The ordinary fixed and streamed calls consume the trainer and return the
+updated trainer. Sampled training additionally reports recovery outcomes.
+
+`evaluate` returns the typed classification report and `evaluate_batches` returns
 aggregate metrics using the existing inference paths. The report's row count
 and class count are inferred from its inputs and the module's output shape.
 For a fixed batch of continuous targets, use
@@ -1254,11 +1269,9 @@ In the body, `&session.step_continuous(inputs, targets)` binds a new batch with
 the same logical shapes. The prepared session carries the target type, so an
 image cannot replace a sequence even when both occupy the same matrix shape.
 The trainer records the loss once for the whole scope.
-For changing batches, use `trainer.fit_batches(&sample, updates: n)`.
-The callback fills sample rows and either labels or continuous targets.
-A custom objective can use a borrowed source with `fit_stream`.
-The sampler receives the update index and mutable input and target matrices.
-Fill both matrices on every call. The trainer records the objective once,
+For changing arrays, use `trainer.fit_batches(&sample, updates: n)`.
+The callback receives the update index and mutable input and target arrays.
+Fill both arrays on every call. The trainer records the objective once,
 validates each target batch and refreshes both bindings before the update.
 The batch geometry stays fixed for the duration of the call.
 An exact checkpoint binds the objective that produced its optimizer moments.
