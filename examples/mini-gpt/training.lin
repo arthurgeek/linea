@@ -23,8 +23,6 @@ enum TrainError {
     Continuation,
 }
 
-alias DigestWords = hash.DigestWords
-
 @derive(Release)
 enum TrainingConfigIssue {
     Geometry,
@@ -43,7 +41,7 @@ struct TrainingConfig {
     split: UInt64,
     batch: nn.BatchGeometry,
     initialization_seed: UInt64,
-    initial_weights: Option[DigestWords],
+    initial_weights: Option[hash.DigestWords],
     sampling_seed: UInt64,
     dropout_seed: UInt64,
     dropout: Float32,
@@ -282,7 +280,7 @@ impl DecoderSession {
         if !config.accepts(dataset) || config.initial_weights.is_some() {
             return .Err(.Configuration)
         }
-        let DecoderModel { parameters, layers } = initialize_decoder(config.geometry, DecoderGroups.adamw(), seed: config.initialization_seed)?
+        let { parameters, layers } = initialize_decoder(config.geometry, DecoderGroups.adamw(), seed: config.initialization_seed)?
         defer let definition = layers
         let trainer = nn.SupervisedTrainer.new(parameters)?
         .Ok(.{
@@ -414,7 +412,7 @@ fn resume_decoder(config: TrainingConfig, dataset: Dataset, archive: safetensors
     architecture(config.geometry).check_archive(archive, parameter_names, .Indexed, archive_limit)?
     // Construct exact canonical names, shapes, groups and aliases. The
     // archive restore stages the complete new weights and moments.
-    let DecoderModel { parameters, layers } = build_decoder(config.geometry, DecoderGroups.adamw(), nn.ZeroParameterSource {})?
+    let { parameters, layers } = build_decoder(config.geometry, DecoderGroups.adamw(), nn.ZeroParameterSource {})?
     defer let definition = layers
     var source_contract = config.contract(dataset.digest, header.execution_identity.view())
     if continuation == .Numerical {
@@ -639,7 +637,7 @@ test "decoder sampler validates zero and trained cursor trajectories" {
 
 fn batch_entry_fixture(use_counts: Bool, physical: UInt64, effective: UInt64, explicit: Bool) -> Result[nn.SupervisedTrainer, TrainError] {
     let geometry = DecoderGeometry { vocabulary = test_vocabulary(), context = 3, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
-    let DecoderModel { parameters, layers } = initialize_decoder(geometry, DecoderGroups.adamw())?
+    let { parameters, layers } = initialize_decoder(geometry, DecoderGroups.adamw())?
     defer let decoder = layers
     defer let trainer = nn.SupervisedTrainer.new(parameters)?
     let dropout = tensor.Dropout.new(0.2).unwrap()

@@ -21,7 +21,7 @@ struct DecoderTrainingState {
     batch: nn.BatchGeometry,
     split: UInt64,
     initialization_seed: UInt64,
-    initial_weights: Option[DigestWords],
+    initial_weights: Option[hash.DigestWords],
     sampling_seed: UInt64,
     dropout_seed: UInt64,
     dropout_bits: UInt32,
@@ -31,7 +31,7 @@ struct DecoderTrainingState {
     cursor: UInt64,
     draws: UInt64,
     accepted: UInt64,
-    sampler_integrity: DigestWords,
+    sampler_integrity: hash.DigestWords,
     completed: UInt64,
 }
 
@@ -91,8 +91,8 @@ struct DecoderWeightsState {
     strict_numerics: Bool,
     strict_matrix: Bool,
     source_updates: UInt64,
-    initial_weights: Option[DigestWords],
-    source_digest: DigestWords,
+    initial_weights: Option[hash.DigestWords],
+    source_digest: hash.DigestWords,
     source_identity: String[mem.SystemAllocator],
 }
 
@@ -107,7 +107,7 @@ impl DecoderWeightsState {
             strict_matrix = config.arithmetic == .Strict,
             source_updates = updates,
             initial_weights = copy(config.initial_weights),
-            source_digest = DigestWords.from_digest(digest),
+            source_digest = hash.DigestWords.from_digest(digest),
             source_identity,
         })
     }
@@ -137,8 +137,6 @@ impl DecoderWeightsState {
     }
 }
 
-alias ArchiveKind = nn.DecoderArchive
-
 /// Results of archive admission, independent of device availability,
 /// dataset identity and the caller's authority to publish a new file.
 @copyable
@@ -151,7 +149,7 @@ struct ArchiveAdmission {
 
 @derive(Release)
 struct ModelInfo {
-    kind: ArchiveKind,
+    kind: nn.DecoderArchive,
     serialized_bytes: UInt64,
     values_verified: Bool,
     config: TrainingConfig,
@@ -177,7 +175,7 @@ impl ModelInfo {
     }
 }
 
-fn admit(archive: safetensors.Archive, geometry: DecoderGeometry, kind: ArchiveKind, verify_values: Bool) -> Result[(), nn.CheckpointError] {
+fn admit(archive: safetensors.Archive, geometry: DecoderGeometry, kind: nn.DecoderArchive, verify_values: Bool) -> Result[(), nn.CheckpointError] {
     let layout = architecture(geometry)
     if verify_values {
         let groups = DecoderGroups.adamw()
@@ -235,7 +233,7 @@ fn initialize_from_weights(config: TrainingConfig, dataset: Dataset, archive: sa
     if !config.accepts(dataset) || config.initial_weights.is_none() || config.geometry != info.config.geometry {
         return .Err(.Configuration)
     }
-    let DecoderModel { parameters, layers } = restore_model(info.config, archive, info.kind)?
+    let { parameters, layers } = restore_model(info.config, archive, info.kind)?
     defer let definition = layers
     let trainer = nn.SupervisedTrainer.new(parameters)?
     .Ok(.{ config = copy(config), digest = copy(dataset.digest), layers = definition, trainer, cursor = nn.WindowSampler.new(config.sampling_seed).unwrap(), completed = 0 })
@@ -259,7 +257,7 @@ test "weights export metadata restores identical parameters with a fresh clock" 
     testing.assert(!info.admission(archive.length() - 1).readable, "one-byte short weights limit admitted")?
     testing.assert(info.kind == .Weights && info.source_updates == 7 && info.digest == dataset.digest && info.identity.view() == "fixture/source", "weights metadata lost source provenance")?
     let digest = hash.sha256(payload.as_slice()).unwrap()
-    config.initial_weights = .Some(DigestWords.from_digest(digest))
+    config.initial_weights = .Some(hash.DigestWords.from_digest(digest))
     testing.assert_eq(copy(config.initial_weights).unwrap().digest(), digest, "import fingerprint was not preserved")?
     defer let initialized = initialize_from_weights(config, dataset, archive, info).unwrap()
     testing.assert_eq(initialized.completed, UInt64(0), "weights import resumed source updates")?

@@ -66,8 +66,6 @@ impl DecoderGroups {
     }
 }
 
-alias DecoderModel = nn.DecoderModel
-
 // The model defines the external archive names once. The library registers
 // the leaves, allocates the blocks and binds the tied table in that order.
 let parameter_names = nn.DecoderNames {
@@ -98,11 +96,11 @@ let initialization_deviation: Float64 = 0.02
 
 let initialization_stream: UInt64 = 2048
 
-fn build_decoder[S: nn.ParameterSource](geometry: DecoderGeometry, groups: DecoderGroups, sink source: S) -> Result[DecoderModel, nn.TrainingError] {
+fn build_decoder[S: nn.ParameterSource](geometry: DecoderGeometry, groups: DecoderGroups, sink source: S) -> Result[nn.DecoderModel, nn.TrainingError] {
     architecture(geometry).build(source, groups.matrix, groups.gain, names: parameter_names, deviation: initialization_deviation)
 }
 
-fn initialize_decoder(geometry: DecoderGeometry, groups: DecoderGroups, seed: UInt64 = 1337) -> Result[DecoderModel, nn.TrainingError] {
+fn initialize_decoder(geometry: DecoderGeometry, groups: DecoderGroups, seed: UInt64 = 1337) -> Result[nn.DecoderModel, nn.TrainingError] {
     build_decoder(geometry, groups, nn.SeededParameterSource.new(seed, first_stream: initialization_stream))
 }
 

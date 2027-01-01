@@ -166,7 +166,7 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
         Some(data) => .Some(safetensors.Archive.open(data.as_slice())?),
         None => .None,
     }
-    let source_digest: Option[DigestWords] = if initialize.is_some() {
+    let source_digest: Option[hash.DigestWords] = if initialize.is_some() {
         let digest = match read bytes {
             Some(data) => hash.sha256(data.as_slice()),
             None => .None,
@@ -174,7 +174,7 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
         let hash_words = digest else {
             return .Err(.Identity)
         }
-        .Some(DigestWords.from_digest(hash_words))
+        .Some(hash.DigestWords.from_digest(hash_words))
     } else {
         .None
     }
@@ -557,9 +557,9 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
 
 // Inspect and construct the canonical registry before transactionally
 // loading only model weights. The optimizer tensors are not decoded or restored.
-fn restore_model(config: TrainingConfig, archive: safetensors.Archive, kind: ArchiveKind) -> Result[DecoderModel, AppError] {
+fn restore_model(config: TrainingConfig, archive: safetensors.Archive, kind: nn.DecoderArchive) -> Result[nn.DecoderModel, AppError] {
     architecture(config.geometry).check_archive(archive, parameter_names, kind, archive_limit)?
-    let DecoderModel { parameters, layers } = build_decoder(config.geometry, DecoderGroups.adamw(), nn.ZeroParameterSource {})?
+    let { parameters, layers } = build_decoder(config.geometry, DecoderGroups.adamw(), nn.ZeroParameterSource {})?
     defer let definition = layers
     defer var model = parameters
     match kind {
@@ -638,7 +638,7 @@ fn generate_command(sink invocation: GenerationInvocation, request: PolicyReques
         io.line(encoded.view(), &diagnostics)?
     }
     if count == 1 {
-        let DecoderModel { parameters, layers } = model
+        let { parameters, layers } = model
         defer let definition = layers
         let token = nn.generate_token(parameters, definition, tokens.as_slice(), config.geometry.context, key, sampling, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
         var output = io.stdout()
