@@ -98,8 +98,14 @@ Compare conformance results and reproducible outputs between successive builds.
   supported layouts. MPS is an
   optional external provider behind `runtime/gpu_metal.c` and `runtime/gpu.c`.
   Metal can select it automatically. Vulkan uses it only on explicit request.
-  A rejected Vulkan MPS candidate signals the shared timeline without
-  computing a product. Verify actual provider identity, per-operand admission,
+  Vulkan interop prepares a signal-only Metal command and, when requested,
+  an MPS command before submitting the classifier. The final Vulkan command
+  waits on the signal from exactly one of them. Rejection uses the signal-only
+  command so the Vulkan fallback can proceed. A recoverable classifier read
+  failure also needs the signal to retire the accepted work, but the runtime
+  returns the failure and discards the result. Preparing the signal before
+  submission avoids depending on a new allocation at that point.
+  Verify actual provider identity, per-operand admission,
   seeded adjoints, unsupported geometry, device loss and allocation failure. Vulkan and Metal driver interfaces are platform
   dependencies. Neither requires an external numerical library.
   The GPU open path also checks the requested Float32 profile against device
