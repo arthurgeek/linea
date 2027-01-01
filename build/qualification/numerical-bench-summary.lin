@@ -1090,6 +1090,7 @@ test "offline raw comparison rejects forged reports and truncated outputs" {
 // manifest cannot turn an unexecuted Metal candidate into an admission.
 @(copyable, derive(Release))
 struct ProviderEvidence {
+    device_id: UInt64,
     admitted: UInt64,
     rejected: UInt64,
     mps: UInt64,
@@ -1181,14 +1182,55 @@ fn metal_interval(args: borrow json.Value, start_key: Str, end_key: Str) -> Opti
     .Some((start, end))
 }
 
-fn runtime_provider_evidence(trace: Str, runtime_only: Bool = true) -> Option[ProviderEvidence] {
+fn runtime_provider_evidence(trace: Str, require_identity: Bool = false) -> Option[ProviderEvidence] {
     // Runtime captures can contain more events than the ordinary JSON
     // document defaults. Keep an explicit bounded diagnostic input budget.
     let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
     defer let document = json.parse(trace, limits: limits) else |_| {
         return .None
     }
-    runtime_provider_document_evidence(borrow document, runtime_only)
+    let evidence = runtime_provider_document_evidence(borrow document)?
+    if require_identity {
+        let _ = trace_provider(borrow document, evidence)?
+    }
+    .Some(evidence)
+}
+
+// Match the runtime footer to the device that submitted the actual work.
+// An MPS-capable device need not admit any particular product.
+fn trace_provider(document: borrow json.Value, evidence: ProviderEvidence) -> Option[Str] {
+    let devices = document.get("linea")?.get("gpu_devices")?.elements()?
+    if devices.length() != 1 {
+        return .None
+    }
+    let device = borrow devices[0]
+    let backend = device.get("backend")?.as_str()?
+    let requested = device.get("requested_matrix_provider")?.as_str()?
+    let resolved = device.get("resolved_matrix_provider")?.as_str()?
+    if manifest_value(device, "device_id") != .Some(evidence.device_id) || evidence.native_backend != (backend == "metal") || !resolved_provider_matches(backend, requested, resolved) {
+        return .None
+    }
+    if resolved != "mps" && (evidence.admitted != 0 || evidence.rejected != 0) {
+        return .None
+    }
+    .Some(resolved)
+}
+
+test "full trace binds the provider footer to the submitting device" {
+    let prefix = r#"{"linea":{"schema":2,"runtime_gpu_only":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":["#
+    let suffix = r#"]},"traceEvents":[{"cat":"gpu.dispatch","name":"linea_batched_matmul","args":{"device_id":1,"submission_id":2,"command_id":3,"stage":0,"classifier_outcome":-1,"push":[4,2,2,2]}}]}"#
+    let headers = [
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan"}"#,
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"auto"}"#,
+        r#"{"device_id":2,"backend":"vulkan","requested_matrix_provider":"auto","resolved_matrix_provider":"vulkan"}"#,
+        r#"{"device_id":1,"backend":"metal","requested_matrix_provider":"auto","resolved_matrix_provider":"generated"}"#,
+        r#"{"device_id":1,"backend":"vulkan","requested_matrix_provider":"mps","resolved_matrix_provider":"vulkan"}"#,
+    ]
+    for index in UInt64(0)..headers.length() {
+        let header = copy(headers[index])
+        defer let trace = fmt.render_owned("{prefix}{header}{suffix}").unwrap()
+        testing.assert_eq(runtime_provider_evidence(trace.view(), require_identity: true).is_some(), index == 0, "full trace identity")?
+    }
 }
 
 @(derive(Release))
@@ -1219,9 +1261,8 @@ fn inspect_provider_events(document: borrow json.Value, runtime_only: Bool, inou
     defer var native_groups: mem.Vec[(UInt64, UInt64, UInt64, UInt64)] = mem.Vec.new()
     defer var classifiers: mem.Vec[(UInt64, UInt64, UInt64)] = mem.Vec.new()
     defer var vulkan_stages: mem.Vec[(UInt64, UInt64, UInt64)] = mem.Vec.new()
-    var evidence: ProviderEvidence = .{ admitted = 0, rejected = 0, mps = 0, products = 0, native_backend = false }
+    var evidence: ProviderEvidence = .{ device_id = 0, admitted = 0, rejected = 0, mps = 0, products = 0, native_backend = false }
     var dispatches = UInt64(0)
-    var trace_device = UInt64(0)
     for index in UInt64(0)..events.length() {
         let event = borrow events[index]
         let category = event.get("cat")?.as_str()?
@@ -1241,10 +1282,10 @@ fn inspect_provider_events(document: borrow json.Value, runtime_only: Bool, inou
         if device == 0 || submission == 0 || command == 0 || stage > UInt64(UInt32.max) || scope > 64 {
             return .None
         }
-        if trace_device != 0 && trace_device != device {
+        if evidence.device_id != 0 && evidence.device_id != device {
             return .None
         }
-        trace_device = device
+        evidence.device_id = device
         let outcome = args.get("classifier_outcome")?.as_int64() else |_| {
             return .None
         }
@@ -1544,7 +1585,10 @@ fn matrix_provider_fixture(trace: Str, backend: Str, provider: Str) -> Bool {
     let evidence = inspect_provider_events(borrow document, false, &fixture, collect: true) else {
         return false
     }
-    if evidence.native_backend != native {
+    let resolved = trace_provider(borrow document, evidence) else {
+        return false
+    }
+    if evidence.native_backend != native || (provider == "linea_mps_matrix_product") != (resolved == "mps") {
         return false
     }
     if provider == "generated" {
@@ -1688,7 +1732,7 @@ fn medium_matrix_provider_fixture(trace: Str) -> Bool {
     let evidence = inspect_provider_events(borrow document, true, &fixture, collect: true) else {
         return false
     }
-    if !evidence.native_backend || evidence.admitted != 28 || evidence.rejected != 14 || evidence.mps != 28 {
+    if trace_provider(borrow document, evidence) != .Some("mps") || !evidence.native_backend || evidence.admitted != 28 || evidence.rejected != 14 || evidence.mps != 28 {
         return false
     }
     &fixture.products.sort_by(|a, b| a.submission < b.submission)
@@ -1814,7 +1858,7 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     if products == 0 || (expected.is_some() && expected != .Some(products)) {
         return .None
     }
-    .Some(.{ admitted, rejected, mps = mps[2], products, native_backend = backend == "metal" })
+    .Some(.{ device_id = manifest_value(device, "device_id")?, admitted, rejected, mps = mps[2], products, native_backend = backend == "metal" })
 }
 
 test "compact provider provenance rejects incomplete aggregate outcomes" {
@@ -2468,6 +2512,7 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
             }
             let products = (warmup + measured) * group * products_per_sample
             let evidence = runtime_provider_document_evidence(borrow document)?
+            let _ = trace_provider(borrow document, evidence)?
             if !provider_evidence_matches(evidence, borrow record, workload.get("matrix_policy")?.as_str()?, products, backend) {
                 return .None
             }
@@ -2855,7 +2900,7 @@ fn main() -> UInt8 {
         } else if args.at(1) == .Some("--provider-summary") {
             runtime_provider_summary(trace.view(), policy)
         } else {
-            runtime_provider_evidence(trace.view())
+            runtime_provider_evidence(trace.view(), require_identity: true)
         }
         let evidence = resolved else {
             return 1
