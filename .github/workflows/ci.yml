@@ -169,6 +169,18 @@ jobs:
           trap 'kill "$follower" 2>/dev/null || true' EXIT
           nix develop .#cpu --command bash .github/scripts/cpu-only.sh "$RUNNER_TEMP/linea-cpu-only" "$PWD/zig-out/bin/linea"
 
+      - name: Check Linea worker counts under finite Linux CPU quotas
+        run: |
+          # The runner's own group can be unlimited. Limit just the probe,
+          # using transient scopes under the runner account.
+          probe="$RUNNER_TEMP/linea-cpu-only/parallelism"
+          test "$("$probe")" -ge 2
+          for quota in 50 150; do
+            count=$(systemd-run --user --scope --quiet --property="CPUQuota=$quota%" "$probe")
+            echo "CPU quota $quota%, Linea workers $count"
+            test "$count" -eq "$(( (quota + 99) / 100 ))"
+          done
+
       # A few seconds, and part of `test` below too; run first so a grammar
       # that stopped parsing a file fails before the hour the suite takes.
       - name: Editor grammar
