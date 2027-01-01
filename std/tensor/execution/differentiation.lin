@@ -103,6 +103,9 @@ impl Context {
 // The public result stays in the selected domain. The same typed recording
 // callback runs on the eager CPU tape or on a shape-only resident tape.
 impl Context {
+    /// The raw tape permits CPU-only operations. A resident request whose
+    /// reachable graph cannot be compiled returns Gradient(UnsupportedDerivative)
+    /// without downloading the inputs or evaluating the objective on the host.
     pub fn value_and_grad[let count: UInt64](self: Self, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
         self.differentiate_with(inputs, wrt, objective)
     }
@@ -431,7 +434,27 @@ fn verify_binding_edges(context: Context) -> Result[(), testing.Failure] {
     defer let expected = rule.mask_in(mem.system(), tensor.RandomKey.from_seed(42), [UInt64(1), 4]).unwrap().unwrap()
     testing.assert_eq(actual_mask.as_slice(), expected.values(), "replayed dropout mask")?
     defer let refused = context.value_and_grad([borrow input], 0, reset_objective)
-    testing.assert(match read refused { Err(Gradient(UnknownNode)) => true, _ => false }, "objective reset escaped identity validation")
+    testing.assert(match read refused { Err(Gradient(UnknownNode)) => true, _ => false }, "objective reset escaped identity validation")?
+
+    let result = context.value_and_grad([borrow batch], 0, log_sum_objective)
+    if context.is_gpu() {
+        defer let unsupported = result
+        testing.assert(match read unsupported { Err(Gradient(UnsupportedDerivative)) => true, _ => false }, "resident tape accepted unsupported log-softmax")?
+        defer let after = batch.snapshot().unwrap()
+        return testing.assert_eq(after.as_slice(), [Float32(1.0), 1.0, 1.0, 1.0].as_slice(), "refused objective changed the input")
+    }
+    let (value, derivative) = result.unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let scalar = value.snapshot().unwrap()
+    defer let dx = derivative.snapshot().unwrap()
+    testing.assert_close(scalar[0], -4.0 * Float32(4.0).ln(), .NativeF32(0.00001), "CPU log-softmax value")?
+    testing.assert_close(dx.as_slice(), [Float32(0.0), 0.0, 0.0, 0.0].as_slice(), .NativeF32(0.00001), "CPU log-softmax derivative")
+}
+
+fn log_sum_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let probabilities = &tape.log_softmax(inputs[0], 1)?
+    &tape.sum(probabilities)
 }
 
 fn squared_error(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 2]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {

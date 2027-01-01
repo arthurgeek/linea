@@ -88,10 +88,6 @@ rather than carrier observations, to establish native resource affinity.
 | [Borrowed tensor views](tensor/view.lin) | TensorView.from_slice, matrix_view, Tensor.view, dimensions, length, values, get, row, reshape | Observe existing contiguous host storage with checked logical dimensions. The rank is static and each extent may be dynamic. A nested array slice infers its width and row count. A view carries the original storage dependency through reshaping, indexing and row subspans. Invalid coordinates, mismatched element counts and overflowing shapes return None. Empty dimensions and scalar rank zero follow the owning tensor's shape rules. Operations allocate no storage; use the existing owning tensor operations when materialization is needed. |
 | [Shape-aware matrices](tensor/execution/shaped.lin) | Context.matrix, Context.matrix_batch, Matrix.from_array, MatrixBatch.from_array, matmul, transpose, scale, add, sum, softmax, Pointwise.run_matrix, Pointwise.run_batch, Matrix.to_array | Nested arrays infer static row and column extents, while a slice of rows keeps its static width and runtime row count. Both wrappers own the existing execution array; checking a dynamic owner returns it unchanged on refusal. Multiplication requires compatible inner dimensions, transpose exchanges the static extents in the existing storage domain, and compiled pointwise runs preserve extents. Fixed readback uses the existing host conversion or resident download. |
 
-On a Float32 execution array or fixed matrix, `scale` and `add` preserve
-the shape and device. Addition requires identical extents. `sum()` returns
-a rank-zero array on the same device. Use `total.item()?` to read its value
-on the host.
 | [Tiled outer execution](tensor/execution/outer.lin) | Context.outer_map, OuterCache.rebind, Context.prepare_outer_tiles, OuterFrame.map_into, map_simd_into, constant_into | Reuse tiled host coordinate vectors and lazily upload immutable axes once per successful rebind and selected device instance. A frame borrows its cache, so changing axes while a frame is usable is rejected. A failed rebind leaves the cache unavailable until a successful rebind. The same scalar kernel drives CPU and GPU traversal. The CPU writes a checked preallocated destination directly; GPU mapping explicitly transfers the completed result to that destination. Observed variants expose the compute completion boundary for diagnostics. |
 | [gpu](gpu/gpu.lin) | Device.open, Device.execution_identity, Device.take_storage_observation, Device.upload, Device.matrix, Arena.open, Arena.handle, Arena.reset, ArenaHandle, Storage, ArenaStorage, download, download_into, download_matrix, map, cast, zip_with, outer_map, elementwise, prepare_zip, prepare_outer, prepare_pipeline, prepare_pipeline_in, prepare_map, prepare_map_in, zip_deferred, matmul_deferred, outer_deferred, Deferred.map, Deferred.then_zip, Deferred.then_outer_map, Deferred.then_matmul_map, Deferred.then_reduce_map, Deferred.submit, matmul_map, reduce_map, submit_map, submit_gather_rows, Pending.zip, Pending.concat, Pending.zip_uniform, Pending.zip_uniform_retained, Pending.zip_uniform_pair, Pending.zip_uniform_triple, Pending.zip_uniform_pair_retained, Pending.zip_uniform_triple_retained, PendingInput.zip_uniform_pair, PendingInput.zip_uniform_triple, Pending.zip_compiled, zip_deferred_compiled, Pending.matmul, Pending.matmul_map, Pending.batched_matmul, Pending.batched_matmul_right_transposed, Pending.matmul_compiled, matmul_deferred_compiled, Pending.map, Pending.then_map_uniform_pair, Pending.then_masked_softmax, Pending.then_softmax_backward, mean_cross_entropy_pending, PendingAdamW.step, adamw_retained, FiniteCheck.new, FiniteCheck.including, FiniteCheck.submit, PendingFiniteCheck.wait, FiniteCheck.wait, Pending.retain_output, PendingInput.map, PendingInput.map_uniform_pair, PendingInput.reduce_axes_keep_dims, PendingInput.permute_axes, PendingInput.scatter_add_rows, PendingInput.wait, Pending.reshape, Pending.reshape_or_release, Pending.then_zip_retained, Pending.then_broadcast_zip_retained, Pending.then_broadcast_zip_pending, Pending.then_matmul_retained, Pending.then_batched_matmul_retained, Pending.then_gather_rows, Pending.then_broadcast_to, Pending.then_permute_axes, Pending.then_reduce_axes_keep_dims, Pending.then_scatter_add_rows, Pending.then_zip, Pending.then_matmul_map, Pending.then_reduce_map, Pending.wait; GpuError | Explicit typed device storage for std.tensor. An outer map applies an ordinary function to every pair from two device vectors and returns rows in row-major order. Typed maps, zips and outer maps infer their result element type from the callable. A pending chain can change element type at each stage, and waiting publishes its result in the original input's allocation domain. A deferred plan describes its operations before submission. The runtime can batch maps, binary maps, Cartesian maps, products and ordered reductions, and reuse private intermediate storage within and across recordings. Storage supports Float32, Float64, Int32, UInt32, Int64, UInt64 and Bool. A comparison can produce a resident Boolean mask for use in another dispatch. Signed comparisons use signed order. Checked integer operations require a proof that every operand is safe. Executing an integer shader that uses Int64 or UInt64 requires the device’s Int64 capability. Float64 arithmetic requires a device profile that preserves strict semantics. Use `gpu.compile_pointwise[Input, Output](body)` to select an admitted scalar expression once and reuse it across device tensors of different shapes and ranks. The expression and its helper calls run in one dispatch for nonempty tensors and allocate only the output tensor. The plan also works with `prepare_map` and `submit_map`. Use `gpu.compile_pointwise_chain[Input, Middle, Output](first, second)` with the two function names to compile them as one plan. The first result is passed directly into the second map as a scalar. Both stages need device admission. Unsupported pairs return `UnsupportedFunction`. Use `PendingInput.map_split(body)` for an admitted narrow scalar function returning a two-element array of Float32, Int32 or UInt32 results. It produces two saved dependencies of the same shape and allocation domain through one dispatch for nonempty tensors. Each result owns its storage and can feed independent resident operations. Use `gpu.compile_zip_map[L, R, M, T](zip, map)` for a binary operation followed by a scalar map in the same dispatch. The plan preserves the bits of the intermediate scalar without allocating an intermediate tensor. Use `gpu.elementwise(body)` for a reusable binary callable, `gpu.compile_map_reduce(map, combine)` for a mapped reduction, and `gpu.compile_matmul_map(body)` for a matrix product with an epilogue. Execute them with `run_zip` or `run`, or append them to a pending or deferred chain with `then_zip_compiled`, `then_reduce_compiled`, or `then_matmul_compiled`. Explicitly masked softmax omits excluded weights from its ordered compensated sum, including the correction. Excluded positions remain positive zero on invalid visible lines, and fully excluded lines return positive zeros. Upload/download preserve bits; no implicit transfers or CPU fallback. GPU waits and arena reset park the calling fiber. Arena limits charge actual device-memory commitments; reset retains blocks for reuse and requires exclusive access. Ordinary supported numerical functions run through the Vulkan/SPIR-V backend. See the [tensor guide](../docs/learn/15-gpu-tensors.md) and [device contracts](../docs/linea-semantics.md#device-tensors). |
 | [Tensor Fourier transforms](tensor/fft.lin) | fft_axes, ifft_axes, [rfft and irfft](tensor/real_fft.lin) | CPU complex transforms reuse two result buffers across distinct axes. Real transforms store only nonnegative frequencies. Supply the original axis length for a real inverse. |
@@ -498,6 +494,40 @@ Incompatible requests fail before device initialization. `execution_identity` re
 both the provider request and the resolved preference; operation traces
 report actual classifier admissions and product execution.
 
+`LINEA_GPU_NATIVE_FLOAT_MODE` controls Float32 image selection independently
+of matrix policy. Both backends accept `auto`, `software` and `guarded`.
+An explicit software request selects the software profile. A guarded
+request requires the guarded capability and selects that profile even on
+Vulkan devices supporting native subnormal preservation. Without guarded
+support the device request reports unavailable. Only automatic Vulkan
+selection can resolve to the native profile. The reported profile describes
+the device choice. Individual operations may require a software entry.
+
+### Choose tensor dimensions at the application boundary
+
+Open one `std.tensor.execution.Context` and use it for the inputs and
+operations that belong together. The shape determines which constructor
+to use. Each works on CPU and GPU.
+
+| Input | Constructor | Result |
+|---|---|---|
+| Fixed nested array | `context.matrix(rows)` | `Matrix[T, rows, columns]` |
+| Slice of fixed-width rows | `context.matrix_batch(rows)` | `MatrixBatch[T, columns]` |
+| Flat values with runtime extents | `context.input(values, shape)` | `Array[T, rank]` |
+
+For a fixed matrix, `left.matmul(right, on: context)?` checks the
+contracted dimension in the types. Use `context.matmul(left, right)?`
+for rank-two arrays. The context checks runtime extents and rejects
+operands from another device instance. A matrix's `as_array()` borrows
+the same storage when an operation needs a runtime shape.
+
+On a Float32 execution array or fixed matrix, `scale` and `add` preserve
+the shape and device. Addition requires identical extents. `sum()` returns
+a rank-zero array on the same device. Use `total.item()?` to read its value
+on the host. For example, center rows with `mean_keep_dims([UInt64(1)])`
+and `zip_broadcast` before taking a sum. Keep intermediate results in the
+context and use `snapshot()` only when the host needs their values.
+
 ## Overwrite a resident matrix range
 
 Use `gpu.overwrite_rows(&destination, source, first)` to copy all rows from
@@ -715,6 +745,13 @@ the forward dependencies of one output and a reverse pass seeded at
 that output. Release the resulting `MatrixProgram` after use. It owns
 instructions, shapes, slot numbers, reachable exclusion masks and
 dropout rules with their initial random keys.
+The eager CPU tape accepts operations outside this replay subset. For
+example, `Context.value_and_grad` can differentiate a raw tape containing
+`log_softmax` on CPU. A resident context returns
+`Gradient(UnsupportedDerivative)` when that operation is reachable from
+the objective. The caller retains its device inputs. The context does
+not download them to run the objective on CPU. Use `Context.differentiate`
+for the smaller typed objective interface shared across both devices.
 Reachable causal heads with the same square extent share one immutable
 mask binding. User-supplied masks and stochastic dropout bindings retain
 their individual slots.
@@ -990,6 +1027,12 @@ model. The reference Transformer uses this interface.
 `nn.CpuTrainingPlan` owns a reusable graph, binding registry, gradient storage
 and CPU trainer. Its `step` takes the model, named optimizer, target count
 and a callable which records the loss, then publishes one complete update.
+The CPU trainer stages every parameter's new weights and moments before
+publishing any of them. It retains a candidate array per parameter with
+three Float32 values per element, plus storage for the array handles.
+These arrays are reused across updates and released with the trainer.
+Gradient collection has separate storage. The first microbatch of each
+update copies its gradients into the accumulation buffers.
 `nn.SupervisedTrainer` owns a canonical model and its named optimizer together.
 Construct it from parameters with `new`, or from a compatible saved pair
 with `restore`. Its `fit` takes nested fixed-size input rows and a matching
@@ -1027,12 +1070,6 @@ geometry, dropout addressing and clipping apply to the effective update.
 The returned `IndexedFit.into_parts` transfers the trained parameters and,
 when requested, synchronized optimizer state. `IndexedFit.into_trainer`
 publishes the complete state as a `SupervisedTrainer` for another training
-The CPU trainer stages every parameter's new weights and moments before
-publishing any of them. It retains a candidate array per parameter with
-three Float32 values per element, plus storage for the array handles.
-These arrays are reused across updates and released with the trainer.
-Gradient collection has separate storage. The first microbatch of each
-update copies its gradients into the accumulation buffers.
 segment. `SupervisedTrainer.optimizer_state` lends the synchronized optimizer
 for inspection. Weight-only publication
 settles the optimizer and avoids device moment downloads. A refused segment
@@ -1195,6 +1232,10 @@ batch error. Retry with that model and the same sampler. Only a successful
 update advances the permutation, cursor and random state. If state recovery
 fails, `Unavailable(error, progress)` reports the last committed update and
 sample counts. Restore a model and its sampler together from a checkpoint.
+After a failed resident step, recovery reads the committed weights and
+optimizer state, releases the failed plan and opens a fresh device with
+the same execution identity. A failed readback, failed open or changed
+identity returns `Unavailable` with the committed clock.
 Preparation failures use the outer `TrainingError`. Applications that stop
 on any failure can call `.into_model()`. For custom loops, wrap
 materialization and the prepared step in `&sampler.with_next(&consume)`.
@@ -1232,10 +1273,6 @@ error, mean squared error and root mean squared error, exposed as `mae`,
 Float64 residuals over all target entries and reject nonfinite values.
 Use `model.forward(batch)` for the finite outputs before classification.
 For repeated batches of the same shape, prepare `model.batch_predictor[rows]()`
-After a failed resident step, recovery reads the committed weights and
-optimizer state, releases the failed plan and opens a fresh device with
-the same execution identity. A failed readback, failed open or changed
-identity returns `Unavailable` with the committed clock.
 once and call `&predictor.forward(batch)`. Both operations return independent
 predictions whose logical shape comes from the model.
 The one-shot `model.predict(input)` prepares a new plan for that input.
@@ -2445,6 +2482,11 @@ Moment buffers start at zero. Decay factors for averages lie in [0, 1),
 epsilon must be positive and weight decay nonnegative. All settings must
 be finite. On CPU the bias correction factors and square roots are evaluated in
 Float64 and rounded to Float32. Updates otherwise use Float32 arithmetic.
+The CPU workspace and allocation-free updates compute the same scalar
+candidate. The workspace retains candidates until all parameters pass
+validation. CPU and GPU share the moment, direction and decay equations.
+The GPU computes the denominator with device Float32 operations and
+reports an invalid stored variance through a nonfinite result.
 
 Save the rule and shape alongside `steps()`, `first_moment()` and
 `second_moment()`. These borrowed slices are empty for unused buffers.
@@ -2490,11 +2532,6 @@ chains directly. Use the retained form to keep the right producer
 available for another operation.
 The operation applies `body(left_value, right_value)` in that order.
 It consumes both arguments and returns a pending result in the left
-The CPU workspace and allocation-free updates compute the same scalar
-candidate. The workspace retains candidates until all parameters pass
-validation. CPU and GPU share the moment, direction and decay equations.
-The GPU computes the denominator with device Float32 operations and
-reports an invalid stored variance through a nonfinite result.
 allocation domain. Incompatible dimensions return `Shape`.
 
 For example, a reduction with dimensions `[batch, rows, 1]` can center
