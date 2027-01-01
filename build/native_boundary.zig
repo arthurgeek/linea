@@ -18,6 +18,8 @@ fn classify(path: Bytes) ?Bytes {
         std.mem.eql(u8, path, "src/sema/instantiate.zig")) return "authority";
     if (std.mem.eql(u8, path, "src/backend/gpu.zig") or
         std.mem.eql(u8, path, "src/backend/gpu_ranges.zig") or
+        std.mem.eql(u8, path, "src/driver/gpu.zig") or
+        std.mem.eql(u8, path, "src/driver/toolchain.zig") or
         std.mem.eql(u8, path, "build/gpu_hardware.zig") or
         std.mem.eql(u8, path, "build/gpu_metal_embed.zig")) return "device";
     if (std.mem.startsWith(u8, path, "src/backend/gpu/") and std.mem.endsWith(u8, path, ".zig")) return "device";

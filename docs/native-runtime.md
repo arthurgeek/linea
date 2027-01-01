@@ -16,7 +16,10 @@ Its exclusions cover independent test inputs, generated Tree-sitter output,
 the Zig dependency cache, local build products, other checkouts and the
 ignored measurement harness. It pins device generators, native sources,
 authority tables and complete library files containing foreign declarations
-or numerical policies. Zig token checks cover multiline declaration lookups
+or numerical policies. The reviewed device inputs include `src/driver/gpu.zig`
+and `src/driver/toolchain.zig`, which assemble Metal entries, select the
+lowering passes and validate the emitted arithmetic profiles. Zig token
+checks cover multiline declaration lookups
 and indirect references. The manifest requires review of changes to the
 pinned files. New embedded code still requires human review, particularly
 when its source is assembled dynamically.
