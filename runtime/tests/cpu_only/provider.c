@@ -101,6 +101,6 @@ int main(void) {
     assert(linea_gpu_outer_join(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     linea_gpu_close(0);
     linea_gpu_buffer_drop(0);
-    linea_gpu_submission_drop(0);
+    assert(linea_gpu_submission_drop(0) == -ENODEV);
     return 0;
 }
