@@ -634,7 +634,7 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     defer let record = json.parse(manifest) else |_| {
         return .None
     }
-    if manifest_value(borrow record, "schema") != .Some(UInt64(3)) || record.get("implementation")?.as_str() != .Some(copy(side)) || !record.get("numerical_qualification")?.as_bool().unwrap_or(false) || record.get("timing_text")?.as_str() != .Some(copy(csv)) {
+    if manifest_value(borrow record, "schema") != .Some(UInt64(4)) || record.get("implementation")?.as_str() != .Some(copy(side)) || !record.get("numerical_qualification")?.as_bool().unwrap_or(false) || record.get("timing_text")?.as_str() != .Some(copy(csv)) {
         return .None
     }
     defer let workload = manifest_text(borrow record, "workload_json")?
@@ -825,7 +825,7 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     let compiler = record.get("compiler_sha256")?.as_str()?
     let adapter = record.get("adapter_sha256")?.as_str()?
     let source = record.get("benchmark_source_sha256")?.as_str()?
-    let interpreter = record.get("python_interpreter_sha256")?.as_str()?
+    let reference_runtime = record.get("reference_runtime_sha256")?.as_str()?
     let binary = record.get("executable_sha256")?.as_str()?
     let version = record.get("implementation_version")?.as_str()?
     let trace_hash = record.get("provider_trace_sha256")?.as_str()?
@@ -833,11 +833,11 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
     if side == "linea" && (!sha256_text(trace_hash) || provider_binary != binary) {
         return .None
     }
-    if provider.length() == 0 || provider == "unknown" || !sha256_text(hardware.view()) || !sha256_text(input.view()) || !sha256_text(record.get("output_sha256")?.as_str()?) || !sha256_text(record.get("timing_sha256")?.as_str()?) || !sha256_text(binary) || !sha256_text(compiler) || !sha256_text(adapter) || !sha256_text(source) || !sha256_text(interpreter) || version.length() == 0 || (side == "linea" && version != revision.view()) {
+    if provider.length() == 0 || provider == "unknown" || !sha256_text(hardware.view()) || !sha256_text(input.view()) || !sha256_text(record.get("output_sha256")?.as_str()?) || !sha256_text(record.get("timing_sha256")?.as_str()?) || !sha256_text(binary) || !sha256_text(compiler) || !sha256_text(adapter) || !sha256_text(source) || !sha256_text(reference_runtime) || version.length() == 0 || (side == "linea" && version != revision.view()) {
         return .None
     }
     var builds = String.new()
-    "{compiler}/{adapter}/{source}/{interpreter}/{device_adapter}".fmt(&builds).unwrap()
+    "{compiler}/{adapter}/{source}/{reference_runtime}/{device_adapter}".fmt(&builds).unwrap()
     var executable = String.new()
     "{binary}/{version}/{provider}/{admissions}/{_rejections}/{trace_hash}/{provider_binary}".fmt(&executable).unwrap()
     .Some(.{ workload, hardware, physical_registry, physical_name, model, os, revision, input, builds, executable, numerical })
@@ -2484,7 +2484,7 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
         return .None
     }
     defer var device_adapter_path = String.new()
-    "{directory}/device-adapter.py".fmt(&device_adapter_path).unwrap()
+    "{directory}/device-adapter".fmt(&device_adapter_path).unwrap()
     if !matches_sha256(device_adapter_path.view(), record.get("device_adapter_sha256")?.as_str()?) {
         return .None
     }
@@ -2587,7 +2587,7 @@ test "numerical report validation rejects incomplete or nonfinite results" {
 }
 
 test "qualified benchmark manifest refuses altered timing and mismatched measurement geometry" {
-    let manifest = r#"{"schema":3,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","python_interpreter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
+    let manifest = r#"{"schema":4,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reference_runtime_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
     let csv = "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n"
     defer let valid = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1)
     testing.assert(valid.is_some(), "valid manifest accepted")?
