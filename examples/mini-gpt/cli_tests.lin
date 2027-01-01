@@ -126,7 +126,16 @@ test "archive requests reject independent errors before opening a checkpoint" {
     testing.assert(TrainingInvocation.decode(*derived_train(heads)).is_err(), "invalid attention geometry")?
     let inherited = ["train", "corpus", "checkpoint", "--resume", "missing", "--batch", "3", "--heads", "5"]
     defer let partial = parse_cli_test(inherited.as_slice())
-    testing.assert(TrainingInvocation.decode(*derived_train(partial)).is_ok(), "fresh defaults replaced inherited values")
+    testing.assert(TrainingInvocation.decode(*derived_train(partial)).is_ok(), "fresh defaults replaced inherited values")?
+    for archive in ["--resume", "--init-from"] {
+        for (field, value) in [("--width", "32768"), ("--context", "65536"), ("--feed", "1073741824"), ("--depth", "342")] {
+            let words = ["train", "corpus", "checkpoint", copy(archive), "missing", field, value]
+            defer let parsed = parse_cli_test(words.as_slice())
+            let result = TrainingInvocation.decode(*derived_train(parsed))
+            testing.assert(match result { Err(InvalidValue(text)) => text == "invalid model or training geometry", _ => false }, "impossible geometry reached archive inspection")?
+        }
+    }
+    .Ok(())
 }
 
 test "canonical CLI preserves inherited values and explicit default overrides" {

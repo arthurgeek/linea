@@ -23,6 +23,14 @@ and generation. The corpus is long enough for both regions at context 4.
   [64]
   $ grep -c 'must be divisible by --heads' refusal
   1
+  $ ./demo train missing-corpus bad --resume missing-model --context 65536 > refusal 2>&1
+  [64]
+  $ grep -c 'invalid model or training geometry' refusal
+  1
+  $ ./demo train missing-corpus bad --init-from missing-model --width 32768 > refusal 2>&1
+  [64]
+  $ grep -c 'invalid model or training geometry' refusal
+  1
   $ printf 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' > corpus
   $ ./demo train corpus first --device cpu --steps 1 --context 4 --depth 2 --width 4 --heads 2 --feed 8 --batch 1 --effective-batch 2 --export weights > first.log
   $ grep '^saved ' first.log
