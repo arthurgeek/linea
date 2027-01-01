@@ -192,6 +192,18 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ ./demo generate first ABC --device cpu --tokens 8 --seed 42 > checkpoint.sample
   $ ./demo generate weights ABC --device cpu --tokens 8 --seed 42 --buffered > weights.sample
   $ cmp checkpoint.sample weights.sample
+
+A reader that takes one byte and closes its pipe interrupts generation.
+Ignore SIGPIPE in the child so the command can report the write failure.
+
+  $ mkfifo continuation
+  $ (trap '' PIPE; exec ./demo generate first ABC --device cpu --tokens 256 --seed 42) > continuation 2> interrupted & producer=$!
+  $ dd if=continuation of=prefix bs=1 count=1 2>/dev/null
+  $ wait "$producer"
+  [1]
+  $ head -c 1 checkpoint.sample | cmp - prefix
+  $ grep -q BrokenPipe interrupted
+  $ rm continuation
   $ ./demo evaluate resumed corpus --device cpu --split 10 --training-probe corpus --profile --provenance eval.json > eval.log
   $ grep -c '^layer ' eval.log
   2
