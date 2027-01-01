@@ -728,9 +728,14 @@ struct IndexedCheckpointFixture {
     dropout_bits: UInt32,
 }
 
-fn indexed_checkpoint_fixture(group: tensor.ParameterGroup) -> Parameters {
-    var model = checkpoint_fixture(group)
-    let _ = &model.tie("shared.weight", "weight").unwrap()
+fn indexed_checkpoint_fixture(group: tensor.ParameterGroup, tied: Bool = true) -> Parameters {
+    var model = Parameters.new()
+    // Distinct, rectangular rows make transposition and slot ordering visible.
+    let weights = [[Float32(0.25), -0.5], [0.75, 0.125], [-0.625, 0.375]]
+    &model.register_rows("weight", weights, group).unwrap().release()
+    if tied {
+        let _ = &model.tie("shared.weight", "weight").unwrap()
+    }
     model
 }
 
@@ -742,7 +747,7 @@ test "indexed checkpoint validates typed application and execution state before 
     var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
         held.forward(&graph, bindings, input)
     }
-    let rows = [[Float32(0.25)], [-0.5]]
+    let rows = [[Float32(0.25), -0.5], [0.75, 0.125]]
     let labels = [UInt32(0), 1]
     defer let cpu: Option[gpu.Device] = .None
     defer let original = SupervisedTrainer.new(model).unwrap().fit(rows, labels, &forward, updates: 1, device: cpu).unwrap()
@@ -784,7 +789,7 @@ test "indexed checkpoint validates typed application and execution state before 
     testing.assert_eq(continued.optimizer.states()[0].second_moment(), original.optimizer.states()[0].second_moment(), "indexed second moment changed")?
     testing.assert_eq(continued.model.find("shared.weight"), .Some(UInt64(0)), "indexed alias changed")?
     testing.assert_eq(archive.metadata_count(prefix: "nn.state_dict.alias."), UInt64(1), "indexed alias metadata count")?
-    defer let wrong_model = SupervisedTrainer.restore_indexed_checkpoint(checkpoint_fixture(group), archive, contract, validate)
+    defer let wrong_model = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group, tied: false), archive, contract, validate)
     testing.assert(wrong_model.is_err(), "indexed alias omission accepted")?
     let rejected = SupervisedTrainer.restore_indexed_checkpoint(indexed_checkpoint_fixture(group), archive, contract, |saved: IndexedCheckpointFixture, updates: UInt64| saved.sampler_word == 7 && updates == 1)
     defer let rejected_state = rejected
@@ -869,7 +874,7 @@ test "indexed checkpoint validates typed application and execution state before 
     defer let unknown_record = &inference.load_indexed_checkpoint_weights(partial_archive, contract.application_schema, validate)
     testing.assert(unknown_record.is_err(), "unknown moment name accepted for inference")?
     testing.assert_eq(inference.values(0).unwrap()[0], initial_weight, "record refusal replaced weights")?
-    defer var missing_alias = checkpoint_fixture(other_group)
+    defer var missing_alias = indexed_checkpoint_fixture(other_group, tied: false)
     defer let alias_refusal = &missing_alias.load_indexed_checkpoint_weights(archive, contract.application_schema, validate)
     testing.assert(alias_refusal.is_err(), "inference accepted omitted canonical alias")?
     testing.assert_eq(missing_alias.values(0).unwrap()[0], initial_weight, "alias refusal replaced weights")?
