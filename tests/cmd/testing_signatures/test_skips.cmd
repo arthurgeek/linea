@@ -47,7 +47,14 @@ Skipped capabilities are counted separately, retain their reason and settle norm
   $ linea test "$root" --filter 'available passes' --shard 1/3 --deny-skips > pass
   $ grep -c '^1 passed, 0 failed$' pass
   1
-  $ for part in 1 2 3; do linea test "$root" --shard "$part/3" >> shards || :; done
+Each shard contains a failing test. Check its exit status independently
+before comparing the ordered results with the unsharded run.
+
+  $ for part in 1 2 3; do
+  >     status=0
+  >     linea test "$root" --shard "$part/3" >> shards || status=$?
+  >     test "$status" = 1 || exit 1
+  > done
   $ grep -E '^(ok|FAIL|SKIP) ' out > full.names
   $ grep -E '^(ok|FAIL|SKIP) ' shards > shard.names
   $ cmp full.names shard.names
