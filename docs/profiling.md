@@ -31,7 +31,14 @@ publishes the trace only after the stream closes successfully. A failed
 publication turns a successful program exit into status 1 and preserves
 an existing application error. Use a separate
 execution for this diagnostic and hash the executable before and after both
-runs. The trace footer marks `runtime_gpu_only: true`. It carries no
+runs. For paired numerical qualification, call `profile.record_executable()`
+after opening the device and require success. It records the SHA-256 of the
+running image obtained through `env.executable_identity()`. The verifier
+requires the footer's `executable_sha256` to match the manifest as well as
+the trace file digest. This detects accidental substitution. A mutable trace
+and manifest still require an independent trusted capture process.
+
+The trace footer marks `runtime_gpu_only: true`. It carries no
 compiler-instrumented source scopes or compiler shader manifest, so full
 source-attribution qualification refuses it. Timestamp-disabled captures
 also cannot qualify device interval timing.

@@ -1,4 +1,20 @@
+import std.env
+import std.hash
+
 extern fn linea_profile_enabled() -> UInt64
+
+extern fn linea_profile_record_executable(first: UInt64, second: UInt64, third: UInt64, fourth: UInt64) -> UInt64
+
+/// Bind a runtime GPU capture to the operating system's running image.
+/// Call after opening the device. A missing capture or an image that
+/// cannot be verified fails without recording an identity.
+pub fn record_executable() -> Bool {
+    let digest = env.executable_identity() else |_| {
+        return false
+    }
+    let words = hash.DigestWords.from_digest(digest)
+    linea_profile_record_executable(words.first, words.second, words.third, words.fourth) != 0
+}
 
 extern fn linea_profile_capture_origin() -> UInt64
 

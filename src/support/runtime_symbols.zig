@@ -603,6 +603,7 @@ const io_simulation = heldBy("io", "`io.Simulation` and the `io.World` its run l
 /// ([T-Extern]), so they are not repeated here.
 pub const runtime_functions = [_]Signature{
     .{ .symbol = "linea_profile_enabled", .parameters = &.{}, .result = .u64, .declared_by = heldBy("profile", "`profile.enabled`"), .profile_only = true, .migration_contract = .neutral },
+    .{ .symbol = "linea_profile_record_executable", .parameters = &.{ p(.u64), p(.u64), p(.u64), p(.u64) }, .result = .u64, .declared_by = heldBy("profile", "`profile.record_executable`"), .migration_contract = .neutral },
     .{ .symbol = "linea_profile_capture_origin", .parameters = &.{}, .result = .u64, .declared_by = heldBy("profile", "`profile.capture`"), .profile_only = true, .migration_contract = .neutral },
     .{ .symbol = "linea_profile_link_origin", .parameters = &.{p(.u64)}, .result = .u64, .declared_by = heldBy("profile", "`profile.link`"), .profile_only = true, .migration_contract = .neutral },
     .{ .symbol = "linea_gpu_ready", .parameters = &.{gpu_object}, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "published device tensor dependencies" } } },

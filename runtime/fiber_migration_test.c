@@ -641,6 +641,9 @@ static void check_runtime_gpu_profile(void) {
         assert(profile_runtime_gpu_open() == 0);
         assert(profile_runtime_gpu_open() == 0);
         assert(profile_gpu_enabled() && !profile_timestamps_enabled());
+        assert(linea_profile_record_executable(1, 2, 3, 4) == 1);
+        assert(linea_profile_record_executable(1, 2, 3, 4) == 1);
+        assert(linea_profile_record_executable(1, 2, 3, 5) == 0);
         struct profile_gpu_event event = {
             .entry = "linea_mps_matrix_product", .native_metal = 1,
             .classifier_outcome = 1, .submission = 1, .command = 1,
@@ -661,6 +664,7 @@ static void check_runtime_gpu_profile(void) {
     trace[bytes] = 0;
     assert(fclose(file) == 0);
     assert(strstr(trace, "\"runtime_gpu_only\":true"));
+    assert(strstr(trace, "\"executable_sha256\":\"0000000000000001000000000000000200000000000000030000000000000004\""));
     assert(strstr(trace, "\"name\":\"linea_mps_matrix_product\""));
     assert(strstr(trace, "\"dropped_events\":0"));
     assert(strstr(trace, "\"metal_host\":{"));

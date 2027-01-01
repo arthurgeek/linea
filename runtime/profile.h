@@ -14,6 +14,7 @@ void linea_profile_end(unsigned long identity, const char *file, const char *cal
 int linea_profile_close(void);
 int linea_profile_finish_runtime(int status);
 unsigned long linea_profile_enabled(void);
+uint64_t linea_profile_record_executable(uint64_t first, uint64_t second, uint64_t third, uint64_t fourth);
 unsigned long linea_profile_capture_origin(void);
 unsigned long linea_profile_link_origin(unsigned long origin);
 

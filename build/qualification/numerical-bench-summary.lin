@@ -2432,6 +2432,27 @@ test "runtime configuration binds requested provider and resolved floating point
     }
 }
 
+fn trace_executable_matches(document: borrow json.Value, binary: Str) -> Bool {
+    let footer = document.get("linea") else {
+        return false
+    }
+    let image = footer.get("executable_sha256") else {
+        return false
+    }
+    sha256_text(binary) && image.as_str() == .Some(copy(binary))
+}
+
+test "qualification requires the executable that recorded the provider trace" {
+    let binary = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    defer let captured = json.parse(r#"{"linea":{"executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#).unwrap()
+    defer let missing = json.parse(r#"{"linea":{}}"#).unwrap()
+    defer let malformed = json.parse(r#"{"linea":{"executable_sha256":42}}"#).unwrap()
+    testing.assert(trace_executable_matches(borrow captured, binary), "matching executable")?
+    testing.assert(!trace_executable_matches(borrow captured, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), "foreign executable")?
+    testing.assert(!trace_executable_matches(borrow missing, binary), "missing executable")?
+    testing.assert(!trace_executable_matches(borrow malformed, binary), "invalid executable type")
+}
+
 fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, side: Str, observations: UInt64, purpose: Str) -> Option[QualifiedPairIdentity] {
     defer var path = String.new()
     "{directory}/{source.prefix}-{pair}-{side}".fmt(&path).unwrap()
@@ -2500,6 +2521,9 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
         let backend = workload.get("gpu_backend")?.as_str()?
         let limits = json.ParseLimits { max_input_bytes = 268435456, max_nodes = 16000000, ..json.ParseLimits.default() }
         defer let document = json.parse(trace.view(), limits: limits) else |_| {
+            return .None
+        }
+        if !trace_executable_matches(borrow document, record.get("executable_sha256")?.as_str()?) {
             return .None
         }
         physical_device_document_matches(borrow document, registry, name, backend)?

@@ -6,6 +6,7 @@
 #include <errno.h>
 
 #include <fcntl.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -26,6 +27,7 @@ struct profile_host_event {
 };
 static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *trace_file;
+static char trace_executable[65];
 static int trace_parent = -1;
 static char *trace_path;
 static char trace_staging[64];
@@ -237,6 +239,7 @@ static int profile_open(const char *path, int gpu, const char *shader_manifest, 
     atomic_store(&trace_labels, gpu && !summary && labels && strcmp(labels, "1") == 0);
     atomic_store(&trace_identity, 0);
     trace_runtime_gpu_only = runtime_only;
+    trace_executable[0] = 0;
     trace_summary_only = summary;
     trace_shaders = shader_manifest;
     trace_path = destination;
@@ -352,6 +355,18 @@ struct profile_source profile_source_capture(void) {
 }
 
 unsigned long linea_profile_enabled(void) { return 1; }
+
+uint64_t linea_profile_record_executable(uint64_t first, uint64_t second, uint64_t third, uint64_t fourth) {
+    char image[sizeof(trace_executable)];
+    snprintf(image, sizeof(image), "%016" PRIx64 "%016" PRIx64 "%016" PRIx64 "%016" PRIx64,
+             first, second, third, fourth);
+    pthread_mutex_lock(&trace_lock);
+    const int accepted = trace_file && trace_runtime_gpu_only &&
+        (!trace_executable[0] || strcmp(trace_executable, image) == 0);
+    if (accepted) memcpy(trace_executable, image, sizeof(image));
+    pthread_mutex_unlock(&trace_lock);
+    return accepted ? 1 : 0;
+}
 unsigned long linea_profile_capture_origin(void) { return profile_source_capture().call_id; }
 unsigned long linea_profile_link_origin(unsigned long origin) {
     unsigned long *slot = profile_origin_slot();
@@ -662,7 +677,9 @@ int linea_profile_close(void) {
         if (i) fputc(',', file);
         trace_device(file, &trace_devices[i]);
     }
-    fputs("]}}\n", file);
+    fputc(']', file);
+    if (trace_executable[0]) fprintf(file, ",\"executable_sha256\":\"%s\"", trace_executable);
+    fputs("}}\n", file);
     int failed = ferror(file);
     if (fclose(file) != 0) failed = 1;
     // Publish a complete file once. A competing writer keeps its destination.

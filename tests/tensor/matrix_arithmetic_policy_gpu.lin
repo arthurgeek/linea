@@ -1,6 +1,7 @@
 import std.env
 import std.gpu
 import std.mem
+import std.profile
 import std.tensor
 
 fn main() -> UInt8 {
@@ -13,6 +14,9 @@ fn main() -> UInt8 {
             0
         },
         Err(_) => return 1,
+    }
+    if env.variable("LINEA_PROFILE_RUNTIME_TRACE").is_some() && !profile.record_executable() {
+        return 1
     }
     // Two planes of 256 by 512 by 512 reach the hardware selection threshold.
     // Every dot product contains one nonzero term, including the low bit of
