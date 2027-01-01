@@ -198,10 +198,15 @@ impl TrainingArtifacts {
             Err(error) => {
                 match read self.winner {
                     Some(file) => {
-                        if error.published {
-                            io.eprintln("best checkpoint retained beside {path.view()} as {file.recovery_name()} after publication failed to synchronize")
-                        } else {
-                            io.eprintln("previous best checkpoint retained beside {path.view()} as {file.recovery_name()}")
+                        match file.recovery_status() {
+                            Verified => if error.published {
+                                io.eprintln("best checkpoint retained beside {path.view()} as {file.recovery_name()} after publication failed to synchronize")
+                            } else {
+                                io.eprintln("previous best checkpoint verified and retained beside {path.view()} as {file.recovery_name()}")
+                            },
+                            MissingOrReplaced => io.eprintln("best checkpoint staging entry {file.recovery_name()} beside {path.view()} is missing or replaced"),
+                            Modified => io.eprintln("best checkpoint staging entry {file.recovery_name()} beside {path.view()} failed integrity verification"),
+                            Unverified => io.eprintln("could not verify best checkpoint staging entry {file.recovery_name()} beside {path.view()}"),
                         }
                     },
                     None => io.eprintln("best checkpoint staging failed before publication"),

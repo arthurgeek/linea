@@ -160,6 +160,15 @@ pub fn check_numbered_files[F: fn(index: UInt64) -> Bool](prefix: Path, suffix: 
     .Ok(())
 }
 
+/// A point-in-time check of a private recovery entry.
+@(copyable, derive(Release, Equatable))
+pub enum StagedRecovery {
+    Verified,
+    MissingOrReplaced,
+    Modified,
+    Unverified,
+}
+
 /// A recoverable file in the destination's directory. Each successful write
 /// atomically replaces this writer's previous version. Closing without
 /// publication preserves the latest complete version for recovery.
@@ -226,6 +235,32 @@ impl StagedFile {
         Str.from_bytes(self.private_name.as_slice().subspan(0, temporary_name_size - 1).unwrap()).unwrap()
     }
 
+    /// Check the name against the held descriptor and the contents against
+    /// the last staged digest. A failed read cannot establish recoverability.
+    pub fn recovery_status(self: Self) -> StagedRecovery {
+        let fd = copy(self.descriptor) else {
+            return .MissingOrReplaced
+        }
+        match self.check_identity(fd) {
+            Err(failure) => return match read failure.primary {
+                Some(Io(error)) => if error.category == .NotFound || error.category == .InvalidInput {
+                    .MissingOrReplaced
+                } else {
+                    .Unverified
+                },
+                _ => .Unverified,
+            },
+            Ok(_) => (),
+        }
+        match self.confirm_contents_at_name() {
+            Ok(_) => .Verified,
+            Err(failure) => match read failure.primary {
+                Some(Io(error)) => if error.category == .InvalidInput { .Modified } else { .Unverified },
+                _ => .Unverified,
+            },
+        }
+    }
+
     pub fn write(inout self: Self, parts: mem.Slice[mem.Slice[UInt8]]) -> Result[(), FsFailure] {
         &self.write_with(mem.system(), parts)
     }
@@ -275,6 +310,10 @@ impl StagedFile {
 
     fn confirm(self: Self, fd: Int32) -> Result[(), FsFailure] {
         self.check_identity(fd)?
+        self.confirm_contents_at_name()
+    }
+
+    fn confirm_contents_at_name(self: Self) -> Result[(), FsFailure] {
         // The retained writer is write-only. Reopen through the held parent
         // and verify the reader before trusting its contents.
         let opened = mem.open_at_fd(self.private_name, self.target.parent, .ReadExisting, 0)
@@ -930,15 +969,18 @@ test "staged files reject a removed or substituted recovery entry" {
     defer let owned = scratch_path()
     let path = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(path)
-    var file = StagedFile.new(path).unwrap()
+    defer var file = StagedFile.new(path).unwrap()
     defer var recovery = "/tmp/".to_owned().unwrap()
     &recovery.append(file.recovery_name()).unwrap()
     let private = Path.from_str(recovery.view()).unwrap()
     defer remove_scratch(private)
     &file.write(["original".as_bytes()].as_slice()).unwrap()
+    testing.assert(file.recovery_status() == .Verified, "complete staging file was not verified")?
     remove_file(private).unwrap()
+    testing.assert(file.recovery_status() == .MissingOrReplaced, "missing file reported recoverable")?
     let removed = &file.write(["next".as_bytes()].as_slice()).is_err()
     let _ = write_file(private, "foreign".as_bytes(), .CreateNew).unwrap()
+    testing.assert(file.recovery_status() == .MissingOrReplaced, "replacement reported recoverable")?
     let replaced = &file.write(["next".as_bytes()].as_slice()).is_err()
     let rejected = file.publish().is_err()
     testing.assert(removed, "recreated a missing staging entry")?
@@ -954,7 +996,7 @@ test "staged files reject truncation and equal-length in-place changes" {
         defer let owned = scratch_path()
         let path = Path.from_str(owned.view()).unwrap()
         defer remove_scratch(path)
-        var file = StagedFile.new(path).unwrap()
+        defer var file = StagedFile.new(path).unwrap()
         defer var recovery = "/tmp/".to_owned().unwrap()
         &recovery.append(file.recovery_name()).unwrap()
         let private = Path.from_str(recovery.view()).unwrap()
@@ -962,6 +1004,7 @@ test "staged files reject truncation and equal-length in-place changes" {
         &file.write(["orig".as_bytes(), "inal".as_bytes()].as_slice()).unwrap()
         let _ = write_file(private, changed.as_bytes(), .Replace).unwrap()
         let refused = &file.write(["next".as_bytes()].as_slice()).is_err()
+        testing.assert(file.recovery_status() == .Modified, "changed contents reported recoverable")?
         let rejected = file.publish().is_err()
         testing.assert(refused, "replacement ignored a content change")?
         testing.assert(rejected, "published altered contents")?
@@ -976,7 +1019,7 @@ test "a failed staged replacement retains its committed version" {
     defer let owned = scratch_path()
     let path = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(path)
-    var file = StagedFile.new(path).unwrap()
+    defer var file = StagedFile.new(path).unwrap()
     defer var recovery = "/tmp/".to_owned().unwrap()
     &recovery.append(file.recovery_name()).unwrap()
     let private = Path.from_str(recovery.view()).unwrap()
@@ -985,6 +1028,7 @@ test "a failed staged replacement retains its committed version" {
     defer let arena = mem.Arena.open(mem.system(), 0)
     let refusal = &file.write_with(arena.handle(), ["next".as_bytes()].as_slice())
     let failed = refusal.is_err()
+    testing.assert(file.recovery_status() == .Verified, "failed growth lost recovery status")?
     file.publish().unwrap()
     testing.assert(failed, "replacement ignored an allocation failure")?
     defer let saved = read_file(path, max_bytes: 8).settled().unwrap()
