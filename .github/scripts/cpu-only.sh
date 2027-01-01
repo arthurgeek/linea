@@ -169,17 +169,35 @@ if [[ $(uname -s) == Linux ]]; then
   test "$actual" -ge 1
   test "$actual" -le "$capacity"
   echo "Linux affinity allows $capacity CPUs, pinned CPU $first_cpu returned 1, unrestricted Linea parallelism $actual"
-  # Independently check the live limit on runners with a unified root mount.
-  if grep -qx '0::/' /proc/self/cgroup && [[ -r /sys/fs/cgroup/cpu.max ]]; then
-    read -r quota period < /sys/fs/cgroup/cpu.max
-    if [[ $quota != max ]]; then
-      bound=$(( (quota + period - 1) / period ))
-      if (( bound < capacity )); then capacity=$bound; fi
+  # Independently check the unified hierarchy on the standard Linux mount.
+  # The root itself can lack cpu.max even when a child has a finite quota.
+  group=$(sed -n 's/^0:://p' /proc/self/cgroup)
+  if [[ $group == /* && $group != *$'\n'* && $group != */../* && $group != */.. ]] &&
+      awk '$4 == "/" && $5 == "/sys/fs/cgroup" && / - cgroup2 / { found = 1 } END { exit !found }' /proc/self/mountinfo; then
+    checked=0
+    while :; do
+      control="/sys/fs/cgroup${group%/}/cpu.max"
+      if [[ -r $control ]]; then
+        read -r quota period < "$control"
+        echo "Live cgroup $group quota $quota/$period"
+        checked=1
+        if [[ $quota != max ]]; then
+          bound=$(( (quota + period - 1) / period ))
+          if (( bound < capacity )); then capacity=$bound; fi
+        fi
+      fi
+      if [[ $group == / ]]; then break; fi
+      group=${group%/*}
+      if [[ -z $group ]]; then group=/; fi
+    done
+    if (( checked )); then
+      test "$actual" -eq "$capacity"
+      echo "Live cgroup bound $capacity, Linea parallelism $actual"
+    else
+      echo 'Live cgroup quota check unavailable without a readable cpu.max'
     fi
-    test "$actual" -eq "$capacity"
-    echo "Live cgroup quota $quota/$period, Linea parallelism $actual"
   else
-    echo 'Live cgroup quota check unavailable without a readable unified root'
+    echo 'Live cgroup quota check unavailable without a standard unified mount'
   fi
 fi
 if test -n "$gpu_control_compiler"; then
