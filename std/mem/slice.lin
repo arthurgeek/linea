@@ -92,22 +92,10 @@ internal fn argument_bytes(i: UInt64) -> Option[Slice[UInt8]] {
     }
 }
 
-// An allocation identity is only comparable. Do not extend the lifetime of
-// the borrowed view or expose a raw host address to consumers.
-@(opaque, copyable, derive(Equatable))
-struct SnapshotBacking {
-    location: UInt64,
-}
-
 impl[T] Slice[T] {
     // Return how many elements the view holds.
     pub fn length(self: Self) -> UInt64 {
         self.len
-    }
-
-    // An opaque, comparable token has no storage access or liveness claim.
-    internal fn snapshot_backing(self: Self) -> SnapshotBacking {
-        .{ location = self.at }
     }
 
     /// True when both nonempty views observe exactly the same storage extent.

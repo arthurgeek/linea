@@ -43,18 +43,31 @@ impl[let columns: UInt64, let rows: UInt64] Prediction[Features[columns], rows] 
     }
 }
 
-/// Class predictions retained on the selected device. Checked download
-/// rejects the whole batch when any output row is nonfinite.
+/// Class predictions retained on the selected device. Both accessors
+/// reject the whole batch when any output row is nonfinite.
 @(opaque, derive(Release))
 struct ResidentPredictions[phantom let rows: UInt64] {
     indices: tensor.Vector[UInt32, gpu.Storage[UInt32]],
 }
 
+fn invalid_class(index: UInt32) -> Bool where carries() {
+    index == UInt32.max
+}
+
+fn any_invalid_class(left: Bool, right: Bool) -> Bool where carries() {
+    left || right
+}
+
 impl[let rows: UInt64] ResidentPredictions[rows] {
-    /// Low-level access for a resident consumer. UInt32.max marks a row
-    /// containing a nonfinite score and must be handled before indexing.
-    pub fn raw_indices(self: Self) -> borrow tensor.Vector[UInt32, gpu.Storage[UInt32]] where borrows(self) {
-        borrow self.indices
+    /// A resident consumer needs only the aggregate validity flag on
+    /// the host. Keep the indices on the device for the next operation.
+    pub fn indices(self: Self) -> Result[borrow tensor.Vector[UInt32, gpu.Storage[UInt32]], TrainingError] where borrows(.Ok: self) {
+        defer let invalid = gpu.reduce_map(self.indices, false, invalid_class, any_invalid_class)?
+        defer let flag = gpu.download(invalid)?
+        if flag[0] {
+            return .Err(.Nonfinite)
+        }
+        .Ok(borrow self.indices)
     }
 
     pub fn download_checked(self: Self) -> Result[[UInt32; rows], TrainingError] {
@@ -64,7 +77,7 @@ impl[let rows: UInt64] ResidentPredictions[rows] {
         }
         var classes: [UInt32; rows] = mem.filled(0)
         for row in UInt64(0)..rows {
-            if values[row] == UInt32.max {
+            if invalid_class(values[row]) {
                 return .Err(.Nonfinite)
             }
             classes[row] = values[row]
@@ -564,6 +577,8 @@ test "resident predictors remain reusable after rejected inputs" {
             defer let classes: ResidentPredictions[2] = .{ indices = gpu.classify_rows(logits, false).unwrap() }
             let checked = classes.download_checked()
             testing.assert(match read checked { Err(Nonfinite) => true, _ => false }, "resident nonfinite row escaped as a class")?
+            let resident = classes.indices()
+            testing.assert(match read resident { Err(Nonfinite) => true, _ => false }, "resident nonfinite row escaped through the indices")?
         },
         Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
         Err(_) => return testing.assert(false, "GPU opening failed"),
@@ -581,11 +596,11 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
     let a = [Float32(1.0), 0.0]
     let b = [Float32(0.0), 1.0]
     testing.assert_eq((&one.predict(a)).unwrap(), UInt32(0), "first prediction")?
-    let backing = one.download.as_slice().snapshot_backing()
     testing.assert_eq((&one.predict(b)).unwrap(), UInt32(1), "replayed input")?
     if device == .Gpu {
         testing.assert_eq(one.download.length(), UInt64(2), "resident prediction did not retain download storage")?
-        testing.assert(one.download.as_slice().snapshot_backing() == backing, "download allocation changed between same-shape predictions")?
+        // An allocator can recycle an address. Count requests through the
+        // same download path and refuse any allocation after the first.
         defer let log = testing.TestAllocator.open(mem.system(), fail_at: .Some(2)).unwrap()
         defer var scratch: mem.Vec[Float32, testing.TestHandle[mem.SystemAllocator]] = mem.Vec.new_in(log.handle())
         let active = mem.exchange(&one.inference.backend, .None).unwrap()
@@ -615,10 +630,10 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
                 None => panic("expected a resident device"),
             }
             testing.assert_eq(classes[0], UInt32(index % 2), "resident classification changed")?
+            testing.assert_eq(log.attempts(), UInt64(1), "resident logits allocated after warmup")?
+            testing.assert_eq(log.outstanding(), UInt64(1), "resident logits lost their backing")?
         }
         mem.exchange(&one.inference.backend, .Some(.Gpu(resident))).release()
-        testing.assert_eq(log.attempts(), UInt64(1), "resident logits allocated after warmup")?
-        testing.assert_eq(log.outstanding(), UInt64(1), "resident logits lost their backing")?
     }
     let inputs = [[Float32(-3.0), 0.5], [2.0, -1.0]]
     let feature_batch = features(inputs).unwrap()
@@ -632,8 +647,9 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
     if device == .Gpu {
         defer let classes = (&batch.predict_resident([copy(tied), copy(a)], ties: .Last)).unwrap()
         testing.assert_eq(classes.download_checked().unwrap(), [UInt32(1), 0], "resident classes changed tie policy")?
-        defer let downloaded = gpu.download(*classes.raw_indices()).unwrap()
-        testing.assert(downloaded.as_slice() == [UInt32(1), 0].as_slice(), "raw classes changed tie policy")?
+        let indices = classes.indices().unwrap()
+        defer let downloaded = gpu.download(*indices).unwrap()
+        testing.assert(downloaded.as_slice() == [UInt32(1), 0].as_slice(), "resident classes changed tie policy")?
     } else {
         defer let rejected = &batch.predict_resident([copy(a), copy(b)])
         testing.assert(rejected.is_err() && batch.is_available(), "CPU refusal invalidated predictor")?

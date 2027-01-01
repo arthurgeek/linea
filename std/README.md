@@ -1156,6 +1156,10 @@ returns an owned prediction whose `batch()` borrows the model's output shape.
 For feature outputs, `prediction.rows()` returns a fixed matrix with the
 width inferred from the model. Use `into_values()` to take the flat values
 in sample order.
+For GPU classification, `&predictor.predict_resident(inputs)` keeps the
+class indices on the device. Use `classes.indices()?` to borrow them for
+another device operation or `classes.download_checked()?` to copy them to
+the host. Both return `.Nonfinite` if any score in the batch is nonfinite.
 `trainer.evaluate_regression_batch`
 compares every position with the corresponding target. For repeated scoring,
 prepare `trainer.batch_predictor[rows]()` once and call
