@@ -64,7 +64,18 @@ let context = UInt64(64)
 
 let heads = UInt64(4)
 
+let width = UInt64(16)
+
+let vocabulary = UInt64(65)
+
 let mask_bytes = heads * context * context * 4
+
+// The two overlapping replays can retire ordinary buffers in a different
+// order. Account for one block's probability mask, its two residual masks
+// and one token scatter (row offsets including the sentinel, then indices).
+// Only the temporary bound admits this overlap. Retained backing still has
+// a single-mask allowance across all measured cycles.
+let overlap_bytes = mask_bytes + 2 * context * width * 4 + (vocabulary + 1 + context) * 4
 
 // Fixture budgets for the two decoder shapes, including the reusable pool.
 // Enforce these from the first cycle so warmup cannot hide unbounded growth.
@@ -92,7 +103,7 @@ fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32, i
         final_norm = "norm",
         output = "output",
     }
-    let dimensions = nn.DecoderDimensions { context, vocabulary = 65, width = 16, heads, layers }
+    let dimensions = nn.DecoderDimensions { context, vocabulary, width, heads, layers }
     let architecture = nn.DecoderArchitecture { dimensions = copy(dimensions), feed = 64, tied = true, activation = .Gelu, epsilon = 1e-5 }
     let group = tensor.ParameterGroup.adamw(learning_rate: 0.001, weight_decay: 0.0).unwrap()
     let source = nn.SeededParameterSource.new(1337, first_stream: 2048)
@@ -116,16 +127,19 @@ fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32, i
     // seed and one loss per physical batch.
     let words = elements * 3 + mask + 2 + batch.microbatches()
     io.println("start,{layers},{rate},{count},{start.live_bytes},{start.active_submissions},expected,{4 * words},parameters,{elements}").unwrap()
-    if start.live_bytes != 4 * words || start.active_submissions != 0 {
+    if start.live_bytes != 4 * words || start.active_submissions != 0 || start.interval_peak_live_bytes > retained_budget {
         return .Ok(false)
+    }
+    if start.interval_peak_allocated_bytes > peak {
+        peak = start.interval_peak_allocated_bytes
     }
     var observer = nn.IgnoreTrainingPhases {}
     for update in UInt64(0)..6 {
         let observed = &training.step_accumulated(
             inout [] |offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32], inout labels: mem.Vec[UInt32]| -> Result[(), StepError] {
                 for index in UInt64(0)..ids.length() {
-                    ids[index] = UInt32((offset + microbatch + index) % 65)
-                    labels[index] = UInt32((offset + microbatch + index + 1) % 65)
+                    ids[index] = UInt32((offset + microbatch + index) % vocabulary)
+                    labels[index] = UInt32((offset + microbatch + index + 1) % vocabulary)
                 }
                 .Ok(())
             },
@@ -136,7 +150,7 @@ fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32, i
         if sample.interval_peak_allocated_bytes > peak {
             peak = sample.interval_peak_allocated_bytes
         }
-        if !observed.is_finite() || sample.active_submissions != 0 || sample.live_bytes != start.live_bytes {
+        if !observed.is_finite() || sample.active_submissions != 0 || sample.live_bytes != start.live_bytes || sample.interval_peak_live_bytes > retained_budget {
             return .Ok(false)
         }
     }
@@ -169,7 +183,7 @@ fn main() -> Result[UInt8, nn.TrainingError] {
     var peak = UInt64(0)
     var excess = UInt64(0)
     var retained_limit = retained_budget
-    var excess_limit = peak_budget
+    var excess_limit = peak_budget - retained_budget
     for cycle in UInt64(0)..(warmup_cycles + 3) {
         for layers in [UInt64(1), 6, 1] {
             for rate in [Float32(0.0), 0.2] {
@@ -180,7 +194,7 @@ fn main() -> Result[UInt8, nn.TrainingError] {
                 }
                 let after = device.take_storage_observation()?
                 io.println("released,{cycle},{layers},{rate},{before.live_bytes},{after.live_bytes},{after.active_submissions},{after.allocated_bytes}").unwrap()
-                if after.live_bytes != before.live_bytes || after.active_submissions != 0 {
+                if after.live_bytes != before.live_bytes || after.active_submissions != 0 || after.interval_peak_live_bytes > retained_budget {
                     return .Ok(5)
                 }
                 if after.interval_peak_allocated_bytes > shape_peak {
@@ -203,14 +217,14 @@ fn main() -> Result[UInt8, nn.TrainingError] {
         }
         let retained = device.take_storage_observation()?.allocated_bytes
         io.println("totals,{cycle},{retained},{peak},{excess}").unwrap()
-        // Asynchronous retirement can change which scratch buffers are
-        // reusable. Allow one full mask of variation across the entire
-        // measured cycle, never an allowance per update or per layer.
+        // Freeze both limits once, across all shapes and remaining cycles.
         if cycle + 1 == warmup_cycles {
             if retained + mask_bytes < retained_budget {
                 retained_limit = retained + mask_bytes
             }
-            excess_limit = excess + mask_bytes
+            if excess + overlap_bytes < excess_limit {
+                excess_limit = excess + overlap_bytes
+            }
             io.println("limits,{retained_limit},{peak_budget},{excess_limit}").unwrap()
         }
     }
