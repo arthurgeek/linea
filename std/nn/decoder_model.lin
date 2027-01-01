@@ -295,16 +295,7 @@ fn check_decoder_slot(archive: safetensors.Archive, name: Str, shape: [UInt64; 2
     }
     defer let weight = state_tensor_name("model.", name)?
     check_decoder_weight(archive, weight.view(), shape, expected.is_some())?
-    defer let group = optimizer_key(name, "group")?
-    let words = archive.elements[UInt64, 1](group.view(), [UInt64(9)])?
-    if expected.is_some() {
-        let rule = copy(expected).unwrap().checkpoint_words()
-        for i in UInt64(0)..rule.length() {
-            if words.at(i).unwrap() != rule[i] {
-                return .Err(.Contract)
-            }
-        }
-    }
+    check_optimizer_group(archive, name, expected)?
     let elements = shape[0] * shape[1]
     for field in ["first", "second"] {
         defer let moment = optimizer_key(name, field)?

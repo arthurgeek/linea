@@ -87,6 +87,23 @@ fn optimizer_key(name: Str, field: Str) -> Result[String, mem.Oom] {
     fmt.render_owned("optimizer.{name}.{field}")
 }
 
+// Inspection and restore must agree on the complete rule and schedule.
+// A layout-only check still requires the named nine-word tensor.
+fn check_optimizer_group(archive: safetensors.Archive, name: Str, expected: Option[tensor.ParameterGroup]) -> Result[(), CheckpointError] {
+    defer let key = optimizer_key(name, "group")?
+    let words = archive.elements[UInt64, 1](key.view(), [UInt64(9)])?
+    let group = copy(expected) else {
+        return .Ok(())
+    }
+    let rule = group.checkpoint_words()
+    for i in UInt64(0)..rule.length() {
+        if words.at(i).unwrap() != rule[i] {
+            return .Err(.Contract)
+        }
+    }
+    .Ok(())
+}
+
 fn encode_checkpoint_state[T: json.Encode](state: T) -> Result[String, CheckpointError] {
     defer var encoded = String.new()
     let _ = json.encode(&encoded, state) else |error| {
@@ -465,14 +482,10 @@ impl SupervisedTrainer {
         &entries.reserve(parameters.length())?
         for slot in UInt64(0)..parameters.length() {
             let parameter = parameters.at(slot).unwrap()
-            defer let group_name = optimizer_key(parameter.name(), "group")?
             defer let first_name = optimizer_key(parameter.name(), "first")?
             defer let second_name = optimizer_key(parameter.name(), "second")?
             let group = parameter.group()
-            defer let words = archive.values[UInt64, 1](group_name.view(), [UInt64(9)])?
-            if words.as_slice() != group.checkpoint_words().as_slice() {
-                return .Err(.Contract)
-            }
+            check_optimizer_group(archive, parameter.name(), .Some(copy(group)))?
             defer var state = group.state_in(mem.system(), parameter.shape())?
             defer let first = archive.values[Float32, 1](first_name.view(), [state.first_moment().length()])?
             defer let second = archive.values[Float32, 1](second_name.view(), [state.second_moment().length()])?

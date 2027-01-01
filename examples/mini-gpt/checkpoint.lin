@@ -326,6 +326,20 @@ test "weights export metadata restores identical parameters with a fresh clock" 
         defer let rejected = resume_decoder(config, dataset, damaged, "fixture/initialized", .Exact)
         testing.assert(rejected.is_err(), "resume accepted an invalid progress word")?
     }
+    // Change each word of the final gain's optimizer group independently.
+    // Keep the tensor layout, weights, moments and training clock intact.
+    let group_start = end - 2 * config.geometry.width * 4 - 9 * 8
+    for field in UInt64(0)..9 {
+        defer var altered = mem.Vec.from_fn(raw.length(), [raw] |index| raw[index]).unwrap()
+        let offset = group_start + field * 8
+        altered[offset] = altered[offset] ^ 1
+        defer let damaged = safetensors.Archive.open(altered.as_slice()).unwrap()
+        layout.check_archive(damaged, parameter_names, .Indexed, archive_limit).unwrap()
+        defer let inspected = inspect_model(damaged, verify_values: true)
+        testing.assert(inspected.is_err(), "inspection accepted a changed optimizer group")?
+        defer let rejected = resume_decoder(config, dataset, damaged, "fixture/initialized", .Exact)
+        testing.assert(rejected.is_err(), "resume accepted a changed optimizer group")?
+    }
     // Change only a finite moment, leaving the zero clock intact.
     for distance in [UInt64(1), 2] {
         defer var altered = mem.Vec.from_fn(raw.length(), [raw] |index| raw[index]).unwrap()
