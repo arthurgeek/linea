@@ -487,11 +487,8 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     defer var artifacts = TrainingArtifacts.new()
     defer let direct = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 2, cpu_device, &progress, &profile, &artifacts).unwrap()
     defer let first = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 1, device, &progress, &profile, &artifacts).unwrap()
-    let identity = if exact {
-        "fixture-cpu"
-    } else {
-        "fixture-gpu"
-    }
+    defer let execution = nn.execution_identity("decoder-execution-1", device, config.workers).unwrap()
+    let identity = execution.view()
     // Compare live validation with a separately trained, published model.
     // On GPU the host parameters have not been refreshed before scoring.
     let DecoderSession { trainer, layers, cursor, config: _, completed: _, digest: _ } = DecoderSession.fresh(config, dataset).unwrap()
@@ -521,12 +518,29 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     let contract = config.contract(dataset.digest, identity)
     defer let bytes = first.trainer.indexed_checkpoint(contract, state, [config] |saved: DecoderTrainingState, clock: UInt64| saved.valid(config, clock)).unwrap().into_bytes().unwrap()
     defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    match read device {
+        Some(gpu_device) => {
+            let hardware = gpu_device.execution_identity().unwrap()
+            defer let fields = fmt.render_owned("/provider={hardware.matrix_provider}/resolved_provider={hardware.resolved_matrix_provider}/float32={hardware.float32_mode}/requested_float32={hardware.requested_float32_mode}/").unwrap()
+            testing.assert(identity.split_once(fields.view()).is_some(), "execution identity omitted device arithmetic")?
+            let (before, resolution) = identity.split_once("/resolved_provider=").unwrap()
+            let (_, rest) = resolution.split_once("/").unwrap()
+            defer let changed = fmt.render_owned("{before}/resolved_provider=other/{rest}").unwrap()
+            defer let refused = resume_decoder(config, dataset, archive, changed.view(), .Exact)
+            testing.assert(refused.is_err(), "exact resume accepted a changed provider resolution")?
+        },
+        None => (),
+    }
     if exact {
         var alternative = copy(config)
         alternative.numerics = .Strict
+        defer let different_numerics = resume_decoder(alternative, dataset, archive, identity, .Exact)
+        testing.assert(different_numerics.is_err(), "exact resume accepted changed numerics")?
+        alternative.numerics = config.numerics
         alternative.arithmetic = .Strict
-        defer let refused = resume_decoder(alternative, dataset, archive, "fixture-alternative", .Exact)
-        testing.assert(refused.is_err(), "exact resume accepted a changed numerical policy")?
+        defer let different_matrix = resume_decoder(alternative, dataset, archive, identity, .Exact)
+        testing.assert(different_matrix.is_err(), "exact resume accepted changed matrix arithmetic")?
+        alternative.numerics = .Strict
         defer let migrated = resume_decoder(alternative, dataset, archive, "fixture-alternative", .Numerical).unwrap()
         testing.assert(migrated.config.numerics == .Strict && migrated.config.arithmetic == .Strict, "explicit continuation lost policy")?
         testing.assert_eq(migrated.completed, first.completed, "continuation clock")?
