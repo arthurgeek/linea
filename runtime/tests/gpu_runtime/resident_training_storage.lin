@@ -66,6 +66,14 @@ let heads = UInt64(4)
 
 let mask_bytes = heads * context * context * 4
 
+// Fixture budgets for the two decoder shapes, including the reusable pool.
+// Enforce these from the first cycle so warmup cannot hide unbounded growth.
+let retained_budget = UInt64(3 * 1024 * 1024)
+
+let peak_budget = UInt64(4 * 1024 * 1024)
+
+let warmup_cycles = UInt64(12)
+
 fn check_decoder(execution: Option[gpu.Device], layers: UInt64, rate: Float32, inout peak: UInt64) -> Result[Bool, nn.TrainingError] {
     let device = match read execution {
         Some(selected) => borrow selected,
@@ -155,16 +163,19 @@ fn main() -> Result[UInt8, nn.TrainingError] {
             return .Ok(2)
         }
     }
-    // Warm both shapes and dropout configurations twice before checking
-    // that the pool stays within a fixed budget. Return to the initial shape.
+    // Different submission retirement orders can populate the pool with
+    // new buffer sizes after the first two cycles. Keep the same reference
+    // for all three measured cycles, including each return to the small shape.
     var peak = UInt64(0)
-    var retained_limit = UInt64(0)
-    var peak_limit = UInt64(0)
-    for cycle in UInt64(0)..3 {
+    var excess = UInt64(0)
+    var retained_limit = retained_budget
+    var excess_limit = peak_budget
+    for cycle in UInt64(0)..(warmup_cycles + 3) {
         for layers in [UInt64(1), 6, 1] {
             for rate in [Float32(0.0), 0.2] {
                 let before = device.take_storage_observation()?
-                if !check_decoder(execution, layers, rate, &peak)? {
+                var shape_peak = before.allocated_bytes
+                if !check_decoder(execution, layers, rate, &shape_peak)? {
                     return .Ok(4)
                 }
                 let after = device.take_storage_observation()?
@@ -172,23 +183,35 @@ fn main() -> Result[UInt8, nn.TrainingError] {
                 if after.live_bytes != before.live_bytes || after.active_submissions != 0 {
                     return .Ok(5)
                 }
-                if after.interval_peak_allocated_bytes > peak {
-                    peak = after.interval_peak_allocated_bytes
+                if after.interval_peak_allocated_bytes > shape_peak {
+                    shape_peak = after.interval_peak_allocated_bytes
                 }
-                if cycle == 2 && (after.allocated_bytes > retained_limit || peak > peak_limit) {
+                if shape_peak > peak {
+                    peak = shape_peak
+                }
+                // Compare each peak with the backing left by that same run.
+                // A new cached buffer contributes to both measurements.
+                let temporary = shape_peak - after.allocated_bytes
+                if temporary > excess {
+                    excess = temporary
+                }
+                if after.allocated_bytes > retained_limit || peak > peak_budget || excess > excess_limit {
+                    io.println("limits exceeded,retained,{after.allocated_bytes},{retained_limit},peak,{peak},{peak_budget},excess,{excess},{excess_limit}").unwrap()
                     return .Ok(6)
                 }
             }
         }
         let retained = device.take_storage_observation()?.allocated_bytes
-        io.println("totals,{cycle},{retained},{peak}").unwrap()
+        io.println("totals,{cycle},{retained},{peak},{excess}").unwrap()
         // Asynchronous retirement can change which scratch buffers are
         // reusable. Allow one full mask of variation across the entire
         // measured cycle, never an allowance per update or per layer.
-        if cycle == 1 {
-            retained_limit = retained + mask_bytes
-            peak_limit = peak + mask_bytes
-            io.println("limits,{retained_limit},{peak_limit}").unwrap()
+        if cycle + 1 == warmup_cycles {
+            if retained + mask_bytes < retained_budget {
+                retained_limit = retained + mask_bytes
+            }
+            excess_limit = excess + mask_bytes
+            io.println("limits,{retained_limit},{peak_budget},{excess_limit}").unwrap()
         }
     }
     .Ok(0)
