@@ -485,6 +485,10 @@ overrides the environment's backend default for that instance. `Device.open`
 keeps its existing behavior. Both report their actual backend through
 `execution_identity`. Opening a device never migrates another device's
 storage. The device owner remains responsible for deterministic release.
+Use `gpu.Device.reopen(identity)` after releasing a failed device. It opens
+the recorded backend independently of the default and requires the same
+physical device, driver and execution configuration. A changed or unknown
+identity returns `Unavailable`.
 Native Metal automatically prefers MPS for admitted matrix products when
 the framework is available. `LINEA_GPU_MATRIX_PROVIDER=generated` selects
 the compiler-lowered matrix entry on Metal. Vulkan uses its own compiled

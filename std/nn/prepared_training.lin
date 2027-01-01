@@ -966,10 +966,10 @@ impl[M: Module] ModuleTrainer[M] {
                 None => .None,
             }
             execution.release()
-            defer let replacement = gpu.Device.open().map_err(|sink err| E.from(TrainingError.Device(err)))?
-            if previous.is_none() || replacement.execution_identity() != previous {
+            let identity = previous else {
                 return .Err(E.from(TrainingError.InvalidState))
             }
+            let replacement = gpu.Device.reopen(identity).map_err(|sink err| E.from(TrainingError.Device(err)))?
             Option.Some(replacement)
         } else {
             execution

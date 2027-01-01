@@ -84,6 +84,16 @@ impl Device {
             Err(code) => .Err(runtime_error(code)),
         }
     }
+
+    /// Open a fresh device on the recorded backend. Refuse recovery if the
+    /// physical device, driver or execution configuration has changed.
+    pub fn reopen(previous: ExecutionDeviceIdentity) -> Result[Self, GpuError] {
+        defer let replacement = Device.open_backend(previous.backend)?
+        if replacement.execution_identity() != .Some(copy(previous)) {
+            return .Err(.Unavailable)
+        }
+        .Ok(replacement)
+    }
 }
 
 impl DeviceRequest {
@@ -131,6 +141,12 @@ test "explicit execution device requests report the actual selected backend" {
         defer let device = selected.unwrap()
         let identity = device.execution_identity().unwrap()
         testing.assert_eq(identity.backend, backend, "selected a different backend")?
+        defer let reopened = Device.reopen(identity).unwrap()
+        testing.assert_eq(reopened.execution_identity(), .Some(copy(identity)), "reopening changed execution identity")?
+        var changed = identity
+        changed.physical[0] = changed.physical[0] ^ 1
+        defer let refused = Device.reopen(changed)
+        testing.assert(match read refused { Err(Unavailable) => true, _ => false }, "reopening accepted a different physical device")?
         if observed.is_none() {
             observed = .Some(backend)
         }
