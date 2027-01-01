@@ -792,24 +792,26 @@ impl CausalDecoder {
                 }
             },
             Some(accelerator) => {
-                let (prepared, retained) = IndexedForwardPlan.prepare_recorded(accelerator, model, graph, bindings, output, selected.as_slice(), ids, labels.as_slice())?
-                defer var plan = prepared
-                defer let slots = retained
-                defer var replay = &plan.queue_selected(accelerator, ids, labels.as_slice())?
-                let primary = &replay.take(slots[0]) else {
-                    return .Err(.InvalidState)
-                }
-                primary.wait()?.release()
                 defer let queries = attention_rows(windows, self.geometry.heads, span, attention_queries)?
                 defer var values: mem.Vec[ResidentMatrix] = mem.Vec.new()
                 &values.reserve(2)?
                 defer var branches: mem.Vec[ResidualProfile] = mem.Vec.new()
                 &branches.reserve(2)?
+                // One selected replay retains all of its roots. Select only
+                // the current layer and finish it before preparing the next.
+                // The recorded graph is shared. Earlier prefixes can be
+                // recomputed, but their observations are never retained.
                 for layer in UInt64(0)..layers {
+                    let offset = layer * count
+                    let rest = selected.as_slice().subspan(offset + 1, count - 1).unwrap()
+                    let (prepared, retained) = IndexedForwardPlan.prepare_recorded(accelerator, model, graph, bindings, selected[offset], rest, ids, labels.as_slice())?
+                    defer var plan = prepared
+                    defer let slots = retained
+                    defer var replay = &plan.queue_selected(accelerator, ids, labels.as_slice())?
                     var activation: Option[ActivationStatistics] = .None
                     defer var heads: mem.Vec[DecoderHeadProfile] = mem.Vec.new()
                     for slot in UInt64(0)..count {
-                        let pending = &replay.take(slots[1 + layer * count + slot]) else {
+                        let pending = &replay.take(slots[slot]) else {
                             return .Err(.InvalidState)
                         }
                         if slot == 4 {
@@ -834,8 +836,8 @@ impl CausalDecoder {
                     }
                     &result.push(summarize(branches.as_slice(), activation.unwrap(), heads)?).unwrap()
                     &branches.clear()
+                    &plan.finish_selected(replay)?
                 }
-                &plan.finish_selected(replay)?
             },
         }
         .Ok(result)
