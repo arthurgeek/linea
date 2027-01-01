@@ -704,6 +704,7 @@ pub fn lowerStructuredGpuSource(gpa: std.mem.Allocator, io: std.Io, source_path:
 }
 
 pub const GpuProfile = struct {
+    profile: @import("../backend/gpu/arithmetic.zig").Profile,
     text: []const u8,
     checked: []const u8,
     image: []const u8,
@@ -802,6 +803,7 @@ fn gpuProfileBatch(gpa: std.mem.Allocator, io: std.Io, profiles: []const GpuProf
     const modules = try gpa.alloc([]const u8, profiles.len);
     defer gpa.free(modules);
     try splitGpuModules(lowered, modules);
+    try checkDistinctProfiles(profiles, modules);
     for (modules, 0..) |text, index| {
         if (index != 0) try joined.appendSlice(gpa, profile_separator);
         try joined.appendSlice(gpa, text);
@@ -822,12 +824,49 @@ fn gpuProfileBatch(gpa: std.mem.Allocator, io: std.Io, profiles: []const GpuProf
     var remaining: []const u8 = serialized;
     for (images) |*image| image.* = try nextGpuImage(&remaining);
     if (remaining.len != 0) return error.IncompleteGpuProfiles;
+    try checkDistinctProfiles(profiles, images);
+    for (profiles, images) |profile, image| try checkProfileModes(profile.profile, image);
     for (profiles, modules, images) |profile, text, image| {
         try files.write(gpa, io, profile.checked, text);
         try files.write(gpa, io, profile.image, image);
         if (try validateGpuImage(gpa, io, profile.image)) |failure| return failure;
     }
     return null;
+}
+
+// Distinct, valid modules can arrive out of order. Check the Float32
+// execution modes emitted by arithmetic.writeModes before claiming paths.
+fn checkProfileModes(profile: @import("../backend/gpu/arithmetic.zig").Profile, image: []const u8) !void {
+    const spirv = @import("../backend/gpu/spirv_binary.zig");
+    if (image.len < spirv.header_bytes) return error.IncompleteGpuProfiles;
+    var instructions: spirv.Instructions = .{ .remaining = image[spirv.header_bytes..] };
+    var rounding = false;
+    var special = false;
+    var denormals = false;
+    while (instructions.next() catch return error.IncompleteGpuProfiles) |inst| {
+        if (inst.op() != .execution_mode or inst.bytes.len != 16 or inst.word(3) != 32) continue;
+        switch (inst.word(2)) {
+            4459 => denormals = true, // DenormPreserve
+            4461 => special = true, // SignedZeroInfNanPreserve
+            4462 => rounding = true, // RoundingModeRTE
+            else => {},
+        }
+    }
+    if (rounding != (profile != .software) or special != rounding or denormals != (profile == .preserve))
+        return error.IncompleteGpuProfiles;
+}
+
+// One batch contains only the fixed set of arithmetic profiles of one
+// image. A repeated frame for different inputs could be a valid module
+// in the wrong slot. Retry individually even if optimization happened
+// to make the profiles identical, before claiming any artifact paths.
+fn checkDistinctProfiles(profiles: []const GpuProfile, frames: []const []const u8) !void {
+    for (frames, 0..) |frame, index| {
+        for (frames[0..index], 0..) |earlier, previous| {
+            if (std.mem.eql(u8, frame, earlier) and !std.mem.eql(u8, profiles[index].text, profiles[previous].text))
+                return error.IncompleteGpuProfiles;
+        }
+    }
 }
 
 fn serializeGpuImage(gpa: std.mem.Allocator, io: std.Io, checked_path: []const u8, image_path: []const u8) !?Failure {
@@ -964,6 +1003,42 @@ test "GPU profile framing accepts printer whitespace and rejects missing and ext
     try testing.expectError(error.IncompleteGpuProfiles, splitGpuModules(first ++ separator ++ "module {", &modules));
 }
 
+test "GPU profile framing rejects a substituted complete module or binary" {
+    const profiles = [_]GpuProfile{
+        .{ .profile = .software, .text = "first", .checked = "one.mlir", .image = "one.spv" },
+        .{ .profile = .guarded, .text = "second", .checked = "two.mlir", .image = "two.spv" },
+        .{ .profile = .preserve, .text = "third", .checked = "three.mlir", .image = "three.spv" },
+    };
+    const first = "module { spirv.module @first {} }";
+    const second = "module { spirv.module @second {} }";
+    const separator = "\n" ++ module_marker ++ "\n";
+    var frames: [profiles.len][]const u8 = undefined;
+    try splitGpuModules(first ++ separator ++ second ++ separator ++ first, &frames);
+    try testing.expectError(error.IncompleteGpuProfiles, checkDistinctProfiles(&profiles, &frames));
+    const header = "\x03\x02\x23\x07" ++ ("\x00" ** 16);
+    const a = header ++ "\x00\x00\x01\x00";
+    const b = header ++ "\x01\x00\x01\x00";
+    const c = header ++ "\x02\x00\x01\x00";
+    try checkDistinctProfiles(&profiles, &.{ a, b, c });
+    try testing.expectError(error.IncompleteGpuProfiles, checkDistinctProfiles(&profiles, &.{ a, b, b }));
+    try checkDistinctProfiles(&.{ profiles[0], profiles[1], profiles[1] }, &.{ a, b, b });
+}
+
+test "GPU profile framing rejects swapped Float32 execution modes" {
+    const header = "\x03\x02\x23\x07" ++ ("\x00" ** 16);
+    const mode = "\x10\x00\x04\x00\x01\x00\x00\x00";
+    const width = "\x20\x00\x00\x00";
+    const guarded = header ++ mode ++ "\x6e\x11\x00\x00" ++ width ++ mode ++ "\x6d\x11\x00\x00" ++ width;
+    const preserve = guarded ++ mode ++ "\x6b\x11\x00\x00" ++ width;
+    try checkProfileModes(.software, header);
+    try checkProfileModes(.guarded, guarded);
+    try checkProfileModes(.preserve, preserve);
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(.software, preserve));
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(.preserve, header));
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(.guarded, preserve));
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(.preserve, guarded));
+}
+
 test "GPU profile boundaries ignore a marker inside an instruction" {
     const header = "\x03\x02\x23\x07" ++ ("\x00" ** 16);
     const body = "\x07\x00\x07\x00" ++ binary_marker ++ "\n" ++ ("\x00" ** 4);
@@ -1037,8 +1112,8 @@ test "GPU images are serialized and checked against Vulkan" {
             var files: GpuFiles = .{};
             defer files.deinit(gpa);
             const profiles = [_]GpuProfile{
-                .{ .text = staged, .checked = checked, .image = image },
-                .{ .text = aggregate, .checked = try std.fs.path.join(gpa, &.{ source, "second.mlir" }), .image = try std.fs.path.join(gpa, &.{ source, "second.spv" }) },
+                .{ .profile = .software, .text = staged, .checked = checked, .image = image },
+                .{ .profile = .software, .text = aggregate, .checked = try std.fs.path.join(gpa, &.{ source, "second.mlir" }), .image = try std.fs.path.join(gpa, &.{ source, "second.spv" }) },
             };
             defer gpa.free(profiles[1].checked);
             defer gpa.free(profiles[1].image);

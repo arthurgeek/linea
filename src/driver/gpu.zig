@@ -230,7 +230,7 @@ fn prepareImage(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, native_m
         paths[index] = path;
         initialized += 1;
         try files.write(gpa, io, path.source, source.mlir);
-        profiles[index] = .{ .text = source.mlir, .checked = path.checked, .image = path.image };
+        profiles[index] = .{ .profile = source.profile, .text = source.mlir, .checked = path.checked, .image = path.image };
     }
     if (batch_profiles) {
         if (try toolchain.gpuStructuredProfiles(gpa, io, profiles[0..sources.len], files)) |refusal| return refusal;

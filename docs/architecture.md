@@ -3654,9 +3654,16 @@ SPIR-V is this backend's lowering rather than a new language representation.
 Runs `mlir-opt` and `mlir-translate` to produce LLVM IR and `cc` to compile
 and link it with the runtime. Device image preparation also runs `spirv-val`;
 the shared Tool enumeration owns command spelling and outcome-cache stamps.
-The driver prepares up to four independent device images concurrently.
+The driver prepares up to eight independent device images concurrently.
 Each worker handles one image's arithmetic profiles in order and owns its
-temporary storage and recorded paths. The driver collects images and reports
+temporary storage and recorded paths. For a batch of structured profiles,
+the driver checks both the lowered modules and the serialized images before
+writing the checked artifacts. A missing, malformed or extra frame, or a
+repeated frame for different inputs, triggers individual compilation.
+The driver also compares the serialized Float32 execution modes with each
+requested profile. A mismatch triggers the same retry before any output is
+published, including when distinct images arrive in the wrong order.
+Tool failures and validator refusals propagate. The driver collects images and reports
 the first failure in source order, then releases the batch's scratch storage.
 Admitted source-loop regions carry explicit vector loads, operations and
 stores before dialect conversion. LLVM can optimize this vector IR at the
