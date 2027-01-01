@@ -51,7 +51,7 @@ echo "GPU trace capacity and identity verified in $trace"
 # of the live replay caller.
 set -l recorded "$destination/recorded.json"
 env LINEA_PROFILE_CAPACITY=4096 "$compiler" profile -O3 runtime/tests/gpu_runtime/profile_recorded_matrix.lin --gpu --trace "$recorded"; or exit 1
-jq -e '
+set -l provenance '
     [.traceEvents[] | select(.cat == "gpu.dispatch" or .cat == "gpu.metal.command")] as $gpu
     | [.traceEvents[] | select(.cat == "host.call" and .args.call_id > 0) | .args] as $spans
     | ($spans | INDEX(.call_id | tostring)) as $calls
@@ -62,12 +62,28 @@ jq -e '
       and all($spans[]; .parent_call_id == 0 or
           (.parent_call_id < .call_id and $calls[.parent_call_id | tostring] != null))
       and ($origin | length) == 1 and ($gpu | length) == 5
+      and ([$gpu[].args | [.device_id, .submission_id, .stage]] | unique | length) == ($gpu | length)
       and ([$gpu[] | select(.name == "linea_batched_matmul")] | length) == 3
       and ([$gpu[] | select(.name == "linea_broadcast")] | length) == 2
       and all($gpu[]; .args as $a | $calls[$a.call_id | tostring] as $live
-          | $live != null and $live.parent_call_id == $a.parent_call_id
+          | $a.device_id > 0 and $a.submission_id > 0 and $a.stage >= 0
+          and $live != null and $live.parent_call_id == $a.parent_call_id
           and $a.origin_call_id == $origin[0].args.call_id)
-' "$recorded" > /dev/null; or exit 1
+'
+jq -e "$provenance" "$recorded" > /dev/null; or exit 1
+# Replace a product with a copy of another. Keep the event count, kernel
+# counts, host links and drop counters intact.
+set -l duplicate "$destination/duplicate-dispatch.json"
+jq '
+    [.traceEvents | to_entries[] | select(.value.name == "linea_batched_matmul" and
+        (.value.cat == "gpu.dispatch" or .value.cat == "gpu.metal.command")) | .key] as $ids
+    | .traceEvents[$ids[1]] = .traceEvents[$ids[0]]
+' "$recorded" > "$duplicate"; or exit 1
+jq -e "$provenance" "$duplicate" > /dev/null
+if test $status -ne 1
+    echo 'Expected the duplicate GPU dispatch to fail provenance validation.' >&2
+    exit 1
+end
 echo "Recorded GPU provenance verified in $recorded"
 
 # External native tracing can use dispatch identities without perturbing
