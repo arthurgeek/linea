@@ -241,12 +241,6 @@ struct SeededDense[phantom let inputs: UInt64, phantom let outputs: UInt64] {
     initializer: Option[tensor.Initializer],
 }
 
-impl[let inputs: UInt64, let outputs: UInt64] SeededDense[inputs, outputs] {
-    pub fn new(name: Str = "", initializer: Option[tensor.Initializer] = .None) -> Self where carries(name) {
-        .{ name = copy(name), initializer = copy(initializer) }
-    }
-}
-
 fn layer_key(key: tensor.RandomKey, inout stream: UInt64) -> Result[tensor.RandomKey, TrainingError] {
     if stream > UInt64(UInt32.max) {
         return .Err(.InvalidState)
@@ -257,20 +251,7 @@ fn layer_key(key: tensor.RandomKey, inout stream: UInt64) -> Result[tensor.Rando
 }
 
 pub fn seeded_dense[let inputs: UInt64, let outputs: UInt64](name: Str = "", initializer: Option[tensor.Initializer] = .None) -> SeededDense[inputs, outputs] where carries(name) {
-    SeededDense.new(name, initializer)
-}
-
-impl[let inputs: UInt64, let outputs: UInt64] Dense[inputs, outputs] {
-    /// Describe a seeded layer. The construction scope supplies its path
-    /// when no explicit name is given.
-    pub fn new(name: Str = "", initializer: Option[tensor.Initializer] = .None) -> SeededDense[inputs, outputs] where carries(name) {
-        SeededDense.new(name, initializer)
-    }
-
-    /// Describe explicit weights without allocating a parameter registry.
-    pub fn rows(weights: [[Float32; inputs]; outputs], bias: [Float32; outputs], name: Str = "") -> DenseRows[inputs, outputs] where carries(name) {
-        DenseRows.new(name, weights, bias)
-    }
+    .{ name = copy(name), initializer = copy(initializer) }
 }
 
 impl[let inputs: UInt64, let outputs: UInt64] ModuleSpec for SeededDense[inputs, outputs] {
@@ -291,19 +272,10 @@ struct DenseRows[let inputs: UInt64, let outputs: UInt64] {
     bias: [Float32; outputs],
 }
 
-impl[let inputs: UInt64, let outputs: UInt64] DenseRows[inputs, outputs] {
-    pub fn new(name: Str, weights: [[Float32; inputs]; outputs], bias: [Float32; outputs]) -> Self where carries(name) {
-        .{ name = copy(name), weights = copy(weights), bias = copy(bias) }
-    }
-
-    /// Construct a layer whose canonical name comes from its enclosing field.
-    pub fn from_rows(weights: [[Float32; inputs]; outputs], bias: [Float32; outputs]) -> Self {
-        DenseRows.new("", weights, bias)
-    }
-}
-
+/// Supply explicit weights and bias. An empty name selects the same
+/// structural parameter path as an unnamed seeded layer.
 pub fn dense_rows[let inputs: UInt64, let outputs: UInt64](name: Str, weights: [[Float32; inputs]; outputs], bias: [Float32; outputs]) -> DenseRows[inputs, outputs] where carries(name) {
-    DenseRows.new(name, weights, bias)
+    .{ name = copy(name), weights = copy(weights), bias = copy(bias) }
 }
 
 impl[let inputs: UInt64, let outputs: UInt64] ModuleSpec for DenseRows[inputs, outputs] {
@@ -1418,7 +1390,7 @@ test "scoped parameter construction restores paths and streams after refusal" {
     let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
     let key = tensor.RandomKey.from_seed(1)
     var stream = UInt64(0)
-    defer let specification: DenseRows[1, 1] = DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)])
+    defer let specification: DenseRows[1, 1] = dense_rows("", [[Float32(2.0)]], [Float32(0.0)])
     defer let _first = build_module_at(specification, &parameters, group, key, &stream, "input.dense").unwrap()
     testing.assert_eq(parameters.at(0).unwrap().name(), "input.dense.weight", "structural path")?
     testing.assert_eq(stream, UInt64(1), "initialization stream")?
@@ -1467,7 +1439,7 @@ test "standalone anonymous dense specifications use the root default name" {
     defer let seeded = train_model(seeded_dense[1, 2](), group, workers: .Sequential).unwrap()
     testing.assert_eq(seeded.parameters().at(0).unwrap().name(), "0.weight", "anonymous seeded identity")?
     testing.assert_eq(seeded.parameters().at(1).unwrap().name(), "0.bias", "anonymous seeded bias")?
-    let rows: DenseRows[1, 2] = DenseRows.from_rows([[Float32(2.0)], [3.0]], [Float32(0.0), 0.0])
+    let rows: DenseRows[1, 2] = dense_rows("", [[Float32(2.0)], [3.0]], [Float32(0.0), 0.0])
     defer let explicit = train_model(rows, group, workers: .Sequential).unwrap()
     testing.assert_eq(explicit.parameters().at(0).unwrap().name(), "0.weight", "anonymous supplied identity")
 }
@@ -1506,13 +1478,13 @@ test "nested UTF-8 scopes reuse path storage and restore names after a child ref
     defer let manual = parameters.scoped_name("manual").unwrap()
     testing.assert_eq(root.view(), "0", "standalone scope fallback changed")?
     testing.assert_eq(manual.view(), "manual", "explicit root path changed")?
-    defer let first = OneDenseFixture { dense = DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]) }
+    defer let first = OneDenseFixture { dense = dense_rows("", [[Float32(2.0)]], [Float32(0.0)]) }
     defer let _built = build_module_at(first, &parameters, group, key, &stream, "café").unwrap()
     testing.assert_eq(parameters.at(0).unwrap().name(), "café.dense.weight", "UTF-8 prefix was lost")?
     testing.assert_eq(parameters.at(1).unwrap().name(), "café.dense.bias", "UTF-8 bias prefix changed")?
     testing.assert_eq(parameters.prefix.length(), UInt64(0), "nested prefix escaped")?
     let capacity = test_prefix_capacity(&parameters)
-    defer let second = OneDenseFixture { dense = DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]) }
+    defer let second = OneDenseFixture { dense = dense_rows("", [[Float32(2.0)]], [Float32(0.0)]) }
     defer let _retry = build_module_at(second, &parameters, group, key, &stream, "b").unwrap()
     testing.assert_eq(test_prefix_capacity(&parameters), capacity, "short sibling reserved a new path")?
     testing.assert_eq(parameters.at(2).unwrap().name(), "b.dense.weight", "sibling inherited previous scope")?
@@ -1520,7 +1492,7 @@ test "nested UTF-8 scopes reuse path storage and restore names after a child ref
     defer let conflicting = &parameters.register_rows("b.other.dense.bias", [[Float32(3.0)]], group).unwrap()
     let length = parameters.length()
     let initial_stream = stream
-    defer let third = OneDenseFixture { dense = DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]) }
+    defer let third = OneDenseFixture { dense = dense_rows("", [[Float32(2.0)]], [Float32(0.0)]) }
     defer let refused = build_module_at(third, &parameters, group, key, &stream, "b.other")
     testing.assert(refused.is_err(), "nested conflicting bias was accepted")?
     testing.assert_eq(parameters.length(), length, "partial child weight survived")?

@@ -1106,12 +1106,10 @@ for as long as it is used for training or evaluation.
 
 For an owned typed classifier, declare the architecture with
 `nn.seeded_dense[inputs, outputs](name, initializer:)` or
-`nn.Dense.rows(weights:, bias:)`, then compose with `.relu().then(...)`.
-A concrete alias such as `alias Hidden = nn.Dense[2, 4]` also supports
-`Hidden.new()` for seeded initialization and `Hidden.rows(weights, bias)`
-for explicit weights.
-The seeded constructor may omit the name, and within a typed record
-`nn.DenseRows.from_rows(weights:, bias:)` uses the enclosing field path.
+`nn.dense_rows(name, weights:, bias:)`, then compose with `.relu().then(...)`.
+The supplied rows determine both dimensions. Use an empty name to select
+the enclosing field path, or `0` for a standalone layer. The seeded
+constructor also accepts an omitted name.
 A nonempty struct whose fields are `ModuleSpec` values can use
 `@derive(Release, nn.ModuleSpec)` to compose those specifications in declaration
 order. `DenseRows[inputs, outputs]`, `SeededDense[inputs, outputs]` and

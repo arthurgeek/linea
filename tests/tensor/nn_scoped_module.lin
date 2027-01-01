@@ -43,7 +43,7 @@ fn main() -> UInt8 {
     var stream = UInt64(0)
 
     defer let refused = Refused {
-        first = nn.DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]),
+        first = nn.dense_rows("", [[Float32(2.0)]], [Float32(0.0)]),
         second = nn.dense_rows("first", [[Float32(3.0)]], [Float32(0.0)]),
     }
     defer let failed = nn.build_module(refused, &parameters, group, key, &stream)
@@ -52,7 +52,7 @@ fn main() -> UInt8 {
     }
 
     defer let specification = Network {
-        input = Nested { projection = nn.DenseRows.from_rows([[Float32(2.0)]], [Float32(0.0)]) },
+        input = Nested { projection = nn.dense_rows("", [[Float32(2.0)]], [Float32(0.0)]) },
         output = SharedWeight { source = "input.projection.weight" },
     }
     defer let model = nn.build_module(specification, &parameters, group, key, &stream).unwrap()

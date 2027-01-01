@@ -18,9 +18,6 @@ let hidden_width: UInt64 = 128
 
 let category_count: UInt64 = 10
 
-alias HiddenLayer = nn.Dense[image_pixels, hidden_width]
-alias OutputLayer = nn.Dense[hidden_width, category_count]
-
 @derive(Display, Release)
 enum MnistError {
     Data(@from DatasetError),
@@ -104,7 +101,9 @@ fn main() -> Result[UInt8, MnistError] {
     defer let training = open_split(directory, "train", 60000)?
     defer let held_out = open_split(directory, "t10k", 10000)?
     let optimizer = nn.adamw(learning_rate: 0.001)?
-    defer let model = HiddenLayer.new("hidden", initializer: .Some(tensor.Initializer.kaiming(image_pixels, .Uniform).unwrap())).relu().then(OutputLayer.new("output"))
+    let initializer = tensor.Initializer.kaiming(image_pixels, .Uniform).unwrap()
+    let hidden = nn.seeded_dense[image_pixels, hidden_width]("hidden", initializer: .Some(initializer))
+    defer let model = hidden.relu().then(nn.seeded_dense[hidden_width, category_count]("output"))
     let identity = training.identity()?
     let (session, saved_sampler) = match read options.resume {
         Some(name) => {
