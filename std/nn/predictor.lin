@@ -71,13 +71,23 @@ impl[let rows: UInt64] ResidentPredictions[rows] {
     }
 
     pub fn download_checked(self: Self) -> Result[[UInt32; rows], TrainingError] {
-        defer let values = gpu.download(self.indices)?
+        defer var values: mem.Vec[UInt32] = mem.Vec.new()
+        self.download_checked_into(&values)
+    }
+
+    /// Reuse host storage across predictions. A rejected batch leaves the
+    /// scratch vector empty, including when a later row is nonfinite.
+    pub fn download_checked_into[A: Allocator](self: Self, inout values: mem.Vec[UInt32, A]) -> Result[[UInt32; rows], TrainingError] {
+        &values.clear()
+        gpu.download_into_in(self.indices, &values)?
         if values.length() != rows {
+            &values.clear()
             return .Err(.Graph(.Shape))
         }
         var classes: [UInt32; rows] = mem.filled(0)
         for row in UInt64(0)..rows {
             if invalid_class(values[row]) {
+                &values.clear()
                 return .Err(.Nonfinite)
             }
             classes[row] = values[row]
@@ -577,6 +587,10 @@ test "resident predictors remain reusable after rejected inputs" {
             defer let classes: ResidentPredictions[2] = .{ indices = gpu.classify_rows(logits, false).unwrap() }
             let checked = classes.download_checked()
             testing.assert(match read checked { Err(Nonfinite) => true, _ => false }, "resident nonfinite row escaped as a class")?
+            defer var scratch = mem.Vec.filled(2, UInt32(1)).unwrap()
+            let invalid = classes.download_checked_into(&scratch)
+            testing.assert(match read invalid { Err(Nonfinite) => true, _ => false }, "reused host storage accepted nonfinite scores")?
+            testing.assert_eq(scratch.length(), UInt64(0), "invalid batch left partial predictions")?
             let resident = classes.indices()
             testing.assert(match read resident { Err(Nonfinite) => true, _ => false }, "resident nonfinite row escaped through the indices")?
         },
@@ -596,6 +610,8 @@ fn check_large_resident_predictions() -> Result[(), testing.Failure] {
     defer let resident = train_model(seeded_dense[16, 4096](), optimizer, seed: 412, device: .Gpu).unwrap()
     defer var host = cpu.batch_predictor[128]().unwrap()
     defer var device = resident.batch_predictor[128]().unwrap()
+    defer let log = testing.TestAllocator.open(mem.system(), fail_at: .Some(2)).unwrap()
+    defer var scratch: mem.Vec[UInt32, testing.TestHandle[mem.SystemAllocator]] = mem.Vec.new_in(log.handle())
     var inputs: [[Float32; 16]; 128] = mem.filled(mem.filled[Float32, 16](0.0))
     for index in UInt64(0)..4 {
         for row in UInt64(0)..128 {
@@ -610,7 +626,8 @@ fn check_large_resident_predictions() -> Result[(), testing.Failure] {
         }
         let expected = (&host.predict_batch(inputs, ties: ties)).unwrap()
         defer let classes = (&device.predict_resident(inputs, ties: ties)).unwrap()
-        testing.assert_eq(classes.download_checked().unwrap(), expected, "large resident prediction changed a class")?
+        testing.assert_eq(classes.download_checked_into(&scratch).unwrap(), expected, "large resident prediction changed a class")?
+        testing.assert_eq(log.attempts(), UInt64(1), "repeated readback allocated host storage")?
     }
     .Ok(())
 }

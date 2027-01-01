@@ -1221,7 +1221,10 @@ in sample order.
 For GPU classification, `&predictor.predict_resident(inputs)` keeps the
 class indices on the device. Use `classes.indices()?` to borrow them for
 another device operation or `classes.download_checked()?` to copy them to
-the host. Both return `.Nonfinite` if any score in the batch is nonfinite.
+the host. For repeated readback, pass a reusable `mem.Vec[UInt32]` to
+`classes.download_checked_into(&scratch)?`. This returns the same fixed
+array and clears the scratch vector on failure. All three accessors return
+`.Nonfinite` if any score in the batch is nonfinite.
 `trainer.evaluate_regression_batch`
 compares every position with the corresponding target. For repeated scoring,
 prepare `trainer.batch_predictor[rows]()` once and call
