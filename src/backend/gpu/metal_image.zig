@@ -90,19 +90,30 @@ fn logicalBinding(image: []const u8, variable: []const u8) !?u2 {
     const named = id orelse return null;
     var binding: ?u2 = null;
     var set: ?u32 = null;
+    var push_constant = false;
     instructions = .{ .remaining = image[spirv.header_bytes..] };
     while (try instructions.next()) |inst| switch (inst.op()) {
         .decorate => {
             if (inst.bytes.len < 16 or inst.word(1) != named) continue;
             switch (inst.word(2)) {
-                33 => binding = if (inst.word(3) <= 2) @intCast(inst.word(3)) else return null,
-                34 => set = inst.word(3),
+                33 => {
+                    if (binding != null or inst.word(3) > 2) return null;
+                    binding = @intCast(inst.word(3));
+                },
+                34 => {
+                    if (set != null) return null;
+                    set = inst.word(3);
+                },
                 else => {},
             }
         },
-        .variable => if (inst.bytes.len >= 16 and inst.word(2) == named and inst.word(3) == 9) return 3,
+        .variable => if (inst.bytes.len >= 16 and inst.word(2) == named and inst.word(3) == 9) {
+            if (push_constant) return null;
+            push_constant = true;
+        },
         else => {},
     };
+    if (push_constant) return if (set == null and binding == null) 3 else null;
     return if (set == @as(?u32, 0)) binding else null;
 }
 
@@ -112,6 +123,7 @@ fn parameters(source: []const u8, name: []const u8) ?[]const u8 {
     const prefix = "kernel void ";
     const begin = std.mem.indexOf(u8, source, prefix) orelse return null;
     const rest = source[begin + prefix.len ..];
+    if (std.mem.indexOf(u8, rest, prefix) != null) return null;
     if (!std.mem.startsWith(u8, rest, name)) return null;
     const args = std.mem.trimStart(u8, rest[name.len..], " \t\r\n");
     if (args.len == 0 or args[0] != '(') return null;
@@ -228,6 +240,16 @@ test "native binding reflection handles compact reordered and omitted resources"
     const compact = "kernel void linea_map(device T& _output [[buffer(0)]], constant C& count [[buffer(1)]])";
     try t.expectEqual(@as(?u32, 0x02000103), try bindingLayout(&blob, source, "linea_map"));
     try t.expectEqual(@as(?u32, 0x02000100), try bindingLayout(&blob, compact, "linea_map"));
+    try t.expectEqual(null, try bindingLayout(&blob, compact ++ "\n" ++ source, "linea_map"));
+    // A second decoration must not silently replace the original resource.
+    // Push constants cannot also claim a descriptor binding.
+    for ([_][3]u32{ .{ 2, 33, 1 }, .{ 2, 34, 0 }, .{ 4, 33, 0 } }) |decoration| {
+        var ambiguous: [blob.len + 16]u8 = undefined;
+        @memcpy(ambiguous[0..blob.len], &blob);
+        const extra = [_]u32{(4 << 16) | 71} ++ decoration;
+        for (extra, 0..) |word, i| std.mem.writeInt(u32, ambiguous[blob.len + i * 4 ..][0..4], word, .little);
+        try t.expectEqual(null, try bindingLayout(&ambiguous, compact, "linea_map"));
+    }
     const multiline = "kernel void linea_map(device T& _output [[buffer(0)]], constant C& count [[buffer(1)]],\n  device T& _input [[buffer(2)]])";
     try t.expectEqual(@as(?u32, 0x02000103), try bindingLayout(&blob, multiline, "linea_map"));
     try t.expectEqual(null, try bindingLayout(&blob, multiline[0 .. multiline.len - 1], "linea_map"));
