@@ -1243,13 +1243,15 @@ before replacing the current weights and optimizer with fresh moments.
 A failed weight import leaves both unchanged; full checkpoint restoration
 retains the saved optimizer and clock. Training segments reuse their resident execution plan and CPU workspaces through the
 existing supervised trainer. A separate fit constructs a new segment.
-`fit_batches_recoverable(&sample, updates: n)` returns the same outcome.
-A sampling failure returns the last committed trainer in `Interrupted`,
-including its optimizer moments and clock. A failure on the first sample
-returns the original trainer. Execution or publication failures that prevent
-recovery report `Unavailable` with the most recent committed clock. The callback index
-starts at zero for each segment. Callers that maintain an external sampling
-cursor should commit its advance only after a successful optimizer update.
+`fit_batches_recoverable(&sample, updates: n)` invokes an external callback
+with indices starting at zero for each segment. A callback error returns
+the committed trainer in `Interrupted` if recovery succeeds. On the first
+sample this is the original trainer. A successful callback can still supply
+invalid data or encounter an execution or publication failure. Such failures
+after preparation can return `Unavailable` with the last committed clock.
+Preparation errors use the outer result. The caller owns all side effects
+of the callback, including any cursor advance, even on a rejected update.
+Use `fit_sampled` for transactional epoch sampler progress.
 For an epoch sampler, use `&sampler.with_next(&consume)` inside a scoped
 training loop. The consumer receives the proposed indices, fills the
 batch and calls the prepared step. A failure preserves the order, cursor

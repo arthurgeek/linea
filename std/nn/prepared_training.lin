@@ -818,9 +818,12 @@ impl[M: Module] ModuleTrainer[M] {
         training_outcome(result, progress, started)
     }
 
-    /// Train one prepared segment. If sampling fails, return the trainer at
-    /// the last completed update together with the input error. Preparation,
-    /// execution and publication failures still end the segment.
+    /// Train one prepared segment using an external data callback. A callback
+    /// error returns the committed trainer in Interrupted if recovery succeeds.
+    /// A successful callback followed by invalid data or a failed step can
+    /// return Unavailable with the last committed clock. Preparation errors
+    /// use the outer result. Callback side effects are never rolled back.
+    /// Use fit_sampled for transactional epoch sampler progress.
     pub fn fit_batches_recoverable[let rows: UInt64, let columns: UInt64, E: Owned + Release, B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[TrainingOutcome[Self, E], TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
         if updates == 0 {
             return .Ok(.Complete(self))
@@ -1208,6 +1211,67 @@ test "scoped changing GPU batches agree exactly with direct supervised fit" {
         Err(Device(Unavailable)) => .Err(testing.skip("GPU device unavailable")),
         Err(_) => testing.assert(false, "scoped GPU execution refused"),
     }
+}
+
+fn check_callback_refusal(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    for failure in UInt64(0)..4 {
+        let model = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer, device: device).unwrap()
+        var cursor = UInt64(0)
+        var sample = inout [inout cursor, failure] |index: UInt64, inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), UInt64] {
+            cursor += 1
+            inputs = [[Float32(-1.0)], [1.0]]
+            labels = [UInt32(0), 1]
+            if index == 1 {
+                if failure == 0 {
+                    return .Err(index)
+                }
+                if failure == 1 {
+                    labels[1] = 2
+                }
+                if failure == 2 {
+                    inputs[0][0] = Float32.from_bits(2143289344)
+                }
+                if failure == 3 {
+                    inputs = [[Float32(-1e25)], [1e25]]
+                }
+            }
+            .Ok(())
+        }
+        defer let outcome = model.fit_batches_recoverable(&sample, updates: 3).unwrap()
+        testing.assert_eq(cursor, UInt64(2), "external callback effects were lost or sampling continued")?
+        match read outcome {
+            Interrupted(recovered, error) => {
+                testing.assert(failure == 0 && error == 1, "unexpected callback interruption")?
+                testing.assert_eq(recovered.progress().updates, UInt64(1), "callback error lost a committed step")?
+            },
+            Unavailable(error, clock) => {
+                let expected = match read error {
+                    InvalidState => failure == 1,
+                    // The GPU rejects the nonfinite proposed moments during
+                    // resident validation. The CPU reports the optimizer.
+                    Nonfinite => failure == 2 || (failure == 3 && device == .Gpu),
+                    Optimizer(InvalidState) => failure == 3 && device == .Cpu,
+                    _ => false,
+                }
+                testing.assert(expected, "rejected data produced the wrong outcome")?
+                testing.assert_eq(clock.updates, UInt64(1), "rejection advanced the optimizer")?
+                testing.assert_eq(clock.samples, UInt64(2), "rejection advanced the sample clock")?
+            },
+            Complete(_) => return testing.assert(false, "rejected batch completed training"),
+        }
+    }
+    .Ok(())
+}
+
+test "external callback progress is independent of committed training progress" {
+    check_callback_refusal(.Cpu)?
+    match gpu.Device.open() {
+        Ok(device) => device.release(),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    check_callback_refusal(.Gpu)
 }
 
 test "recoverable supervised sampling preserves the last completed update" {
