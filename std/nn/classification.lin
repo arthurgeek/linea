@@ -475,11 +475,17 @@ test "classification batch metrics refresh resident features and targets with on
         unexpected += 1
         .Ok(())
     }
-    match evaluate_classifier_batches(parameters, 2, 2, &rejected, &forward, device: execution, prepared: false) {
+    var unexpected_recordings = UInt64(0)
+    var rejected_forward = inout [held, inout unexpected_recordings] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], input: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        unexpected_recordings += 1
+        held.forward(&graph, bindings, input)
+    }
+    match evaluate_classifier_batches(parameters, 2, 2, &rejected, &rejected_forward, device: execution, prepared: false) {
         Err(Training(InvalidState)) => (),
         _ => return testing.assert(false, "GPU accepted an eager callback"),
     }
     testing.assert_eq(unexpected, UInt64(0), "rejected execution sampled a batch")?
+    testing.assert_eq(unexpected_recordings, UInt64(0), "rejected execution recorded a graph")?
     let actual = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: execution).unwrap()
     testing.assert_eq(actual.correct, expected.correct, "resident feature and label refresh")?
     let last = evaluate_classifier_batches(parameters, 2, 2, &sample, &forward, device: execution, ties: .Last).unwrap()
