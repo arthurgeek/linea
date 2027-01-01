@@ -103,7 +103,6 @@ extern fn linea_gpu_scan_axis(input: UInt64, output: UInt64, kernel: UInt64, wid
 
 extern fn linea_gpu_compact_pending(input: UInt64, mask: UInt64, output: UInt64, count: UInt64, map: UInt64, scan: UInt64) -> Int64
 
-
 extern fn linea_gpu_scan_words(input: UInt64, output: UInt64, kernel: UInt64, initial: UInt64, exclusive: UInt64) -> Int64
 
 extern fn linea_gpu_classify_rows(input: UInt64, output: UInt64, width: UInt64, last: UInt64) -> Int64

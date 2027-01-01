@@ -255,7 +255,11 @@ impl StagedFile {
         match self.confirm_contents_at_name() {
             Ok(_) => .Verified,
             Err(failure) => match read failure.primary {
-                Some(Io(error)) => if error.category == .InvalidInput { .Modified } else { .Unverified },
+                Some(Io(error)) => if error.category == .InvalidInput {
+                    .Modified
+                } else {
+                    .Unverified
+                },
                 _ => .Unverified,
             },
         }
