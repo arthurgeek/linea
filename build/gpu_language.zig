@@ -355,6 +355,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const mini_gpt = hardwareTests(b, compiler, runtime, "examples/mini-gpt", "on CPU and GPU", &.{
         canonical,
         "canonical decoder fills the default context on CPU and GPU",
+        "canonical decoder trains one default update on CPU and GPU",
     });
     const observations = hardwareTests(b, compiler, runtime, "examples/mini-gpt", "residual branches on GPU", &.{profile});
     const accumulated = "nn.indexed GPU microbatches publish one clipped effective update at either replay depth";

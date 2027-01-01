@@ -571,16 +571,17 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     testing.assert_eq(unprobed.loss, actual_score.loss, "training probe changed validation")?
     let invalid = continued.evaluate(regions, windows, device, training_seed: .Some(0))
     testing.assert(invalid.is_err(), "zero probe seed accepted")?
-    let DecoderSession { config: _, digest: _, layers: expected_layers, trainer: expected_trainer, cursor: _, completed: _ } = direct
-    let DecoderSession { config: _, digest: _, layers: actual_layers, trainer: actual_trainer, cursor: _, completed: _ } = continued
-    expected_layers.release()
-    actual_layers.release()
-    let (expected_model, expected_optimizer) = expected_trainer.into_parts()
-    let (actual_model, actual_optimizer) = actual_trainer.into_parts()
-    defer let expected = expected_model
-    defer let actual = actual_model
-    defer let expected_state = expected_optimizer
-    defer let actual_state = actual_optimizer
+    let state_matches = decoder_state_matches(direct, continued, exact)?
+    testing.assert(agrees && state_matches, "canonical decoder training parity")
+}
+
+fn decoder_state_matches(reference: DecoderSession, candidate: DecoderSession, exact: Bool) -> Result[Bool, testing.Failure] {
+    testing.assert_eq(candidate.completed, reference.completed, "decoder update clock")?
+    let expected = reference.trainer.parameters()
+    let actual = candidate.trainer.parameters()
+    let expected_state = reference.trainer.optimizer_state()
+    let actual_state = candidate.trainer.optimizer_state()
+    var agrees = true
     testing.assert_eq(actual.length(), expected.length(), "canonical parameter count")?
     for slot in UInt64(0)..expected.length() {
         testing.assert_eq(actual.at(slot).unwrap().name(), expected.at(slot).unwrap().name(), "canonical parameter name")?
@@ -588,7 +589,8 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
         let got = actual.values(slot).unwrap()
         let want_state = borrow expected_state.states()[slot]
         let got_state = borrow actual_state.states()[slot]
-        testing.assert_eq(got_state.steps(), UInt64(2), "optimizer clock")?
+        testing.assert_eq(want_state.steps(), reference.completed, "reference optimizer clock")?
+        testing.assert_eq(got_state.steps(), reference.completed, "optimizer clock")?
         testing.assert_eq(got.length(), want.length(), "parameter geometry")?
         let name = expected.at(slot).unwrap().name()
         if !decoder_test_close(got, want, exact, name, "weights") {
@@ -601,7 +603,7 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
             agrees = false
         }
     }
-    testing.assert(agrees, "canonical decoder training parity")
+    .Ok(agrees)
 }
 
 test "canonical decoder resumes two effective CPU updates" {
@@ -618,6 +620,41 @@ test "canonical decoder shares effective updates on CPU and GPU" {
     }
     check_decoder_training(test_vocabulary(), device, exact: false)?
     check_decoder_training(byte_vocabulary, device, exact: false)
+}
+
+// Exercise the application's default batch, dropout and optimizer with
+// one complete update. Keep the corpus local and the sampler identical.
+test "canonical decoder trains one default update on CPU and GPU" {
+    defer let device: Option[gpu.Device] = match gpu.Device.open() {
+        Ok(value) => .Some(value),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
+    }
+    defer let cpu: Option[gpu.Device] = .None
+    let config = fresh_config()
+    defer let bytes = mem.Vec.from_fn(4096, |i| UInt8((i * 17 + i / 256 * 19 + 3) % 256)).unwrap()
+    defer let dataset = Dataset.new(bytes.as_slice(), config.geometry.vocabulary, config.geometry.context, split: config.split).unwrap()
+    defer var profile = nn.GradientProfile.new(0).unwrap()
+    defer var artifacts = TrainingArtifacts.new()
+    var losses = [Float32(0.0), Float32(0.0)]
+    var count = UInt64(0)
+    var progress = inout [inout losses, inout count] |update: UInt64, value: Float32, _multiplier: Float64| -> Result[(), TrainError] {
+        if update != 1 || count >= 2 || !value.is_finite() {
+            return .Err(.Configuration)
+        }
+        losses[count] = value
+        count += 1
+        .Ok(())
+    }
+    defer let reference = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 1, cpu, &progress, &profile, &artifacts).unwrap()
+    defer let candidate = DecoderSession.fresh(config, dataset).unwrap().train(dataset, 1, device, &progress, &profile, &artifacts).unwrap()
+    testing.assert_eq(count, UInt64(2), "one loss per backend")?
+    testing.assert_eq(reference.completed, UInt64(1), "default update count")?
+    testing.assert_eq(reference.cursor.accepted(), config.batch.effective(), "default effective batch")?
+    testing.assert_eq(candidate.cursor.state_word(), reference.cursor.state_word(), "default sampler cursor")?
+    let loss_matches = testing.assert_close(losses[1], losses[0], .NativeF32(0.00001), "default training loss").is_ok()
+    let state_matches = decoder_state_matches(reference, candidate, exact: false)?
+    testing.assert(loss_matches && state_matches, "default decoder training parity")
 }
 
 test "decoder sampler validates zero and trained cursor trajectories" {
