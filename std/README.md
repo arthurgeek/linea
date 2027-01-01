@@ -1417,9 +1417,9 @@ Current CPU execution still uses the existing allocating tensor operations;
 no steady-state allocation or timing claim follows from plan reuse alone.
 
 Use `nn.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0)` to
-set the second-moment decay and weight decay directly. The first-moment
-decay and epsilon use the tensor defaults. The scheduled form also accepts
-`beta1` and `epsilon`. These settings take `Float64` values so validation
+set the second-moment decay and weight decay directly. Both the constant
+and scheduled forms accept `beta1` and `epsilon` with the same defaults.
+These settings take `Float64` values so validation
 can reject invalid inputs before narrowing to `Float32`. When migrating a
 call that supplied a typed `Float32` setting, use an explicit conversion.
 For example, pass `beta2: Float64(beta)` when `beta` is a `Float32`. Floating

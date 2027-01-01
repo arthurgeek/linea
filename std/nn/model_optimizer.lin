@@ -16,9 +16,9 @@ fn optimizer_setting(value: Float64) -> Result[Float32, tensor.OptimizerError] {
 }
 
 /// AdamW with a constant rate after the optional warmup.
-pub fn adamw(learning_rate: Float32, beta2: Float64 = tensor.adamw_beta2, weight_decay: Float64 = tensor.adamw_weight_decay, warmup: UInt64 = 0) -> Result[tensor.ParameterGroup, tensor.OptimizerError] {
+pub fn adamw(learning_rate: Float32, beta2: Float64 = tensor.adamw_beta2, weight_decay: Float64 = tensor.adamw_weight_decay, warmup: UInt64 = 0, beta1: Float64 = tensor.adamw_beta1, epsilon: Float64 = tensor.adamw_epsilon) -> Result[tensor.ParameterGroup, tensor.OptimizerError] {
     let schedule = tensor.LearningRate.constant(learning_rate, warmup: warmup)?
-    scheduled_adamw(schedule, beta2: beta2, weight_decay: weight_decay)
+    scheduled_adamw(schedule, beta2: beta2, weight_decay: weight_decay, beta1: beta1, epsilon: epsilon)
 }
 
 /// Use the same AdamW defaults with an explicit learning rate schedule.
@@ -40,6 +40,11 @@ test "AdamW convenience preserves the common moment policy and explicit zero dec
     let partial = adamw(learning_rate: 0.05, beta2: Float64(Float32(0.99)), warmup: 3).unwrap()
     let warmup = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, warmup: 3).unwrap()
     testing.assert(partial.rule == warmup.rule && partial.schedule == warmup.schedule, "partial override changed the remaining defaults")?
+    let tuned = adamw(learning_rate: 0.05, beta1: 0.8, epsilon: 1e-6, warmup: 3).unwrap()
+    let same = scheduled_adamw(tuned.schedule, beta1: 0.8, epsilon: 1e-6).unwrap()
+    testing.assert(tuned.rule == same.rule && tuned.schedule == warmup.schedule, "constant and scheduled settings disagree")?
+    testing.assert(adamw(learning_rate: 0.05, beta1: 1.0).is_err(), "invalid first moment admitted")?
+    testing.assert(adamw(learning_rate: 0.05, epsilon: 1e-50).is_err(), "positive epsilon disappeared")?
     testing.assert(adamw(learning_rate: 0.05, beta2: 1.0).is_err(), "invalid AdamW decay admitted")?
     testing.assert(adamw(learning_rate: 0.05, weight_decay: -1e-50).is_err(), "negative decay rounded to zero")?
     testing.assert(adamw(learning_rate: 0.05, weight_decay: 1e-50).is_err(), "positive decay disappeared")?
