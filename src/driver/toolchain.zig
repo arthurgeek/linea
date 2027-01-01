@@ -651,14 +651,12 @@ pub fn gpuImage(
     gpa: std.mem.Allocator,
     io: std.Io,
     source_path: []const u8,
-    checked_path: []const u8,
-    image_path: []const u8,
+    profile: GpuProfile,
     files: ?*GpuFiles,
 ) !?Failure {
-    if (files) |owned| try owned.toolOutput(gpa, io, checked_path);
-    if (try checkGpuSource(gpa, io, source_path, checked_path)) |failure| return failure;
-    if (files) |owned| try owned.toolOutput(gpa, io, image_path);
-    return serializeGpuImage(gpa, io, checked_path, image_path);
+    if (files) |owned| try owned.toolOutput(gpa, io, profile.checked);
+    if (try checkGpuSource(gpa, io, source_path, profile.checked)) |failure| return failure;
+    return serializeGpuImage(gpa, io, profile, files);
 }
 
 /// The exact production SPIR-V preparation boundary, before serialization.
@@ -677,14 +675,12 @@ pub fn gpuStructuredImage(
     gpa: std.mem.Allocator,
     io: std.Io,
     source_path: []const u8,
-    checked_path: []const u8,
-    image_path: []const u8,
+    profile: GpuProfile,
     files: ?*GpuFiles,
 ) !?Failure {
-    if (files) |owned| try owned.toolOutput(gpa, io, checked_path);
-    if (try lowerStructuredGpuSource(gpa, io, source_path, checked_path)) |failure| return failure;
-    if (files) |owned| try owned.toolOutput(gpa, io, image_path);
-    return serializeGpuImage(gpa, io, checked_path, image_path);
+    if (files) |owned| try owned.toolOutput(gpa, io, profile.checked);
+    if (try lowerStructuredGpuSource(gpa, io, source_path, profile.checked)) |failure| return failure;
+    return serializeGpuImage(gpa, io, profile, files);
 }
 
 /// Shared by inspection and production; never serializes or validates bytes.
@@ -704,6 +700,8 @@ pub fn lowerStructuredGpuSource(gpa: std.mem.Allocator, io: std.Io, source_path:
 }
 
 pub const GpuProfile = struct {
+    strict_f64: bool = false,
+    mixed_conversion: bool = false,
     profile: @import("../backend/gpu/arithmetic.zig").Profile,
     text: []const u8,
     checked: []const u8,
@@ -735,7 +733,7 @@ fn individualGpuProfiles(gpa: std.mem.Allocator, io: std.Io, profiles: []const G
         defer input.deinit(io);
         const source = try std.fs.path.join(gpa, &.{ std.fs.path.dirname(profile.checked) orelse ".", input.name[0..input.name_len] });
         defer gpa.free(source);
-        if (try gpuStructuredImage(gpa, io, source, profile.checked, profile.image, files)) |failure| return failure;
+        if (try gpuStructuredImage(gpa, io, source, profile, files)) |failure| return failure;
     }
     return null;
 }
@@ -825,7 +823,7 @@ fn gpuProfileBatch(gpa: std.mem.Allocator, io: std.Io, profiles: []const GpuProf
     for (images) |*image| image.* = try nextGpuImage(&remaining);
     if (remaining.len != 0) return error.IncompleteGpuProfiles;
     try checkDistinctProfiles(profiles, images);
-    for (profiles, images) |profile, image| try checkProfileModes(profile.profile, image);
+    for (profiles, images) |profile, image| try checkProfileModes(profile, image);
     for (profiles, modules, images) |profile, text, image| {
         try files.write(gpa, io, profile.checked, text);
         try files.write(gpa, io, profile.image, image);
@@ -834,26 +832,59 @@ fn gpuProfileBatch(gpa: std.mem.Allocator, io: std.Io, profiles: []const GpuProf
     return null;
 }
 
-// Distinct, valid modules can arrive out of order. Check the Float32
-// execution modes emitted by arithmetic.writeModes before claiming paths.
-fn checkProfileModes(profile: @import("../backend/gpu/arithmetic.zig").Profile, image: []const u8) !void {
+// Require each entry to carry its own execution contract. A valid mode on
+// another entry cannot supply a missing guarantee for this one.
+const GpuMode = enum { rounding, special, denormals };
+const GpuModes = std.EnumSet(GpuMode);
+
+fn checkProfileModes(profile: GpuProfile, image: []const u8) !void {
     const spirv = @import("../backend/gpu/spirv_binary.zig");
-    if (image.len < spirv.header_bytes) return error.IncompleteGpuProfiles;
-    var instructions: spirv.Instructions = .{ .remaining = image[spirv.header_bytes..] };
-    var rounding = false;
-    var special = false;
-    var denormals = false;
-    while (instructions.next() catch return error.IncompleteGpuProfiles) |inst| {
-        if (inst.op() != .execution_mode or inst.bytes.len != 16 or inst.word(3) != 32) continue;
-        switch (inst.word(2)) {
-            4459 => denormals = true, // DenormPreserve
-            4461 => special = true, // SignedZeroInfNanPreserve
-            4462 => rounding = true, // RoundingModeRTE
-            else => {},
-        }
-    }
-    if (rounding != (profile != .software) or special != rounding or denormals != (profile == .preserve))
+    if (image.len < spirv.header_bytes or std.mem.readInt(u32, image[0..4], .little) != 0x07230203)
         return error.IncompleteGpuProfiles;
+    const body = image[spirv.header_bytes..];
+    var entries: spirv.Instructions = .{ .remaining = body };
+    var found = false;
+    while (entries.next() catch return error.IncompleteGpuProfiles) |entry| {
+        if (entry.op() != .entry_point) continue;
+        if (entry.bytes.len < 16) return error.IncompleteGpuProfiles;
+        found = true;
+        var modes: spirv.Instructions = .{ .remaining = body };
+        var narrow = GpuModes.initEmpty();
+        var wide = GpuModes.initEmpty();
+        while (modes.next() catch return error.IncompleteGpuProfiles) |inst| {
+            if (inst.op() != .execution_mode) continue;
+            if (inst.bytes.len < 12) return error.IncompleteGpuProfiles;
+            if (inst.word(1) != entry.word(2)) continue;
+            const mode: GpuMode = switch (inst.word(2)) {
+                4459 => .denormals, // DenormPreserve
+                4461 => .special, // SignedZeroInfNanPreserve
+                4462 => .rounding, // RoundingModeRTE
+                4460, 4463 => return error.IncompleteGpuProfiles, // DenormFlushToZero, RoundingModeRTZ
+                else => continue,
+            };
+            if (inst.bytes.len != 16) return error.IncompleteGpuProfiles;
+            const set = switch (inst.word(3)) {
+                32 => &narrow,
+                64 => &wide,
+                else => return error.IncompleteGpuProfiles,
+            };
+            if (set.contains(mode)) return error.IncompleteGpuProfiles;
+            set.insert(mode);
+        }
+        const expected = if (profile.strict_f64 and profile.mixed_conversion) .preserve else profile.profile;
+        if (!narrow.eql(expectedModes(expected)) or !wide.eql(expectedModes(if (profile.strict_f64) .preserve else .software)))
+            return error.IncompleteGpuProfiles;
+    }
+    // The Vulkan validator diagnoses modules without a compute entry point.
+    if (!found and (profile.profile != .software or profile.strict_f64)) return error.IncompleteGpuProfiles;
+}
+
+fn expectedModes(profile: @import("../backend/gpu/arithmetic.zig").Profile) GpuModes {
+    return switch (profile) {
+        .software => .initEmpty(),
+        .guarded => .initMany(&.{ .rounding, .special }),
+        .preserve => .initFull(),
+    };
 }
 
 // One batch contains only the fixed set of arithmetic profiles of one
@@ -869,11 +900,20 @@ fn checkDistinctProfiles(profiles: []const GpuProfile, frames: []const []const u
     }
 }
 
-fn serializeGpuImage(gpa: std.mem.Allocator, io: std.Io, checked_path: []const u8, image_path: []const u8) !?Failure {
-    if (try runTool(gpa, io, .mlir_translate, &.{
-        Tool.mlir_translate.command(), "--no-implicit-module", "--serialize-spirv", checked_path, "-o", image_path,
-    })) |failure| return failure;
-    return validateGpuImage(gpa, io, image_path);
+fn serializeGpuImage(gpa: std.mem.Allocator, io: std.Io, profile: GpuProfile, files: ?*GpuFiles) !?Failure {
+    const bytes = switch (try captureTool(gpa, io, .mlir_translate, &.{
+        Tool.mlir_translate.command(), "--no-implicit-module", "--serialize-spirv", profile.checked, "-o", "-",
+    })) {
+        .failure => |failure| return failure,
+        .output => |output| output,
+    };
+    defer gpa.free(bytes);
+    checkProfileModes(profile, bytes) catch return .{
+        .tool = .mlir_translate,
+        .output = try std.fmt.allocPrint(gpa, "{s}: incompatible {s} arithmetic profile in serialized GPU image\n", .{ profile.checked, @tagName(profile.profile) }),
+    };
+    if (files) |owned| try owned.write(gpa, io, profile.image, bytes) else try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = profile.image, .data = bytes });
+    return validateGpuImage(gpa, io, profile.image);
 }
 
 pub fn validateGpuImage(gpa: std.mem.Allocator, io: std.Io, image_path: []const u8) !?Failure {
@@ -1024,19 +1064,47 @@ test "GPU profile framing rejects a substituted complete module or binary" {
     try checkDistinctProfiles(&.{ profiles[0], profiles[1], profiles[1] }, &.{ a, b, b });
 }
 
-test "GPU profile framing rejects swapped Float32 execution modes" {
+test "GPU profile framing checks each entry and arithmetic width" {
     const header = "\x03\x02\x23\x07" ++ ("\x00" ** 16);
-    const mode = "\x10\x00\x04\x00\x01\x00\x00\x00";
-    const width = "\x20\x00\x00\x00";
-    const guarded = header ++ mode ++ "\x6e\x11\x00\x00" ++ width ++ mode ++ "\x6d\x11\x00\x00" ++ width;
-    const preserve = guarded ++ mode ++ "\x6b\x11\x00\x00" ++ width;
-    try checkProfileModes(.software, header);
-    try checkProfileModes(.guarded, guarded);
-    try checkProfileModes(.preserve, preserve);
-    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(.software, preserve));
-    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(.preserve, header));
-    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(.guarded, preserve));
-    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(.preserve, guarded));
+    const first = "\x0f\x00\x04\x00\x05\x00\x00\x00\x01\x00\x00\x00a\x00\x00\x00";
+    const second = "\x0f\x00\x04\x00\x05\x00\x00\x00\x02\x00\x00\x00b\x00\x00\x00";
+    const first_mode = "\x10\x00\x04\x00\x01\x00\x00\x00";
+    const second_mode = "\x10\x00\x04\x00\x02\x00\x00\x00";
+    const rounding = "\x6e\x11\x00\x00\x20\x00\x00\x00";
+    const special = "\x6d\x11\x00\x00\x20\x00\x00\x00";
+    const denormals = "\x6b\x11\x00\x00\x20\x00\x00\x00";
+    const flush = "\x6c\x11\x00\x00\x20\x00\x00\x00";
+    const software = header ++ first;
+    const guarded = software ++ first_mode ++ rounding ++ first_mode ++ special;
+    const preserve = guarded ++ first_mode ++ denormals;
+    var profile = GpuProfile{ .profile = .software, .text = "", .checked = "", .image = "" };
+    try checkProfileModes(profile, software);
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, preserve));
+    profile.profile = .guarded;
+    try checkProfileModes(profile, guarded);
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, preserve));
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, guarded ++ first_mode ++ flush));
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, guarded ++ first_mode ++ rounding));
+    const entries = header ++ first ++ second;
+    const one = first_mode ++ rounding ++ first_mode ++ special;
+    const two = second_mode ++ rounding ++ second_mode ++ special;
+    try checkProfileModes(profile, entries ++ one ++ two);
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, entries ++ first_mode ++ rounding ++ second_mode ++ special));
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, entries ++ one));
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, entries ++ one ++ two ++ second_mode ++ denormals));
+    profile.profile = .preserve;
+    try checkProfileModes(profile, preserve);
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, software));
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, guarded));
+    const wide = software ++ first_mode ++ "\x6e\x11\x00\x00\x40\x00\x00\x00" ++
+        first_mode ++ "\x6d\x11\x00\x00\x40\x00\x00\x00" ++ first_mode ++ "\x6b\x11\x00\x00\x40\x00\x00\x00";
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, wide));
+    profile.profile = .software;
+    profile.strict_f64 = true;
+    try checkProfileModes(profile, wide);
+    try testing.expectError(error.IncompleteGpuProfiles, checkProfileModes(profile, preserve));
+    profile.mixed_conversion = true;
+    try checkProfileModes(profile, wide ++ preserve[software.len..]);
 }
 
 test "GPU profile boundaries ignore a marker inside an instruction" {
@@ -1091,9 +1159,9 @@ test "GPU images are serialized and checked against Vulkan" {
     for ([_][]const u8{ kernel, staged, aggregate }, 0..) |program, index| {
         try tmp.dir.writeFile(io, .{ .sub_path = "kernel.mlir", .data = program });
         const failure = if (index == 0)
-            try gpuImage(gpa, io, input, checked, image, null)
+            try gpuImage(gpa, io, input, .{ .profile = .software, .text = "", .checked = checked, .image = image }, null)
         else
-            try gpuStructuredImage(gpa, io, input, checked, image, null);
+            try gpuStructuredImage(gpa, io, input, .{ .profile = .software, .text = "", .checked = checked, .image = image }, null);
         if (failure) |failed| {
             defer gpa.free(failed.output);
             std.debug.print("{s}: {s}\n", .{ failed.tool.command(), failed.output });
@@ -1149,6 +1217,21 @@ test "GPU images are serialized and checked against Vulkan" {
                 defer gpa.free(fallback);
                 try testing.expectEqualSlices(u8, expected, fallback);
             }
+
+            // The retry receives a structurally valid software image for a
+            // guarded slot. Its incompatible bytes must never be published.
+            var mismatched = profiles[0];
+            mismatched.profile = .guarded;
+            mismatched.image = try std.fs.path.join(gpa, &.{ source, "incompatible.spv" });
+            defer gpa.free(mismatched.image);
+            var rejected: GpuFiles = .{};
+            defer rejected.deinit(gpa);
+            const refusal = (try finishGpuProfiles(gpa, io, &.{mismatched}, &rejected, error.IncompleteGpuProfiles)) orelse return error.ExpectedGpuValidationFailure;
+            defer gpa.free(refusal.output);
+            try testing.expectEqual(Tool.mlir_translate, refusal.tool);
+            try testing.expect(std.mem.indexOf(u8, refusal.output, "incompatible guarded arithmetic profile") != null);
+            try testing.expectError(error.FileNotFound, tmp.dir.access(io, "incompatible.spv", .{}));
+            try testing.expectEqual(@as(usize, 1), rejected.paths.items.len);
         }
         if (index == 0) {
             const selection = try selectGpuEntry(gpa, io, bytes, "linea_map_other", image, null);
@@ -1197,7 +1280,7 @@ test "GPU images are serialized and checked against Vulkan" {
         \\}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "kernel.mlir", .data = no_entry });
-    const refused = (try gpuImage(gpa, io, input, checked, image, null)) orelse return error.ExpectedGpuValidationFailure;
+    const refused = (try gpuImage(gpa, io, input, .{ .profile = .software, .text = "", .checked = checked, .image = image }, null)) orelse return error.ExpectedGpuValidationFailure;
     defer gpa.free(refused.output);
     try testing.expectEqual(Tool.spirv_val, refused.tool);
     try testing.expect(!refused.missing);

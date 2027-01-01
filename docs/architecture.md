@@ -3660,9 +3660,11 @@ temporary storage and recorded paths. For a batch of structured profiles,
 the driver checks both the lowered modules and the serialized images before
 writing the checked artifacts. A missing, malformed or extra frame, or a
 repeated frame for different inputs, triggers individual compilation.
-The driver also compares the serialized Float32 execution modes with each
-requested profile. A mismatch triggers the same retry before any output is
-published, including when distinct images arrive in the wrong order.
+The driver checks the arithmetic execution modes of each serialized entry
+point against the requested profile and floating-point widths. A mismatch
+in a batch triggers individual compilation before publication, including
+when distinct images arrive in the wrong order. Individual serialization
+uses the same check and rejects incompatible images before writing them.
 Tool failures and validator refusals propagate. The driver collects images and reports
 the first failure in source order, then releases the batch's scratch storage.
 Admitted source-loop regions carry explicit vector loads, operations and

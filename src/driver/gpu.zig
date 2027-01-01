@@ -230,16 +230,23 @@ fn prepareImage(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, native_m
         paths[index] = path;
         initialized += 1;
         try files.write(gpa, io, path.source, source.mlir);
-        profiles[index] = .{ .profile = source.profile, .text = source.mlir, .checked = path.checked, .image = path.image };
+        profiles[index] = .{
+            .profile = source.profile,
+            .strict_f64 = source.strict_f64,
+            .mixed_conversion = source.mixed_conversion,
+            .text = source.mlir,
+            .checked = path.checked,
+            .image = path.image,
+        };
     }
     if (batch_profiles) {
         if (try toolchain.gpuStructuredProfiles(gpa, io, profiles[0..sources.len], files)) |refusal| return refusal;
     }
-    for (sources, paths[0..sources.len]) |source, path| {
+    for (sources, paths[0..sources.len], profiles[0..sources.len]) |source, path, profile| {
         if (!batch_profiles) {
             const failure = switch (source.format) {
-                .spirv => try toolchain.gpuImage(gpa, io, path.source, path.checked, path.image, files),
-                .staging => try toolchain.gpuStructuredImage(gpa, io, path.source, path.checked, path.image, files),
+                .spirv => try toolchain.gpuImage(gpa, io, path.source, profile, files),
+                .staging => try toolchain.gpuStructuredImage(gpa, io, path.source, profile, files),
             };
             if (failure) |refusal| return refusal;
         }
