@@ -1189,7 +1189,7 @@ cross-entropy and continuous targets select mean squared error.
 
 | Data | Built-in loss | Custom continuous loss |
 |---|---|---|
-| Fixed arrays of sample rows | `fit` | `fit_objective` for feature matrices |
+| Fixed arrays of sample rows | `fit` | Use `nn.features` and `fit_objective_batch` |
 | One checked logical batch | `fit_batch` | `fit_objective_batch` |
 | Callback fills row arrays | `fit_batches` | Return logical batches with `fit_stream` |
 | Callback lends logical batches | `fit_source` | `fit_stream` |
@@ -1208,7 +1208,7 @@ row count as the inputs and the module's output width. The loss is the mean
 of squared residuals across all rows and output columns. Use
 `first.combine(last)` on two regression reports to weight each by its
 scalar target count and calculate RMSE from the combined MSE. For a custom loss,
-`trainer.fit_objective(inputs, targets, &loss, updates: n)` records the
+`trainer.fit_objective_batch(nn.features(inputs)?, nn.features(targets)?, &loss, updates: n)` records the
 callback once with the graph, prediction and target. Return a scalar graph
 value, for example by reducing the elementwise loss with `&graph.mean(values)`.
 Both methods use the same prepared execution and optimizer as classification.
@@ -1307,7 +1307,7 @@ The batch geometry stays fixed for the duration of the call.
 An exact checkpoint binds the objective that produced its optimizer moments.
 Classification is the default when restoring. For regression, pass
 `objective: .MeanSquaredError` to `restore_model` or `restore_model_file`.
-For a custom loss, pass a stable `identity:` to `fit_objective` that includes
+For a custom loss, pass a stable `identity:` to `fit_objective_batch` that includes
 the loss version and all gradient-affecting settings. Restore with
 `objective: nn.TrainingObjective.custom(identity).unwrap()`. Anonymous
 objectives can train a single segment and export weights. To deliberately
