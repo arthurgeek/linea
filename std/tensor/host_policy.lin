@@ -71,6 +71,8 @@ let cpu_dropout = CpuPartition { minimum_elements = 8192, elements_per_worker = 
 
 let cpu_gelu = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
 
+let cpu_optimizer = CpuPartition { minimum_elements = 0, elements_per_worker = 4096 }
+
 fn product_minimum_rows(policy: task.Policy, inner: UInt64, columns: UInt64) -> UInt64 {
     if policy == .Automatic {
         // About one million multiply-adds per worker; allocations and task
@@ -98,5 +100,7 @@ test "CPU replay partitions complete rows with independent grain sizes" {
     testing.assert_eq(cpu_binary.units(1), UInt64(32768), "pointwise grain")?
     testing.assert_eq(cpu_copy_rows.units(384), UInt64(86), "copy grain split a row")?
     testing.assert(cpu_copy_rows.resolve(1, 1, .Threads(3)).policy == .Threads(3), "copy worker policy changed")?
+    let optimizer = cpu_optimizer.resolve(1, 1, .Threads(3))
+    testing.assert(optimizer.policy == .Threads(3) && optimizer.minimum_units_per_worker == 4096, "optimizer worker policy changed")?
     testing.assert_eq(product_minimum_rows(.Automatic, 100, 100), UInt64(101), "automatic contraction grain")
 }

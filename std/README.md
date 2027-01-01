@@ -1027,6 +1027,12 @@ geometry, dropout addressing and clipping apply to the effective update.
 The returned `IndexedFit.into_parts` transfers the trained parameters and,
 when requested, synchronized optimizer state. `IndexedFit.into_trainer`
 publishes the complete state as a `SupervisedTrainer` for another training
+The CPU trainer stages every parameter's new weights and moments before
+publishing any of them. It retains a candidate array per parameter with
+three Float32 values per element, plus storage for the array handles.
+These arrays are reused across updates and released with the trainer.
+Gradient collection has separate storage. The first microbatch of each
+update copies its gradients into the accumulation buffers.
 segment. `SupervisedTrainer.optimizer_state` lends the synchronized optimizer
 for inspection. Weight-only publication
 settles the optimizer and avoids device moment downloads. A refused segment
@@ -2476,6 +2482,11 @@ chains directly. Use the retained form to keep the right producer
 available for another operation.
 The operation applies `body(left_value, right_value)` in that order.
 It consumes both arguments and returns a pending result in the left
+The CPU workspace and allocation-free updates compute the same scalar
+candidate. The workspace retains candidates until all parameters pass
+validation. CPU and GPU share the moment, direction and decay equations.
+The GPU computes the denominator with device Float32 operations and
+reports an invalid stored variance through a nonfinite result.
 allocation domain. Incompatible dimensions return `Shape`.
 
 For example, a reduction with dimensions `[batch, rows, 1]` can center

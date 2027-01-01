@@ -873,13 +873,9 @@ impl[A: Allocator] OptimizerWorkspace[A] {
 
     fn calculate(inout self: Self, weights: mem.Slice[Float32], gradients: mem.Slice[Float32], first: mem.Slice[Float32], second: mem.Slice[Float32], rule: Optimizer, update: ParameterUpdate, policy: task.Policy) -> Result[(), OptimizerError] {
         var answer: Result[(), OptimizerError] = .Ok(())
-        var fill = inout [read weights, read gradients, read first, read second, rule, update, policy, inout answer] |inout output: mem.View[Candidate], inout _: mem.View[Candidate]| {
+        let partition = cpu_optimizer.resolve(weights.length(), 1, policy)
+        var fill = inout [read weights, read gradients, read first, read second, rule, update, partition, inout answer] |inout output: mem.View[Candidate], inout _: mem.View[Candidate]| {
             let work = [read weights, read gradients, read first, read second, rule, update] |inout part: mem.View[Candidate], start: UInt64| -> Result[(), OptimizerError] {
-                match copy(rule) {
-                    Adam(params) => return adam_candidates(&part, start, weights, gradients, first, second, update, params, 0.0),
-                    AdamW(params) => return adam_candidates(&part, start, weights, gradients, first, second, update, params.moments, params.decay),
-                    _ => (),
-                }
                 for i in UInt64(0)..part.length() {
                     let index = start + i
                     let m = if first.length() == 0 {
@@ -908,7 +904,7 @@ impl[A: Allocator] OptimizerWorkspace[A] {
                     },
                 }
             }
-            mem.replace(&answer, task.reduce_view(&output, 1, work, combine, minimum_units_per_worker: 4096, policy: policy).unwrap_or(.Ok(()))).release()
+            mem.replace(&answer, task.reduce_view(&output, 1, work, combine, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy).unwrap_or(.Ok(()))).release()
         }
         &self.candidates.split(weights.length(), &fill)
         answer
@@ -1090,63 +1086,20 @@ fn adam_root_input(v: Float32, correction: Float32) -> Float64 {
     }
 }
 
-fn adam_weight(weight: Float32, m: Float32, root: Float32, update: ParameterUpdate, params: Adam, decay: Float32) -> Float32 {
-    let direction = (m / update.first) / (root + params.epsilon)
-    sgd(weight * (1.0 - update.rate * decay), direction, update.rate)
+internal fn adam_direction(denominator: Float32, first: Float32, correction: Float32) -> Float32 {
+    (first / correction) / denominator
+}
+
+internal fn adam_decay_step(weight: Float32, direction: Float32, decay_factor: Float32, rate: Float32) -> Float32 {
+    sgd(weight * decay_factor, direction, rate)
 }
 
 fn adam_step(weight: Float32, gradient: Float32, inout first: Float32, inout second: Float32, update: ParameterUpdate, params: Adam, decay: Float32) -> Float32 {
-    let m = moving_mean(first, gradient, params.beta1)
-    let v = moving_square(second, gradient, params.beta2)
-    first = m
-    second = v
-    adam_weight(weight, m, Float32(adam_root_input(v, update.second).sqrt()), update, params, decay)
-}
-
-fn adam_block_roots(input: [Float64; 128], inout roots: [Float64; 128]) {
-    for i in UInt64(0)..128 {
-        roots[i] = input[i].sqrt()
-    }
-}
-
-fn adam_block_roots_requested(input: @simd [Float64; 128], inout roots: [Float64; 128]) {
-    adam_block_roots(input, &roots)
-}
-
-// All moments and weights remain in the unpublished candidate range.
-// Validate in original order even when the roots are computed in a packet.
-fn adam_candidates(inout part: mem.View[Candidate], start: UInt64, weights: mem.Slice[Float32], gradients: mem.Slice[Float32], first: mem.Slice[Float32], second: mem.Slice[Float32], update: ParameterUpdate, params: Adam, decay: Float32) -> Result[(), OptimizerError] {
-    var input: [Float64; 128] = mem.filled(0.0)
-    var roots: [Float64; 128] = mem.filled(0.0)
-    let blocks = part.length() / 128
-    for block in UInt64(0)..blocks {
-        let base = block * 128
-        for i in UInt64(0)..128 {
-            let index = start + base + i
-            let m = moving_mean(first[index], gradients[index], params.beta1)
-            let v = moving_square(second[index], gradients[index], params.beta2)
-            part[base + i] = .{ weight = weights[index], first = m, second = v }
-            input[i] = adam_root_input(v, update.second)
-        }
-        adam_block_roots_requested(input, &roots)
-        for i in UInt64(0)..128 {
-            let index = base + i
-            var candidate = copy(part[index])
-            candidate.weight = adam_weight(candidate.weight, candidate.first, Float32(roots[i]), update, params, decay)
-            candidate.check(gradients[start + index])?
-            part[index] = candidate
-        }
-    }
-    for i in (blocks * 128)..part.length() {
-        let index = start + i
-        var m = first[index]
-        var v = second[index]
-        let value = adam_step(weights[index], gradients[index], &m, &v, update, params, decay)
-        let candidate: Candidate = .{ weight = value, first = m, second = v }
-        candidate.check(gradients[index])?
-        part[i] = candidate
-    }
-    .Ok(())
+    first = moving_mean(first, gradient, params.beta1)
+    second = moving_square(second, gradient, params.beta2)
+    let root = Float32(adam_root_input(second, update.second).sqrt())
+    let direction = adam_direction(root + params.epsilon, first, update.first)
+    adam_decay_step(weight, direction, 1.0 - update.rate * decay, update.rate)
 }
 
 test "optimizer fixed clipping shares one multiplier across scheduled and explicit updates" {

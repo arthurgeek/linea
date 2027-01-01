@@ -849,6 +849,8 @@ test "CPU trainer scratch allocation failures never publish a partial group" {
     var observer = IgnoreTrainingPhases {}
     &trainer.step(&weights, &states, &sums, &observer).unwrap()
     let attempts = allocator.attempts()
+    let retained = allocator.live_bytes()
+    testing.assert(retained > 0, "expected reusable publication storage")?
     allocator.fail_at(.Some(attempts + 1))
     for _ in UInt64(0)..states.length() {
         let gradient = tensor.matrix([[Float32(1.0)]]).unwrap()
@@ -856,10 +858,12 @@ test "CPU trainer scratch allocation failures never publish a partial group" {
     }
     &trainer.step(&weights, &states, &sums, &observer).unwrap()
     testing.assert_eq(allocator.attempts(), attempts, "reallocated publication scratch")?
+    testing.assert_eq(allocator.live_bytes(), retained, "publication storage changed between updates")?
     for slot in UInt64(0)..states.length() {
         testing.assert_eq(states[slot].steps(), UInt64(2), "reused workspace skipped a parameter")?
     }
-    .Ok(())
+    trainer.release()
+    testing.assert_eq(allocator.live_bytes(), UInt64(0), "publication storage survived the trainer")
 }
 
 test "resident trainer reports target-weighted unequal microbatch losses" {

@@ -86,10 +86,6 @@ impl[let rank: UInt64] AdamMoments[rank] {
     }
 }
 
-fn adam_direction(denominator: Float32, first: Float32, correction: Float32) -> Float32 {
-    (first / correction) / denominator
-}
-
 // Device Float32 has log and exp. Refine their estimate once to remove
 // sensitivity to the magnitude of the logarithm. Preserve zero and infinity.
 fn adam_root(square: Float32) -> Float32 {
@@ -119,17 +115,13 @@ fn adam_denominator(moment: Float32, correction: Float32, epsilon: Float32) -> F
 // Keep the same rounded scalar operations, without materializing the
 // denominator and decayed weight tensors between them.
 fn adam_moment_direction(second: Float32, first: Float32, correction1: Float32, correction2: Float32, epsilon: Float32) -> Float32 {
-    adam_direction(adam_denominator(second, correction2, epsilon), first, correction1)
-}
-
-fn adam_decay_step(weight: Float32, direction: Float32, decay_factor: Float32, rate: Float32) -> Float32 {
-    tensor.sgd(norm_multiply(weight, decay_factor), direction, rate)
+    tensor.adam_direction(adam_denominator(second, correction2, epsilon), first, correction1)
 }
 
 fn adam_update[R: mem.GpuResidentBuffer, let rank: UInt64](sink weights: Pending[R, Float32, rank], sink first: Pending[R, Float32, rank], sink second: Pending[R, Float32, rank], sink gradient: Pending[R, Float32, rank], steps: UInt64, rule: tensor.AdamW, rate: Float32, retained: Bool) -> Result[PendingAdamW[R, rank], UpdateError] where carries(.Ok: weights, first, second, gradient) {
     let params = copy(rule.moments)
     let (c1, c2) = tensor.adam_corrections(params, steps + 1)
-    let (square, mean, updated) = zip_uniform_fanout_chain(second, first, gradient, weights, [mem.gpu_zip_uniform(tensor.moving_square), mem.gpu_zip_uniform(tensor.moving_mean), mem.gpu_zip_uniform_triple(adam_moment_direction), mem.gpu_zip_uniform_pair(adam_decay_step)], [params.beta2, params.beta1, c1, c2, params.epsilon, 1.0 - rate * rule.decay, rate], retained)?
+    let (square, mean, updated) = zip_uniform_fanout_chain(second, first, gradient, weights, [mem.gpu_zip_uniform(tensor.moving_square), mem.gpu_zip_uniform(tensor.moving_mean), mem.gpu_zip_uniform_triple(adam_moment_direction), mem.gpu_zip_uniform_pair(tensor.adam_decay_step)], [params.beta2, params.beta1, c1, c2, params.epsilon, 1.0 - rate * rule.decay, rate], retained)?
     .Ok(.{ weights = updated, first = mean, second = square, steps = steps + 1 })
 }
 
@@ -249,8 +241,8 @@ test "dependent uniform zip preserves the rounded intermediate and weight" {
         defer let mean = device.upload(b.as_slice(), [UInt64(1), length]).unwrap()
         defer let weight = device.upload(g.as_slice(), [UInt64(1), length]).unwrap()
         let intermediate = ready(square).unwrap().zip_uniform_triple(ready(mean).unwrap(), adam_moment_direction, 0.75, 0.5, 1e-8).unwrap()
-        let expected = ready(weight).unwrap().zip_uniform_pair(intermediate, adam_decay_step, 0.95, 0.125).unwrap()
-        let actual = zip_uniform_chain(ready(square).unwrap(), ready(mean).unwrap(), ready(weight).unwrap(), adam_moment_direction, adam_decay_step, [0.75, 0.5, 1e-8], [0.95, 0.125], false).unwrap()
+        let expected = ready(weight).unwrap().zip_uniform_pair(intermediate, tensor.adam_decay_step, 0.95, 0.125).unwrap()
+        let actual = zip_uniform_chain(ready(square).unwrap(), ready(mean).unwrap(), ready(weight).unwrap(), adam_moment_direction, tensor.adam_decay_step, [0.75, 0.5, 1e-8], [0.95, 0.125], false).unwrap()
         defer let expected_resident = expected.wait().unwrap()
         defer let actual_resident = actual.wait().unwrap()
         defer let reference = download(expected_resident).unwrap()
@@ -277,8 +269,8 @@ test "uniform zip program preserves three published rounded results" {
         let expected_square = ready(square).unwrap().zip_uniform(ready(gradient).unwrap(), tensor.moving_square, 0.75).unwrap()
         let expected_mean = ready(mean).unwrap().zip_uniform(ready(gradient).unwrap(), tensor.moving_mean, 0.5).unwrap()
         let direction = expected_square.retain_output().unwrap().dependency().zip_uniform_triple(expected_mean.retain_output().unwrap().dependency(), adam_moment_direction, 0.75, 0.5, 1e-8).unwrap()
-        let expected_weight = ready(weight).unwrap().zip_uniform_pair(direction, adam_decay_step, 0.95, 0.125).unwrap()
-        let (actual_square, actual_mean, actual_weight) = zip_uniform_fanout_chain(ready(square).unwrap(), ready(mean).unwrap(), ready(gradient).unwrap(), ready(weight).unwrap(), [mem.gpu_zip_uniform(tensor.moving_square), mem.gpu_zip_uniform(tensor.moving_mean), mem.gpu_zip_uniform_triple(adam_moment_direction), mem.gpu_zip_uniform_pair(adam_decay_step)], [0.75, 0.5, 0.75, 0.5, 1e-8, 0.95, 0.125], false).unwrap()
+        let expected_weight = ready(weight).unwrap().zip_uniform_pair(direction, tensor.adam_decay_step, 0.95, 0.125).unwrap()
+        let (actual_square, actual_mean, actual_weight) = zip_uniform_fanout_chain(ready(square).unwrap(), ready(mean).unwrap(), ready(gradient).unwrap(), ready(weight).unwrap(), [mem.gpu_zip_uniform(tensor.moving_square), mem.gpu_zip_uniform(tensor.moving_mean), mem.gpu_zip_uniform_triple(adam_moment_direction), mem.gpu_zip_uniform_pair(tensor.adam_decay_step)], [0.75, 0.5, 0.75, 0.5, 1e-8, 0.95, 0.125], false).unwrap()
         defer let e0 = expected_square.wait().unwrap()
         defer let e1 = expected_mean.wait().unwrap()
         defer let e2 = expected_weight.wait().unwrap()
@@ -375,7 +367,7 @@ test "AdamW denominator separates invalid variance from finite bias correction o
     testing.assert((safe / expected - 1.0).abs() < 0.000001, "representable square root rejected")?
     for invalid in [infinity, -infinity, Float32.from_bits(2143289344), -1.0] {
         let denominator = adam_denominator(invalid, 0.25, 1e-8)
-        testing.assert(adam_direction(denominator, 1.0, 0.5).is_nan(), "invalid variance produced a usable direction")?
+        testing.assert(tensor.adam_direction(denominator, 1.0, 0.5).is_nan(), "invalid variance produced a usable direction")?
     }
     .Ok(())
 }
