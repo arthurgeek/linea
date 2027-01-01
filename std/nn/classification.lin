@@ -35,13 +35,14 @@ fn classification_argmax(scores: mem.Slice[Float32], ties: ClassificationTie) ->
         return .Err(.InvalidState)
     }
     var chosen = UInt64(0)
+    var best = UInt32(0)
     for column in UInt64(0)..scores.length() {
-        let score = scores[column]
-        if !score.is_finite() {
+        let score = scores[column].finite_order_key()
+        if score == UInt32.max {
             return .Err(.Nonfinite)
         }
-        let best = scores[chosen]
         if score > best || (ties == .Last && score == best) {
+            best = score
             chosen = column
         }
     }

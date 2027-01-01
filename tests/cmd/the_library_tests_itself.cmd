@@ -597,6 +597,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.resident batched matmul rejects mismatched storage and overflowing output bytes
   GPU   gpu.resident broadcast zip aligns trailing axes and preserves operand order
   GPU   gpu.resident casts round integer ties to even and preserve shape
+  ok    gpu.resident classification bounds cover the last invocation without allocating buffers
   GPU   gpu.resident classification preserves ties and rejects nonfinite scores anywhere in a row
   GPU   gpu.resident compensated sums preserve ordered Float32 prefixes
   ok    gpu.resident finite checks accept empty submissions without a device
@@ -1751,7 +1752,6 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.replace returns the previous owner and installs the new one
   ok    mem.report answers status 1
   ok    mem.reserved float tail publishes only after a successful fill
-  ok    mem.resident classification bounds cover the last invocation without allocating buffers
   ok    mem.resident snapshots reuse their caller's allocator and settle failed growth
   ok    mem.rewinding gives back every chunk but the first
   ok    mem.settling a refused push releases the value and keeps the reason

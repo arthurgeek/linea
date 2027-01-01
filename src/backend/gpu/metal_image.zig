@@ -16,7 +16,6 @@ pub const names = [_][]const u8{
     "linea_concat",                "linea_pad",                           "linea_axis_sort",                      "linea_top_k",          "linea_generate_words",
     "linea_gather_rows",           "linea_indexed_columns",               "linea_scatter_add_rows",               "linea_argmax",         "linea_window_pool",
     "linea_reversed_windows",      "linea_compact_words",                 "linea_compact_count",                  "linea_scan_words",     "linea_scan_cooperative",
-    "linea_classify_rows",
 };
 
 pub const selectEntry = spirv.selectComputeEntry;

@@ -1043,16 +1043,101 @@ impl[B: mem.GpuResidentBuffer, T: ArgmaxElement] tensor.ArgmaxStorage[T] for Res
     }
 }
 
-// One UInt32 per row. UInt32.max flags any nonfinite score. A valid
-// coordinate is always smaller because the runtime bounds the element count.
+// The generic axis reducer carries one Float32 word. These callbacks only
+// move its bits and compare them as unsigned integers. No floating-point
+// arithmetic is applied to a key, a coordinate or the invalid sentinel.
+fn classification_key(value: Float32) -> Float32 where carries() {
+    Float32.from_bits(value.finite_order_key())
+}
+
+fn larger_word(left: Float32, right: Float32) -> Float32 where carries() {
+    if left.to_bits() > right.to_bits() {
+        left
+    } else {
+        right
+    }
+}
+
+fn smaller_word(left: Float32, right: Float32) -> Float32 where carries() {
+    if left.to_bits() < right.to_bits() {
+        left
+    } else {
+        right
+    }
+}
+
+fn winning_column(key: Float32, maximum: Float32) -> Float32 where carries() {
+    if maximum.to_bits() == UInt32.max {
+        return maximum
+    }
+    if key.to_bits() == maximum.to_bits() {
+        Float32.from_bits(1)
+    } else {
+        0.0
+    }
+}
+
+fn column_index(index: UInt32, _a: UInt32, _b: UInt32, _c: UInt32, _d: UInt32, _e: UInt32, _f: UInt32, _g: UInt32) -> UInt32 where carries() {
+    index
+}
+
+fn first_candidate(marker: Float32, column: UInt32) -> Float32 where carries() {
+    if marker.to_bits() == 1 {
+        Float32.from_bits(column)
+    } else {
+        Float32.from_bits(UInt32.max)
+    }
+}
+
+fn last_candidate(marker: Float32, column: UInt32) -> Float32 where carries() {
+    if marker.to_bits() == 1 {
+        Float32.from_bits(column)
+    } else {
+        marker
+    }
+}
+
+fn classification_index(value: Float32) -> UInt32 where carries() {
+    value.to_bits()
+}
+
+fn classification_fits(shape: [UInt64; 2]) -> Bool {
+    let limit = UInt64(UInt32.max) / 4
+    shape[1] > 0 && shape[1] <= limit && shape[0] <= limit / shape[1]
+}
+
+test "resident classification bounds cover the last invocation without allocating buffers" {
+    let limit = UInt64(UInt32.max) / 4
+    testing.assert(classification_fits([UInt64(1), limit]), "the final partial stride fits")?
+    testing.assert(!classification_fits([UInt64(1), limit + 1]), "element count overflow")?
+    testing.assert(classification_fits([limit, 1]), "the last coordinate fits")?
+    testing.assert(!classification_fits([limit, 2]), "flattened invocation overflow")?
+    testing.assert(!classification_fits([UInt64(1), 0]), "a row needs a candidate")
+}
+
+// Use the same scalar ordering as the CPU. Select the first or last
+// matching coordinate without moving logits or indices to the host.
 internal fn classify_rows[B: mem.GpuResidentBuffer](logits: tensor.Matrix[Float32, Resident[B, Float32]], last: Bool) -> Result[tensor.Tensor[UInt32, 1, Resident[B, UInt32]], GpuError] where carries(.Ok: logits) {
     let shape = logits.dimensions()
-    let job = match mem.GpuJob.classify_rows((*logits.storage()).buffer, shape[0], shape[1], last) {
-        Ok(value) => value,
-        Err(code) => return .Err(runtime_error(code)),
+    if !classification_fits(shape) {
+        return .Err(.Shape)
     }
-    let result: Resident[B, UInt32] = completed(job)?
-    tensor.Tensor.from_storage(result, [shape[0]])
+    defer let keys = map(logits, classification_key)?
+    defer let maxima = keys.reduce_axes_keep_dims([UInt64(1)], Float32(0.0), larger_word)?
+    defer let markers: tensor.Matrix[Float32, Resident[B, Float32]] = keys.zip_broadcast(maxima, winning_column)?
+    let buffer = (*logits.storage()).buffer.sized_like(shape[1] * 4).map_err(|sink code| runtime_error(code))?
+    let job = generate_job(buffer, column_index, [UInt32(0), 0, 0, 0, 0, 0, 0])?
+    let storage: Resident[B, UInt32] = completed(job)?
+    defer let indices: tensor.Vector[UInt32, Resident[B, UInt32]] = tensor.Tensor.from_storage(storage, [shape[1]])?
+    defer let columns = indices.broadcast_to(shape)?
+    defer let chosen: tensor.Vector[Float32, Resident[B, Float32]] = if last {
+        defer let candidates = zip_with(markers, columns, last_candidate)?
+        candidates.reduce_axes([UInt64(1)], Float32(0.0), larger_word)?
+    } else {
+        defer let candidates = zip_with(markers, columns, first_candidate)?
+        candidates.reduce_axes([UInt64(1)], Float32.from_bits(UInt32.max), smaller_word)?
+    }
+    map(chosen, classification_index)
 }
 
 test "resident classification preserves ties and rejects nonfinite scores anywhere in a row" {

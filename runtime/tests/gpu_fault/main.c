@@ -3863,15 +3863,9 @@ static void argmax_checks_geometry_before_dispatch(void) {
     reset();
     const long d = device(), input = buffer(d), output = buffer(d);
     // Exercise admission without allocating a matrix larger than the device.
-    const unsigned long max_rows = (UINT64_C(1) << 32) / gpu_workgroup_width;
-    struct gpu_buffer source = {.device = (struct gpu_device *)(uintptr_t)d, .bytes = (max_rows + 1) * 4};
-    struct gpu_buffer target = {.device = source.device, .bytes = source.bytes};
-    REQUIRE(linea_gpu_classify_rows((uintptr_t)&source, (uintptr_t)&target, 1, 0) == -EOVERFLOW);
-    source.bytes = (UINT64_C(1) << 32) * 4;
-    target.bytes = 4;
-    REQUIRE(linea_gpu_classify_rows((uintptr_t)&source, (uintptr_t)&target, UINT64_C(1) << 32, 0) == -EOVERFLOW);
-    REQUIRE(linea_gpu_classify_rows((unsigned long)input, (unsigned long)output, 2, 2) == -EINVAL);
-    REQUIRE(linea_gpu_classify_rows((unsigned long)input, (unsigned long)output, 3, 0) == -EINVAL);
+    struct gpu_buffer source = {.device = (struct gpu_device *)(uintptr_t)d, .bytes = (UINT64_C(1) << 32) * 4};
+    struct gpu_buffer target = {.device = source.device, .bytes = 8};
+    REQUIRE(linea_gpu_argmax((uintptr_t)&source, (uintptr_t)&target, UINT64_C(1) << 32, 1, 0) == -EOVERFLOW);
     REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 0, 0) == -EINVAL);
     REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 3, 0) == -EINVAL);
     REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 3, 4, 0) == -EINVAL);

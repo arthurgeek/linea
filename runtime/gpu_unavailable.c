@@ -658,14 +658,6 @@ long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
     return -ENODEV;
 }
 
-long linea_gpu_classify_rows(unsigned long input, unsigned long output, unsigned long width, unsigned long last) {
-    (void)input;
-    (void)output;
-    (void)width;
-    (void)last;
-    return -ENODEV;
-}
-
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order) {
     (void)input;
     (void)output;

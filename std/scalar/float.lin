@@ -846,15 +846,27 @@ impl Float32 {
         .Ok(())
     }
 
+    // Finite comparisons tie signed zeros. Reserve the greatest key for
+    // any nonfinite value so a maximum reduction can flag the whole row.
+    internal fn finite_order_key(self: Self) -> UInt32 {
+        if !self.is_finite() {
+            return UInt32.max
+        }
+        if (self.to_bits() & UInt32(2147483647)) == 0 {
+            return 2147483648
+        }
+        self.total_key()
+    }
+
     // Map the value's bits to an unsigned key that orders as `total_less`
     // does, as `Float64.total_key` does at 64 bits.
     fn total_key(self: Self) -> UInt32 {
         let bits = self.to_bits()
         let sign_bit: UInt32 = 2147483648
         if bits >= sign_bit {
-            4294967295 - bits
+            bits ^ UInt32.max
         } else {
-            bits + sign_bit
+            bits ^ sign_bit
         }
     }
 }

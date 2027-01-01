@@ -303,7 +303,6 @@ long linea_gpu_scan_words(unsigned long input, unsigned long output, unsigned lo
 long linea_gpu_scan_axis(unsigned long input, unsigned long output, unsigned long kernel,
                          unsigned long width, unsigned long stride, unsigned long initial_bits,
                          unsigned long exclusive);
-long linea_gpu_classify_rows(unsigned long input, unsigned long output, unsigned long width, unsigned long last);
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order);
 long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned long width,
                          unsigned long stride, unsigned long descending);

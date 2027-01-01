@@ -6536,17 +6536,16 @@ long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
                         ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
 }
 
-static long submit_maximum(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order) {
+long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order) {
     struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
-    const unsigned long result_bytes = order >= 3 ? 4 : 8;
+    if (order > 2) return -EINVAL;
+    const unsigned long result_bytes = 8;
     if (!source || !target || source == target || source->device != target->device ||
         source->bytes % 4 || target->bytes % result_bytes) return -EINVAL;
     const unsigned long elements = source->bytes / 4;
     const unsigned long lines = target->bytes / result_bytes;
     if (elements > UINT32_MAX || lines > UINT32_MAX / (result_bytes / 4)) return -EOVERFLOW;
-    // A classifier launches 64 invocations per row, including padding lanes.
-    if (order >= 3 && lines > (UINT64_C(1) << 32) / gpu_workgroup_width) return -EOVERFLOW;
     if (lines) {
         if (!stride || lines % stride || elements % lines || elements / lines != width || !width)
             return -EINVAL;
@@ -6554,26 +6553,15 @@ static long submit_maximum(unsigned long input, unsigned long output, unsigned l
         if (elements) return -EINVAL;
         width = stride = 0;
     }
-    // General coordinates occupy two words. Class predictions occupy one.
+    // General coordinates occupy two words.
     const struct gpu_kernel_selection image = {
         .image = maximum_image, .bytes = sizeof(maximum_image),
         NATIVE_ENTRIES(maximum)
         .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
     };
     const uint32_t push[4] = { (uint32_t)lines, (uint32_t)width, (uint32_t)stride, (uint32_t)order };
-    const char *entry = order >= 3 ? "linea_classify_rows" : "linea_argmax";
-    const unsigned long groups = order >= 3 ? lines : ceil_div(lines, gpu_workgroup_width);
-    return gpu_dispatch(input, input, output, image, entry, push, sizeof(push), groups, 0, NULL, NULL);
-}
-
-long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order) {
-    if (order > 2) return -EINVAL;
-    return submit_maximum(input, output, width, stride, order);
-}
-
-long linea_gpu_classify_rows(unsigned long input, unsigned long output, unsigned long width, unsigned long last) {
-    if (last > 1) return -EINVAL;
-    return submit_maximum(input, output, width, 1, 3 + last);
+    const unsigned long groups = ceil_div(lines, gpu_workgroup_width);
+    return gpu_dispatch(input, input, output, image, "linea_argmax", push, sizeof(push), groups, 0, NULL, NULL);
 }
 
 long linea_gpu_window(unsigned long input, unsigned long output, unsigned long shape_at,
