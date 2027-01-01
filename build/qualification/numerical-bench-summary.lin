@@ -208,7 +208,7 @@ struct PairSource {
     field: TimingField,
 }
 
-fn read_pair(directory: Str, source: PairSource, pair: UInt64, side: Str) -> Option[Summary] {
+fn read_pair(directory: Str, source: PairSource, pair: UInt64, side: Str) -> Option[(String, Summary)] {
     defer var path = String.new()
     "{directory}/{source.prefix}-{pair}-{side}.csv".fmt(&path).unwrap()
     defer let data = fs.read_text(fs.Path.from_str(path.view()).unwrap(), max_bytes: 1048576) else |_| {
@@ -219,7 +219,8 @@ fn read_pair(directory: Str, source: PairSource, pair: UInt64, side: Str) -> Opt
     } else {
         copy(source.entry)
     }
-    summarize_field(data.view(), entry, source.field)
+    let summary = summarize_field(data.view(), entry, source.field)?
+    .Some((data, summary))
 }
 
 @derive(Release)
@@ -772,11 +773,14 @@ test "physical identity rejects ambiguous or mismatched GPU evidence" {
     testing.assert(reference_device_valid(borrow reference, "00000001000009c6", "Apple M1 Pro").is_none(), "reference registry mismatch")
 }
 
-fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observations: UInt64, actual_report: Option[Str] = .None, expected_purpose: Str = "primary") -> Option[QualifiedPairIdentity] {
+fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observations: UInt64, actual_report: Str, expected_purpose: Str = "primary") -> Option[QualifiedPairIdentity] {
     defer let record = json.parse(manifest) else |_| {
         return .None
     }
     if manifest_value(borrow record, "schema") != .Some(UInt64(4)) || record.get("implementation")?.as_str() != .Some(copy(side)) || !record.get("numerical_qualification")?.as_bool().unwrap_or(false) || record.get("timing_text")?.as_str() != .Some(copy(csv)) {
+        return .None
+    }
+    if !verified_bytes(csv.as_bytes(), record.get("timing_sha256")?.as_str()?) {
         return .None
     }
     defer let workload = manifest_text(borrow record, "workload_json")?
@@ -857,7 +861,7 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
         0.00001
     }
     let report = record.get("numerical_report")?.as_str()?
-    if actual_report.is_some() && actual_report != .Some(copy(report)) {
+    if actual_report != report {
         return .None
     }
     let absolute_limit = if exact {
@@ -910,6 +914,9 @@ fn qualified_identity(manifest: Str, csv: Str, operation: Str, side: Str, observ
         if !partition_evidence_valid(borrow binding, first, expected) {
             return .None
         }
+    }
+    if !verified_bytes(actual_report.as_bytes(), binding.get("report_sha256")?.as_str()?) {
+        return .None
     }
     let candidate_input = binding.get("candidate_input_sha256")?.as_str()?
     let reference_input = binding.get("reference_input_sha256")?.as_str()?
@@ -993,13 +1000,6 @@ fn raw_artifact_path(directory: Str, source: PairSource, pair: UInt64, side: Str
     var first = String.new()
     "{directory}/{source.prefix}-1-{side}.{suffix}.f32".fmt(&first).unwrap()
     .Some(first)
-}
-
-fn raw_artifact_matches(directory: Str, source: PairSource, pair: UInt64, side: Str, suffix: Str, digest: Str) -> Bool {
-    defer let path = raw_artifact_path(directory, source, pair, side, suffix) else {
-        return false
-    }
-    matches_sha256(path.view(), digest)
 }
 
 fn f32_word(bytes: mem.Slice[UInt8], offset: UInt64) -> UInt32 {
@@ -1106,7 +1106,7 @@ test "causal output qualification refuses nonzero or negative zero masked candid
     testing.assert(!causal_output_valid(wrong.as_slice(), good.as_slice(), 4, 2), "candidate masked value must be positive zero")
 }
 
-fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: QualifiedPairIdentity) -> Bool {
+fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: QualifiedPairIdentity, report: Str) -> Bool {
     defer let workload = json.parse(identity.workload.view()) else |_| {
         return false
     }
@@ -1139,14 +1139,14 @@ fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: Q
     if inputs == 0 || inputs > 67108864 || count == 0 || count > 67108864 {
         return false
     }
-    {
-        defer let path = raw_artifact_path(directory, source, pair, source.candidate, "input") else {
+    for side in [copy(source.candidate), copy(source.reference)] {
+        defer let path = raw_artifact_path(directory, source, pair, side, "input") else {
             return false
         }
         defer let bytes = fs.read_file(fs.Path.from_str(path.view()).unwrap(), max_bytes: inputs * 4).settled() else |_| {
             return false
         }
-        if bytes.length() != inputs * 4 {
+        if bytes.length() != inputs * 4 || !verified_bytes(bytes.as_slice(), identity.input.view()) {
             return false
         }
     }
@@ -1162,18 +1162,16 @@ fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: Q
     defer let candidate = fs.read_file(fs.Path.from_str(candidate_path.view()).unwrap(), max_bytes: count * 4).settled() else |_| {
         return false
     }
-    if operation.starts_with("causal-softmax") && !causal_output_valid(candidate.as_slice(), reference.as_slice(), count, columns) {
+    if !verified_bytes(reference.as_slice(), evidence.get("reference_output_sha256").unwrap().as_str().unwrap()) || !verified_bytes(candidate.as_slice(), evidence.get("candidate_output_sha256").unwrap().as_str().unwrap()) {
         return false
     }
-    defer var report_path = String.new()
-    "{directory}/{source.prefix}-{pair}-numerical.csv".fmt(&report_path).unwrap()
-    defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| {
+    if operation.starts_with("causal-softmax") && !causal_output_valid(candidate.as_slice(), reference.as_slice(), count, columns) {
         return false
     }
     let absolute = evidence.get("absolute_limit").unwrap().as_float64().unwrap()
     let relative = evidence.get("relative_limit").unwrap().as_float64().unwrap()
     let l2_limit = evidence.get("l2_limit").unwrap().as_float64().unwrap()
-    if !verify_raw_report(reference.as_slice(), candidate.as_slice(), count, report.view(), absolute, relative, l2_limit) {
+    if !verify_raw_report(reference.as_slice(), candidate.as_slice(), count, report, absolute, relative, l2_limit) {
         return false
     }
     if family == "gelu_pair" || family == "attention" {
@@ -1193,10 +1191,7 @@ fn verify_raw_pair(directory: Str, source: PairSource, pair: UInt64, identity: Q
             let part = borrow parts[i]
             defer var part_path = String.new()
             "{directory}/{source.prefix}-{pair}-numerical-{names[i]}.csv".fmt(&part_path).unwrap()
-            if !matches_sha256(part_path.view(), part.get("report_sha256").unwrap().as_str().unwrap()) {
-                return false
-            }
-            defer let part_report = fs.read_text(fs.Path.from_str(part_path.view()).unwrap(), max_bytes: 1048576) else |_| {
+            defer let part_report = read_verified_text(part_path.view(), part.get("report_sha256").unwrap().as_str().unwrap(), 1048576) else {
                 return false
             }
             let a = reference.as_slice().subspan(offsets[i] * 4, sizes[i] * 4) else {
@@ -2593,36 +2588,18 @@ test "qualification requires the executable that recorded the provider trace" {
     testing.assert(!trace_executable_matches(borrow malformed, binary), "invalid executable type")
 }
 
-fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, side: Str, observations: UInt64, purpose: Str) -> Option[QualifiedPairIdentity] {
+fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, side: Str, observations: UInt64, purpose: Str, csv: Str, report: Str) -> Option[QualifiedPairIdentity] {
     defer var path = String.new()
     "{directory}/{source.prefix}-{pair}-{side}".fmt(&path).unwrap()
     defer var manifest_path = String.new()
     "{path.view()}.manifest.json".fmt(&manifest_path).unwrap()
-    defer var csv_path = String.new()
-    "{path.view()}.csv".fmt(&csv_path).unwrap()
     defer let manifest = fs.read_text(fs.Path.from_str(manifest_path.view()).unwrap(), max_bytes: 4194304) else |_| {
-        return .None
-    }
-    defer let csv = fs.read_text(fs.Path.from_str(csv_path.view()).unwrap(), max_bytes: 1048576) else |_| {
-        return .None
-    }
-    defer var report_path = String.new()
-    "{directory}/{source.prefix}-{pair}-numerical.csv".fmt(&report_path).unwrap()
-    defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| {
         return .None
     }
     defer let record = json.parse(manifest.view()) else |_| {
         return .None
     }
-    if !matches_sha256(csv_path.view(), record.get("timing_sha256")?.as_str()?) {
-        return .None
-    }
-    defer let binding = json.parse(record.get("numerical_evidence_json")?.as_str()?) else |_| {
-        return .None
-    }
-    if !matches_sha256(report_path.view(), binding.get("report_sha256")?.as_str()?) || !raw_artifact_matches(directory, source, pair, side, "input", record.get("input_sha256")?.as_str()?) || !raw_artifact_matches(directory, source, pair, side, "output", record.get("output_sha256")?.as_str()?) {
-        return .None
-    }
+    defer let identity = qualified_identity(manifest.view(), csv, source.prefix, side, observations, report, expected_purpose: purpose)?
     defer var device_adapter_path = String.new()
     "{directory}/device-adapter".fmt(&device_adapter_path).unwrap()
     if !matches_sha256(device_adapter_path.view(), record.get("device_adapter_sha256")?.as_str()?) {
@@ -2697,7 +2674,7 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
             }
         }
     }
-    qualified_identity(manifest.view(), csv.view(), source.prefix, side, observations, actual_report: .Some(report.view()), expected_purpose: purpose)
+    .Some(identity)
 }
 
 fn same_qualified_identity(a: QualifiedPairIdentity, b: QualifiedPairIdentity) -> Bool {
@@ -2717,17 +2694,26 @@ test "numerical report validation rejects incomplete or nonfinite results" {
 }
 
 test "qualified benchmark manifest refuses altered timing and mismatched measurement geometry" {
-    let manifest = r#"{"schema":4,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"inner\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reference_runtime_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
+    let manifest = r#"{"schema":4,"physical_registry":"00000001000009c5","physical_device_name":"Apple M1 Pro","reference_device_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"linea","numerical_qualification":true,"timing_text":"operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n","workload_json":"{\"schema\":1,\"operation\":\"mm-1-1-2\",\"precision\":\"Float32\",\"measured\":1,\"complete_output\":true,\"output_elements\":2,\"rows\":1,\"inner\":1,\"columns\":2,\"batches\":1,\"family\":\"dense\",\"matrix_policy\":\"accelerated\",\"purpose\":\"primary\",\"provider_request\":\"auto\"}","numerical_report":"elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n","hardware_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","device_model":"M1","os":"Darwin","source_revision":"revision","input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timing_sha256":"5b95533443743dc74835ecad86453ca6ad9b2a3de0d1177ecfc02632730cda7a","executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compiler_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","adapter_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","benchmark_source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reference_runtime_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation_version":"revision","effective_provider":"mps_admitted","provider_trace_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider_executable_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_native_admissions":1,"observed_native_rejections":0,"numerical_evidence_json":"{\"schema\":2,\"comparison_algorithm\":\"f32-elementwise-or-relative-v1\",\"comparator_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_input_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"candidate_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reference_output_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"report_sha256\":\"c961f28ecbb1dfa3ce34fc4a61c527d6c158ec1f2e0296a499c878affa341808\",\"absolute_limit\":0.001,\"relative_limit\":1e-05,\"l2_limit\":1e-05}"}"#
     let csv = "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,100,1,2\n"
-    defer let valid = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1)
+    let report = "elements,bitwise_mismatches,finite,nonfinite,max_absolute,worst_flat_index,max_element_relative,relative_l2,rms,elementwise_failures,absolute_limit,relative_limit,l2_limit\n2,0,2,0,0,0,0,0,0,0,0.001,0.00001,0.00001\n"
+    defer let valid = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1, report)
     testing.assert(valid.is_some(), "valid manifest accepted")?
-    defer let changed = qualified_identity(manifest, "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,1,1,2\n", "mm-1-1-2", "linea", 1)
+    // The embedded text and the files still agree. A stale digest alone must fail.
+    for digest in ["5b95533443743dc74835ecad86453ca6ad9b2a3de0d1177ecfc02632730cda7a", "c961f28ecbb1dfa3ce34fc4a61c527d6c158ec1f2e0296a499c878affa341808"] {
+        let (prefix, suffix) = manifest.split_once(digest).unwrap()
+        defer var stale = String.new()
+        "{prefix}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{suffix}".fmt(&stale).unwrap()
+        defer let rejected = qualified_identity(stale.view(), csv, "mm-1-1-2", "linea", 1, report)
+        testing.assert(rejected.is_none(), "stale timing or numerical report digest refused")?
+    }
+    defer let changed = qualified_identity(manifest, "operation,sample,elapsed_ns,first,last\nmm-1-1-2,0,1,1,2\n", "mm-1-1-2", "linea", 1, report)
     testing.assert(changed.is_none(), "timing corruption refused")?
-    defer let unmatched = qualified_identity(manifest, csv, "mm-1-1-3", "linea", 1)
+    defer let unmatched = qualified_identity(manifest, csv, "mm-1-1-3", "linea", 1, report)
     testing.assert(unmatched.is_none(), "incompatible geometry refused")?
-    defer let incomplete = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 2)
+    defer let incomplete = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 2, report)
     testing.assert(incomplete.is_none(), "mismatched measurement count refused")?
-    defer let wrong_report = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1, actual_report: .Some("incorrect"))
+    defer let wrong_report = qualified_identity(manifest, csv, "mm-1-1-2", "linea", 1, "incorrect")
     testing.assert(wrong_report.is_none(), "corrupted numerical report refused")
 }
 
@@ -2760,23 +2746,30 @@ fn paired(directory: Str, source: PairSource, pairs: UInt64, budget: Option[(UIn
     }
     defer var reference_binary = String.new()
     for pair in UInt64(1)..(pairs + 1) {
-        let a = read_pair(directory, source, pair, source.candidate) else {
+        let (a_csv, a) = read_pair(directory, source, pair, source.candidate) else {
             return 1
         }
-        let b = read_pair(directory, source, pair, source.reference) else {
+        defer a_csv.release()
+        let (b_csv, b) = read_pair(directory, source, pair, source.reference) else {
             return 1
         }
+        defer b_csv.release()
         if a.count != b.count {
             return 1
         }
         if qualified {
-            defer let left = qualified_pair_identity(directory, source, pair, source.candidate, a.count, purpose) else {
+            defer var report_path = String.new()
+            "{directory}/{source.prefix}-{pair}-numerical.csv".fmt(&report_path).unwrap()
+            defer let report = fs.read_text(fs.Path.from_str(report_path.view()).unwrap(), max_bytes: 1048576) else |_| {
                 return 1
             }
-            defer let right = qualified_pair_identity(directory, source, pair, source.reference, b.count, purpose) else {
+            defer let left = qualified_pair_identity(directory, source, pair, source.candidate, a.count, purpose, a_csv.view(), report.view()) else {
                 return 1
             }
-            if !same_qualified_identity(left, right) || left.numerical.view() != right.numerical.view() || !verify_raw_pair(directory, source, pair, left) {
+            defer let right = qualified_pair_identity(directory, source, pair, source.reference, b.count, purpose, b_csv.view(), report.view()) else {
+                return 1
+            }
+            if !same_qualified_identity(left, right) || left.numerical.view() != right.numerical.view() || !verify_raw_pair(directory, source, pair, left, report.view()) {
                 return 1
             }
             if pair == 1 {
