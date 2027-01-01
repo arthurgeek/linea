@@ -31,6 +31,44 @@ enum WindowSelection {
     Sampled(mem.Vec[UInt64]),
 }
 
+/// A selected evaluation window, including the context prefix that did
+/// not contribute to its score.
+@(copyable, derive(json.Encode, Release))
+pub struct ProfileWindow {
+    index: UInt64,
+    start: UInt64,
+    first_scored_query: UInt64,
+}
+
+/// Packed inputs and the corresponding query population for a decoder profile.
+@derive(Release)
+pub struct ProfileInputs {
+    windows: mem.Vec[ProfileWindow, mem.SystemAllocator],
+    ids: mem.Vec[UInt32, mem.SystemAllocator],
+    ranges: mem.Vec[AttentionQueryRange, mem.SystemAllocator],
+    attention_queries_per_head: UInt64,
+}
+
+impl ProfileInputs {
+    pub fn attention_queries(self: Self) -> Option[mem.Slice[AttentionQueryRange]] where borrows(.Some: self) {
+        if self.ranges.length() == 0 {
+            return .None
+        }
+        .Some(self.ranges.as_slice())
+    }
+}
+
+// Split the ordered selection into groups differing in size by at most one.
+// Each start and midpoint is bounded by total, even for very large selections.
+fn profile_index(index: UInt64, count: UInt64, total: UInt64) -> UInt64 {
+    let width = total / count
+    let extra = total % count
+    if index < extra {
+        return index * (width + 1) + (width + 1) / 2
+    }
+    index * width + extra + width / 2
+}
+
 /// Fixed offsets for comparing model snapshots on the same targets.
 /// An exhaustive cover keeps constant storage. A positive sample count
 /// draws starts with replacement and retains their order across evaluations.
@@ -90,6 +128,44 @@ impl EvaluationWindows {
                 .Some((*start, 0))
             },
         }
+    }
+
+    /// Pack the first windows or the midpoint of each consecutive group.
+    /// Preserve the original sample order, including repeated starts. Restrict
+    /// attention statistics to scored queries only when explicitly requested.
+    pub fn profile_inputs(self: Self, region: mem.Slice[UInt32], count: UInt64, distributed: Bool = false, scored_attention: Bool = false) -> Result[ProfileInputs, TrainingError] {
+        let total = self.length()
+        if region.length() != self.region_length || count == 0 || count > total || count > UInt64.max / self.span {
+            return .Err(.InvalidState)
+        }
+        defer var windows: mem.Vec[ProfileWindow] = mem.Vec.new()
+        defer var ids: mem.Vec[UInt32] = mem.Vec.new()
+        defer var ranges: mem.Vec[AttentionQueryRange] = mem.Vec.new()
+        &windows.reserve(count)?
+        &ids.reserve(count * self.span)?
+        if scored_attention {
+            &ranges.reserve(count)?
+        }
+        for position in UInt64(0)..count {
+            let index = if distributed {
+                profile_index(position, count, total)
+            } else {
+                position
+            }
+            let (start, first_scored_query) = self.at(index).unwrap()
+            &windows.push(.{ index, start, first_scored_query }).unwrap()
+            &ids.append_slice(region.subspan(start, self.span).unwrap())?
+            if scored_attention {
+                &ranges.push(.{ first = first_scored_query, end = self.span }).unwrap()
+            }
+        }
+        let queries = if scored_attention {
+            Option.Some(ranges.as_slice())
+        } else {
+            .None
+        }
+        let attention_queries_per_head = selected_queries(count, self.span, queries)?
+        .Ok(.{ windows, ids, ranges, attention_queries_per_head })
     }
 }
 
@@ -683,6 +759,21 @@ test "evaluation windows reject invalid geometry and keep sampled starts" {
     testing.assert_eq(full.targets(), UInt64(5), "full count")?
     testing.assert_eq(full.at(2).unwrap(), (UInt64(3), UInt64(1)), "tail coverage")?
     testing.assert(full.at(3).is_none(), "accepted out-of-bounds window")?
+    testing.assert_eq([profile_index(0, 3, 10), profile_index(1, 3, 10), profile_index(2, 3, 10)], [UInt64(2), 5, 8], "distributed profile midpoints")?
+    testing.assert_eq(profile_index(0, 1, UInt64.max), UInt64.max / 2, "single midpoint")?
+    defer let prefix = full.profile_inputs(region, 2).unwrap()
+    testing.assert_eq(prefix.ids.as_slice(), [UInt32(0), 1, 2, 3].as_slice(), "packed initial windows")?
+    testing.assert(prefix.attention_queries().is_none(), "unexpected query filter")?
+    testing.assert_eq(prefix.attention_queries_per_head, UInt64(4), "all queries")?
+    defer let distributed = full.profile_inputs(region, 2, distributed: true, scored_attention: true).unwrap()
+    testing.assert_eq(distributed.ids.as_slice(), [UInt32(2), 3, 3, 4].as_slice(), "ordered midpoints")?
+    testing.assert_eq(distributed.windows[1].first_scored_query, UInt64(1), "tail prefix")?
+    testing.assert_eq(distributed.attention_queries().unwrap()[1].first, UInt64(1), "tail attention range")?
+    testing.assert_eq(distributed.attention_queries_per_head, UInt64(3), "scored queries")?
+    defer let empty = full.profile_inputs(region, 0)
+    defer let excess = full.profile_inputs(region, 4)
+    defer let mismatch = full.profile_inputs(region.subspan(1, 5).unwrap(), 1)
+    testing.assert(empty.is_err() && excess.is_err() && mismatch.is_err(), "invalid profile selection")?
     defer let sampled = EvaluationWindows.new(region, 2, samples: 9, seed: 42).unwrap()
     testing.assert_eq(sampled.targets(), UInt64(18), "sampled count")?
     var independent = num.XorShift64.new(42).unwrap()

@@ -1650,6 +1650,12 @@ to `profile_details` through `attention_queries`. Each range selects
 queries while retaining their original positions and available keys.
 Omit the option to observe every query. Residual and activation statistics
 always cover every row.
+Use `windows.profile_inputs(tokens, count)` to pack the first `count`
+windows from an evaluation. Set `distributed: true` to select one midpoint
+per consecutive group instead. The returned `ProfileInputs` includes the
+window offsets, packed token IDs and query count per head. With
+`scored_attention: true`, pass `inputs.attention_queries()` to
+`profile_details` to exclude repeated prefixes from attention statistics.
 
 `nn.FeedForward[width, expanded]` stores the two affine projections using
 output-major weights. Resident feed-forward uses the same logical layout

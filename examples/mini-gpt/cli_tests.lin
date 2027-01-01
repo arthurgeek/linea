@@ -207,8 +207,6 @@ test "canonical CLI resolves evaluation and generation requests" {
     let probe = EvaluationInvocation.decode(*derived_evaluation(explicit_matches)).unwrap()
     testing.assert(probe.split == 20 && probe.probe == .Some("original") && probe.training_seed == .Some(UInt64(5)) && probe.profile, "explicit probe settings changed")?
     testing.assert(probe.profile_windows == 2 && probe.distributed && probe.scored_attention, "explicit profile windows")?
-    testing.assert_eq([profile_index(0, 3, 10), profile_index(1, 3, 10), profile_index(2, 3, 10)], [UInt64(2), 5, 8], "distributed profile midpoints")?
-    testing.assert_eq(profile_index(0, 1, UInt64.max), UInt64.max / 2, "single midpoint")?
     testing.assert(probe.corpus == "data file" && probe.provenance == .Some("receipt file"), "evaluation paths changed")?
     let generate = ["generate", "model", "prompt", "--top-k", "200"]
     defer let gen_matches = parse_cli_test(generate.as_slice())

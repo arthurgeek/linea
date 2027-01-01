@@ -257,31 +257,13 @@ fn train_command(sink invocation: TrainingInvocation, request: PolicyRequest) ->
     .Ok(.Exit(status))
 }
 
-@(copyable, derive(json.Encode, Release))
-struct ProfileWindow {
-    index: UInt64,
-    start: UInt64,
-    first_scored_query: UInt64,
-}
-
 @derive(json.Encode, Release)
 struct ProfileSelection {
     population: Str,
     attention_population: Str,
     distributed: Bool,
-    windows: mem.Vec[ProfileWindow, mem.SystemAllocator],
+    windows: mem.Vec[nn.ProfileWindow, mem.SystemAllocator],
     attention_queries_per_head: UInt64,
-}
-
-// Split the ordered selection into groups differing in size by at most one.
-// Each start and midpoint is bounded by total, even for very large selections.
-fn profile_index(index: UInt64, count: UInt64, total: UInt64) -> UInt64 {
-    let width = total / count
-    let extra = total % count
-    if index < extra {
-        return index * (width + 1) + (width + 1) / 2
-    }
-    index * width + extra + width / 2
 }
 
 @derive(json.Encode, Release)
@@ -409,43 +391,14 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
     let result = evaluate_decoder(config, model.parameters, model.layers, regions, windows, device, training_seed: training_seed)?
     let mean = result.loss
     defer let selection: Option[ProfileSelection] = if profile {
-        defer var chosen: mem.Vec[ProfileWindow] = mem.Vec.new()
-        &chosen.reserve(profile_windows)?
-        defer var queries: mem.Vec[nn.AttentionQueryRange] = mem.Vec.new()
-        if scored_attention {
-            &queries.reserve(profile_windows)?
-        }
-        defer var ids: mem.Vec[UInt32] = mem.Vec.new()
-        &ids.reserve(profile_windows * windows.span())?
-        var attention_queries_per_head = UInt64(0)
-        for position in UInt64(0)..profile_windows {
-            let index = if distributed {
-                profile_index(position, profile_windows, windows.length())
-            } else {
-                position
-            }
-            let (start, first_scored_query) = windows.at(index).unwrap()
-            &chosen.push(.{ index, start, first_scored_query }).settled()?
-            if scored_attention {
-                &queries.push(.{ first = first_scored_query, end = windows.span() }).settled()?
-                attention_queries_per_head += windows.span() - first_scored_query
-            } else {
-                attention_queries_per_head += windows.span()
-            }
-            &ids.append_slice(validation.as_slice().subspan(start, windows.span()).unwrap())?
-        }
-        let first = copy(chosen[0])
-        let attention_queries = if scored_attention {
-            Option.Some(queries.as_slice())
-        } else {
-            .None
-        }
+        defer let inputs = windows.profile_inputs(validation.as_slice(), profile_windows, distributed: distributed, scored_attention: scored_attention)?
+        let first = copy(inputs.windows[0])
         let attention_population = if scored_attention {
             "scored_queries"
         } else {
             "all_queries"
         }
-        defer let profiles = model.layers.profile_details(model.parameters, ids.as_slice(), profile_windows, windows.span(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, attention_queries: attention_queries)?
+        defer let profiles = model.layers.profile_details(model.parameters, inputs.ids.as_slice(), profile_windows, windows.span(), device, numerics: config.numerics, matrix_arithmetic: .Some(config.arithmetic), workers: config.workers, attention_queries: inputs.attention_queries())?
         io.println("profile validation start {first.start} context {windows.span()} first scored query {first.first_scored_query} windows {profile_windows}")?
         for layer in UInt64(0)..profiles.length() {
             let detail = profiles.as_slice().get(layer).unwrap()
@@ -475,6 +428,9 @@ fn evaluate_command(sink invocation: EvaluationInvocation, request: PolicyReques
                 }
             }
         }
+        let { windows: chosen, ids, ranges, attention_queries_per_head } = inputs
+        ids.release()
+        ranges.release()
         .Some(.{ population = "all_queries", attention_population, distributed, windows = chosen, attention_queries_per_head })
     } else {
         .None
