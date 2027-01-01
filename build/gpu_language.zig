@@ -94,6 +94,8 @@ const programs = [_][]const u8{
     "examples/tensor_pipeline.lin",
 };
 
+const training_storage = "runtime/tests/gpu_runtime/resident_training_storage.lin";
+
 /// Execute through the actual driver, with mandatory hardware discovery.
 pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-language", "Execute Linea tensor programs on a real GPU");
@@ -345,7 +347,10 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     step.dependOn(tensor_foundation);
     const canonical = "canonical decoder shares effective updates on CPU and GPU";
     const profile = "canonical decoder profiles both residual branches on GPU";
-    const mini_gpt = hardwareTests(b, compiler, runtime, "examples/mini-gpt", "on CPU and GPU", &.{canonical});
+    const mini_gpt = hardwareTests(b, compiler, runtime, "examples/mini-gpt", "on CPU and GPU", &.{
+        canonical,
+        "canonical decoder fills the default context on CPU and GPU",
+    });
     const observations = hardwareTests(b, compiler, runtime, "examples/mini-gpt", "residual branches on GPU", &.{profile});
     const accumulated = "nn.indexed GPU microbatches publish one clipped effective update at either replay depth";
     const replay = hardwareTests(b, compiler, runtime, "std", "indexed GPU microbatches", &.{accumulated});
@@ -364,6 +369,14 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     });
     const tape_gate = b.step("test-gpu-decoder-tape", "Verify accumulated adjoints and dropout replay on hardware");
     const gpu_training = b.step("test-gpu-mini-gpt", "Verify canonical MiniGPT training, evaluation and generation on hardware");
+    const storage_build = command(b, compiler, runtime, "build", training_storage);
+    storage_build.addArgs(&.{ "-O2", "--check-storage", "-o" });
+    const storage = b.addSystemCommand(&.{"env"});
+    _ = storage.addPrefixedOutputFileArg("LINEA_PROFILE_RUNTIME_SUMMARY=", "training-storage.json");
+    storage.setEnvironmentVariable("LINEA_PROFILE_STORAGE_INTERVALS", "1");
+    storage.addFileArg(storage_build.addOutputFileArg("resident-training-storage"));
+    storage.has_side_effects = true;
+    gpu_training.dependOn(&storage.step);
     for ([_]*std.Build.Step.Run{ mini_gpt, observations, replay, tape, cached, generation, evaluation }) |fixture| {
         fixture.addArg("-O3");
         gpu_training.dependOn(&fixture.step);
@@ -625,7 +638,7 @@ fn pointwiseFusionTrace(b: *std.Build, binary: std.Build.LazyPath, name: []const
 /// this driver path in the ordinary suite as well.
 pub fn addCompile(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-compile", "Compile and embed Linea GPU programs without hardware");
-    for (programs ++ checked_wide_programs ++ required_device_programs) |path| {
+    for (programs ++ checked_wide_programs ++ required_device_programs ++ [_][]const u8{training_storage}) |path| {
         const run = command(b, compiler, runtime, "build", path);
         run.addArg("-o");
         _ = run.addOutputFileArg(std.fs.path.stem(path));

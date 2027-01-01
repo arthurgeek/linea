@@ -222,6 +222,44 @@ test "canonical decoder records training and cached append using the same layers
     .Ok(())
 }
 
+test "canonical decoder fills the default context on CPU and GPU" {
+    defer let device: Option[gpu.Device] = match gpu.Device.open() {
+        Ok(value) => .Some(value),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU device opening failed"),
+    }
+    let geometry = DecoderGeometry.standard(vocabulary: test_vocabulary())
+    let classes = geometry.vocabulary.size()
+    defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
+    var tokens: [UInt32; 256] = mem.filled(0)
+    testing.assert_eq(tokens.length(), geometry.context, "default context changed")?
+    for position in UInt64(0)..geometry.context {
+        tokens[position] = UInt32((position * 17 + 3) % classes)
+    }
+    let prefix = tokens.as_slice().subspan(0, geometry.context - 1).unwrap()
+    defer var cache = nn.CachedDecoder.prepare(device, model.parameters, model.layers, prefix, geometry.context).unwrap()
+    defer let initial = &cache.prefill(device, prefix).unwrap()
+    defer let last = &cache.append(device, tokens[geometry.context - 1]).unwrap()
+    testing.assert_eq(cache.length(), geometry.context, "cache did not fill")?
+    let storage = cache.storage().unwrap()
+    testing.assert_eq(storage.visible_cache_bytes, geometry.depth * geometry.width * geometry.context * 8, "visible keys and values")?
+    testing.assert_eq(storage.cache_bytes, storage.visible_cache_bytes, "unused cache at capacity")?
+    defer let overflow = &cache.append(device, 0)
+    testing.assert(overflow.is_err() && cache.valid() && cache.length() == geometry.context, "overflow changed the full cache")?
+
+    // One ordinary CPU forward provides both reference rows without reusing
+    // the resident cache or its append implementation.
+    var scope = nn.GraphScope.new()
+    defer var graph = &scope.record(training: false)
+    defer let bindings = model.parameters.bind(&graph).unwrap()
+    let output = model.layers.logits(&graph, bindings, tokens.as_slice(), 1, geometry.context).unwrap()
+    let rows = graph.values(output, [geometry.context, classes]).unwrap()
+    let expected_initial = rows.subspan((geometry.context - 2) * classes, classes).unwrap()
+    let expected_last = rows.subspan((geometry.context - 1) * classes, classes).unwrap()
+    testing.assert_close(initial.values(), expected_initial, .NativeF32(0.00001), "default decoder prefill")?
+    testing.assert_close(last.values(), expected_last, .NativeF32(0.00001), "default decoder final append")
+}
+
 @derive(Release)
 struct NonfiniteSource {}
 

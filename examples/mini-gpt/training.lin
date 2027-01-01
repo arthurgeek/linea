@@ -431,12 +431,26 @@ fn resume_decoder(config: TrainingConfig, dataset: Dataset, archive: safetensors
     })
 }
 
-fn decoder_test_close(actual: Float32, expected: Float32, exact: Bool) -> Bool {
-    actual.is_finite() && expected.is_finite() && (if exact {
-        actual.to_bits() == expected.to_bits()
+fn decoder_test_close(actual: mem.Slice[Float32], expected: mem.Slice[Float32], exact: Bool, parameter: Str, field: Str) -> Bool {
+    let limit = if exact {
+        Float32(0.0)
     } else {
-        (actual - expected).abs() <= 0.00001
-    })
+        Float32(0.00001)
+    }
+    if testing.assert_close(actual, expected, .NativeF32(limit), field).is_err() {
+        io.eprintln("decoder parity failed for {parameter}, {field}")
+        return false
+    }
+    // Numerical equality alone does not distinguish the signs of zero.
+    if exact {
+        for index in UInt64(0)..expected.length() {
+            if actual[index].to_bits() != expected[index].to_bits() {
+                io.eprintln("decoder parity failed for {parameter}, {field} at {index}, expected bits {expected[index].to_bits()}, actual bits {actual[index].to_bits()}")
+                return false
+            }
+        }
+    }
+    true
 }
 
 // Two effective updates with an exact checkpoint handoff after the first.
@@ -534,26 +548,19 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
     let regions = nn.EvaluationRegions.new(dataset.validation(), training: .Some(dataset.training())).unwrap()
     let expected_score = direct.evaluate(regions, windows, cpu_device, training_seed: .Some(23)).unwrap()
     let actual_score = continued.evaluate(regions, windows, device, training_seed: .Some(23)).unwrap()
-    testing.assert(
-        (expected_score.loss - actual_score.loss).abs() <= (if exact {
-            Float64(0.0)
-        } else {
-            Float64(0.00001)
-        }),
-        "canonical evaluation parity",
-    )?
+    let tolerance = if exact {
+        Float64(0.0)
+    } else {
+        Float64(0.00001)
+    }
+    var agrees = testing.assert_close(actual_score.loss, expected_score.loss, .Absolute(tolerance), "canonical evaluation parity").is_ok()
     let training = copy(actual_score.training).unwrap()
     testing.assert_eq(training.seed, UInt64(23), "probe seed")?
     testing.assert_eq(training.targets, windows.targets(), "probe target count")?
     testing.assert_eq(training.gap_bits_per_token, (actual_score.loss - training.loss) / Float64(2.0).ln(), "gap in bits per token")?
-    testing.assert(
-        (copy(expected_score.training).unwrap().loss - training.loss).abs() <= (if exact {
-            Float64(0.0)
-        } else {
-            Float64(0.00001)
-        }),
-        "canonical training probe parity",
-    )?
+    if testing.assert_close(training.loss, copy(expected_score.training).unwrap().loss, .Absolute(tolerance), "canonical training probe parity").is_err() {
+        agrees = false
+    }
     let unprobed = continued.evaluate(regions, windows, device).unwrap()
     testing.assert(unprobed.training.is_none(), "unexpected training probe")?
     testing.assert_eq(unprobed.loss, actual_score.loss, "training probe changed validation")?
@@ -578,13 +585,18 @@ fn check_decoder_training(vocabulary: DecoderVocabulary, device: Option[gpu.Devi
         let got_state = borrow actual_state.states()[slot]
         testing.assert_eq(got_state.steps(), UInt64(2), "optimizer clock")?
         testing.assert_eq(got.length(), want.length(), "parameter geometry")?
-        for index in UInt64(0)..want.length() {
-            testing.assert(decoder_test_close(got[index], want[index], exact), "canonical weight parity")?
-            testing.assert(decoder_test_close(got_state.first_moment()[index], want_state.first_moment()[index], exact), "canonical first moment parity")?
-            testing.assert(decoder_test_close(got_state.second_moment()[index], want_state.second_moment()[index], exact), "canonical second moment parity")?
+        let name = expected.at(slot).unwrap().name()
+        if !decoder_test_close(got, want, exact, name, "weights") {
+            agrees = false
+        }
+        if !decoder_test_close(got_state.first_moment(), want_state.first_moment(), exact, name, "first moment") {
+            agrees = false
+        }
+        if !decoder_test_close(got_state.second_moment(), want_state.second_moment(), exact, name, "second moment") {
+            agrees = false
         }
     }
-    .Ok(())
+    testing.assert(agrees, "canonical decoder training parity")
 }
 
 test "canonical decoder resumes two effective CPU updates" {
