@@ -447,6 +447,9 @@ pub const internal_functions = [_]Signature{
     task_start_migratable_signature,
     .{ .symbol = "linea_alloc_for_overwrite", .declared_by = .compiler, .parameters = &.{p(.u64)}, .result = .u64 },
     .{ .symbol = "linea_gpu_submit", .declared_by = .compiler, .parameters = &.{ p(.u64), p(.u64), p(.ptr), p(.u64), p(.u64) }, .result = .i64 },
+    // The runtime waits on dependencies without consuming them. Linea
+    // settles and releases its reference through linea_gpu_submission_drop.
+    .{ .symbol = "linea_gpu_wait", .declared_by = .compiler, .parameters = &.{gpu_object}, .result = .i64 },
     .{ .symbol = "linea_gpu_buffer_write", .declared_by = .compiler, .parameters = &.{ p(.u64), p(.ptr), p(.u64) }, .result = .i64 },
     .{ .symbol = "linea_gpu_buffer_read", .declared_by = .compiler, .parameters = &.{ p(.u64), p(.ptr), p(.u64) }, .result = .i64 },
     .{ .symbol = "linea_gpu_supports_int64", .declared_by = .compiler, .parameters = &.{p(.u64)}, .result = .i32 },
@@ -994,6 +997,11 @@ test "private Metal provider functions are reserved and have no Linea-callable s
 
 test "every function the compiler owns is a name the runtime refuses" {
     for (owned_functions) |signature| try testing.expect(holds(signature.symbol));
+}
+
+test "nonconsuming GPU waits remain internal" {
+    try testing.expect(holds("linea_gpu_wait"));
+    try testing.expect(signatureOf("linea_gpu_wait") == null);
 }
 
 test "migration contracts include audited compiler entries without exposing extern declarations" {
