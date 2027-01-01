@@ -67,16 +67,16 @@ fn host_zip_views(left: @simd mem.Slice[Float32], right: @simd mem.Slice[Float32
     }
     match operation {
         Add => for index in UInt64(0)..output.length() {
-            output[index] = left[index] + right[index]
+            output[index] = add_gradient[Float32](left[index], right[index])
         },
         Subtract => for index in UInt64(0)..output.length() {
-            output[index] = left[index] - right[index]
+            output[index] = subtract_gradient[Float32](left[index], right[index])
         },
         Multiply => for index in UInt64(0)..output.length() {
-            output[index] = left[index] * right[index]
+            output[index] = multiply_host(left[index], right[index])
         },
         Divide => for index in UInt64(0)..output.length() {
-            output[index] = left[index] / right[index]
+            output[index] = divide_host(left[index], right[index])
         },
     }
 }
@@ -109,7 +109,7 @@ fn host_scale(input: @simd mem.Slice[Float32], factor: Float32, inout output: @s
         panic("internal invariant broken: scale views have different lengths")
     }
     for index in UInt64(0)..output.length() {
-        output[index] = input[index] * factor
+        output[index] = multiply_host(input[index], factor)
     }
 }
 
