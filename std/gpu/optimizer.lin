@@ -687,12 +687,17 @@ struct PendingFiniteCheck {
 
 impl PendingFiniteCheck {
     pub fn wait(sink self: Self) -> Result[Bool, GpuError] {
+        defer var host: mem.Vec[Float32] = mem.Vec.new()
+        self.wait_into(&host)
+    }
+
+    internal fn wait_into(sink self: Self, inout host: mem.Vec[Float32]) -> Result[Bool, GpuError] {
         let PendingFiniteCheck { scalar } = self
         let pending = scalar else {
             return .Ok(true)
         }
         defer let result = pending.wait()?
-        defer let host = download(result)?
+        download_into_in(result, &host)?
         .Ok(host[0].is_finite())
     }
 }

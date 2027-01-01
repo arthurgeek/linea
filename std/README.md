@@ -1223,6 +1223,16 @@ the host. For repeated readback, pass a reusable `mem.Vec[UInt32]` to
 `classes.download_checked_into(&scratch)?`. This returns the same fixed
 array and clears the scratch vector on failure. All three accessors return
 `.Nonfinite` if any score in the batch is nonfinite.
+
+For inputs already on the GPU, use `&predictor.predict_device(matrix)?`.
+The matrix must have the predictor's row and feature counts and belong to
+the same device instance. Use `trainer.execution_device()` to borrow that
+device when allocating inputs. It returns `.None` for CPU trainers.
+The predictor checks input finiteness on the device and reads back one
+Float32 before replay. It borrows the matrix for this call, leaves its
+contents intact and returns the same resident class representation.
+Later host predictions can reuse the original upload buffer.
+
 `trainer.evaluate_regression_batch`
 compares every position with the corresponding target. For repeated scoring,
 prepare `trainer.batch_predictor[rows]()` once and call

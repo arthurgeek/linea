@@ -531,6 +531,14 @@ impl[M: Module] ModuleTrainer[M] {
         self.session.parameters()
     }
 
+    /// Allocate inputs on the device shared by this trainer's predictors.
+    pub fn execution_device(self: Self) -> Option[borrow gpu.Device] where borrows(.Some: self) {
+        match read self.device {
+            Some(device) => .Some(borrow device),
+            None => .None,
+        }
+    }
+
     fn accepts_objective(self: Self, requested: TrainingObjective) -> Bool {
         if requested == .Classification && !class_output[M.Output]() {
             return false
