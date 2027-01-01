@@ -2,11 +2,13 @@ import std.collections
 import std.env
 import std.fmt
 import std.fs
+import std.hash
 import std.io
 import std.json
 import std.mem
 import std.process
 import std.testing
+import std.text
 
 @(copyable, derive(Release))
 struct Summary {
@@ -308,6 +310,42 @@ fn sha256_text(value: Str) -> Bool {
         }
     }
     true
+}
+
+fn verified_bytes(bytes: mem.Slice[UInt8], digest: Str) -> Bool {
+    if !sha256_text(digest) {
+        return false
+    }
+    defer let expected = text.hex_decode(digest) else |_| {
+        return false
+    }
+    let actual = hash.sha256(bytes) else {
+        return false
+    }
+    actual.as_slice() == expected.as_slice()
+}
+
+test "qualification binds the exact JSON bytes to the recorded digest" {
+    let digest = "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+    let source = r#"{"a":1}"#
+    testing.assert(verified_bytes(source.as_bytes(), digest), "matching JSON")?
+    testing.assert(!verified_bytes(r#"{"a":2}"#.as_bytes(), digest), "same-length substitution")?
+    testing.assert(!verified_bytes(r#"{"a": 1}"#.as_bytes(), digest), "reformatted JSON")?
+    testing.assert(!verified_bytes(source.as_bytes(), "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f86"), "truncated digest")
+}
+
+// The caller parses the exact owned bytes that passed the digest check.
+fn read_verified_text(path: Str, digest: Str, max_bytes: UInt64) -> Option[String] {
+    let file = fs.Path.from_str(path) else |_| {
+        return .None
+    }
+    defer let contents = fs.read_text(file, max_bytes: max_bytes) else |_| {
+        return .None
+    }
+    if !verified_bytes(contents.view().as_bytes(), digest) {
+        return .None
+    }
+    .Some(contents)
 }
 
 fn matches_sha256(path: Str, digest: Str) -> Bool {
@@ -2594,12 +2632,7 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
     let name = record.get("physical_device_name")?.as_str()?
     defer var reference_path = String.new()
     "{directory}/{source.prefix}-{pair}-torch.device.json".fmt(&reference_path).unwrap()
-    if !matches_sha256(reference_path.view(), record.get("reference_device_sha256")?.as_str()?) {
-        return .None
-    }
-    defer let reference_text = fs.read_text(fs.Path.from_str(reference_path.view()).unwrap(), max_bytes: 4096) else |_| {
-        return .None
-    }
+    defer let reference_text = read_verified_text(reference_path.view(), record.get("reference_device_sha256")?.as_str()?, 4096)?
     defer let reference = json.parse(reference_text.view()) else |_| {
         return .None
     }
@@ -2611,12 +2644,7 @@ fn qualified_pair_identity(directory: Str, source: PairSource, pair: UInt64, sid
     if side == "linea" && pair == 1 {
         defer var trace_path = String.new()
         "{directory}/{source.prefix}-provider.json".fmt(&trace_path).unwrap()
-        if !matches_sha256(trace_path.view(), trace_hash) {
-            return .None
-        }
-        defer let trace = fs.read_text(fs.Path.from_str(trace_path.view()).unwrap(), max_bytes: 268435456) else |_| {
-            return .None
-        }
+        defer let trace = read_verified_text(trace_path.view(), trace_hash, 268435456)?
         defer let workload = json.parse(record.get("workload_json")?.as_str()?) else |_| {
             return .None
         }
