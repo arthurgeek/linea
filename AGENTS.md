@@ -257,8 +257,9 @@ check the same property: a fixed window on a pull request, and a window that
 moves with the run number on the weekly and manual runs.
 
 On pull requests, `check` runs `test-support` with Debug unit tests and a
-ReleaseSafe conformance runner, then `test-corpus` with a ReleaseSafe compiler
-and runner. The two suites retain the checks selected by `test`, subject to
+ReleaseSafe conformance runner. On a separate runner, `check (corpus)` runs
+`test-corpus` with a ReleaseSafe compiler and runner. Both must pass in the
+same suite for the lane to qualify. The two suites retain the checks selected by `test`, subject to
 the guide and slow-test policy below. Other events run `test` with a
 ReleaseSafe conformance runner and Debug compiler and unit tests.
 

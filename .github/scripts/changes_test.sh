@@ -84,6 +84,8 @@ P2=$(commit README.md pushed-docs)
 
 lanes=(check "sanitize (address, corpus)" "sanitize (address, corpus-second)" "sanitize (address, runtime)" "sanitize (address, transcripts)" "sanitize (thread, corpus)" "sanitize (thread, corpus-second)" "sanitize (thread, runtime)" "sanitize (thread, transcripts)" "optimised (unit)" "optimised (corpus)" "optimised (soundness)" sweep fuzz-mir "fibers (ubuntu-24.04)" "fibers (ubuntu-24.04-arm)")
 
+lanes+=("check (corpus)")
+
 # Records at commit $1 a run, suite $2, whose `changes` run $3 recorded the
 # annotations given after it, and in which every lane passed except those
 # named in $FAILED.
@@ -202,6 +204,13 @@ expect_lanes run inherit inherit inherit inherit
 FAILED="sanitize (thread, runtime)" record "$C" 2 20 "pull_request $B"
 run_pr "a lane that failed in one attempt and passed in another" "$D" "$merge"
 expect_lanes inherit inherit inherit inherit inherit
+
+# Separate support and corpus passes must belong to the same PR suite.
+reset
+FAILED="check (corpus)" record "$C" 1 10 "pull_request $B"
+FAILED="check" record "$C" 2 20 "pull_request $B"
+run_pr "the checked corpus passed in a different suite" "$D" "$merge"
+expect check run
 
 # All sanitizer parts must have passed in the same suite.
 reset

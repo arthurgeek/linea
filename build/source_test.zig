@@ -105,7 +105,12 @@ test "CI outcome snapshots preserve restore and save contracts" {
 
         const sanitizer = std.mem.eql(u8, job_name, "sanitize");
         const lane = if (sanitizer) "-${{ matrix.sanitizer }}" else "";
-        const shard = if (sanitizer) "${{ matrix.part == 'corpus-second' && '-second' || '' }}" else "";
+        const shard = if (sanitizer)
+            "${{ matrix.part == 'corpus-second' && '-second' || '' }}"
+        else if (std.mem.eql(u8, job_name, "check"))
+            "${{ matrix.part == 'corpus' && '-corpus' || '' }}"
+        else
+            "";
         const prefix = try std.mem.concat(testing.allocator, u8, &.{ "outcomes-${{ github.job }}", lane, shard, "-${{ runner.os }}-${{ hashFiles('flake.lock') }}-" });
         defer testing.allocator.free(prefix);
         const key = try std.mem.concat(testing.allocator, u8, &.{ prefix, "${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}" });
@@ -239,12 +244,17 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=4 -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
         try onlyLineWith(check, "zig build test "),
     );
-    for ([_]struct { name: []const u8, command: []const u8 }{
-        .{ .name = "Pull request Debug checks", .command = "nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=1 -Dguide=false -Dslow-tests=false -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
-        .{ .name = "Pull request checked corpus", .command = "nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+    try testing.expectEqualStrings("name: ${{ matrix.part == 'corpus' && 'check (corpus)' || 'check' }}", try onlyLineWith(check, "name: ${{ matrix.part"));
+    try testing.expectEqualStrings(
+        \\part: ${{ fromJSON(github.event_name == 'pull_request' && '["support","corpus"]' || '["all"]') }}
+    , try onlyLineWith(check, "part: "));
+    try testing.expectEqualStrings("fail-fast: false", try onlyLineWith(check, "fail-fast: "));
+    for ([_]struct { name: []const u8, condition: []const u8, command: []const u8 }{
+        .{ .name = "Pull request Debug checks", .condition = "if: matrix.part == 'support'", .command = "nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=1 -Dguide=false -Dslow-tests=false -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+        .{ .name = "Pull request checked corpus", .condition = "if: matrix.part == 'corpus'", .command = "nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
     }) |lane| {
         const step = try stepText(check, lane.name);
-        try testing.expectEqualStrings("if: ${{ github.event_name == 'pull_request' }}", try onlyLineWith(step, "if: "));
+        try testing.expectEqualStrings(lane.condition, try onlyLineWith(step, "if: "));
         try testing.expectEqualStrings(lane.command, try onlyLineWith(step, "zig build test-"));
     }
     const unit = try workflowJob(workflow, "optimised-unit");
@@ -282,6 +292,7 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, "zig build example-tests "));
     try testing.expectEqualStrings(
         \\      - name: The examples' own tests pass
+        \\        if: matrix.part != 'corpus'
         \\        run: nix develop --command zig build example-tests -Dwalkers=${{ github.event_name == 'push' && 1 || 2 }}
     , try stepText(check, "The examples' own tests pass"));
     try expectPrunesCheckedLibraries(unit);
@@ -392,7 +403,7 @@ test "CI deletes each lane's older caches on its own ref after the lanes save" {
         \\        run: |
         \\          this_run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
         \\          lanes=()
-        \\          for lane in check sanitize-address sanitize-thread sanitize-thread-second optimised-unit optimised-corpus optimised-soundness; do
+        \\          for lane in check check-corpus sanitize-address sanitize-thread sanitize-thread-second optimised-unit optimised-corpus optimised-soundness; do
         \\            lanes+=("outcomes-$lane-$RUNNER_OS-$LOCK-$GITHUB_SHA-$this_run" "$GITHUB_SHA-$this_run")
         \\          done
         \\          .github/scripts/prune-caches.sh "${lanes[@]}" "fuzz-inputs-$RUNNER_OS-$this_run" "$this_run"
