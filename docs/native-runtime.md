@@ -437,7 +437,15 @@ Register, wake and retire readiness interests. Linea surface or reference in `st
 
 ### `src/backend/gpu/axis_fold.mlir` · Stage 2
 
-Fold a strided axis. Linea surface or reference in `std/tensor/host_kernels`. Preserve ordered scalar recurrence and compensation.
+Fold a strided axis using the supplied device callback. The compiler
+lowers both regular and general layouts through this template. The
+compensated path clears the correction and adds the original term when
+the candidate sum or correction is nonfinite. The Linea reference is
+`accumulate_normalization_gradient` in `std/tensor/autodiff.lin`.
+The template supplies the device loop and preserves storage dependencies
+until generic stateful device folds can express this directly in Linea.
+Check ordered prefixes, nonfinite terms and retained dependencies with
+`std/gpu/optimizer.lin` and `std/tensor/execution/differentiation.lin`.
 
 `$entry$` (1).
 

@@ -8,6 +8,8 @@
     %three = spirv.Constant 3 : i32
     %sign = spirv.Constant -2147483648 : i32
     %count_mask = spirv.Constant 1073741823 : i32
+    %magnitude_mask = spirv.Constant 2147483647 : i32
+    %infinity = spirv.Constant 2139095040 : i32
     %skip_negative_zero_flag = spirv.Constant 1073741824 : i32
     %width = spirv.Constant 64 : i32
     %invocation = spirv.mlir.addressof @element_global : !spirv.ptr<vector<3xi32>, Input>
@@ -72,8 +74,27 @@ $local$          %source = spirv.IAdd %base, %local : i32
               %increment = func.call $combine$(%next, %negative_prior) : (i32, i32) -> i32
               %negative_weight = spirv.BitwiseXor %weight, %sign : i32
               %next_lost = func.call $combine$(%increment, %negative_weight) : (i32, i32) -> i32
-              spirv.Store "Function" %correction, %next_lost : i32
-              spirv.Store "Function" %accumulator, %next : i32
+              // A nonfinite intermediate invalidates the correction. Resume
+              // from ordinary addition of the original, unadjusted term.
+              %next_magnitude = spirv.BitwiseAnd %next, %magnitude_mask : i32
+              %lost_magnitude = spirv.BitwiseAnd %next_lost, %magnitude_mask : i32
+              %next_finite = spirv.ULessThan %next_magnitude, %infinity : i32
+              %lost_finite = spirv.ULessThan %lost_magnitude, %infinity : i32
+              %finite = spirv.LogicalAnd %next_finite, %lost_finite : i1
+              spirv.mlir.selection {
+                spirv.BranchConditional %finite, ^keep_correction, ^reset_correction
+              ^keep_correction:
+                spirv.Store "Function" %correction, %next_lost : i32
+                spirv.Store "Function" %accumulator, %next : i32
+                spirv.Branch ^updated
+              ^reset_correction:
+                %ordinary = func.call $combine$(%prior, %value) : (i32, i32) -> i32
+                spirv.Store "Function" %correction, %z : i32
+                spirv.Store "Function" %accumulator, %ordinary : i32
+                spirv.Branch ^updated
+              ^updated:
+                spirv.mlir.merge
+              }
               spirv.Branch ^term_done
             ^term_done:
               spirv.mlir.merge

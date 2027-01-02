@@ -1253,6 +1253,12 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
                 let probabilities = (*jobs.slot(probability)).retain_output()?
                 incoming.softmax_backward(probabilities, axis)?
             },
+            LogSoftmax(args) => (*jobs.slot(args[0])).retain_output()?.log_softmax(args[1])?,
+            LogSoftmaxBackward(args) => {
+                defer let incoming = (*jobs.slot(args[0])).retain_output()?
+                let logs = (*jobs.slot(args[1])).retain_output()?
+                incoming.log_softmax_backward(logs, args[2])?
+            },
             Transpose(source) => {
                 if relocate_selected_product[R, Jobs](&jobs, retirements, source, i) {
                     continue

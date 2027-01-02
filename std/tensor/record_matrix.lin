@@ -14,6 +14,8 @@ pub enum MatrixOperation {
     Softmax((UInt64, UInt64, Option[UInt64])),
     AcceleratedMaskedRowSoftmax([UInt64; 2]),
     SoftmaxBackward((UInt64, UInt64, UInt64, SoftmaxArithmetic)),
+    LogSoftmax([UInt64; 2]),
+    LogSoftmaxBackward([UInt64; 3]),
     LayerNorm((UInt64, Float32, UInt64)),
     LayerNormBackward(UInt64),
     MeanCrossEntropy([UInt64; 3]),
@@ -53,6 +55,8 @@ impl MatrixOperation {
             Softmax((source, _, mask)) => [.Some(source), mask, .None],
             AcceleratedMaskedRowSoftmax(args) => [.Some(args[0]), .Some(args[1]), .None],
             SoftmaxBackward((incoming, probability, _, _)) => [.Some(incoming), .Some(probability), .None],
+            LogSoftmax(args) => [.Some(args[0]), .None, .None],
+            LogSoftmaxBackward(args) => [.Some(args[0]), .Some(args[1]), .None],
             LayerNorm((source, _, _)) => [.Some(source), .None, .None],
             LayerNormBackward(source) => [.Some(source), .None, .None],
             MeanCrossEntropy(args) => [.Some(args[0]), .None, .None],
@@ -1346,12 +1350,7 @@ impl GradientTape[Float32, 2] {
                     }
                     needed[node.left] = true
                 },
-                NormalizeAxis(rule) => {
-                    if rule.logarithmic {
-                        return .Err(.UnsupportedDerivative)
-                    }
-                    needed[node.left] = true
-                },
+                NormalizeAxis(_) => needed[node.left] = true,
                 Permute(_) => needed[node.left] = true,
                 Reshape => needed[node.left] = true,
                 SwapRowGroups(_) => needed[node.left] = true,
@@ -1601,7 +1600,9 @@ impl GradientTape[Float32, 2] {
                     } else {
                         .None
                     }
-                    if rule.axis == 1 && mask.is_some() && rule.arithmetic == .Accelerated {
+                    if rule.logarithmic {
+                        &program.emit(.LogSoftmax([pair[0], rule.axis]), node.shape)?
+                    } else if rule.axis == 1 && mask.is_some() && rule.arithmetic == .Accelerated {
                         &program.emit(.AcceleratedMaskedRowSoftmax([pair[0], mask.unwrap()]), node.shape)?
                     } else {
                         &program.emit(.Softmax((pair[0], rule.axis, mask)), node.shape)?
@@ -1728,7 +1729,11 @@ impl GradientTape[Float32, 2] {
                     &program.accumulate(node.left, dx)?
                 },
                 NormalizeAxis(rule) => {
-                    let dx = &program.emit(.SoftmaxBackward((dy, slots[i], rule.axis, rule.arithmetic)), node.shape)?
+                    let dx = if rule.logarithmic {
+                        &program.emit(.LogSoftmaxBackward([dy, slots[i], rule.axis]), node.shape)?
+                    } else {
+                        &program.emit(.SoftmaxBackward((dy, slots[i], rule.axis, rule.arithmetic)), node.shape)?
+                    }
                     &program.accumulate(node.left, dx)?
                 },
                 Broadcast => {
@@ -2239,6 +2244,8 @@ fn replay_fixture[let width: UInt64](program: MatrixProgram, inout replay: Gradi
             Softmax(_) => return testing.assert(false, "fixture has no softmax"),
             AcceleratedMaskedRowSoftmax(_) => return testing.assert(false, "fixture has no accelerated softmax"),
             SoftmaxBackward(_) => return testing.assert(false, "fixture has no softmax"),
+            LogSoftmax(_) => return testing.assert(false, "fixture has no log-softmax"),
+            LogSoftmaxBackward(_) => return testing.assert(false, "fixture has no log-softmax adjoint"),
             Input(_) => &replay.input_slice(bindings[i].as_slice().subspan(0, count).unwrap(), step.shape).unwrap(),
             Seed => &replay.input_slice(bindings[i].as_slice().subspan(0, count).unwrap(), step.shape).unwrap(),
             Add(pair) => &replay.binary(pair[0], pair[1], .Add).unwrap(),

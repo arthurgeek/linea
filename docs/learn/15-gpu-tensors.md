@@ -999,6 +999,9 @@ Recorded operations inherit `tensor.Numerics.Accelerated` by default. Set
 The eager CPU normalization keeps its existing ordered arithmetic.
 Use `&tape.log_softmax(logits, axis)` for log probabilities or
 `&tape.cross_entropy(logits, axis, targets)` for one loss per line.
+The Float32 matrix tape can replay log-softmax and its pullback on the
+CPU or a resident GPU. The centered form preserves a finite result
+for a logit whose probability underflows.
 Cross-entropy takes one UInt32 class index per line and keeps the class
 axis at length one. Sum or average the losses before calling `backward`,
 or supply line weights through `backward_seeded`.

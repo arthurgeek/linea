@@ -20,7 +20,7 @@ fn centered_exponential(maximum: Float32, value: Float32) -> Float32 {
     if maximum == Float32.from_bits(4286578688) {
         0.0
     } else {
-        (value - maximum).exp()
+        tensor.exponential_element(center_logit(maximum, value))
     }
 }
 
@@ -64,7 +64,7 @@ fn centered_masked_exponential(maximum: Float32, value: Float32) -> Float32 {
     }
     // As with CPU masked normalization, a kept invalid maximum makes the
     // kept probabilities NaN. Exclusions remain zero even on that line.
-    (value - maximum).exp()
+    tensor.exponential_element(center_logit(maximum, value))
 }
 
 fn normalize_masked_logit(sum: Float32, weight: Float32) -> Float32 {
@@ -85,6 +85,18 @@ fn softmax_weighted_gradient(incoming: Float32, probability: Float32) -> Float32
 
 fn softmax_center_gradient(dot: Float32, incoming: Float32) -> Float32 {
     incoming - dot
+}
+
+fn center_logit(maximum: Float32, value: Float32) -> Float32 {
+    value - maximum
+}
+
+fn log_probability(total: Float32, centered: Float32) -> Float32 {
+    centered - total.ln()
+}
+
+fn log_probability_gradient(total: Float32, saved: Float32) -> Float32 {
+    tensor.exponential_element(saved) * total
 }
 
 impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
@@ -127,6 +139,30 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, Float32, rank] 
     /// Start a new chain with the same semantics as then_softmax.
     pub fn softmax(sink self: Self, axis: UInt64) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self) {
         self.start_softmax[0](axis, .Retained)
+    }
+
+    // Preserve centered logits even where the corresponding weight underflows.
+    fn log_softmax(sink self: Self, axis: UInt64) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self) {
+        defer let scores = self
+        defer let saved = scores.save_again()?
+        let maxima = scores.reduce_axes_keep_dims([axis], Float32.from_bits(4286578688), softmax_row_max)?
+        defer let centered = maxima.then_broadcast_zip_retained(saved, center_logit)?
+        defer let weights = centered.retain_output()?.map(tensor.exponential_element)?
+        defer let logits = centered.retain_output()?
+        let totals = weights.reduce_pending_axes([axis], 0.0, tensor.add_elements, compensated: true)?
+        totals.then_broadcast_zip_retained(logits, log_probability)
+    }
+
+    fn log_softmax_backward(sink self: Self, sink logs: Self, axis: UInt64) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, logs) {
+        defer let upstream = self
+        defer let saved = logs
+        if upstream.shape != saved.shape {
+            return .Err(.Shape)
+        }
+        defer let incoming = upstream.save_again()?
+        let totals = upstream.queue_fold([axis], 0.0, tensor.add_elements, .CompensatedRetained)?
+        let weighted = totals.then_broadcast_zip_retained(saved, log_probability_gradient)?
+        weighted.then_zip_retained(incoming, softmax_center_gradient)
     }
 
     fn start_softmax[let masked: UInt64](sink self: Self, axis: UInt64, mode: mem.AxisSubmission) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self) {

@@ -1379,4 +1379,11 @@ test "resident compensated sums preserve ordered Float32 prefixes" {
         }
         testing.assert_eq(actual[col].to_bits(), sum.to_bits(), "compensated scalar order")?
     }
+    // An infinite term must not poison the correction used by later terms.
+    let infinity = Float32.from_bits(2139095040)
+    defer let exceptional = device.matrix([[infinity, 1.0, 2.0], [infinity, -infinity, 1.0]]).unwrap()
+    defer let sums = ready(exceptional).unwrap().reduce_pending_axes([UInt64(1)], 0.0, tensor.add_elements, compensated: true).unwrap().wait().unwrap()
+    defer let totals = download(sums).unwrap()
+    testing.assert_eq(totals[0], infinity, "nonfinite correction contaminated the sum")?
+    testing.assert(totals[1].is_nan(), "opposite infinities must remain invalid")
 }

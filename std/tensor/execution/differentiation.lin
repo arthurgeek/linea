@@ -342,7 +342,17 @@ test "execution context recorded differentiation retains GPU inputs and results"
     defer let foreign_context = Context.open(.Gpu).unwrap()
     defer let foreign = foreign_context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
     defer let wrong_instance = context.value_and_grad([borrow foreign], 0, square_objective)
-    testing.assert(match read wrong_instance { Err(DeviceMismatch) => true, _ => false }, "resident gradient accepted foreign instance")
+    testing.assert(match read wrong_instance { Err(DeviceMismatch) => true, _ => false }, "resident gradient accepted foreign instance")?
+    defer let input = context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let unsupported = context.value_and_grad([borrow input], 0, scan_objective)
+    testing.assert(match read unsupported { Err(Gradient(UnsupportedDerivative)) => true, _ => false }, "resident tape accepted unsupported scan")?
+    defer let after = input.snapshot().unwrap()
+    testing.assert_eq(after.as_slice(), [Float32(3.0)].as_slice(), "refused objective changed the input")
+}
+
+fn scan_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let scan = &tape.cumulative_sum(inputs[0], 1)?
+    &tape.sum(scan)
 }
 
 fn sum_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
@@ -436,25 +446,35 @@ fn verify_binding_edges(context: Context) -> Result[(), testing.Failure] {
     defer let refused = context.value_and_grad([borrow input], 0, reset_objective)
     testing.assert(match read refused { Err(Gradient(UnknownNode)) => true, _ => false }, "objective reset escaped identity validation")?
 
-    let result = context.value_and_grad([borrow batch], 0, log_sum_objective)
-    if context.is_gpu() {
-        defer let unsupported = result
-        testing.assert(match read unsupported { Err(Gradient(UnsupportedDerivative)) => true, _ => false }, "resident tape accepted unsupported log-softmax")?
-        defer let after = batch.snapshot().unwrap()
-        return testing.assert_eq(after.as_slice(), [Float32(1.0), 1.0, 1.0, 1.0].as_slice(), "refused objective changed the input")
-    }
-    let (value, derivative) = result.unwrap()
+    let (value, derivative) = context.value_and_grad([borrow batch], 0, log_sum_objective[1]).unwrap()
     defer value.release()
     defer derivative.release()
     defer let scalar = value.snapshot().unwrap()
     defer let dx = derivative.snapshot().unwrap()
-    testing.assert_close(scalar[0], -4.0 * Float32(4.0).ln(), .NativeF32(0.00001), "CPU log-softmax value")?
-    testing.assert_close(dx.as_slice(), [Float32(0.0), 0.0, 0.0, 0.0].as_slice(), .NativeF32(0.00001), "CPU log-softmax derivative")
+    testing.assert_close(scalar[0], -4.0 * Float32(4.0).ln(), .NativeF32(0.00001), "log-softmax value")?
+    testing.assert_close(dx.as_slice(), [Float32(0.0), 0.0, 0.0, 0.0].as_slice(), .NativeF32(0.00001), "log-softmax derivative")?
+    defer let after = batch.snapshot().unwrap()
+    testing.assert_eq(after.as_slice(), [Float32(1.0), 1.0, 1.0, 1.0].as_slice(), "objective changed the input")?
+
+    // The low probabilities round to zero. The log probabilities must still
+    // be finite, including when the normalized axis is strided.
+    let logits = [Float32(1000.0), -1000.0, -1000.0, 1000.0]
+    defer let scores = context.input(logits.as_slice(), [UInt64(2), 2]).unwrap()
+    for objective in [log_sum_objective[0], log_sum_objective[1]] {
+        let (loss, gradient) = context.value_and_grad([borrow scores], 0, objective).unwrap()
+        defer loss.release()
+        defer gradient.release()
+        defer let total = loss.snapshot().unwrap()
+        defer let values = gradient.snapshot().unwrap()
+        testing.assert_eq(total[0], Float32(-4000.0), "centered log probability underflow")?
+        testing.assert_eq(values.as_slice(), [Float32(-1.0), 1.0, 1.0, -1.0].as_slice(), "log-softmax axis derivative")?
+    }
+    .Ok(())
 }
 
-fn log_sum_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
-    let probabilities = &tape.log_softmax(inputs[0], 1)?
-    &tape.sum(probabilities)
+fn log_sum_objective[let axis: UInt64](inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let logs = &tape.log_softmax(inputs[0], axis)?
+    &tape.sum(logs)
 }
 
 fn squared_error(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 2]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {

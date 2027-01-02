@@ -768,12 +768,11 @@ the forward dependencies of one output and a reverse pass seeded at
 that output. Release the resulting `MatrixProgram` after use. It owns
 instructions, shapes, slot numbers, reachable exclusion masks and
 dropout rules with their initial random keys.
-The eager CPU tape accepts operations outside this replay subset. For
-example, `Context.value_and_grad` can differentiate a raw tape containing
-`log_softmax` on CPU. A resident context returns
-`Gradient(UnsupportedDerivative)` when that operation is reachable from
-the objective. The caller retains its device inputs. The context does
-not download them to run the objective on CPU. Use `Context.differentiate`
+The eager CPU tape accepts operations outside this replay subset.
+`Context.value_and_grad` differentiates `log_softmax` along either matrix
+axis on CPU and GPU. An unsupported reachable operation returns
+`Gradient(UnsupportedDerivative)` on the resident path. Device inputs
+stay with the caller throughout recording and execution. Use `Context.differentiate`
 for the smaller typed objective interface shared across both devices.
 Reachable causal heads with the same square extent share one immutable
 mask binding. User-supplied masks and stochastic dropout bindings retain
@@ -1726,7 +1725,10 @@ square plane of a matrix shaped `[planes * time, time]`.
 
 Softmax backward uses the probabilities computed on that execution.
 Fully masked lines have zero probabilities and zero score derivatives.
-Log-softmax still returns `UnsupportedDerivative`. Backward sums along
+Log-softmax subtracts the log of the compensated weight sum from each
+centered logit. This preserves finite log probabilities when a weight
+underflows. Its pullback subtracts the exponentiated log probability
+times the compensated sum of incoming gradients on that line. Backward sums along
 each expanded axis before accumulating into a shared source. Both the
 forward and reverse programs retain rank two. Detachment aliases the
 forward slot and cuts the reverse edge. Repeated operands accumulate

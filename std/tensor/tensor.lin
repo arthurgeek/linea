@@ -2340,7 +2340,7 @@ fn subtract_elements(value: Float32, maximum: Float32) -> Float32 {
     value - maximum
 }
 
-fn exponential_element(value: Float32) -> Float32 {
+internal fn exponential_element(value: Float32) -> Float32 {
     value.exp()
 }
 

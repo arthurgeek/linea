@@ -918,6 +918,7 @@ fn axis_flags(mode: AxisSubmission) -> UInt64 {
         Advance => 0,
         Retained => 0,
         Compensated => 2147483648,
+        CompensatedRetained => 2147483648,
         CompensatedExceptNegativeZero => 3221225472,
     }
 }
@@ -927,12 +928,13 @@ internal enum AxisSubmission {
     Advance,
     Compensated,
     CompensatedExceptNegativeZero,
+    CompensatedRetained,
     Retained,
 }
 
 fn submit_gpu_axis_reduce_after[B: GpuResidentBuffer, let rank: UInt64](predecessor: UInt64, input: B, output: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], initial_bits: UInt64, mode: AxisSubmission) -> Int64 {
     let flags = axis_flags(mode)
-    if mode == .Retained {
+    if mode == .Retained || mode == .CompensatedRetained {
         return linea_gpu_reduce_axes_retained(
             predecessor,
             gpu_identity(input),

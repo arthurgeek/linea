@@ -86,6 +86,9 @@ impl CpuMatrixForwardPlan {
                 SoftmaxBackward(_) => if !training {
                     return .Err(.UnsupportedDerivative)
                 },
+                LogSoftmaxBackward(_) => if !training {
+                    return .Err(.UnsupportedDerivative)
+                },
                 LayerNormBackward(_) => if !training {
                     return .Err(.UnsupportedDerivative)
                 },
@@ -512,6 +515,7 @@ impl CpuMatrixForwardPlan {
                 }
                 host_softmax_pullback(*self.matrix_at(incoming), *self.matrix_at(probability), axis, excluded, self.workers)
             },
+            LogSoftmaxBackward(args) => host_softmax_pullback(*self.matrix_at(args[0]), *self.matrix_at(args[1]), args[2], .None, self.workers, logarithmic: true),
             LayerNormBackward(_) => .Err(.UnsupportedDerivative),
             MeanCrossEntropyBackward(_) => .Err(.UnsupportedDerivative),
             Slope((kind, source)) => match kind {
@@ -571,6 +575,7 @@ impl CpuMatrixForwardPlan {
                 }
                 host_softmax(*self.matrix_at(source), axis, excluded, self.workers)
             },
+            LogSoftmax(args) => host_softmax(*self.matrix_at(args[0]), args[1], .None, self.workers, logarithmic: true),
             AcceleratedMaskedRowSoftmax(args) => host_softmax(*self.matrix_at(args[0]), 1, self.program.mask(args[1]), self.workers, prefix: !self.training),
             LayerNorm((source, epsilon, _)) => host_layer_norm(*self.matrix_at(source), epsilon, self.workers),
             MeanCrossEntropy(args) => {
@@ -1505,6 +1510,18 @@ test "CPU forward plan parallel softmax adjoints preserve exclusions and reducti
         },
     ).unwrap()
     for axis in [UInt64(0), 1] {
+        defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+        let leaf = &tape.input(upstream).unwrap()
+        let logs = &tape.log_softmax(leaf, axis).unwrap()
+        defer let reference = tape.value(logs).unwrap()
+        defer let gradients = tape.backward_seeded(logs, upstream).unwrap()
+        defer let expected_dx = gradients.value(leaf).unwrap()
+        defer let replay = host_softmax(upstream, axis, .None, .Threads(2), logarithmic: true).unwrap()
+        defer let dx = host_softmax_pullback(upstream, replay, axis, .None, .Threads(2), logarithmic: true).unwrap()
+        for i in UInt64(0)..count {
+            testing.assert_eq(replay.values()[i].to_bits(), reference.values()[i].to_bits(), "log-softmax replay")?
+            testing.assert_eq(dx.values()[i].to_bits(), expected_dx.values()[i].to_bits(), "log-softmax adjoint")?
+        }
         for excluded in [Option.Some(mask.as_slice()), .None] {
             defer let probability = host_softmax(upstream, axis, excluded, .Sequential).unwrap()
             defer let expected = host_softmax_pullback(upstream, probability, axis, excluded, .Sequential).unwrap()
