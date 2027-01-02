@@ -3639,6 +3639,8 @@ static int native_accelerated_geometry(const struct gpu_device *d, const uint32_
         push[2] <= (1u << 20) && (uint64_t)push[0] * push[2] >= (UINT64_C(1) << 23);
 }
 
+static long private_result_buffer(struct gpu_device *d, unsigned long bytes);
+
 static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kernel_selection kernel,
         const struct gpu_native_entry *ordinary, const uint32_t *push, uint32_t push_bytes,
         const struct gpu_launch *launch, const char *label) {
@@ -3657,8 +3659,10 @@ static int prepare_native_accelerated(struct gpu_submission *s, struct gpu_kerne
     failure = -ENOMEM;
     if (s->profile) s->profile->metal.classifier_resources_ns = profile_clock() - classifier_started;
     const unsigned long alloc_started = s->profile ? profile_clock() : 0;
-    long arguments = buffer_new_with_usage((uintptr_t)d, matrix_indirect_words * sizeof(uint32_t),
-        ULONG_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, -ENOMEM, NULL);
+    // A native Metal buffer has no Vulkan usage flags. The submission
+    // owns these private words until retirement and initializes all of
+    // them below, including the grid changed by a previous rejection.
+    long arguments = private_result_buffer(d, matrix_indirect_words * sizeof(uint32_t));
     if (s->profile) s->profile->metal.indirect_alloc_ns = profile_clock() - alloc_started;
     if (arguments < 0) { failure = (int)arguments; goto reject; }
     s->dispatch_arguments = (struct gpu_buffer *)(uintptr_t)arguments;

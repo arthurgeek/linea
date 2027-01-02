@@ -1310,6 +1310,12 @@ static void native_matrix_retirement(void) {
                 long successor = submit_batched_matmul((unsigned long)output, (unsigned long)right, (unsigned long)next, (uintptr_t)&kernel,
                     1, 512, 512, 512, (struct gpu_submission *)(uintptr_t)job, NULL, 0, 0, 1, 0);
                 REQUIRE(successor > 0 && state.metal_committed == 2 && !state.metal_waited);
+                if (scenario == mps_chain) {
+                    const struct gpu_submission *first = (struct gpu_submission *)(uintptr_t)job;
+                    const struct gpu_submission *second = (struct gpu_submission *)(uintptr_t)successor;
+                    REQUIRE(first->dispatch_arguments && second->dispatch_arguments);
+                    REQUIRE(first->dispatch_arguments != second->dispatch_arguments);
+                }
                 linea_gpu_buffer_drop((unsigned long)next);
                 linea_gpu_buffer_drop((unsigned long)output);
                 output = 0;
@@ -1330,6 +1336,22 @@ static void native_matrix_retirement(void) {
             (scenario == mps_success || scenario == mps_terminal || scenario == mps_aligned32 || scenario == mps_small_output || scenario == mps_left || scenario == mps_both || scenario == auto_success ? 1u : 0u);
         REQUIRE(state.mps_committed == expected_mps);
         if (expected_mps) REQUIRE(state.mps_layout == (unsigned)layout);
+        if (scenario == auto_success) {
+            struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+            REQUIRE(dev->idle_count == 1);
+            struct gpu_buffer *arguments = dev->idle_results[0];
+            REQUIRE(arguments->bytes == matrix_indirect_words * sizeof(uint32_t));
+            memset(arguments->mapped, 0xff, arguments->bytes);
+            state.native_buffer_failure = 1;
+            long repeat = submit_batched_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output,
+                (uintptr_t)&kernel, 1, rows, inner, columns, NULL, NULL, 0, layout, 1, 0);
+            REQUIRE(repeat > 0 && linea_gpu_wait((unsigned long)repeat) == 0);
+            linea_gpu_submission_drop((unsigned long)repeat);
+            REQUIRE(state.mps_committed == 2 && dev->idle_count == 1 && dev->idle_results[0] == arguments);
+            const uint32_t *grid = arguments->mapped;
+            REQUIRE(grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && grid[3] == 0 && grid[5] == 1);
+            REQUIRE(grid[4] > 0 && grid[6] > 0);
+        }
         linea_gpu_buffer_drop((unsigned long)left);
         linea_gpu_buffer_drop((unsigned long)right);
         if (output) linea_gpu_buffer_drop((unsigned long)output);

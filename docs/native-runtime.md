@@ -98,6 +98,11 @@ Compare conformance results and reproducible outputs between successive builds.
   supported layouts. MPS is an
   optional external provider behind `runtime/gpu_metal.c` and `runtime/gpu.c`.
   Metal can select it automatically. Vulkan uses it only on explicit request.
+  Native Metal borrows the classifier's seven argument words from the
+  private result pool. Each submission initializes all seven before
+  encoding and holds the buffer until retirement. Overlapping commands
+  use distinct buffers. Vulkan indirect arguments require dedicated
+  buffer usage flags and retain their separate allocation path.
   Vulkan interop prepares a signal-only Metal command and, when requested,
   an MPS command before submitting the classifier. The final Vulkan command
   waits on the signal from exactly one of them. Rejection uses the signal-only
