@@ -26,12 +26,19 @@ fn main() -> UInt8 {
     // Stable source order is observable: (huge + 3) + (-huge) + 4 equals 4.
     let updates = [Float32(100000000000000000000.0), Float32.from_bits(2147483648), 3.0, Float32.from_bits(2143289410), -100000000000000000000.0, 1.0, 4.0, Float32.from_bits(1), 8.0, Float32.from_bits(1)]
     let ids = [UInt32(1), 1, 1, 1, 0]
+    let matrix = tensor.fixed_matrix[5, 2, Float32](updates.as_slice()).unwrap()
+    let fixed: [[Float32; 2]; 3] = tensor.fixed_scatter_add_rows(matrix, ids).unwrap()
     let input_shape = [UInt64(5), 2]
     let output_shape = [UInt64(3), 2]
     defer let host = tensor.from_slice(updates.as_slice(), input_shape).unwrap()
     defer let result = host.scatter_add_rows(ids.as_slice(), 3).unwrap()
     if result.dimensions() != output_shape || !matches(result.values()) {
         return 1
+    }
+    for i in UInt64(0)..6 {
+        if fixed[i / 2][i % 2].to_bits() != result.values()[i].to_bits() {
+            return 1
+        }
     }
     match host.scatter_add_rows(ids.as_slice(), 1) {
         Err(Shape) => {},

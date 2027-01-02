@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/borrow_storage/safetensors_iterator_keeps_the_payload.lin:10:5
+   |
+10 |     bytes.release()
+   |     ^^^^^ keep this place available until the last use of its observation
+11 |     (&walking.next()).unwrap()
+   |       ------- the observation is still used here

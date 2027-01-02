@@ -72,6 +72,56 @@ impl[L: Element, R: Element, T: Element] Elementwise[L, R, T] {
     }
 }
 
+test "resident GELU map and backward zip preserve preactivation signs and tails" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    let values = [Float32(-10.0), -2.0, -1.0, 0.0, 1.0, 2.0, 16.0]
+    let seeds = [Float32(2.0), -1.0, 3.0, -4.0, 5.0, -6.0, 0.5]
+    defer let input = device.upload(values.as_slice(), [values.length()]).unwrap()
+    defer let upstream = device.upload(seeds.as_slice(), [seeds.length()]).unwrap()
+    defer let output = map(input, tensor.gelu).unwrap()
+    defer let gradient = zip_with(upstream, input, tensor.gelu_backward).unwrap()
+    defer let actual = download(output).unwrap()
+    defer let change = download(gradient).unwrap()
+    for i in UInt64(0)..values.length() {
+        let expected = tensor.gelu(values[i])
+        let derivative = tensor.gelu_backward(seeds[i], values[i])
+        testing.assert((actual[i] - expected).abs() <= expected.abs() * 0.00001, "GELU output")?
+        testing.assert((change[i] - derivative).abs() <= derivative.abs() * 0.00001, "GELU gradient")?
+    }
+}
+
+fn multiply_gradient(left: Float32, right: Float32) -> Float32 where carries() {
+    left * right
+}
+
+test "resident fused GELU pullback preserves separate slope and multiplication bits" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    let values = [Float32(-0.0), 0.0, -2.0, 2.0, -14.5, 16.0, Float32.from_bits(1), Float32.from_bits(2147483649), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289344)]
+    let seeds = [Float32(-0.0), -2.0, 3.0, -4.0, 1.0, Float32.from_bits(1), -2.0, Float32.from_bits(2139095040), -1.0, Float32.from_bits(2139095040), 1.0]
+    defer let input = device.upload(values.as_slice(), [values.length()]).unwrap()
+    defer let upstream = device.upload(seeds.as_slice(), [seeds.length()]).unwrap()
+    defer let slope = map(input, tensor.gelu_slope).unwrap()
+    defer let separate = zip_with(upstream, slope, multiply_gradient).unwrap()
+    defer let fused = zip_with(upstream, input, tensor.gelu_backward).unwrap()
+    defer let expected = download(separate).unwrap()
+    defer let actual = download(fused).unwrap()
+    for i in UInt64(0)..values.length() {
+        testing.assert_eq(actual[i].to_bits(), expected[i].to_bits(), "fused GELU pullback changed binary32 bits")?
+    }
+}
+
 fn zip_difference(left: Float32, right: Float32) -> Float32 {
     left - right
 }

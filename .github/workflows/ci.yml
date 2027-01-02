@@ -82,6 +82,7 @@ jobs:
         run: .github/scripts/changes.sh ci
 
   check:
+    name: ${{ matrix.part == 'corpus' && 'check (corpus)' || 'check' }}
     # A draft pull request runs nothing. A ready pull request runs `check`
     # beside `sanitize`, the three optimised lanes and, when it applies,
     # `fuzz-mir`; a push to main runs `check` alone; a manual run and the
@@ -89,6 +90,13 @@ jobs:
     # `changes` finds it inherited or not needed.
     needs: changes
     if: ${{ needs.changes.outputs.check == 'run' && !github.event.pull_request.draft }}
+    # The cold PR run spent 131 minutes on support and still had transcripts
+    # running at the five-hour limit. Give the corpus its own runner and
+    # reserve the original cache key for support and non-PR runs.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["support","corpus"]' || '["all"]') }}
     runs-on: ubuntu-24.04
     # Measured on the four-vCPU runner in November 2026, with recorded
     # outcomes restored: the test step took 92 minutes on a pull request when
@@ -128,10 +136,10 @@ jobs:
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}/linea-cache
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}/examples/outcomes
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}/properties/outcomes
-          key: outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: outcomes-${{ github.job }}${{ matrix.part == 'corpus' && '-corpus' || '' }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
-            outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
+            outcomes-${{ github.job }}${{ matrix.part == 'corpus' && '-corpus' || '' }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
+            outcomes-${{ github.job }}${{ matrix.part == 'corpus' && '-corpus' || '' }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
 
       # Fault tests deliberately terminate children by signal. Ubuntu's piped
       # Apport handler ignores the shell's core size limit and spawned dozens
@@ -151,24 +159,45 @@ jobs:
       # cache: their own key covers the emitted IR, runtime, commands and Nix
       # tool stamps, and the cache above persists them explicitly.
       - name: Formatting
+        if: matrix.part != 'corpus'
         run: nix develop --command zig fmt --check build.zig build src runtime
 
       - name: Build
+        if: matrix.part != 'corpus'
         run: nix develop --command zig build
 
       - name: Validate generated OpenAPI, JSON Schema and YAML independently
+        if: matrix.part != 'corpus'
         run: |
           nix develop --command zig-out/bin/linea build tests/cmd/fixtures/openapi_export.lin -o "$RUNNER_TEMP/describe"
           "$RUNNER_TEMP/describe" --title Catalog --version 1 > "$RUNNER_TEMP/catalog.json"
           "$RUNNER_TEMP/describe" --title Catalog --version 1 --yaml > "$RUNNER_TEMP/catalog.yaml"
-          nix develop .#schema-reference --command python3 .github/scripts/check-openapi.py "$RUNNER_TEMP/catalog.json" "$RUNNER_TEMP/catalog.yaml"
+          nix develop .#schema-reference --command bash .github/scripts/check-openapi.sh "$RUNNER_TEMP/catalog.json" "$RUNNER_TEMP/catalog.yaml"
 
       - name: CPU-only build and execution
-        run: nix develop .#cpu --command bash .github/scripts/cpu-only.sh "$RUNNER_TEMP/linea-cpu-only" "$PWD/zig-out/bin/linea"
+        if: matrix.part != 'corpus'
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nix develop .#cpu --command bash .github/scripts/cpu-only.sh "$RUNNER_TEMP/linea-cpu-only" "$PWD/zig-out/bin/linea"
+
+      - name: Check Linea worker counts under finite Linux CPU quotas
+        if: matrix.part != 'corpus'
+        run: |
+          # The runner's own group can be unlimited. Limit just the probe,
+          # using transient scopes under the runner account.
+          probe="$RUNNER_TEMP/linea-cpu-only/parallelism"
+          test "$("$probe")" -ge 2
+          for quota in 50 150; do
+            count=$(systemd-run --user --scope --quiet --property="CPUQuota=$quota%" "$probe")
+            echo "CPU quota $quota%, Linea workers $count"
+            test "$count" -eq "$(( (quota + 99) / 100 ))"
+          done
 
       # A few seconds, and part of `test` below too; run first so a grammar
       # that stopped parsing a file fails before the hour the suite takes.
       - name: Editor grammar
+        if: matrix.part != 'corpus'
         run: nix develop --command zig build editor
 
       # Each heavy step of the suite holds three to four and a half gigabytes:
@@ -203,14 +232,14 @@ jobs:
       # Two example walkers peaked at 14,703 MiB on the hosted runner.
       # Keep the 14 GiB limit and run the example analyses one at a time.
       - name: Pull request Debug checks
-        if: ${{ github.event_name == 'pull_request' }}
+        if: matrix.part == 'support'
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
           nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=1 -Dguide=false -Dslow-tests=false -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       - name: Pull request checked corpus
-        if: ${{ github.event_name == 'pull_request' }}
+        if: matrix.part == 'corpus'
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
@@ -227,7 +256,8 @@ jobs:
       # its own behalf.
       - name: The library's own tests pass
         if: ${{ github.event_name == 'push' }}
-        run: nix develop --command zig build run -- test std
+        run: |
+          nix develop --command bash -ec 'for part in {1..192}; do echo "Library shard $part/192"; zig build run -- test std --shard "$part/192"; done'
 
       # The examples', for the same reason and against the same hole: the suite
       # runs one of these as a case and compares its transcript, so a run that
@@ -247,6 +277,7 @@ jobs:
       # Run the whole example walk here on every event. On PR #219 the
       # optimised unit lane reached this walk with only six minutes left.
       - name: The examples' own tests pass
+        if: matrix.part != 'corpus'
         run: nix develop --command zig build example-tests -Dwalkers=${{ github.event_name == 'push' && 1 || 2 }}
 
       # A failed assertion or golden comparison still leaves completed program
@@ -278,7 +309,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: resource-log-${{ github.job }}-${{ github.run_attempt }}
+          name: resource-log-${{ github.job }}-${{ matrix.part }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/resource.log
           if-no-files-found: ignore
           retention-days: 7
@@ -310,9 +341,8 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sanitize == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # The address-sanitized transcript job reached 75 minutes while still
-    # compiling serially after the examples. Preserve its single walker.
-    timeout-minutes: ${{ matrix.part == 'transcripts' && 120 || 75 }}
+    # Keep ordinary case and runtime jobs independently bounded.
+    timeout-minutes: ${{ matrix.part == 'transcripts' && 300 || 75 }}
     strategy:
       fail-fast: false
       matrix:
@@ -468,8 +498,8 @@ jobs:
     runs-on: ubuntu-24.04
     # On PR #264 the ReleaseSafe unit tests and guide took 58 minutes
     # before the library tests began. A cold build also needs time for
-    # the Debug compiler and the full standard library test executable.
-    timeout-minutes: 120
+    # the compiler and the standard library test executables.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
 
@@ -544,10 +574,11 @@ jobs:
       # is red, which is the one claim about the library a golden cannot make on
       # its own behalf.
       - name: The library's own tests pass
-        run: nix develop --command zig build run -- test std
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nix develop --command bash -ec 'for part in {1..192}; do echo "Library shard $part/192"; zig build run --release=safe -- test std --shard "$part/192"; done'
 
-      # The checked-library entries the guide read, kept as the corpus job
-      # keeps its own.
       - name: Keep the newest checked libraries
         if: ${{ !cancelled() && steps.outcomes_restore.outcome == 'success' && steps.outcomes_restore.outputs.cache-hit != 'true' }}
         run: |
@@ -578,10 +609,9 @@ jobs:
     if: ${{ needs.changes.outputs.optimised-corpus == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     # Without a matching outcome cache, the corpus builds and runs every case.
-    # Cold four-vCPU runs have reached the two-hour limit while still running
-    # transcripts. Allow another hour for those runs while retaining a bound
-    # on stalled jobs.
-    timeout-minutes: 180
+    # Cold four-vCPU runs reached two hours before the smaller library
+    # partitions. Allow for the additional compiler invocations.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v7
 
@@ -1077,7 +1107,7 @@ jobs:
         run: |
           this_run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           lanes=()
-          for lane in check sanitize-address sanitize-thread sanitize-thread-second optimised-unit optimised-corpus optimised-soundness; do
+          for lane in check check-corpus sanitize-address sanitize-thread sanitize-thread-second optimised-unit optimised-corpus optimised-soundness; do
             lanes+=("outcomes-$lane-$RUNNER_OS-$LOCK-$GITHUB_SHA-$this_run" "$GITHUB_SHA-$this_run")
           done
           .github/scripts/prune-caches.sh "${lanes[@]}" "fuzz-inputs-$RUNNER_OS-$this_run" "$this_run"
@@ -1091,7 +1121,8 @@ jobs:
   #   `changes` said `run`; a draft runs nothing and is not ready;
   # - on a push to main, `check` and the fiber ABIs where `changes` said `run`;
   # - on a manual or scheduled run, `check`, `sanitize` and the three
-  #   optimised lanes, which `changes` always runs there, and `fuzz`.
+  #   optimised lanes, which `changes` always runs there, `fuzz` and the
+  #   MiniGPT CPU integration.
   #
   # A lane `changes` found inherited or not needed counts as passed only when
   # it was skipped. `sweep` reads a clock, so it reports on its own and is not

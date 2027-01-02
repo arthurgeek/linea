@@ -1,0 +1,5 @@
+error[T-Reflection]: write reflect.product.fold[Constructor, reflect.component.Type] or select one associated type of a component
+ --> tests/construction_derive/a_reflection_type_fold_requires_a_template_answer.lin:2:16
+  |
+2 | alias Layout = reflect.product.fold[Pair, reflect.component.Type]
+  |                ^^^^^^^^^^^^^^^^^^^^ a reflection type belongs to an associated type in a structural template

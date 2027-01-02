@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/borrow_storage/compiled_execution_plan_keeps_context.lin:11:5
+   |
+11 |     context.release()
+   |     ^^^^^^^ keep this place available until the last use of its observation
+12 |     defer let result = plan.run(input).unwrap()
+   |                        ---- the observation is still used here

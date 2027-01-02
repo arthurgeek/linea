@@ -1,0 +1,374 @@
+import std.gpu
+import std.io
+import std.mem
+import std.task
+import std.tensor
+import std.testing
+
+use tensor.OuterMapKernel
+pub use tensor.OuterComputeObserver
+pub use tensor.OuterConstant
+use mem.PushFailure
+
+impl Context {
+    /// Apply an ordinary function over two resident or host axes.
+    pub fn outer_map[L: tensor.CpuArithmetic + gpu.Element + Owned, R: tensor.CpuArithmetic + gpu.Element + Owned, T: tensor.CpuArithmetic + gpu.Element + Owned](self: Self, columns: Array[L, 1], rows: Array[R, 1], body: fn(column: L, row: R) -> T where carries()) -> Result[Array[T, 2], ExecutionError] {
+        match read self.device {
+            None => match read columns {
+                Host(x) => match read rows {
+                    Host(y) => .Ok(.Host(tensor.outer_map(x, y, body)?)),
+                    Device(_, _) => .Err(.DeviceMismatch),
+                },
+                Device(_, _) => .Err(.DeviceMismatch),
+            },
+            Some(device) => match read columns {
+                Host(_) => .Err(.DeviceMismatch),
+                Device(x_id, x) => match read rows {
+                    Host(_) => .Err(.DeviceMismatch),
+                    Device(y_id, y) => {
+                        let instance = device.instance()
+                        if x_id != instance || y_id != instance {
+                            return .Err(.DeviceMismatch)
+                        }
+                        .Ok(.Device(instance, tensor.outer_map(x, y, body)?))
+                    },
+                },
+            },
+        }
+    }
+}
+
+@(opaque, derive(Release))
+struct ResidentAxes[L: tensor.CpuArithmetic + gpu.Element + Owned, R: tensor.CpuArithmetic + gpu.Element + Owned] {
+    instance: UInt64,
+    columns: tensor.Vector[L, gpu.Storage[L]],
+    rows: tensor.Vector[R, gpu.Storage[R]],
+}
+
+/// Own tiled host axes and their optional cached resident representation.
+/// Changes are made through a scoped rebind which invalidates resident data
+/// before lending either vector for modification.
+@opaque
+struct OuterCache[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, let tile: UInt64] {
+    columns: mem.Vec[[L; tile]],
+    rows: mem.Vec[R],
+    width: Option[UInt64],
+    resident: Option[ResidentAxes[L, R]],
+}
+
+impl[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, let tile: UInt64] Release for OuterCache[L, R, tile] {
+    fn release(sink self: Self) {
+        let OuterCache { columns, rows, width: _, resident } = self
+        var pending = columns.drain()
+        for _ in &pending {}
+        pending.finish().unwrap()
+        rows.release()
+        resident.release()
+    }
+}
+
+impl[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, let tile: UInt64] OuterCache[L, R, tile] {
+    pub fn new() -> Self {
+        .{ columns = mem.Vec.new(), rows = mem.Vec.new(), width = .None, resident = .None }
+    }
+
+    /// Reuse the existing host vector capacity when replacing axes. Failure
+    /// leaves the cache unbound, so neither old resident values nor a partially
+    /// updated host shape can be used by subsequent rendering.
+    pub fn rebind[E: From[tensor.CpuError], F: inout fn(inout columns: mem.Vec[[L; tile], mem.SystemAllocator], inout rows: mem.Vec[R, mem.SystemAllocator]) -> Result[(), E]](inout self: Self, width: UInt64, inout update: F) -> Result[(), E] {
+        self.width = .None
+        mem.replace(&self.resident, .None).release()
+        &update(&self.columns, &self.rows)?
+        if tile == 0 || tensor.element_count([self.rows.length(), width]).is_none() {
+            return .Err(E.from(tensor.CpuError.Shape))
+        }
+        let count = if width == 0 {
+            UInt64(0)
+        } else {
+            1 + (width - 1) / tile
+        }
+        if self.columns.length() != count {
+            return .Err(E.from(tensor.CpuError.Shape))
+        }
+        self.width = .Some(width)
+        .Ok(())
+    }
+}
+
+/// Lends existing host tiles, or uploaded vectors in a reusable cache.
+/// The CPU writes its checked destination directly; GPU output remains
+/// resident until explicitly copied to the host.
+@(opaque, derive(Release))
+enum OuterFrame[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, let tile: UInt64] {
+    Host(mem.Slice[[L; tile]], UInt64, mem.Slice[R]),
+    Device(borrow ResidentAxes[L, R]),
+}
+
+impl Context {
+    /// Reuse the cache's immutable host axes or upload once per device
+    /// instance and successful rebind. The frame keeps the cache borrowed.
+    pub fn prepare_outer_tiles[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, let tile: UInt64](self: Self, inout cache: OuterCache[L, R, tile]) -> Result[OuterFrame[L, R, tile], ExecutionError] where borrows(.Ok: cache) {
+        let width = copy(cache.width) else {
+            return .Err(.Shape)
+        }
+        match read self.device {
+            None => .Ok(.Host(cache.columns.as_slice(), width, cache.rows.as_slice())),
+            Some(device) => {
+                let instance = device.instance()
+                let needed = match read cache.resident {
+                    Some(axes) => axes.instance != instance,
+                    None => true,
+                }
+                if needed {
+                    let flat = cache.columns.as_slice().flatten().subspan(0, width).unwrap()
+                    defer let x = device.upload(flat, [width])?
+                    let y = device.upload(cache.rows.as_slice(), [cache.rows.length()])?
+                    mem.replace(&cache.resident, .Some(.{ instance, columns = x, rows = y })).release()
+                }
+                match read cache.resident {
+                    Some(axes) => .Ok(.Device(borrow axes)),
+                    None => .Err(.DeviceMismatch),
+                }
+            },
+        }
+    }
+}
+
+struct IgnoreOuterCompute {}
+
+impl OuterComputeObserver for IgnoreOuterCompute {
+    fn computed(inout self: Self) {
+        let _ = borrow self
+    }
+}
+
+trait OuterConstantKernel[L, R, T] {
+    fn constant(_column: L, _row: R) -> T where carries()
+}
+
+impl[L, R, T, C: OuterConstant[T]] OuterConstantKernel[L, R, T] for C {
+    fn constant(_column: L, _row: R) -> T where carries() {
+        C.value()
+    }
+}
+
+impl[L: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, R: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, let tile: UInt64] OuterFrame[L, R, tile] {
+    pub fn is_gpu(self: Self) -> Bool {
+        match read self { Device(_) => true, Host(_, _, _) => false }
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; 2] {
+        match read self {
+            Host(_, width, rows) => [rows.length(), width],
+            Device(axes) => [axes.rows.dimensions()[0], axes.columns.dimensions()[0]],
+        }
+    }
+
+    pub fn map_into[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, K: tensor.OuterMapKernel[L, R, T]](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], kernel: K, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
+        var observer = IgnoreOuterCompute {}
+        self.map_into_observed(&destination, kernel, &observer, policy: policy, on: on)
+    }
+
+    pub fn map_into_observed[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, K: tensor.OuterMapKernel[L, R, T], O: OuterComputeObserver](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], kernel: K, inout observer: O, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
+        if tensor.element_count(self.dimensions()) != .Some(destination.length()) || policy.worker_limit() == 0 {
+            return .Err(.Shape)
+        }
+        match read self {
+            Host(columns, width, rows) => {
+                tensor.outer_map_tiles_into(columns, width, rows, &destination, kernel, policy: policy, on: on)?
+                &observer.computed()
+                .Ok(())
+            },
+            Device(axes) => {
+                let body: fn(column: L, row: R) -> T where carries() = K.apply
+                defer let image = tensor.outer_map(axes.columns, axes.rows, body)?
+                &observer.computed()
+                gpu.download_into(image, &destination)?
+                .Ok(())
+            },
+        }
+    }
+
+    pub fn map_simd_into[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, K: tensor.OuterMapKernel[L, R, T]](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], kernel: K, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
+        var observer = IgnoreOuterCompute {}
+        self.map_simd_into_observed(&destination, kernel, &observer, policy: policy, on: on)
+    }
+
+    pub fn map_simd_into_observed[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, K: tensor.OuterMapKernel[L, R, T], O: OuterComputeObserver](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], kernel: K, inout observer: O, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
+        if tensor.element_count(self.dimensions()) != .Some(destination.length()) || policy.worker_limit() == 0 {
+            return .Err(.Shape)
+        }
+        match read self {
+            Host(columns, width, rows) => {
+                tensor.outer_map_simd_tiles_into(columns, width, rows, &destination, kernel, policy: policy, on: on)?
+                &observer.computed()
+                .Ok(())
+            },
+            Device(axes) => {
+                let body: fn(column: L, row: R) -> T where carries() = K.apply
+                defer let image = tensor.outer_map(axes.columns, axes.rows, body)?
+                &observer.computed()
+                gpu.download_into(image, &destination)?
+                .Ok(())
+            },
+        }
+    }
+
+    pub fn constant_into[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, C: OuterConstant[T]](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], constant: C, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
+        var observer = IgnoreOuterCompute {}
+        self.constant_into_observed(&destination, constant, &observer, policy: policy, on: on)
+    }
+
+    pub fn constant_into_observed[T: tensor.CpuArithmetic + gpu.Element + Owned + Shareable, C: OuterConstant[T], O: OuterComputeObserver](self: Self, inout destination: mem.Vec[T, mem.SystemAllocator], constant: C, inout observer: O, policy: task.Policy = .Sequential, on: io.Io = io.inherited) -> Result[(), ExecutionError] {
+        let _ = borrow constant
+        if tensor.element_count(self.dimensions()) != .Some(destination.length()) || policy.worker_limit() == 0 {
+            return .Err(.Shape)
+        }
+        match read self {
+            Host(_, width, rows) => {
+                let count = tensor.element_count([rows.length(), width]).unwrap()
+                if count != 0 {
+                    let value = C.value()
+                    var fill = inout [width, value, policy, on] |inout whole: mem.View[T], inout _: mem.View[T]| {
+                        let work = [value] |inout part: mem.View[T], _: UInt64| {
+                            for index in UInt64(0)..part.length() {
+                                part[index] = copy(value)
+                            }
+                        }
+                        let _ = task.reduce_view(&whole, width, work, |sink _: (), sink _: ()| {}, policy: policy, on: on)
+                    }
+                    &destination.split(count, &fill)
+                }
+                &observer.computed()
+                .Ok(())
+            },
+            Device(axes) => {
+                let body: fn(column: L, row: R) -> T where carries() = C.constant
+                defer let image = tensor.outer_map(axes.columns, axes.rows, body)?
+                &observer.computed()
+                gpu.download_into(image, &destination)?
+                .Ok(())
+            },
+        }
+    }
+}
+
+@copyable
+struct TestOuter {}
+
+impl tensor.OuterMapKernel[Float32, Float32, UInt32] for TestOuter {
+    fn apply(column: Float32, row: Float32) -> UInt32 where carries() {
+        (column + row).to_bits()
+    }
+}
+
+@copyable
+struct TestConstant {}
+
+impl OuterConstant[UInt32] for TestConstant {
+    fn value() -> UInt32 where carries() {
+        17
+    }
+}
+
+struct CountComputations {
+    calls: UInt64,
+}
+
+impl OuterComputeObserver for CountComputations {
+    fn computed(inout self: Self) {
+        self.calls += 1
+    }
+}
+
+fn verify_outer_context(context: Context) -> Result[(), testing.Failure] {
+    let columns = [[Float32(1.0), 2.0], [3.0, 99.0]]
+    let rows = [Float32(4.0), 5.0]
+    defer let x = context.input([Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(3)]).unwrap()
+    defer let y = context.input(rows.as_slice(), [UInt64(2)]).unwrap()
+    let body: fn(column: Float32, row: Float32) -> UInt32 where carries() = TestOuter.apply
+    defer let matrix = context.outer_map(x, y, body).unwrap()
+    defer let mapped = matrix.snapshot().unwrap()
+    testing.assert_eq(matrix.dimensions(), [UInt64(2), 3], "outer map shape")?
+    testing.assert_eq(mapped.as_slice(), [Float32(5.0).to_bits(), Float32(6.0).to_bits(), Float32(7.0).to_bits(), Float32(6.0).to_bits(), Float32(7.0).to_bits(), Float32(8.0).to_bits()].as_slice(), "outer map values")?
+    defer var cache: OuterCache[Float32, Float32, 2] = OuterCache.new()
+    defer var output = mem.Vec.filled(6, UInt32(0)).unwrap()
+    let expected = [Float32(5.0).to_bits(), Float32(6.0).to_bits(), Float32(7.0).to_bits(), Float32(6.0).to_bits(), Float32(7.0).to_bits(), Float32(8.0).to_bits()]
+    var bind = inout [columns, rows] |inout x: mem.Vec[[Float32; 2]], inout y: mem.Vec[Float32]| -> Result[(), ExecutionError] {
+        while x.length() > 0 {
+            let _ = &x.pop()
+        }
+        for column in columns.as_slice() {
+            let _ = &x.push(copy(*column)) else |failure| {
+                let PushFailure { reason, value: _ } = failure
+                return .Err(.Allocation(reason))
+            }
+        }
+        &y.clear()
+        &y.append_slice(rows.as_slice())?
+        .Ok(())
+    }
+    &cache.rebind(3, &bind).unwrap()
+    var observer = CountComputations { calls = 0 }
+    for _ in UInt64(0)..2 {
+        defer let prepared = context.prepare_outer_tiles(&cache).unwrap()
+        prepared.map_simd_into_observed(&output, TestOuter {}, &observer).unwrap()
+        testing.assert_eq(output.as_slice(), expected.as_slice(), "shared tiled outer values")?
+        prepared.constant_into_observed(&output, TestConstant {}, &observer).unwrap()
+        testing.assert_eq(output.as_slice(), [UInt32(17), 17, 17, 17, 17, 17].as_slice(), "constant outer fill")?
+    }
+    testing.assert_eq(observer.calls, UInt64(4), "one compute observation per successful render")?
+    {
+        defer let prepared = context.prepare_outer_tiles(&cache).unwrap()
+        defer var wrong = mem.Vec.filled(5, UInt32(99)).unwrap()
+        testing.assert(match prepared.map_into_observed(&wrong, TestOuter {}, &observer) {
+            Err(Shape) => true,
+            _ => false,
+        }, "wrong destination shape refused in either domain")?
+        testing.assert_eq(wrong.as_slice(), [UInt32(99), 99, 99, 99, 99].as_slice(), "refused destination unchanged")?
+        testing.assert_eq(observer.calls, UInt64(4), "refused render observed no completion")?
+    }
+    var change = inout [] |inout _x: mem.Vec[[Float32; 2]], inout y: mem.Vec[Float32]| -> Result[(), ExecutionError] {
+        y[0] = 7.0
+        y[1] = 8.0
+        .Ok(())
+    }
+    &cache.rebind(3, &change).unwrap()
+    {
+        defer let prepared = context.prepare_outer_tiles(&cache).unwrap()
+        prepared.map_into(&output, TestOuter {}).unwrap()
+        testing.assert_eq(output.as_slice(), [Float32(8.0).to_bits(), Float32(9.0).to_bits(), Float32(10.0).to_bits(), Float32(9.0).to_bits(), Float32(10.0).to_bits(), Float32(11.0).to_bits()].as_slice(), "same-shape rebind replaces stale axes")?
+    }
+    var fail = inout [] |inout _x: mem.Vec[[Float32; 2]], inout y: mem.Vec[Float32]| -> Result[(), ExecutionError] {
+        y[0] = 99.0
+        .Err(.Shape)
+    }
+    testing.assert((&cache.rebind(3, &fail)).is_err(), "failed rebind was accepted")?
+    let invalid = context.prepare_outer_tiles(&cache)
+    testing.assert(
+        match invalid {
+            Ok(frame) => {
+                frame.release()
+                false
+            },
+            Err(Shape) => true,
+            Err(_) => false,
+        },
+        "partially rebound cache remained usable",
+    )?
+    .Ok(())
+}
+
+test "ordinary CPU outer context reuses tiles and writes directly" {
+    defer let context = Context.open(.Cpu).unwrap()
+    verify_outer_context(context)
+}
+
+test "ordinary GPU outer context reuses resident axes and explicitly reads back" {
+    defer let context = match Context.open(.Gpu) {
+        Ok(value) => value,
+        Err(Gpu(Unavailable)) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    verify_outer_context(context)
+}

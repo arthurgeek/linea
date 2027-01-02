@@ -1,0 +1,86 @@
+import std.num.comparison
+import std.testing
+
+pub use comparison.FloatComparison
+pub use comparison.compare_f32
+pub use comparison.compare_f64
+pub use comparison.absolute_close_f32
+pub use comparison.absolute_close_f64
+pub use comparison.absolute_equal_f32
+pub use comparison.DifferenceStats
+pub use comparison.Difference
+pub use comparison.compare_f32_slices
+pub use comparison.CloseTolerance
+pub use comparison.ClosePair
+pub use comparison.CloseOutcome
+pub use comparison.CloseComparable
+pub use comparison.CloseNumber
+
+test "floating comparison distinguishes bits ULP positions and nonfinite validity" {
+    let negative_zero = Float32.from_bits(2147483648)
+    let zero = compare_f32(0.0, negative_zero)
+    testing.assert(!zero.exact_bits(), "zero sign must remain observable")?
+    testing.assert(zero.within_ulps(0), "zeros share one numerical ULP position")?
+    let adjacent = compare_f32(Float32.from_bits(1065353216), Float32.from_bits(1065353217))
+    testing.assert(adjacent.within_ulps(1) && !adjacent.within_ulps(0), "adjacent positives")?
+    let negative = compare_f32(Float32.from_bits(3212836864), Float32.from_bits(3212836865))
+    testing.assert_eq(negative.ulp_distance, UInt64(1), "adjacent negatives")?
+    let cross_zero = compare_f32(Float32.from_bits(2147483649), Float32.from_bits(1))
+    testing.assert_eq(cross_zero.ulp_distance, UInt64(2), "subnormal distance across zero")?
+    let nan = Float32.from_bits(2143289344)
+    let invalid = compare_f32(nan, nan)
+    testing.assert(invalid.exact_bits() && !invalid.ulp_valid && !invalid.within_ulps(UInt64.max), "same NaN bits are not numerically close")?
+    testing.assert_eq(invalid.relative_error, Float64.from_bits(9218868437227405312), "nonfinite scalar relative diagnostic")?
+    testing.assert_eq(compare_f32(0.0, 1.0).relative_error, Float64.from_bits(9218868437227405312), "nonzero against zero")?
+    let double = compare_f64(Float64.from_bits(4607182418800017408), Float64.from_bits(4607182418800017409))
+    testing.assert(double.within_ulps(1) && !double.exact_bits(), "Float64 adjacent values")?
+    let wide = compare_f64(Float64.from_bits(18442240474082181119), Float64.from_bits(9218868437227405311))
+    testing.assert(wide.ulp_valid && wide.ulp_distance > UInt64.max / 2, "wide finite distance must not overflow")
+}
+
+test "absolute comparison retains native subtraction versus promoted moments" {
+    let expected = Float32.from_bits(919607339)
+    let actual = Float32.from_bits(931653857)
+    testing.assert(absolute_close_f32(expected, actual, 0.00001), "native Float32 tolerance boundary")?
+    testing.assert(!absolute_close_f64(Float64(expected), Float64(actual), 0.00001), "promoted difference exceeds tolerance")?
+    let infinity = Float32.from_bits(2139095040)
+    testing.assert(!absolute_close_f32(infinity, infinity, 0.00001), "nonfinite does not match")?
+    testing.assert(!absolute_close_f32(1.0, 1.0, -1.0), "negative tolerance rejected")?
+    testing.assert(!absolute_close_f64(1.0, 1.0, Float64.from_bits(9218868437227405312)), "infinite tolerance rejected")?
+    testing.assert(!absolute_equal_f32([Float32(1.0)].as_slice(), [Float32(1.0), 2.0].as_slice(), 1.0), "length mismatch")
+}
+
+test "ordered difference retains finite sums zero reference and first nonfinite index" {
+    var difference = Difference.new(0.00001).unwrap()
+    &difference.include(4.0, 4.5)
+    &difference.include(3.0, 3.0)
+    let first = difference.stats()
+    testing.assert_eq(first.maximum, Float64(0.5), "absolute maximum")?
+    testing.assert_eq(first.relative_l2(), Float64(0.1), "whole tensor L2 ratio")?
+    testing.assert_eq(first.failures, UInt64(1), "absolute threshold failures")?
+    &difference.include(0.0, Float64.from_bits(9218868437227405312))
+    &difference.include(0.0, 0.5)
+    &difference.include(Float64.from_bits(9218868437227405312), 0.0)
+    let stats = difference.stats()
+    testing.assert_eq(stats.count, UInt64(5), "observe every pair")?
+    testing.assert_eq(stats.nonfinite, UInt64(2), "nonfinite pairs")?
+    testing.assert_eq(stats.worst, UInt64(2), "first nonfinite wins")?
+    testing.assert_eq(stats.failures, UInt64(4), "nonfinite and absolute failures")?
+    testing.assert_eq(stats.squared_error, Float64(0.5), "finite pairs remain accumulated")?
+    testing.assert_eq(stats.squared_reference, Float64(25.0), "finite reference sum")?
+    testing.assert_eq(stats.relative_l2(), Float64.from_bits(9218868437227405312), "nonfinite relative diagnostic")?
+    testing.assert(stats.finite_sums_within_relative_l2_squared(0.02), "finite sums retain the squared rule")?
+    let empty: [Float32; 0] = []
+    let zeros = compare_f32_slices(empty.as_slice(), empty.as_slice(), 0.0).unwrap()
+    testing.assert_eq(zeros.relative_l2(), Float64(0.0), "empty exact reference")?
+    let nonzero = compare_f32_slices([Float32(0.0)].as_slice(), [Float32(1e-28)].as_slice(), 0.00001).unwrap()
+    testing.assert_eq(nonzero.relative_l2(), Float64.from_bits(9218868437227405312), "nonzero against zero reference")?
+    testing.assert(!nonzero.finite_sums_within_relative_l2_squared(0.0025), "zero reference must match exactly")?
+    testing.assert(compare_f32_slices(empty.as_slice(), [Float32(0.0)].as_slice(), 0.0).is_none(), "length mismatch")?
+    testing.assert(Difference.new(-1.0).is_none() && Difference.new(Float64.from_bits(9218868437227405312)).is_none(), "invalid tolerance")?
+    var overflowed = Difference.new(0.0).unwrap()
+    &overflowed.include(Float64.from_bits(9218868437227405311), 0.0)
+    let overflow = overflowed.stats()
+    testing.assert(!overflow.finite_sums_within_relative_l2_squared(1.0), "overflowed sums cannot certify a match")?
+    testing.assert_eq(overflow.relative_l2(), Float64.from_bits(9218868437227405312), "overflowed relative diagnostic")
+}

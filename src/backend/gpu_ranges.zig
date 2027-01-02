@@ -3,6 +3,7 @@
 const std = @import("std");
 const mir_mod = @import("../mir/mir.zig");
 const loops_mod = @import("../mir/index_loops.zig");
+const control_flow = @import("../mir/control_flow.zig");
 const count_ranges = @import("gpu/count_ranges.zig");
 const integers = @import("integer_intervals.zig");
 const InstId = mir_mod.InstId;
@@ -41,6 +42,7 @@ const SlotDefinition = union(enum) {
     unseen,
     definition: InstId,
     unknown,
+    addressed,
 };
 
 /// A single direct store fixes the range of a scalar's value wherever it
@@ -53,16 +55,51 @@ fn slotDefinitions(gpa: std.mem.Allocator, mir: *const Mir) ![]SlotDefinition {
     for (mir.insts.items(.tag), 0..) |tag, i| {
         const inst = InstId.at(@intCast(i));
         switch (tag) {
-            .addr_of => slots[mir.localOf(inst).index()] = .unknown,
+            .addr_of => slots[mir.localOf(inst).index()] = .addressed,
             .store => {
                 const store = mir.storeOf(inst);
                 const slot = &slots[store.local.index()];
-                slot.* = if (slot.* == .unseen) .{ .definition = store.value } else .unknown;
+                if (slot.* != .addressed)
+                    slot.* = if (slot.* == .unseen) .{ .definition = store.value } else .unknown;
             },
             else => {},
         }
     }
     return slots;
+}
+
+/// A true edge from a word comparison bounds subsequent reads of the
+/// same local until its next assignment. An alternate incoming edge or
+/// an address escape would invalidate that fact. Visit each block once.
+fn guardedLoads(gpa: std.mem.Allocator, mir: *const Mir, slots: []const SlotDefinition, items: []?Interval) !void {
+    var flow = try control_flow.analyze(gpa, mir);
+    defer flow.deinit(gpa);
+    for (flow.reversePostorder()) |header| {
+        const term = mir.terminatorOf(header);
+        if (mir.tagOf(term) != .branch) continue;
+        const branch = mir.branchOf(term);
+        if (mir.tagOf(branch.cond) != .cmp_lt) continue;
+        const comparison = mir.binaryOf(branch.cond);
+        if (mir.tagOf(comparison.lhs) != .load or mir.typeOf(comparison.lhs) != .u32 or
+            mir.tagOf(comparison.rhs) != .constant or mir.typeOf(comparison.rhs) != .u32) continue;
+        const limit = mir.constantOf(comparison.rhs);
+        if (limit <= 0 or limit > std.math.maxInt(u32)) continue;
+        const local = mir.localOf(comparison.lhs);
+        if (slots[local.index()] == .addressed or branch.then_block == mir.entry) continue;
+        var incoming = flow.predecessors(branch.then_block);
+        if (incoming.next() != header or incoming.next() != null) continue;
+        const instructions = mir.instsOf(header);
+        const position = std.mem.indexOfScalar(InstId, instructions, comparison.lhs) orelse continue;
+        for (instructions[position + 1 ..]) |inst| {
+            if (mir.tagOf(inst) == .store and mir.storeOf(inst).local == local) break;
+        } else {
+            for (mir.instsOf(branch.then_block)) |inst| {
+                if (mir.tagOf(inst) == .store and mir.storeOf(inst).local == local) break;
+                if (mir.tagOf(inst) == .load and mir.localOf(inst) == local)
+                    items[inst.index()] = .{ .min = 0, .max = @intCast(limit - 1) };
+            }
+        }
+    }
 }
 
 /// A checked conversion may consume an Int64 literal stored as a single
@@ -96,10 +133,13 @@ pub const Ranges = struct {
         const signed: []?SignedInterval = if (has_signed) try gpa.alloc(?SignedInterval, mir.insts.len) else &.{};
         errdefer gpa.free(signed);
         @memset(signed, null);
-        const slots = if (has_signed or native_integers) try slotDefinitions(gpa, mir) else &.{};
+        const has_unsigned_locals = std.mem.indexOfScalar(TypeId, mir.locals, .u32) != null;
+        const slots = if (has_signed or has_unsigned_locals or native_integers) try slotDefinitions(gpa, mir) else &.{};
         defer gpa.free(slots);
         var result: Ranges = .{ .items = items, .signed = signed, .loops = loops, .mir = mir };
+        if (has_unsigned_locals) try guardedLoads(gpa, mir, slots, items);
         for (items, 0..) |*item, i| {
+            if (item.* != null) continue;
             const id = InstId.at(@intCast(i));
             const ty = mir.typeOf(id);
             if (ty == .i32) {
@@ -116,7 +156,7 @@ pub const Ranges = struct {
                     continue;
                 }
             }
-            item.* = result.derive(id);
+            item.* = result.derive(id, slots);
         }
         // Full source-width scalar facts depend on the completed address
         // bounds, but never make a pointer offset fit the device index.
@@ -163,7 +203,7 @@ pub const Ranges = struct {
                     else => full,
                 };
             },
-            .call, .load_indirect, .bit_cast => full,
+            .call, .load_indirect, .bit_cast, .bit_and, .bit_or, .bit_xor => full,
             .neg => integers.operation(i128, .sub, .{ .min = 0, .max = 0 }, self.nativeAt(mir.unaryOf(id), id) orelse return null) orelse return null,
             .add, .sub, .mul, .div, .rem => blk: {
                 const pair = mir.binaryOf(id);
@@ -250,7 +290,7 @@ pub const Ranges = struct {
         return if (condition.min == 0) branch.else_block else branch.then_block;
     }
 
-    fn derive(self: *const Ranges, id: InstId) ?Interval {
+    fn derive(self: *const Ranges, id: InstId, slots: []const SlotDefinition) ?Interval {
         const mir = self.mir;
         const ty = mir.typeOf(id);
         if (ty != .u32 and ty != .u64 and ty != .bool_) return null;
@@ -259,8 +299,11 @@ pub const Ranges = struct {
             .constant => if (mir.constantOf(id) >= 0 and mir.constantOf(id) <= std.math.maxInt(u32)) Interval.constant(@intCast(mir.constantOf(id))) else null,
             .load => if (self.loops.counterBound(id, id)) |bound|
                 if (bound.max <= std.math.maxInt(u32)) .{ .min = 0, .max = @intCast(bound.max) } else null
-            else if (ty == .u32) word else null,
-            .bit_cast, .call, .load_indirect => if (ty == .u32) word else null,
+            else if (ty == .u32) switch (slots[mir.localOf(id).index()]) {
+                .definition => |value| self.at(value, id) orelse word,
+                else => word,
+            } else null,
+            .bit_cast, .call, .load_indirect, .bit_and, .bit_or, .bit_xor => if (ty == .u32) word else null,
             .add,
             .sub,
             .mul,
@@ -619,6 +662,71 @@ test "device index checks require exact values and satisfied predicates" {
     }
 }
 
+test "device guarded word loads stop at reassignment and reject alternate entry" {
+    const gpa = std.testing.allocator;
+    const Variant = enum { guarded, reassign, escape, alternate };
+    for (std.enums.values(Variant)) |variant| {
+        var builder = Mir.Builder.init(gpa);
+        defer builder.deinit();
+        const local = try builder.addLocal(.u32, .value);
+        builder.param_count = 1;
+        const header = try builder.addBlock();
+        const body = try builder.addBlock();
+        const exit = try builder.addBlock();
+        const load = try builder.addInst(header, .{ .tag = .load, .ty = .u32, .span = .empty, .data = .{ .local = local } });
+        const limit = try builder.addInst(header, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 10 } });
+        const less = try builder.addInst(header, .{ .tag = .cmp_lt, .ty = .bool_, .span = .empty, .data = .{ .binary = .{ .lhs = load, .rhs = limit } } });
+        _ = try builder.setTerminator(header, .{ .tag = .branch, .ty = .unit, .span = .empty, .data = .{ .branch = .{ .cond = less, .then_block = body, .else_block = if (variant == .alternate) body else exit } } });
+        if (variant == .escape)
+            _ = try builder.addInst(body, .{ .tag = .addr_of, .ty = .u32, .span = .empty, .data = .{ .local = local } });
+        if (variant == .reassign)
+            _ = try builder.addInst(body, .{ .tag = .store, .ty = .u32, .span = .empty, .data = .{ .store = .{ .local = local, .value = limit } } });
+        const read = try builder.addInst(body, .{ .tag = .load, .ty = .u32, .span = .empty, .data = .{ .local = local } });
+        const one = try builder.addInst(body, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 1 } });
+        const step = try builder.addInst(body, .{ .tag = .add, .ty = .u32, .span = .empty, .data = .{ .binary = .{ .lhs = read, .rhs = one } } });
+        _ = try builder.setTerminator(body, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = step } });
+        _ = try builder.setTerminator(exit, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = load } });
+        var mir = try builder.finish(header, .from(0));
+        defer mir.deinit(gpa);
+        var ranges = (try Ranges.init(gpa, &mir, null, false)).?;
+        defer ranges.deinit(gpa);
+        const interval = ranges.at(step, step);
+        if (variant == .guarded) {
+            try std.testing.expectEqual(@as(u32, 10), interval.?.max);
+        } else try std.testing.expect(interval == null);
+    }
+}
+
+test "device unsigned scalar ranges retain a sole stored divisor" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |multiple_writers| {
+        var builder = Mir.Builder.init(gpa);
+        defer builder.deinit();
+        const block = try builder.addBlock();
+        const local = try builder.addLocal(.u32, .value);
+        const divisor = try builder.addInst(block, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 2147483648 } });
+        _ = try builder.addInst(block, .{ .tag = .store, .ty = .u32, .span = .empty, .data = .{ .store = .{ .local = local, .value = divisor } } });
+        if (multiple_writers) {
+            const zero = try builder.addInst(block, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 0 } });
+            _ = try builder.addInst(block, .{ .tag = .store, .ty = .u32, .span = .empty, .data = .{ .store = .{ .local = local, .value = zero } } });
+        }
+        const loaded = try builder.addInst(block, .{ .tag = .load, .ty = .u32, .span = .empty, .data = .{ .local = local } });
+        const checked = try builder.addInst(block, .{ .tag = .check, .ty = .u32, .span = .empty, .data = .{ .check = .{ .value = loaded, .kind = .division_by_zero } } });
+        _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = checked } });
+        var mir = try builder.finish(block, .from(0));
+        defer mir.deinit(gpa);
+        var ranges = (try Ranges.init(gpa, &mir, null, false)).?;
+        defer ranges.deinit(gpa);
+        const proven = ranges.at(checked, checked);
+        if (multiple_writers) {
+            try std.testing.expect(proven == null);
+        } else {
+            try std.testing.expect(proven != null);
+            try std.testing.expectEqual(Interval.constant(2147483648), proven.?);
+        }
+    }
+}
+
 test "device index intervals retain independently sampled full-width members" {
     const ops = [_]mir_mod.Inst.Tag{ .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge };
     var prng = std.Random.DefaultPrng.init(0x6a7e_2bac);
@@ -694,5 +802,28 @@ noinline fn signedRangeOracle(tag: mir_mod.Inst.Tag, x: i64, y: i64) i64 {
         .div => return @divTrunc(x, y),
         .rem => return x - @divTrunc(x, y) * y,
         else => unreachable,
+    }
+}
+
+test "device bitwise word ranges preserve all UInt32 values" {
+    const gpa = std.testing.allocator;
+    var builder = Mir.Builder.init(gpa);
+    defer builder.deinit();
+    const block = try builder.addBlock();
+    const lhs = try builder.addInst(block, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 2147483648 } });
+    const rhs = try builder.addInst(block, .{ .tag = .constant, .ty = .u32, .span = .empty, .data = .{ .constant = 2147483647 } });
+    const ops = [_]mir_mod.Inst.Tag{ .bit_and, .bit_or, .bit_xor };
+    var results: [ops.len]InstId = undefined;
+    for (ops, &results) |tag, *result| {
+        result.* = try builder.addInst(block, .{ .tag = tag, .ty = .u32, .span = .empty, .data = .{ .binary = .{ .lhs = lhs, .rhs = rhs } } });
+    }
+    _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = results[2] } });
+    var mir = try builder.finish(block, .from(0));
+    defer mir.deinit(gpa);
+    var ranges = (try Ranges.init(gpa, &mir, null, true)).?;
+    defer ranges.deinit(gpa);
+    for (results) |result| {
+        try std.testing.expectEqual(Interval{ .min = 0, .max = std.math.maxInt(u32) }, ranges.at(result, result).?);
+        try std.testing.expectEqual(IntegerInterval{ .min = 0, .max = std.math.maxInt(u32) }, ranges.nativeAt(result, result).?);
     }
 }

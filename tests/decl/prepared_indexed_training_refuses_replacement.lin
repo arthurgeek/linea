@@ -1,0 +1,31 @@
+import std.gpu
+import std.mem
+import std.nn
+import std.tensor
+
+@derive(Display, Release, From[nn.TrainingError])
+enum ApplicationError {
+    Training(nn.TrainingError),
+}
+
+fn main() -> Result[UInt8, ApplicationError] {
+    defer let cpu: Option[gpu.Device] = .None
+    var parameters = nn.Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    defer let embedding = nn.Embedding.new(&parameters.register_rows("embedding", [[Float32(0.1), -0.1], [0.2, -0.2]], group).unwrap())
+    let held = borrow embedding
+    var forward = inout [held] |inout graph: nn.Graph, bindings: nn.ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], _update: UInt64| -> Result[nn.Value, tensor.GradientError] where carries(.Ok: graph) {
+        let logits = held.forward(&graph, bindings, ids)?
+        &graph.cross_entropy(logits, targets)
+    }
+    var sample = inout [] |_offset: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), ApplicationError] {
+        ids[0] = 0
+        targets[0] = 1
+        .Ok(())
+    }
+    var scope = nn.TrainingScope.new()
+    defer var prepared = nn.SupervisedTrainer.new(parameters)?.prepare_indexed(&scope, cpu, index_count: 1, label_count: 1, samples: 1, forward: &forward)?
+    let _ = &prepared.step(&sample, &forward)?
+    defer let result = prepared.finish()?
+    .Ok(0)
+}

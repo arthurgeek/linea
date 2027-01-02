@@ -412,7 +412,7 @@ fn runtimeObject(
     return b.addObject(.{ .name = name, .root_module = module });
 }
 
-fn embeddedGpuShader(b: *std.Build, name: []const u8, shader_source: std.Build.LazyPath) std.Build.LazyPath {
+fn embeddedGpuShader(b: *std.Build, files: *std.Build.Step.WriteFile, metal_embed: ?*std.Build.Step.Compile, name: []const u8, shader_source: std.Build.LazyPath) std.Build.LazyPath {
     const check = b.addSystemCommand(&.{ "mlir-opt", "--no-implicit-module" });
     check.addArg("--symbol-dce");
     check.addFileArg(shader_source);
@@ -435,17 +435,36 @@ fn embeddedGpuShader(b: *std.Build, name: []const u8, shader_source: std.Build.L
     include.addFileArg(shader);
     const header = include.addOutputFileArg(b.fmt("{s}.inc", .{name}));
     include.step.dependOn(&validate.step);
+    if (metal_embed) |tool| {
+        const translate_metal = b.addRunArtifact(tool);
+        translate_metal.addFileArg(shader);
+        const native_header = b.fmt("{s}_metal.inc", .{name});
+        _ = files.addCopyFile(translate_metal.addOutputFileArg(native_header), native_header);
+        translate_metal.step.dependOn(&validate.step);
+    }
     return header;
 }
 
-fn gpuShaderDirectory(b: *std.Build) std.Build.LazyPath {
+fn gpuShaderDirectory(b: *std.Build, native_metal: bool) std.Build.LazyPath {
     const files = b.addWriteFiles();
-    const first = files.addCopyFile(embeddedGpuShader(b, "gpu_broadcast", b.path("runtime/gpu_broadcast.mlir")), "gpu_broadcast.inc");
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_concat", b.path("runtime/gpu_concat.mlir")), "gpu_concat.inc");
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_pad", b.path("runtime/gpu_pad.mlir")), "gpu_pad.inc");
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_axis_sort", b.path("runtime/gpu_axis_sort.mlir")), "gpu_axis_sort.inc");
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_random", b.path("runtime/gpu_random.mlir")), "gpu_random.inc");
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_gather_rows", b.path("runtime/gpu_gather_rows.mlir")), "gpu_gather_rows.inc");
+    const metal_embed = if (native_metal) b.addExecutable(.{
+        .name = "gpu-metal-embed",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/gpu_metal_embed.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "metal_image", .module = b.createModule(.{
+                .root_source_file = b.path("src/backend/gpu/metal_image.zig"),
+            }) }},
+        }),
+    }) else null;
+    const first = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_broadcast", b.path("runtime/gpu_broadcast.mlir")), "gpu_broadcast.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_concat", b.path("runtime/gpu_concat.mlir")), "gpu_concat.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_pad", b.path("runtime/gpu_pad.mlir")), "gpu_pad.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_axis_sort", b.path("runtime/gpu_axis_sort.mlir")), "gpu_axis_sort.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_compact_words", b.path("runtime/gpu_compact_words.mlir")), "gpu_compact_words.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_gather_rows", b.path("runtime/gpu_gather_rows.mlir")), "gpu_gather_rows.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_indexed_columns", b.path("runtime/gpu_indexed_columns.mlir")), "gpu_indexed_columns.inc");
     const scatter = std.mem.trimEnd(u8, @embedFile("runtime/gpu_scatter_add_rows.mlir"), "\r\n \t");
     const software = @embedFile("src/backend/gpu/float32.mlir");
     const maximum = @embedFile("runtime/gpu_maximum.mlir");
@@ -454,9 +473,9 @@ fn gpuShaderDirectory(b: *std.Build) std.Build.LazyPath {
     const maximum_source = b.addWriteFiles().add("gpu_maximum.mlir", b.fmt("{s}{s}{s}{s}", .{
         maximum[0..start], software, @embedFile("src/backend/gpu/uint32_to_float32.mlir"), maximum[start + marker.len ..],
     }));
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_maximum", maximum_source), "gpu_maximum.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_maximum", maximum_source), "gpu_maximum.inc");
     const scatter_source = b.addWriteFiles().add("gpu_scatter_add_rows.mlir", b.fmt("{s}{s}\n}}\n", .{ scatter[0 .. scatter.len - 1], software }));
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_scatter_add_rows", scatter_source), "gpu_scatter_add_rows.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, files, metal_embed, "gpu_scatter_add_rows", scatter_source), "gpu_scatter_add_rows.inc");
     return first.dirname();
 }
 
@@ -1173,7 +1192,7 @@ const trees = [_]Tree{
     },
     .{
         .dir = "build",
-        .roots = &.{ "source_test.zig", "guide_gate.zig", "example_tests.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig", "gpu_matrix_layout.zig", "gpu_fma_probe.zig" },
+        .roots = &.{ "source_test.zig", "guide_gate.zig", "example_tests.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig", "gpu_matrix_layout.zig", "gpu_fma_probe.zig", "gpu_metal_embed.zig", "qualification/compiler_identity.zig" },
         .imported_by = "build.zig",
         .layered = false,
         .test_manifests = &.{ "source_test.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig" },
@@ -1706,6 +1725,9 @@ pub fn build(b: *std.Build) void {
     const tracy_options = b.addOptions();
     tracy_options.addOption(bool, "tracy", profiling);
     tracy_options.addOption(bool, "gpu", gpu_enabled);
+    tracy_options.addOption([]const u8, "compiler_revision", b.option([]const u8, "compiler-revision", "Git revision supplied by linea-update") orelse "");
+    tracy_options.addOption([]const u8, "compiler_source", b.option([]const u8, "compiler-source", "Compiler input digest supplied by linea-update") orelse "");
+    tracy_options.addOption([]const u8, "compiler_checkout", b.option([]const u8, "compiler-checkout", "Checkout identity supplied by linea-update") orelse "");
 
     // How many walkers the corpus is divided between. Defaults to one per core.
     //
@@ -1948,6 +1970,7 @@ pub fn build(b: *std.Build) void {
         "-Dread=linea_test_read",
         "-Dwrite=linea_test_write",
         "-Dclose=linea_test_close",
+        "-Dfsync=linea_test_fsync",
         "-Dgetentropy=linea_test_getentropy",
         "-DLINEA_READDIR=linea_test_readdir",
         "-DLINEA_STATX=linea_test_statx",
@@ -1958,6 +1981,7 @@ pub fn build(b: *std.Build) void {
     }) catch @panic("OOM");
     native.add(native_io_step, "native-io-tests", &.{
         .{ .file = "runtime/io.c", .flags = runtime_flags.items },
+        .{ .file = "runtime/executable.c", .flags = runtime_flags.items },
         .{ .file = "runtime/io_test.c", .flags = runtime_flags.items },
         .{ .file = "runtime/linea_rt.c", .flags = runtime_flags.items },
     });
@@ -2135,6 +2159,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "runtime/sim.c", .flags = runtime_flags.items },
         .{ .file = "runtime/loop.c", .flags = runtime_flags.items },
         .{ .file = "runtime/linea_rt.c", .flags = runtime_flags.items },
+        .{ .file = "runtime/profile.c", .flags = runtime_flags.items },
         .{ .file = "runtime/fiber_migration_test.c", .flags = runtime_flags.items, .includes = &.{"runtime/fiber.c"} },
     });
     native.add(native_task_step, "native-fiber-failure-tests", &.{
@@ -2352,9 +2377,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "linea_rt", .file = "runtime/linea_rt.c", .flags = runtime_flags.items },
             .{ .name = "linea_rt_sanitized", .file = "runtime/linea_rt.c", .flags = sanitized_runtime_flags.items },
             .{ .name = "io", .file = "runtime/io.c", .flags = runtime_flags.items },
+            .{ .name = "executable", .file = "runtime/executable.c", .flags = runtime_flags.items },
             .{ .name = "net", .file = "runtime/net.c", .flags = runtime_flags.items },
             .{ .name = "process", .file = "runtime/process.c", .flags = runtime_flags.items },
             .{ .name = "clock", .file = "runtime/clock.c", .flags = runtime_flags.items },
+            .{ .name = "profile", .file = "runtime/profile.c", .flags = runtime_flags.items },
             .{ .name = "task", .file = "runtime/task.c", .flags = runtime_flags.items },
             .{ .name = "park", .file = "runtime/park.c", .flags = runtime_flags.items },
             .{ .name = "waitset", .file = "runtime/waitset.c", .flags = runtime_flags.items },
@@ -2490,7 +2517,7 @@ pub fn build(b: *std.Build) void {
         @panic("LINEA_VULKAN_HEADERS is not set: build inside `nix develop`") else "";
     const vulkan_loader = if (gpu_enabled) b.graph.environ_map.get("LINEA_VULKAN_LOADER") orelse
         @panic("LINEA_VULKAN_LOADER is not set: build inside `nix develop`") else "";
-    const gpu_shader_directory = if (gpu_enabled) gpuShaderDirectory(b) else null;
+    const gpu_shader_directory = if (gpu_enabled) gpuShaderDirectory(b, runtime_target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) else null;
     var gpu_flags: std.ArrayList([]const u8) = .empty;
     gpu_flags.appendSlice(b.allocator, runtime_flags.items) catch @panic("OOM");
     if (gpu_enabled) gpu_flags.appendSlice(b.allocator, &.{
@@ -2503,10 +2530,13 @@ pub fn build(b: *std.Build) void {
     const runtime_inputs = [_]struct { name: []const u8, file: std.Build.LazyPath, flags: []const []const u8, checked_flags: ?[]const []const u8 = null }{
         .{ .name = "linea_rt", .file = b.path("runtime/linea_rt.c"), .flags = runtime_flags.items, .checked_flags = checked_flags.items },
         .{ .name = "gpu", .file = b.path(if (gpu_enabled) "runtime/gpu.c" else "runtime/gpu_unavailable.c"), .flags = gpu_flags.items },
+        .{ .name = "gpu_metal", .file = b.path("runtime/gpu_metal.c"), .flags = runtime_flags.items },
         .{ .name = "io", .file = b.path("runtime/io.c"), .flags = runtime_flags.items },
+        .{ .name = "executable", .file = b.path("runtime/executable.c"), .flags = runtime_flags.items },
         .{ .name = "net", .file = b.path("runtime/net.c"), .flags = runtime_flags.items },
         .{ .name = "process", .file = b.path("runtime/process.c"), .flags = runtime_flags.items },
         .{ .name = "clock", .file = b.path("runtime/clock.c"), .flags = runtime_flags.items },
+        .{ .name = "profile", .file = b.path("runtime/profile.c"), .flags = runtime_flags.items },
         .{ .name = "task", .file = b.path("runtime/task.c"), .flags = runtime_flags.items },
         .{ .name = "park", .file = b.path("runtime/park.c"), .flags = runtime_flags.items },
         .{ .name = "waitset", .file = b.path("runtime/waitset.c"), .flags = runtime_flags.items },
@@ -2574,6 +2604,43 @@ pub fn build(b: *std.Build) void {
                 run.step.dependOn(&gpu_validate.step);
             }
             gpu_runtime_step.dependOn(&run.step);
+        }
+        if (runtime_target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+            const terminal = b.addSystemCommand(&.{ "cc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror" });
+            if (sanitize.flag()) |selected| terminal.addArgs(&.{ b.fmt("-fsanitize={s}", .{selected}), "-fsanitize=undefined", "-fno-sanitize-recover=all", "-g" });
+            terminal.addArg(b.fmt("-mmacosx-version-min={f}", .{runtime_target.result.os.version_range.semver.min}));
+            terminal.addFileArg(b.path("runtime/tests/gpu_metal/terminal.c"));
+            terminal.addFileInput(b.path("runtime/gpu_metal.c"));
+            terminal.addFileInput(b.path("runtime/gpu_metal.h"));
+            terminal.addArg("-o");
+            const terminal_binary = terminal.addOutputFileArg("gpu-metal-terminal");
+            const terminal_run = std.Build.Step.Run.create(b, "run Metal timeline terminal faults");
+            terminal_run.addFileArg(terminal_binary);
+            gpu_runtime_step.dependOn(&terminal_run.step);
+            const native_matrix = b.addSystemCommand(&.{ "cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fno-fast-math", "-ffp-contract=off", "-I", "runtime" });
+            if (sanitize.flag()) |selected| native_matrix.addArgs(&.{ b.fmt("-fsanitize={s}", .{selected}), "-fsanitize=undefined", "-fno-sanitize-recover=all", "-g" });
+            native_matrix.addArg(b.fmt("-mmacosx-version-min={f}", .{runtime_target.result.os.version_range.semver.min}));
+            native_matrix.addFileArg(b.path("runtime/tests/gpu_metal/main.m"));
+            native_matrix.addFileInput(b.path("runtime/gpu_metal.h"));
+            native_matrix.addFileArg(runtime_archive);
+            native_matrix.addArgs(&.{ "-framework", "Foundation", "-framework", "Metal", "-o" });
+            const native_binary = native_matrix.addOutputFileArg("gpu-native-matrix");
+            const native_run = std.Build.Step.Run.create(b, "run native matrix numerical qualification");
+            native_run.addFileArg(native_binary);
+            gpu_runtime_step.dependOn(&native_run.step);
+            const native_float32 = b.addSystemCommand(&.{ "cc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-I", "runtime" });
+            if (sanitize.flag()) |selected| native_float32.addArgs(&.{ b.fmt("-fsanitize={s}", .{selected}), "-fsanitize=undefined", "-fno-sanitize-recover=all", "-g" });
+            native_float32.addArg(b.fmt("-mmacosx-version-min={f}", .{runtime_target.result.os.version_range.semver.min}));
+            native_float32.addFileArg(b.path("runtime/tests/gpu_metal/float32.c"));
+            native_float32.addFileInput(b.path("runtime/gpu_metal.h"));
+            native_float32.addFileArg(runtime_archive);
+            native_float32.addArg("-o");
+            const float32_binary = native_float32.addOutputFileArg("gpu-native-float32");
+            const float32_run = std.Build.Step.Run.create(b, "qualify native Metal Float32 rounding mode");
+            float32_run.addFileArg(float32_binary);
+            gpu_runtime_step.dependOn(&float32_run.step);
+            const float32_step = b.step("test-native-float32", "Qualify the native Metal guarded Float32 mode");
+            float32_step.dependOn(&float32_run.step);
         }
         const gpu_runtime_faults = @import("build/gpu_fault.zig").add(b, runtime_archive, vulkan_headers, runtime_flags.items, gpu_shader_directory.?);
         const gpu_hardware = @import("build/gpu_hardware.zig").add(b, runtime_archive, runtime_target, sanitize.flag());
@@ -2678,6 +2745,15 @@ pub fn build(b: *std.Build) void {
     };
     const exe = heavy.compiler();
     b.installArtifact(exe);
+    const identity = b.addExecutable(.{
+        .name = "linea-identity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/qualification/compiler_identity.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    b.installArtifact(identity);
     const target_planner = b.graph.environ_map.get("LINEA_TARGET_PLAN") orelse
         @panic("LINEA_TARGET_PLAN is not set: build inside `nix develop`");
     const install_planner = b.addInstallFile(.{ .cwd_relative = target_planner }, "bin/linea-target-plan");
@@ -2690,11 +2766,14 @@ pub fn build(b: *std.Build) void {
         gpu_tests.dependOn(checks.hardware.hardware);
         gpu_tests.dependOn(checks.hardware.shaders);
         gpu_tests.dependOn(checks.faults);
+        if (runtime_target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+            checks.runtime.dependOn(@import("build/gpu_language.zig").addNativeRowSoftmax(b, exe.getEmittedBin(), checked_runtime_archive));
+        }
         gpu_tests.dependOn(checks.runtime);
     } else {
         const unavailable = &b.addFail("GPU tests require a GPU-enabled build; omit -Dgpu=false").step;
         gpu_tests.dependOn(unavailable);
-        for ([_][]const u8{ "gpu-runtime", "test-gpu-runtime", "test-gpu-reuse", "test-gpu-kernels", "test-gpu-float32", "test-gpu-float64-division", "test-gpu-float64-native", "test-gpu-float64-direct", "test-gpu-mixed-native", "test-gpu-checked-int64", "test-gpu-numerical", "test-gpu-shaders", "test-gpu-arena", "test-gpu-language", "test-gpu-tensor-permutation", "test-gpu-axis-reductions", "test-gpu-named-reductions", "test-gpu-broadcast-zip", "test-gpu-compile", "bench-matrix-layout-gpu" }) |name|
+        for ([_][]const u8{ "gpu-runtime", "test-gpu-runtime", "test-gpu-reuse", "test-gpu-kernels", "test-gpu-float32", "test-gpu-float64-division", "test-gpu-float64-native", "test-gpu-float64-direct", "test-gpu-mixed-native", "test-gpu-checked-int64", "test-gpu-numerical", "test-gpu-shaders", "test-gpu-arena", "test-gpu-language", "test-gpu-mini-gpt", "test-gpu-softmax", "test-gpu-tensor-foundation", "test-gpu-tensor-permutation", "test-gpu-axis-reductions", "test-gpu-named-reductions", "test-gpu-broadcast-zip", "test-gpu-dropout", "test-gpu-matrix-pullback", "test-gpu-compile", "bench-matrix-layout-gpu" }) |name|
             b.step(name, "Requires GPU support").dependOn(unavailable);
     }
     const cpu_only = b.step("test-cpu-only", "Execute CPU programs and verify unavailable GPU capability");

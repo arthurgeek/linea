@@ -1,0 +1,106 @@
+import std.fmt
+import std.hash
+import std.mem
+import std.tensor
+import std.testing
+
+/// An ordered stack of shape-preserving modules with runtime depth.
+@(opaque, derive(Release))
+struct ModuleStack[M: Module + Owned] {
+    modules: mem.Vec[M],
+}
+
+impl[M: Module + Owned] ModuleArchitecture for ModuleStack[M] where M.Input == M.Output {
+    fn write_architecture(self: Self, inout digest: hash.Sha256) -> Bool {
+        if !architecture_field(&digest, "stack") {
+            return false
+        }
+        for read module in self.modules {
+            if !module.write_architecture(&digest) {
+                return false
+            }
+        }
+        architecture_field(&digest, "end-stack")
+    }
+}
+
+impl[M: Module + Owned] Module for ModuleStack[M] where M.Input == M.Output {
+    type Input = M.Input
+    type Output = M.Output
+
+    fn record[A: Allocator](self: Self, inout graph: Graph, bindings: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        var current = graph.value_at(graph.node_id(input)?)?
+        for read module in self.modules {
+            current = module.forward(&graph, bindings, current)?
+        }
+        .Ok(current)
+    }
+}
+
+/// A reusable view of a fixed array or dynamic collection of layer specifications.
+@(opaque, derive(Release))
+struct ModuleStackSpec[S: ModuleSpec] {
+    layers: mem.Slice[S],
+}
+
+/// Build each specification once in traversal order. An empty collection is
+/// an identity module of the same feature shape. Each layer retains its own
+/// explicit canonical names or receives its index as a structural name. The
+/// source collection must outlive construction.
+pub fn module_stack[S: ModuleSpec](layers: mem.Slice[S]) -> ModuleStackSpec[S] where S.Built: Owned, S.Built.Input == S.Built.Output, carries(layers) {
+    .{ layers = copy(layers) }
+}
+
+impl[S: ModuleSpec] ModuleSpec for ModuleStackSpec[S] where S.Built: Owned, S.Built.Input == S.Built.Output {
+    type Built = ModuleStack[S.Built]
+
+    fn build(self: Self, inout parameters: ParameterScope, group: tensor.ParameterGroup, key: tensor.RandomKey, inout stream: UInt64) -> Result[Self.Built, TrainingError] where carries() {
+        defer var modules: mem.Vec[S.Built] = mem.Vec.new()
+        &modules.reserve(self.layers.length())?
+        for index in UInt64(0)..self.layers.length() {
+            let layer = self.layers.get(index).unwrap()
+            defer let name = fmt.render_owned("{index}")?
+            &modules.push(&parameters.build_at(*layer, group, key, &stream, name.view())?).settled()?
+        }
+        .Ok(ModuleStack[S.Built] { modules })
+    }
+}
+
+test "homogeneous module stack preserves order names and random streams" {
+    let layers = [
+        dense_rows("blocks.0", [[Float32(2.0), 0.0], [0.0, 3.0]], [Float32(0.0), 0.0]),
+        dense_rows("blocks.1", [[Float32(1.0), 1.0], [0.0, 1.0]], [Float32(0.0), 0.0]),
+    ]
+    defer let specification = module_stack(layers.as_slice())
+    defer var parameters = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    var stream = UInt64(0)
+    defer let model = build_module(specification, &parameters, group, tensor.RandomKey.from_seed(1), &stream).unwrap()
+    testing.assert_eq(parameters.length(), UInt64(4), "two weight and bias pairs")?
+    testing.assert_eq(stream, UInt64(2), "each layer receives its own stream")?
+    testing.assert_eq(parameters.at(0).unwrap().name(), "blocks.0.weight", "first stable path")?
+    testing.assert_eq(parameters.at(2).unwrap().name(), "blocks.1.weight", "second stable path")?
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = parameters.bind(&graph).unwrap()
+    let input = &graph.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let output = model.forward(&graph, bindings, input).unwrap()
+    testing.assert_eq(graph.values(output, [UInt64(1), 2]).unwrap(), [Float32(8.0), 6.0].as_slice(), "ordered composed output")
+}
+
+test "empty module stack is an identity with no parameters or random streams" {
+    let layers: [DenseRows[2, 2]; 0] = []
+    defer let specification = module_stack(layers.as_slice())
+    defer var parameters = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    var stream = UInt64(0)
+    defer let model = build_module(specification, &parameters, group, tensor.RandomKey.from_seed(1), &stream).unwrap()
+    testing.assert_eq(parameters.length(), UInt64(0), "empty stack registers nothing")?
+    testing.assert_eq(stream, UInt64(0), "empty stack consumes no random streams")?
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = parameters.bind(&graph).unwrap()
+    let input = &graph.input([Float32(2.0), 3.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let output = model.forward(&graph, bindings, input).unwrap()
+    testing.assert_eq(graph.node_id(output).unwrap(), graph.node_id(input).unwrap(), "empty stack adds no graph nodes")
+}

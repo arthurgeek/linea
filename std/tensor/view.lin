@@ -1,0 +1,106 @@
+import std.mem
+import std.testing
+
+/// A contiguous, read-only observation of host elements with checked logical
+/// dimensions. It retains the slice's backing dependencies and allocates no storage.
+@(opaque, copyable, derive(Release))
+struct TensorView[T, let rank: UInt64] {
+    values: mem.Slice[T],
+    shape: [UInt64; rank],
+}
+
+impl[T, let rank: UInt64] TensorView[T, rank] {
+    pub fn from_slice(values: mem.Slice[T], shape: [UInt64; rank]) -> Option[Self] where carries(.Some: values) {
+        let count = element_count(shape)?
+        if count != values.length() {
+            return .None
+        }
+        .Some(.{ values = copy(values), shape = copy(shape) })
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.shape)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.values.length()
+    }
+
+    pub fn values(self: Self) -> mem.Slice[T] where carries(self) {
+        copy(self.values)
+    }
+
+    pub fn reshape[let output_rank: UInt64](self: Self, shape: [UInt64; output_rank]) -> Option[TensorView[T, output_rank]] where carries(.Some: self) {
+        TensorView.from_slice(self.values, shape)
+    }
+
+    /// Check every coordinate before computing an offset. In particular, an
+    /// empty shape may have large nonzero dimensions whose product overflows.
+    pub fn get(self: Self, coordinates: [UInt64; rank]) -> Option[borrow T] where carries(self) {
+        for axis in UInt64(0)..rank {
+            if coordinates[axis] >= self.shape[axis] {
+                return .None
+            }
+        }
+        var offset = UInt64(0)
+        for axis in UInt64(0)..rank {
+            offset = offset * self.shape[axis] + coordinates[axis]
+        }
+        self.values.get(offset)
+    }
+}
+
+impl[T] TensorView[T, 2] {
+    pub fn row(self: Self, index: UInt64) -> Option[mem.Slice[T]] where carries(.Some: self) {
+        if index >= self.shape[0] {
+            return .None
+        }
+        self.values.subspan(index * self.shape[1], self.shape[1])
+    }
+}
+
+/// Let the fixed row width and the number of observed rows supply the shape.
+pub fn matrix_view[T, let columns: UInt64](rows: mem.Slice[[T; columns]]) -> Option[TensorView[T, 2]] where carries(.Some: rows) {
+    let shape = [rows.length(), columns]
+    let _ = element_count(shape)?
+    .Some(.{ values = rows.flatten(), shape })
+}
+
+test "tensor view preserves dimensions and observes existing storage" {
+    let rows = [[UInt64(1), 2, 3], [UInt64(4), 5, 6]]
+    let view = matrix_view(rows.as_slice()).unwrap()
+    testing.assert_eq(view.dimensions(), [UInt64(2), 3], "matrix dimensions differ")?
+    testing.assert_eq(view.length(), UInt64(6), "matrix length differs")?
+    testing.assert_eq(*view.get([UInt64(1), 2]).unwrap(), UInt64(6), "coordinate differs")?
+    testing.assert(view.get([UInt64(0), 3]).is_none(), "invalid coordinate was accepted")?
+    testing.assert_eq(view.row(1).unwrap(), rows[1].as_slice(), "row differs")?
+    testing.assert(view.row(2).is_none(), "invalid row was accepted")?
+    let reshaped = view.reshape([UInt64(3), 2]).unwrap()
+    testing.assert_eq(*reshaped.get([UInt64(2), 1]).unwrap(), UInt64(6), "reshape changed storage order")?
+    testing.assert(view.reshape([UInt64(7)]).is_none(), "reshape accepted different length")?
+}
+
+test "tensor view validates scalars empty shapes and overflow" {
+    let value = [UInt64(17)]
+    let scalar = TensorView.from_slice(value.as_slice(), []).unwrap()
+    testing.assert_eq(*scalar.get([]).unwrap(), UInt64(17), "scalar value differs")?
+    testing.assert(TensorView.from_slice(value.as_slice(), [UInt64(2)]).is_none(), "short input was accepted")?
+    let empty: [UInt64; 0] = []
+    let wide = TensorView.from_slice(empty.as_slice(), [UInt64.max, 2, 0]).unwrap()
+    testing.assert(wide.get([UInt64.max - 1, 1, 0]).is_none(), "empty shape had an element")?
+    testing.assert(TensorView.from_slice(empty.as_slice(), [UInt64.max, 2]).is_none(), "overflowing shape was accepted")?
+    let rows = TensorView.from_slice(empty.as_slice(), [UInt64.max, 0]).unwrap()
+    testing.assert_eq(rows.row(UInt64.max - 1).unwrap().length(), UInt64(0), "zero-width row differs")?
+    let empty_rows: [[UInt64; 3]; 0] = []
+    testing.assert_eq(matrix_view(empty_rows.as_slice()).unwrap().dimensions(), [UInt64(0), 3], "empty rows lost their width")?
+    let zero_width: [[UInt64; 0]; 2] = [[], []]
+    testing.assert_eq(matrix_view(zero_width.as_slice()).unwrap().dimensions(), [UInt64(2), 0], "empty columns lost their row count")?
+}
+
+test "tensor view borrows an owned CPU tensor without copying its values" {
+    defer let tensor = matrix([[Float32(1.0), 2.0], [Float32(3.0), 4.0]]).unwrap()
+    let view = tensor.view()
+    testing.assert_eq(view.dimensions(), tensor.dimensions(), "view lost tensor dimensions")?
+    testing.assert_eq(view.values(), tensor.values(), "view changed tensor values")?
+    testing.assert_eq(*view.get([UInt64(1), 0]).unwrap(), Float32(3.0), "view read the wrong element")?
+}

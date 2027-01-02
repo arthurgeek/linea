@@ -1,0 +1,346 @@
+import std.mem
+import std.num
+import std.testing
+
+/// Pooled activation RMS with the same compensated Float64 sum of squares
+/// as gradient clipping. No activation storage is retained or copied.
+@(opaque, copyable)
+struct ActivationRms {
+    norm: GradientNorm,
+    count: UInt64,
+}
+
+impl ActivationRms {
+    pub fn new() -> Self {
+        .{ norm = GradientNorm.new(), count = 0 }
+    }
+
+    /// An empty slice contributes nothing. Refusal leaves all observations
+    /// unchanged, including the count.
+    pub fn include(inout self: Self, values: mem.Slice[Float32]) -> Result[(), num.StatisticsError] {
+        if values.length() > UInt64.max - self.count {
+            return .Err(.Range)
+        }
+        &self.norm.include(values).map_err(|sink _error| num.StatisticsError.Nonfinite)?
+        self.count += values.length()
+        .Ok(())
+    }
+
+    pub fn count(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn value(self: Self) -> Option[Float64] {
+        if self.count == 0 {
+            return .None
+        }
+        .Some(self.norm.value() / Float64(self.count).sqrt())
+    }
+}
+
+/// Scaled visible logit RMS for the existing infallible attention observer.
+/// Record the first refusal and report it explicitly when queried; a caller
+/// never receives a partial answer after a nonfinite logit or count overflow.
+@(opaque, copyable)
+struct AttentionLogitRms {
+    squares: Float64,
+    count: UInt64,
+    failure: Option[num.StatisticsError],
+}
+
+impl AttentionLogitRms {
+    pub fn new() -> Self {
+        .{ squares = 0.0, count = 0, failure = .None }
+    }
+
+    pub fn value(self: Self) -> Result[Option[Float64], num.StatisticsError] {
+        match read self.failure {
+            Some(error) => return .Err(error),
+            None => (),
+        }
+        if self.count == 0 {
+            return .Ok(.None)
+        }
+        .Ok(.Some((self.squares / Float64(self.count)).sqrt()))
+    }
+}
+
+impl AttentionLogitObserver for AttentionLogitRms {
+    fn observe(inout self: Self, score: Float32) {
+        if self.failure.is_some() {
+            return
+        }
+        if !score.is_finite() {
+            self.failure = .Some(.Nonfinite)
+            return
+        }
+        if self.count == UInt64.max {
+            self.failure = .Some(.Range)
+            return
+        }
+        let wide = Float64(score)
+        self.squares += wide * wide
+        self.count += 1
+    }
+}
+
+/// Statistics of one causal probability row. Distance and variance use
+/// the actual visible mass as a denominator; entropy, peak and weighted
+/// distance use the original rounded probabilities without renormalizing.
+@(copyable, derive(Debug))
+pub struct CausalAttentionSummary {
+    mass: Float64,
+    entropy: Float64,
+    normalized_entropy: Option[Float64],
+    peak: Float64,
+    peak_lag: UInt64,
+    mean_distance: Float64,
+    weighted_distance: Float64,
+    distance_variance: Float64,
+}
+
+/// Observe a prefix of a causal probability row without owning its storage.
+/// Future entries are never read, even if they contain a nonfinite sentinel.
+@(opaque, copyable)
+struct CausalAttentionRow {
+    probabilities: mem.Slice[Float32],
+    query: UInt64,
+    stats: CausalAttentionSummary,
+}
+
+impl CausalAttentionRow {
+    /// Require a nonempty visible prefix, nonnegative finite probabilities
+    /// in [0,1], positive total mass and an explicit allowed deviation from
+    /// unit mass. Rounded zeros are valid. No implicit probability repair.
+    pub fn new(probabilities: mem.Slice[Float32], query: UInt64, mass_tolerance: Float64) -> Result[Self, num.StatisticsError] where carries(.Ok: probabilities) {
+        if query >= probabilities.length() {
+            return .Err(.Shape)
+        }
+        if !mass_tolerance.is_finite() || mass_tolerance < 0.0 {
+            return .Err(.Range)
+        }
+        var mass = Float64(0.0)
+        var entropy = Float64(0.0)
+        var peak = Float64(0.0)
+        var peak_lag = UInt64(0)
+        var mean = Float64(0.0)
+        var weighted = Float64(0.0)
+        var variance = Float64(0.0)
+        for key in UInt64(0)..query + 1 {
+            let p = Float64(probabilities[key])
+            if !p.is_finite() {
+                return .Err(.Nonfinite)
+            }
+            if p < 0.0 || p > 1.0 {
+                return .Err(.Distribution)
+            }
+            let lag = query - key
+            if p > peak {
+                // Keep the first visible key when equal peaks tie.
+                peak = p
+                peak_lag = lag
+            }
+            if p > 0.0 {
+                mass += p
+                weighted += Float64(lag) * p
+                let delta = Float64(lag) - mean
+                mean += delta * p / mass
+                variance += p * delta * (Float64(lag) - mean)
+                entropy -= p * p.ln()
+            }
+        }
+        if mass <= 0.0 || (mass - 1.0).abs() > mass_tolerance {
+            return .Err(.Distribution)
+        }
+        .Ok(
+            .{
+                probabilities = copy(probabilities),
+                query,
+                stats = .{
+                    mass,
+                    entropy,
+                    normalized_entropy = if query > 0 {
+                        .Some(entropy / Float64(query + 1).ln())
+                    } else {
+                        .None
+                    },
+                    peak,
+                    peak_lag,
+                    mean_distance = mean,
+                    weighted_distance = weighted,
+                    distance_variance = variance / mass,
+                },
+            },
+        )
+    }
+
+    pub fn summary(self: Self) -> CausalAttentionSummary {
+        copy(self.stats)
+    }
+
+    /// Original probability mass in the inclusive lag interval. Lag zero
+    /// is the query itself. An interval beyond available history is empty.
+    pub fn lag_mass(self: Self, first: UInt64, last: UInt64) -> Result[Float64, num.StatisticsError] {
+        if first > last {
+            return .Err(.Range)
+        }
+        if first > self.query {
+            return .Ok(0.0)
+        }
+        let end = if last < self.query {
+            last
+        } else {
+            self.query
+        }
+        var mass = Float64(0.0)
+        // Key order matches the historical per-row accumulation.
+        for key in self.query - end..self.query - first + 1 {
+            mass += Float64(self.probabilities[key])
+        }
+        .Ok(mass)
+    }
+}
+
+/// Pool complete causal rows without retaining probabilities. Singleton
+/// rows count toward peak and distance, but not normalized entropy.
+@(opaque, copyable)
+struct AttentionDistribution {
+    rows: UInt64,
+    multiple: UInt64,
+    entropy: Float64,
+    peak: Float64,
+    distance: Float64,
+}
+
+impl AttentionDistribution {
+    pub fn new() -> Self {
+        .{ rows = 0, multiple = 0, entropy = 0.0, peak = 0.0, distance = 0.0 }
+    }
+
+    pub fn include(inout self: Self, row: CausalAttentionRow) -> Result[(), num.StatisticsError] {
+        let stats = row.summary()
+        &self.include_measurement(stats.peak, stats.mean_distance, stats.normalized_entropy)
+    }
+
+    internal fn include_measurement(inout self: Self, peak: Float64, distance: Float64, normalized_entropy: Option[Float64]) -> Result[(), num.StatisticsError] {
+        if self.rows == UInt64.max {
+            return .Err(.Range)
+        }
+        self.rows += 1
+        self.peak += peak
+        self.distance += distance
+        match read normalized_entropy {
+            Some(entropy) => {
+                self.entropy += entropy
+                self.multiple += 1
+            },
+            None => (),
+        }
+        .Ok(())
+    }
+
+    pub fn rows(self: Self) -> UInt64 {
+        self.rows
+    }
+
+    pub fn mean_peak(self: Self) -> Option[Float64] {
+        if self.rows == 0 {
+            return .None
+        }
+        .Some(self.peak / Float64(self.rows))
+    }
+
+    pub fn mean_distance(self: Self) -> Option[Float64] {
+        if self.rows == 0 {
+            return .None
+        }
+        .Some(self.distance / Float64(self.rows))
+    }
+
+    pub fn normalized_entropy(self: Self) -> Option[Float64] {
+        if self.multiple == 0 {
+            return .None
+        }
+        .Some(self.entropy / Float64(self.multiple))
+    }
+}
+
+test "activation RMS pools slices and refuses a nonfinite suffix atomically" {
+    var rms = ActivationRms.new()
+    testing.assert(rms.value().is_none(), "empty activation population")?
+    &rms.include([Float32(3.0), 4.0, 0.0, 0.0].as_slice()).unwrap()
+    &rms.include([Float32(0.0), 0.0, 0.0, 0.0].as_slice()).unwrap()
+    testing.assert_eq(rms.value().unwrap(), Float64(5.0) / Float64(8.0).sqrt(), "pooled RMS")?
+    testing.assert_eq(&rms.include([Float32(1.0), Float32(0.0) / 0.0].as_slice()), .Err(num.StatisticsError.Nonfinite), "nonfinite activation refusal")?
+    testing.assert_eq(rms.count(), UInt64(8), "failed slice changed count")?
+    testing.assert_eq(rms.value().unwrap(), Float64(5.0) / Float64(8.0).sqrt(), "failed slice changed norm")
+}
+
+test "visible logit RMS preserves ordered score energy and sticky refusal" {
+    var rms = AttentionLogitRms.new()
+    for score in [Float32(1.0), 1.0, 2.0, 1.0, 2.0, 3.0] {
+        &rms.observe(score)
+    }
+    testing.assert_eq(rms.value().unwrap().unwrap(), (Float64(20.0) / 6.0).sqrt(), "visible score RMS")?
+    &rms.observe(Float32(1.0) / 0.0)
+    &rms.observe(2.0)
+    testing.assert_eq(rms.value(), .Err(num.StatisticsError.Nonfinite), "sticky logit refusal")
+}
+
+test "causal attention row preserves distance variance peak ties and lag mass" {
+    let probabilities = [Float32(0.25), 0.25, 0.5, Float32(0.0) / 0.0]
+    let row = CausalAttentionRow.new(probabilities.as_slice(), 2, 0.00001).unwrap()
+    let stats = row.summary()
+    testing.assert_eq(stats.mean_distance, Float64(0.75), "weighted mean distance")?
+    testing.assert_eq(stats.distance_variance, Float64(0.6875), "distance population variance")?
+    testing.assert_eq(stats.peak_lag, UInt64(0), "self peak")?
+    testing.assert_eq(row.lag_mass(0, 2).unwrap(), Float64(1.0), "partition mass")?
+    testing.assert_eq(row.lag_mass(1, 2).unwrap(), Float64(0.5), "exclude self")?
+    testing.assert_eq(row.lag_mass(3, UInt64.max).unwrap(), Float64(0.0), "unavailable history")?
+    let tied = [Float32(0.5), 0.5]
+    testing.assert_eq(CausalAttentionRow.new(tied.as_slice(), 1, 0.0).unwrap().summary().peak_lag, UInt64(1), "ties select earliest key")?
+    var distant: [Float32; 259] = mem.filled(0.0)
+    distant[0] = 0.25
+    distant[2] = 0.125
+    distant[129] = 0.125
+    distant[130] = 0.5
+    let long = CausalAttentionRow.new(distant.as_slice(), 258, 0.0).unwrap()
+    testing.assert_eq(long.lag_mass(65, 128).unwrap(), Float64(0.5), "recent long history")?
+    testing.assert_eq(long.lag_mass(129, 256).unwrap(), Float64(0.25), "older history")?
+    testing.assert_eq(long.lag_mass(257, UInt64.max).unwrap(), Float64(0.25), "oldest history")
+}
+
+test "attention distribution excludes singleton entropy and rejects invalid visible mass" {
+    var pooled = AttentionDistribution.new()
+    let probabilities = [[Float32(1.0), 9.0, 9.0], [0.5, 0.5, 9.0], [0.0, 0.0, 1.0]]
+    &pooled.include(CausalAttentionRow.new(probabilities[0].as_slice(), 0, 0.00001).unwrap()).unwrap()
+    testing.assert(pooled.normalized_entropy().is_none(), "singleton entropy has no normalization")?
+    for query in UInt64(1)..3 {
+        &pooled.include(CausalAttentionRow.new(probabilities[query].as_slice(), query, 0.00001).unwrap()).unwrap()
+    }
+    testing.assert_eq(pooled.normalized_entropy().unwrap(), Float64(0.5), "uniform and one-hot rows")?
+    testing.assert_eq(pooled.mean_peak().unwrap(), Float64(2.5) / 3.0, "include singleton peak")?
+    testing.assert_eq(pooled.mean_distance().unwrap(), Float64(0.5) / 3.0, "mean distance")?
+    testing.assert(CausalAttentionRow.new(probabilities[0].as_slice(), 1, 0.00001).is_err(), "invalid future entry became visible")?
+    testing.assert(CausalAttentionRow.new([Float32(0.0), 0.0].as_slice(), 1, 0.00001).is_err(), "zero mass accepted")?
+    testing.assert(CausalAttentionRow.new([Float32(0.5), 0.0].as_slice(), 1, 0.00001).is_err(), "incomplete distribution accepted")?
+    testing.assert(CausalAttentionRow.new([Float32(1.0), -0.1].as_slice(), 1, 0.00001).is_err(), "negative probability accepted")?
+    testing.assert(CausalAttentionRow.new([Float32(1.0), Float32(0.0) / 0.0].as_slice(), 1, 0.00001).is_err(), "nonfinite visible probability accepted")?
+    testing.assert(CausalAttentionRow.new([Float32(1.0)].as_slice(), 1, 0.00001).is_err(), "query out of range accepted")
+}
+
+test "causal attention separates self previous and recent mass across arbitrary lag ranges" {
+    var probabilities: [Float32; 66] = mem.filled(0.0)
+    probabilities[65] = 0.25
+    for lag in [UInt64(1), 8, 9, 32, 64, 65] {
+        probabilities[65 - lag] = 0.125
+    }
+    let row = CausalAttentionRow.new(probabilities.as_slice(), 65, 0.0).unwrap()
+    testing.assert_eq(row.summary().weighted_distance, Float64(22.375), "historical probability-weighted lag")?
+    testing.assert_eq(row.lag_mass(0, 0).unwrap(), Float64(0.25), "self")?
+    testing.assert_eq(row.lag_mass(1, 1).unwrap(), Float64(0.125), "previous")?
+    testing.assert_eq(row.lag_mass(1, 8).unwrap(), Float64(0.25), "lags 1 through 8")?
+    testing.assert_eq(row.lag_mass(1, 32).unwrap(), Float64(0.5), "lags 1 through 32")?
+    testing.assert_eq(row.lag_mass(1, 64).unwrap(), Float64(0.625), "lags 1 through 64")?
+    testing.assert_eq(row.lag_mass(65, UInt64.max).unwrap(), Float64(0.125), "distant history")
+}

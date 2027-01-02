@@ -1,0 +1,113 @@
+import std.task
+import std.testing
+
+// Partition complete units of work without changing the order within a unit.
+@copyable
+struct CpuPartition {
+    minimum_elements: UInt64,
+    elements_per_worker: UInt64,
+}
+
+@copyable
+struct CpuPartitionSelection {
+    policy: task.Policy,
+    minimum_units_per_worker: UInt64,
+}
+
+impl CpuPartitionSelection {
+    fn parallel(self: Self) -> Bool {
+        self.policy.worker_limit() > 1
+    }
+}
+
+impl CpuPartition {
+    // A kernel may still use its bulk traversal with one worker.
+    fn bulk(self: Self, length: UInt64) -> Bool {
+        length != 0 && length >= self.minimum_elements
+    }
+
+    fn units(self: Self, width: UInt64) -> UInt64 {
+        // Empty axes never dispatch work. They have no positive row width.
+        if width == 0 {
+            return 1
+        }
+        1 + (self.elements_per_worker - 1) / width
+    }
+
+    fn resolve(self: Self, length: UInt64, width: UInt64, workers: task.Policy) -> CpuPartitionSelection {
+        let policy = if self.bulk(length) {
+            copy(workers)
+        } else {
+            task.Policy.Sequential
+        }
+        .{ policy, minimum_units_per_worker = self.units(width) }
+    }
+}
+
+// Standard work includes reductions, transposes, normalization of scores,
+// class losses, random blocks and activation lanes. The unit width converts
+// the same element budget into whole rows, blocks or individual elements.
+let cpu_rows = CpuPartition { minimum_elements = 8192, elements_per_worker = 4096 }
+
+// A pointwise operation or a contiguous row copy has little arithmetic
+// per element. Keep SIMD available for short inputs without starting
+// workers for each small intermediate in a prepared graph.
+let cpu_binary = CpuPartition { minimum_elements = 8192, elements_per_worker = 32768 }
+
+let cpu_copy_rows = CpuPartition { minimum_elements = 0, elements_per_worker = 32768 }
+
+// The statistics and output passes share complete rows. Amortize worker
+// startup across more of these rows on short, wide matrices.
+let cpu_normalization = CpuPartition { minimum_elements = 8192, elements_per_worker = 12288 }
+
+let cpu_optimizer = CpuPartition { minimum_elements = 0, elements_per_worker = 4096 }
+
+fn product_minimum_rows(policy: task.Policy, inner: UInt64, columns: UInt64) -> UInt64 {
+    if policy == .Automatic {
+        // About one million multiply-adds per worker; allocations and task
+        // creation otherwise dominate small row ranges.
+        1000000 / (inner * columns) + 1
+    } else {
+        1
+    }
+}
+
+// The eager product and gradient tape both need at least two complete
+// worker grains. Decide before allocating a separate result for the tape.
+fn product_partition(policy: task.Policy, output_count: UInt64, inner: UInt64, columns: UInt64) -> Option[UInt64] {
+    if output_count == 0 || inner == 0 || columns == 0 || policy.worker_limit() <= 1 {
+        return .None
+    }
+    let minimum = product_minimum_rows(policy, inner, columns)
+    if output_count / columns / minimum < 2 {
+        return .None
+    }
+    .Some(minimum)
+}
+
+test "CPU replay partitions complete rows with independent grain sizes" {
+    let policy = CpuPartition { minimum_elements = 12, elements_per_worker = 5 }
+    let below = policy.resolve(11, 3, .Threads(3))
+    let at = policy.resolve(12, 3, .Threads(3))
+    let wide = policy.resolve(12, 8, .Threads(3))
+    testing.assert(below.policy == .Sequential && at.policy == .Threads(3) && wide.policy == .Threads(3), "threshold did not select the worker policy")?
+    testing.assert(below.minimum_units_per_worker == 2 && at.minimum_units_per_worker == 2 && wide.minimum_units_per_worker == 1, "worker grain did not follow row width independently")?
+    testing.assert(!cpu_binary.bulk(8191) && cpu_binary.bulk(8192), "pointwise threshold changed")?
+    testing.assert(cpu_binary.bulk(8192) && !cpu_binary.resolve(8192, 1, .Sequential).parallel(), "single-worker traversal became parallel")?
+    testing.assert(!cpu_rows.resolve(8191, 1, .Threads(2)).parallel() && cpu_rows.resolve(8192, 1, .Threads(2)).parallel(), "GELU threshold changed")?
+    testing.assert(!cpu_copy_rows.resolve(0, 0, .Threads(3)).parallel(), "empty axis selected workers")?
+    testing.assert_eq(cpu_rows.units(4097), UInt64(1), "one full output row")?
+    testing.assert_eq(cpu_normalization.units(127), UInt64(97), "rounded up worker grain")?
+    testing.assert_eq(cpu_rows.units(4), UInt64(1024), "Philox blocks")?
+    testing.assert_eq(cpu_binary.units(1), UInt64(32768), "pointwise grain")?
+    testing.assert_eq(cpu_copy_rows.units(384), UInt64(86), "copy grain split a row")?
+    testing.assert(cpu_copy_rows.resolve(1, 1, .Threads(3)).policy == .Threads(3), "copy worker policy changed")?
+    let optimizer = cpu_optimizer.resolve(1, 1, .Threads(3))
+    testing.assert(optimizer.policy == .Threads(3) && optimizer.minimum_units_per_worker == 4096, "optimizer worker policy changed")?
+    testing.assert_eq(product_minimum_rows(.Automatic, 100, 100), UInt64(101), "automatic contraction grain")?
+    testing.assert(product_partition(.Threads(2), 0, 0, 0).is_none(), "empty output selected workers")?
+    testing.assert(product_partition(.Threads(2), 8, 0, 4).is_none(), "empty contraction selected workers")?
+    testing.assert(product_partition(.Sequential, 8, 3, 4).is_none(), "sequential product selected workers")?
+    testing.assert(product_partition(.Threads(2), 4, 3, 4).is_none(), "one row selected workers")?
+    testing.assert_eq(product_partition(.Threads(2), 8, 3, 4), .Some(UInt64(1)), "two complete rows lost their partition")
+}

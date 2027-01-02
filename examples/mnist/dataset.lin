@@ -1,0 +1,247 @@
+// Checked, zero-copy parsing of the official uncompressed MNIST IDX files.
+import std.fs
+import std.hash
+import std.mem
+import std.nn
+import std.num
+import std.safetensors
+import std.tensor
+import std.testing
+
+let image_pixels: UInt64 = 784
+
+let max_examples: UInt64 = 60000
+
+@derive(Display, Debug, Release, From[mem.Oom])
+enum DatasetError {
+    Images(fs.ReadFileReason),
+    Labels(fs.ReadFileReason),
+    Allocation(mem.Oom),
+    ImageHeader,
+    LabelHeader,
+    Geometry,
+    Count,
+    ImageLength,
+    LabelLength,
+    InvalidLabel(UInt64, UInt8),
+    Index(UInt64),
+    Identity,
+}
+
+@derive(Release)
+struct Dataset {
+    images: mem.Vec[UInt8],
+    labels: mem.Vec[UInt8],
+    count: UInt64,
+}
+
+// IDX encodes every header field as a big-endian UInt32.
+fn header_word(bytes: mem.Slice[UInt8], offset: UInt64) -> UInt64 {
+    (UInt64(bytes[offset]) << 24) | (UInt64(bytes[offset + 1]) << 16) | (UInt64(bytes[offset + 2]) << 8) | UInt64(bytes[offset + 3])
+}
+
+impl Dataset {
+    fn open(images: fs.Path, labels: fs.Path, expected_count: UInt64) -> Result[Self, DatasetError] {
+        defer let pixels = fs.read_file(images, max_bytes: 16 + max_examples * image_pixels).settled() else |error| {
+            return .Err(.Images(error))
+        }
+        let classes = fs.read_file(labels, max_bytes: 8 + max_examples).settled() else |error| {
+            return .Err(.Labels(error))
+        }
+        Dataset.decode(pixels, classes, expected_count)
+    }
+
+    fn decode(sink image_bytes: mem.Vec[UInt8], sink label_bytes: mem.Vec[UInt8], expected_count: UInt64) -> Result[Self, DatasetError] {
+        defer let images = image_bytes
+        defer let labels = label_bytes
+        let pixels = images.as_slice()
+        let classes = labels.as_slice()
+        if pixels.length() < 16 || header_word(pixels, 0) != 2051 {
+            return .Err(.ImageHeader)
+        }
+        if classes.length() < 8 || header_word(classes, 0) != 2049 {
+            return .Err(.LabelHeader)
+        }
+        if header_word(pixels, 8) != 28 || header_word(pixels, 12) != 28 {
+            return .Err(.Geometry)
+        }
+        let count = header_word(pixels, 4)
+        if count == 0 || count > max_examples || count != expected_count || header_word(classes, 4) != count {
+            return .Err(.Count)
+        }
+        if pixels.length() != 16 + count * image_pixels {
+            return .Err(.ImageLength)
+        }
+        if classes.length() != 8 + count {
+            return .Err(.LabelLength)
+        }
+        for index in UInt64(0)..count {
+            let label = classes[8 + index]
+            if label > 9 {
+                return .Err(.InvalidLabel(index, label))
+            }
+        }
+        .Ok(.{ images, labels, count })
+    }
+
+    /// Bind a training checkpoint to the exact ordered image and label bytes.
+    /// The validated IDX headers unambiguously delimit both streams.
+    fn identity(self: Self) -> Result[[UInt8; 32], DatasetError] {
+        var digest = hash.Sha256.new()
+        if !&digest.update(self.images.as_slice()) || !&digest.update(self.labels.as_slice()) {
+            return .Err(.Identity)
+        }
+        .Ok(digest.finish())
+    }
+
+    fn batch[let rows: UInt64](self: Self, indices: [UInt64; rows]) -> Result[([[Float32; image_pixels]; rows], [UInt32; rows]), DatasetError] {
+        var inputs: [[Float32; image_pixels]; rows] = mem.filled(mem.filled[Float32, image_pixels](0.0))
+        var targets: [UInt32; rows] = mem.filled(0)
+        self.fill_batch(indices, &inputs, &targets)?
+        .Ok((inputs, targets))
+    }
+
+    // Validate every requested index before touching the caller's reusable batch.
+    fn fill_batch[let rows: UInt64](self: Self, indices: [UInt64; rows], inout inputs: [[Float32; image_pixels]; rows], inout targets: [UInt32; rows]) -> Result[(), DatasetError] {
+        for read index in indices.as_slice() {
+            if index >= self.count {
+                return .Err(.Index(index))
+            }
+        }
+        let payload = self.images.as_slice().subspan(16, self.images.length() - 16).unwrap()
+        let images = tensor.TensorView.from_slice(payload, [self.count, image_pixels]) else {
+            return .Err(.ImageLength)
+        }
+        for row in UInt64(0)..rows {
+            let index = indices[row]
+            let pixels = images.row(index).unwrap()
+            for pixel in UInt64(0)..image_pixels {
+                inputs[row][pixel] = Float32(pixels[pixel]) / 255.0
+            }
+            targets[row] = UInt32(self.labels[8 + index])
+        }
+        .Ok(())
+    }
+
+    fn shuffled(self: Self, inout random: num.XorShift64) -> Result[mem.Vec[UInt64], DatasetError] {
+        var indices = mem.Vec.from_fn(self.count, |index| index)?
+        &random.shuffle(&indices)
+        .Ok(indices)
+    }
+}
+
+fn fixture() -> (mem.Vec[UInt8], mem.Vec[UInt8]) {
+    var images: mem.Vec[UInt8] = mem.Vec.filled(16 + 2 * image_pixels, 0).unwrap()
+    images[2] = 8
+    images[3] = 3
+    images[7] = 2
+    images[11] = 28
+    images[15] = 28
+    images[16] = 255
+    images[16 + image_pixels] = 128
+    images[16 + image_pixels - 1] = 64
+    images[16 + 2 * image_pixels - 1] = 32
+    var labels: mem.Vec[UInt8] = mem.Vec.new()
+    &labels.append_slice([UInt8(0), 0, 8, 1, 0, 0, 0, 2, 3, 8].as_slice()).unwrap()
+    (images, labels)
+}
+
+test "MNIST IDX preserves image order, normalized pixels and labels" {
+    let (images, labels) = fixture()
+    defer let dataset = Dataset.decode(images, labels, expected_count: 2).unwrap()
+    let (features, targets) = dataset.batch([UInt64(1), 0]).unwrap()
+    testing.assert_eq(targets, [UInt32(8), 3], "reordered labels")?
+    testing.assert_eq(features[0][0], Float32(128.0) / 255.0, "normalized pixel")?
+    testing.assert_eq(features[1][0], Float32(1.0), "full intensity")?
+    testing.assert_eq(features[0][image_pixels - 1], Float32(32.0) / 255.0, "second image's last pixel")?
+    testing.assert_eq(features[1][image_pixels - 1], Float32(64.0) / 255.0, "first image's last pixel")?
+    testing.assert(dataset.batch([UInt64(2)]).is_err(), "out-of-bounds sample")?
+    var reuse = features
+    var labels_reused = targets
+    testing.assert(dataset.fill_batch([UInt64(0), 2], &reuse, &labels_reused).is_err(), "invalid late index")?
+    let (same_features, _) = dataset.batch([UInt64(1), 0]).unwrap()
+    testing.assert_eq(reuse, same_features, "refused batch preserves features")?
+    testing.assert_eq(labels_reused, [UInt32(8), 3], "refused batch preserves labels")?
+    dataset.fill_batch([UInt64(0), 1], &reuse, &labels_reused).unwrap()
+    testing.assert_eq(labels_reused, [UInt32(3), 8], "reused labels change in place")?
+    testing.assert_eq(reuse[0][0], Float32(1.0), "reused features change in place")?
+    var first = num.XorShift64.new(42).unwrap()
+    var second = num.XorShift64.new(42).unwrap()
+    defer let order = dataset.shuffled(&first).unwrap()
+    defer let repeated = dataset.shuffled(&second).unwrap()
+    testing.assert_eq(order.as_slice(), repeated.as_slice(), "deterministic shuffle")
+}
+
+test "MNIST IDX rejects malformed geometry, counts, lengths and labels" {
+    for scenario in UInt64(0)..6 {
+        let (image_bytes, label_bytes) = fixture()
+        var images = image_bytes
+        var labels = label_bytes
+        match scenario {
+            0 => images[3] = 1,
+            1 => images[11] = 27,
+            2 => labels[7] = 1,
+            3 => labels[9] = 10,
+            4 => {
+                let _ = &images.pop()
+            },
+            _ => {
+                let _ = &labels.pop()
+            },
+        }
+        let decoded = Dataset.decode(images, labels, expected_count: 2)
+        let refused = match decoded {
+            Ok(value) => {
+                value.release()
+                false
+            },
+            Err(error) => {
+                error.release()
+                true
+            },
+        }
+        testing.assert(refused, "malformed dataset was admitted")?
+    }
+    .Ok(())
+}
+
+test "MNIST checkpoint identity covers every image and label byte" {
+    let (images, labels) = fixture()
+    defer let original = Dataset.decode(images, labels, expected_count: 2).unwrap()
+    let identity = original.identity().unwrap()
+    let (first, classes) = fixture()
+    defer let repeat = Dataset.decode(first, classes, expected_count: 2).unwrap()
+    testing.assert_eq(repeat.identity().unwrap(), identity, "same IDX identity")?
+    let (pixels, labels) = fixture()
+    var changed = pixels
+    changed[16 + image_pixels + 7] = 1
+    defer let other = Dataset.decode(changed, labels, expected_count: 2).unwrap()
+    testing.assert(other.identity().unwrap() != identity, "changed pixel must change identity")?
+    let (images, classes) = fixture()
+    var changed = classes
+    changed[9] = 7
+    defer let relabeled = Dataset.decode(images, changed, expected_count: 2).unwrap()
+    testing.assert(relabeled.identity().unwrap() != identity, "changed label must change identity")?
+
+    // Exercise the same checkpoint contract as the file-based application.
+    let optimizer = nn.adamw(learning_rate: 0.001).unwrap()
+    let trainer = nn.train_model(nn.seeded_dense[image_pixels, 10](), optimizer).unwrap()
+    defer var sampler = num.EpochSampler.new(2, 42).unwrap()
+    let (inputs, targets) = original.batch((&sampler.next[2]()).unwrap()).unwrap()
+    defer let trained = trainer.fit(inputs, targets, updates: 1).unwrap()
+    defer let bytes = trained.checkpoint(sampler, identity, batch_size: 2).unwrap().into_bytes().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    for digest in [other.identity().unwrap(), relabeled.identity().unwrap()] {
+        defer let refused = nn.restore_model(nn.seeded_dense[image_pixels, 10](), optimizer, archive, digest, sample_count: 2, batch_size: 2)
+        testing.assert(match read refused { Err(Contract) => true, _ => false }, "checkpoint accepted different training data")?
+    }
+    let (restored, cursor) = nn.restore_model(nn.seeded_dense[image_pixels, 10](), optimizer, archive, repeat.identity().unwrap(), sample_count: 2, batch_size: 2).unwrap()
+    defer let resumed = restored
+    defer var next = cursor
+    testing.assert_eq((&next.next[2]()).unwrap(), (&sampler.next[2]()).unwrap(), "rejected restore changed sampler order")?
+    defer let expected_output = trained.forward(nn.features(inputs).unwrap()).unwrap()
+    let expected = expected_output.rows().unwrap()
+    defer let predicted_output = resumed.forward(nn.features(inputs).unwrap()).unwrap()
+    let predicted = predicted_output.rows().unwrap()
+    testing.assert_eq(predicted, expected, "rejected restore changed checkpoint weights")
+}

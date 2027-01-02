@@ -1,6 +1,7 @@
-// Calibrate readings on a GPU, then sum them without downloading the vector.
+// Calibrate readings on a GPU and report the sensors that need attention.
 import std.gpu
 import std.io
+import std.mem
 import std.testing
 
 use io.IoError
@@ -20,34 +21,49 @@ fn calibrate(value: Float32) -> Float32 {
     }
 }
 
-fn add(left: Float32, right: Float32) -> Float32 {
-    left + right
+fn needs_attention(value: Float32) -> Bool {
+    calibrate(value) >= 3.0
 }
+
+fn add(left: Float32, right: Float32) -> Float32 { left + right }
 
 test "calibration ignores negative readings" {
     testing.assert_eq(calibrate(-2.0), 0.0, "negative readings should be zero")?
     testing.assert_eq(calibrate(8.0), 4.0, "positive readings should be halved")?
 }
 
+@derive(Release)
+struct Summary {
+    total: Float32,
+    sensors: mem.Vec[UInt32],
+}
+
 // The caller supplies discovery and computation explicitly. Opening fails before
 // invoking the callback, so applications can test unavailable hardware directly.
-fn compute_with_device[O: fn() -> Result[gpu.Device, gpu.GpuError], C: inout fn(device: gpu.Device) -> Result[Float32, gpu.GpuError]](open: O, inout compute: C) -> Result[Float32, gpu.GpuError] where carries() {
+fn compute_with_device[O: fn() -> Result[gpu.Device, gpu.GpuError], C: inout fn(device: gpu.Device) -> Result[Summary, gpu.GpuError]](open: O, inout compute: C) -> Result[Summary, gpu.GpuError] where carries() {
     defer let device = open()?
     &compute(device)
 }
 
-fn calibrated_total(device: gpu.Device) -> Result[Float32, gpu.GpuError] {
+fn summarize(device: gpu.Device) -> Result[Summary, gpu.GpuError] {
     let values = [Float32(-2.0), 4.0, 6.0, 8.0]
     defer let input = device.upload(values.as_slice(), [UInt64(4)])?
-    defer let readings = input.map(calibrate)?
-    defer let total = readings.reduce(Float32(0.0), add)?
+    // Fuse calibration into the reduction so no readings vector is materialized.
+    defer let total = gpu.reduce_map(input, Float32(0.0), calibrate, add)?
+    let ids = [UInt32(101), 102, 103, 104]
+    defer let sensors = device.upload(ids.as_slice(), [ids.length()])?
+    defer let mask = gpu.map(input, needs_attention)?
+    defer let selected = gpu.compact(sensors, mask)?
     defer let host = gpu.download(total)?
-    .Ok(host[0])
+    .Ok(.{ total = host[0], sensors = gpu.download(selected)? })
 }
 
 fn main() -> Result[UInt8, ReadingsError] {
-    let total = compute_with_device(gpu.Device.open, calibrated_total)?
-    println("Calibrated total: {total}")?
+    defer let result = compute_with_device(gpu.Device.open, summarize)?
+    println("Calibrated total: {result.total}")?
+    for id in result.sensors.as_slice() {
+        println("Sensor {*id} needs attention")?
+    }
     .Ok(0)
 }
 
@@ -59,22 +75,20 @@ test "GPU computation returns the expected values" {
             return .Err(testing.skip("GPU device unavailable"))
         },
     }
-    let total = calibrated_total(device).unwrap()
-    testing.assert_eq(total, Float32(9.0), "GPU calibrated total")?
+    defer let result = summarize(device).unwrap()
+    testing.assert_eq(result.total, Float32(9.0), "GPU calibrated total")?
+    testing.assert_eq(result.sensors.as_slice(), [UInt32(103), 104].as_slice(), "resident sensor selection changed")
 }
 
 test "unavailable opener never invokes GPU computation" {
     var calls = UInt64(0)
-    let result = compute_with_device(
-        || -> Result[gpu.Device, gpu.GpuError] {
-            .Err(.Unavailable)
-        },
-        inout [inout calls] |_| -> Result[Float32, gpu.GpuError] {
+    defer let result = compute_with_device(
+        || -> Result[gpu.Device, gpu.GpuError] { .Err(.Unavailable) },
+        inout [inout calls] |_| -> Result[Summary, gpu.GpuError] {
             calls += 1
-            .Ok(0.0)
+            .Ok(.{ total = 0.0, sensors = mem.Vec.new() })
         },
     )
-    let want: Result[Float32, gpu.GpuError] = .Err(.Unavailable)
-    testing.assert_eq(result, want, "unavailable capability was lost")?
+    testing.assert(match read result { Err(Unavailable) => true, _ => false }, "unavailable capability was lost")?
     testing.assert_eq(calls, UInt64(0), "computation ran without a device")?
 }

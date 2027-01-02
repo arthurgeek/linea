@@ -1,0 +1,38 @@
+// Compile one ordinary numerical function for a selected execution device.
+import std.cli
+import std.env
+import std.io
+import std.tensor.execution
+
+@derive(Display, Release, From[execution.ExecutionError], From[io.IoError])
+enum ExampleError {
+    Execution(execution.ExecutionError),
+    Output(io.IoError),
+}
+
+fn transform(value: Float32) -> Float32 where carries() {
+    value * value + 1.0
+}
+
+fn main() -> Result[UInt8, ExampleError] {
+    defer var command = cli.Command.new("numerical_execution", "Run a reusable numerical function.")
+    &command.option("device", "--device", "Execution device (cpu, gpu, metal, vulkan, auto)", default: .Some("cpu"))
+    let args = env.args()
+    defer let matches = command.parse_args(args) else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if matches.is_help() {
+        return .Ok(command.print_help(borrow matches))
+    }
+    let request = matches.get[execution.DeviceRequest]("device") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    defer let context = execution.Context.open(request)?
+    defer let plan = context.compile[Float32, Float32](transform)?
+    defer let input = context.matrix([[Float32(1.0), 2.0, 3.0]])?
+    defer let first = plan.run_matrix(input)?
+    defer let second = plan.run_matrix(first)?
+    let values = second.to_array()?
+    io.println("Two applications of x² + 1: [{values[0][0]}, {values[0][1]}, {values[0][2]}]")?
+    .Ok(0)
+}

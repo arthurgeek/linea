@@ -1,6 +1,47 @@
 import std.mem
 import std.io
 import std.testing
+import std.env
+import std.text
+
+test "a child CPU quota inherits its visible parent limit" {
+    defer let root = scratch_path()
+    defer let job = text.String.from_parts([root.view(), "/job"].as_slice()).unwrap()
+    defer let parent_limit = text.String.from_parts([root.view(), "/cpu.max"].as_slice()).unwrap()
+    defer let child_limit = text.String.from_parts([job.view(), "/cpu.max"].as_slice()).unwrap()
+    defer let group_file = text.String.from_parts([root.view(), "/cgroup"].as_slice()).unwrap()
+    defer let mount_file = text.String.from_parts([root.view(), "/mountinfo"].as_slice()).unwrap()
+    defer let mounts = text.String.from_parts(["21 20 0:27 /tenant ", root.view(), " rw - cgroup2 cgroup rw"].as_slice()).unwrap()
+    let parent = Path.from_str(root.view()).unwrap()
+    let child = Path.from_str(job.view()).unwrap()
+    let outer = Path.from_str(parent_limit.view()).unwrap()
+    let inner = Path.from_str(child_limit.view()).unwrap()
+    let group = Path.from_str(group_file.view()).unwrap()
+    let table = Path.from_str(mount_file.view()).unwrap()
+    create_dir(parent).unwrap()
+    create_dir(child).unwrap()
+    let _ = write_file(group, "0::/tenant/job\n".as_bytes(), policy: .CreateNew).unwrap()
+    // Ignore an invalid record and discard a record larger than the scanner's
+    // line buffer. The last valid record has no terminating newline.
+    let invalid: [UInt8; 4096] = mem.filled(255)
+    let block: [UInt8; 4096] = mem.filled(65)
+    save_atomic_parts(table, [invalid.as_slice(), "\n".as_bytes(), block.as_slice(), block.as_slice(), block.as_slice(), "\n".as_bytes(), mounts.view().as_bytes()].as_slice(), .CreateNew).unwrap()
+    let _ = write_file(outer, "150000 100000\n".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(inner, "max 100000\n".as_bytes(), policy: .CreateNew).unwrap()
+    let inherited = env.quota_count(root.view(), 8)
+    let _ = write_file(inner, "100000 100000\n".as_bytes(), policy: .Replace).unwrap()
+    let restricted = env.quota_count(root.view(), 8)
+    remove_file(inner).unwrap()
+    remove_file(outer).unwrap()
+    let missing = env.quota_count(root.view(), 8)
+    remove_file(table).unwrap()
+    remove_file(group).unwrap()
+    remove_dir(child).unwrap()
+    remove_dir(parent).unwrap()
+    testing.assert_eq(inherited, UInt64(2), "parent quota was ignored")?
+    testing.assert_eq(restricted, UInt64(1), "child quota was ignored")?
+    testing.assert_eq(missing, UInt64(8), "missing quotas restricted affinity")?
+}
 
 // A new directory starts with mode octal 0777 (rwxrwxrwx), and the process
 // umask then removes bits from it.

@@ -1,0 +1,5 @@
+error[M-Vis]: `initialize_reserved_tail` is internal to another root
+  --> tests/mem/float_tail_initialization_is_internal.lin:11:21
+   |
+11 |     let _ = &values.initialize_reserved_tail(1, &fill)
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^ only modules in the same root may name it

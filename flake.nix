@@ -57,7 +57,7 @@
             runHook postInstall
           '';
         };
-        commonShellHook = ''
+        commonShellHook = gpu: ''
           # Find the checkout the shell was entered from. `nix develop <path>`
           # run from outside any checkout finds none, and then there is no
           # build output to put on PATH and no editor grammar to install, so
@@ -67,18 +67,23 @@
             _linea_root="$(dirname "$_linea_root")"
           done
           if [ -f "$_linea_root/flake.nix" ]; then
+            _linea_root="$(cd -P "$_linea_root" && pwd -P)"
             _linea_checkout=1
           else
             _linea_checkout=0
           fi
 
-          # The repo's own build output comes first, so `linea` in the Helix
-          # config resolves to the tree being worked in -- which is the right
-          # binary when the language itself is what is under development. It
-          # can be stale: format-on-save applies whatever was last built, and
-          # keeping that current is the user's business.
+          # Keep the compiler and its adjacent runtime together. A plain
+          # `zig build` writes Debug tools to a separate prefix.
+          unset LINEA_DEV_ROOT LINEA_DEV_GPU LINEA_RELEASE_PREFIX
           if [ "$_linea_checkout" = 1 ]; then
-            export PATH="$_linea_root/zig-out/bin:$PATH"
+            export LINEA_DEV_ROOT="$_linea_root"
+            export LINEA_DEV_GPU=${if gpu then "true" else "false"}
+            export LINEA_RELEASE_PREFIX="$_linea_root/zig-out/${if gpu then "release" else "release-cpu"}"
+            export PATH="$_linea_root/build/bin:$LINEA_RELEASE_PREFIX/bin:$PATH"
+            if [ ! -x "$LINEA_RELEASE_PREFIX/bin/linea" ] && [[ $- == *i* ]]; then
+              echo "Run linea-update to build the release compiler for this checkout." >&2
+            fi
           fi
 
           # Each block runs only when that editor is on PATH, so the hook
@@ -163,6 +168,8 @@
           buildInputs = [
             pkgs.zig
             pkgs.zls
+            # MiniGPT experiment and checkpoint recovery tests.
+            pkgs.fish
 
             # Backend toolchain. `mlir-opt` lowers the dialects the compiler
             # prints to the LLVM dialect and `mlir-translate` turns that into
@@ -209,13 +216,13 @@
 
           shellHook = pkgs.lib.optionalString pkgs.stdenv.isDarwin ''
             export VK_DRIVER_FILES="${pkgs.moltenvk}/share/vulkan/icd.d/MoltenVK_icd.json"
-          '' + commonShellHook;
+          '' + commonShellHook true;
         };
 
         devShells.gpu = self.devShells.${system}.default;
 
         # Same CPU toolchain and TLS dependency, without a GPU SDK or loader.
-        # Select the matching compiler/runtime mode with `zig build -Dgpu=false`.
+        # linea-update builds the CPU-only compiler/runtime in its own prefix.
         devShells.cpu = self.devShells.${system}.default.overrideAttrs (old: {
           buildInputs = builtins.filter
             (package: !(builtins.elem package ([ pkgs.vulkan-headers pkgs.vulkan-loader pkgs.spirv-tools ]
@@ -223,14 +230,16 @@
             old.buildInputs;
           LINEA_VULKAN_HEADERS = "";
           LINEA_VULKAN_LOADER = "";
-          shellHook = commonShellHook;
+          shellHook = commonShellHook false;
         });
 
-        # Independent readers for the generated wire contracts. Ordinary
-        # compiler builds and the standard library need no Python packages.
+        # Independent readers for the generated wire contracts.
         devShells.schema-reference = pkgs.mkShell {
           packages = [
-            (pkgs.python3.withPackages (p: [ p.jsonschema p.openapi-spec-validator p.pyyaml ]))
+            pkgs.jq
+            pkgs.yq-go
+            pkgs.kin-openapi
+            pkgs.jsonschema
           ];
         };
 

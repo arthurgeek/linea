@@ -1,0 +1,15 @@
+import std.tensor.execution
+
+fn square(value: Float32) -> Float32 where carries() {
+    value * value
+}
+
+fn main() -> UInt8 {
+    let context = execution.Context.open(.Cpu).unwrap()
+    defer let input = context.input([Float32(3.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer let plan = context.compile[Float32, Float32](square).unwrap()
+    context.release()
+    defer let result = plan.run(input).unwrap()
+    let _ = result.dimensions()
+    0
+}

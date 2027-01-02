@@ -309,7 +309,7 @@ fn write_float_magnitude[W: Writer](magnitude: Float64, width: FloatWidth, preci
         Some(places) => places,
         None => return write_float_text(magnitude, width, &w),
     }
-    if magnitude != magnitude || magnitude == 1.0 / 0.0 {
+    if !magnitude.is_finite() {
         return write_float_text(magnitude, width, &w)
     }
     if magnitude == 0.0 {

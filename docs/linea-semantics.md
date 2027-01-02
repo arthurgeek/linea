@@ -515,9 +515,13 @@ a `\` is written `\\`, so the one directory `a.b` names its test `a\.b.holds`,
 the two directories `a/b` name theirs `a.b.holds`, and `test "1.5 rounds up"` in
 `a` is `a.1\.5 rounds up`. Every other byte is written as the directory name or
 the string holds it, so `my-lib/ledger` names its test `my-lib.ledger.holds`.
-The test runner reports each test by this name, ordered by it;
-`linea test --filter TEXT` runs only the tests whose names hold `TEXT`; and a
-test binary runs the test whose name it is given.
+The test runner reports each test by this name, ordered by it.
+`linea test --filter TEXT` runs only the tests whose names hold `TEXT`.
+`linea test --shard INDEX/COUNT` partitions the filtered names into contiguous
+groups in report order. The index starts at one and cannot exceed the count.
+The first groups receive one extra test each when the division leaves a
+remainder. Only the selected group supplies compilation roots and runs.
+A test binary runs the test whose name it is given.
 
 A named benchmark has the same declaration sites and quoted name rules as a
 test. `bench "lookup" { … }` recognizes `bench` contextually before a string,
@@ -2959,7 +2963,10 @@ its scalar semantics: integer checks precede unsafe machine operations, and the
 first invalid element in increasing order determines the failure kind. Floating
 operations round separately, canonicalize computed NaNs and preserve subnormal
 values. Negation and copying preserve the scalar bit rules. No reassociation or
-contraction is permitted.
+contraction is permitted. The binary64 square-root intrinsic can participate
+in an admitted SIMD computation. Each lane uses the scalar operation with the
+scalar nearest-even and canonical-NaN result contract and restores the
+ambient floating-point environment, including when helper lanes are inactive.
 
 CPU lowering proves requested execution over the exact logical extent, then
 selects vector widths from the compilation target separately from source
@@ -3122,7 +3129,9 @@ implementation member must also have the declared kind: a function cannot
 satisfy an associated type declaration, and a type cannot satisfy a function
 signature. An associated type declaration that requires only a type to exist is
 satisfied by any supplied type; function members are checked parameter by
-parameter and by return type. A bodyless `type Item` in an implementation
+parameter and by return type. A supplied associated type with declared bounds
+must satisfy them in its own implementation's scope, including the
+implementation's `where` equalities. A bodyless `type Item` in an implementation
 supplies no definition and is a missing member.
 
 A settled reference reads an associated type from the selected implementation.
@@ -3643,9 +3652,15 @@ constraints are not admitted. A trait may declare one unrestricted template, or
 one template for each explicit `reflect.target` shape. An unrestricted template overlaps every shape; a second
 template for the same shape or a declaration outside this form is rejected here.
 
-An admitted template is either empty for a marker trait or supplies exactly one
-function for every function signature the trait declares, matched by name, and
-supplies nothing else. Each template function is checked against that signature
+An admitted template supplies exactly one function for every required function
+signature and one type definition for every associated type the trait declares,
+matched by name. It supplies no provided operation, as an ordinary
+implementation supplies none. A trait without required members takes an empty
+template. Generated implementations use the trait's provided bodies,
+including their defaults, constraints and ownership contracts. A template's
+associated type answer is an ordinary written type or a structural product
+type fold. Each generated answer is checked by the ordinary associated type
+rules. Each template function is checked against that signature
 with an open symbolic `Self`, including its parameter count and names,
 conventions, defaults, parameter types and result. Generic member parameters
 match positionally rather than by name: each side has the same arity, and the
@@ -4065,8 +4080,28 @@ poisoned provenance evidence, so its own diagnostic is not followed by a
 dependent provenance cascade. Every generated body that passes these checks
 receives the ordinary ownership and call rules.
 
-**[T-Reflection]** Structural reflection is available only inside a function
-member of `template impl`. `reflect.case` is a pattern consumed by a `match`
+**[T-Reflection]** Structural reflection is available inside a function member
+of `template impl`, or in a product type fold answering an associated type
+of that template. The complete answer in the latter case is
+`reflect.product.fold[Constructor, reflect.component.Type]`, optionally
+selecting one associated type from the component type as
+`reflect.component.Type.Item`, or mapping it through a unary type alias as
+`Project[reflect.component.Type]`. The alias must name a declaration taking
+one type parameter. Its own generic bounds settle associated types, so a
+template can express its lexical trait evidence across module boundaries.
+The direct selection form uses ordinary trait visibility at the expansion
+site; expansion adds no trait to the target module's scope. The constructor
+is a type declaration taking exactly two type parameters, supplied without
+arguments. The template must
+require `reflect.target: struct`. A product of one field yields that
+field's written, selected or mapped type; a product of three fields
+with element types `A`, `B` and `C` yields
+`Constructor[Constructor[A, B], C]`, in declaration order. An empty
+product cannot derive it ([T-Derive]). The compiler renders ordinary
+type applications, with the selected field's source identity. Each application
+and associated selection is checked by existing rules. The fold is not a
+runtime value or a way to construct values.
+`reflect.case` is a pattern consumed by a `match`
 arm and expands once for each structural case. Within that arm, a nested match
 may use `reflect.same_case` for one named subject and an optional final
 `reflect.other_case`; the former selects the enclosing concrete case and the
@@ -4467,6 +4502,8 @@ materializes fields carrying that annotation first, preserving declaration order
 within both the selected and remaining groups. Each field's original ordinal,
 local binding identity and final constructor position are preserved. An invalid
 selector is [T-Reflection]. This extends [ADR 0450](adr/0450-reflected-construction-can-prioritize-annotated-fields.md).
+The first three operands are positional. A structural operation cannot use a
+callable lending or fallible construction marker.
 
 The recipe has exactly one unannotated descriptor and a block body. It has no
 explicit captures, passing/callable convention, return annotation or contract.
@@ -4500,6 +4537,27 @@ reverse order. Expansion inserts no release, defer, default or rollback; missing
 cleanup, moved results and dead defers receive ordinary ownership diagnostics.
 Nested construction recipes and reflected component loops inside a recipe are
 [T-Reflection]; ordinary nested blocks and loops retain their scope rules.
+
+`reflect.fold(reflect.components, |field| seed, |previous, field| { ... })`
+folds a nonempty struct's components in declaration order, inside its observed
+`reflect.case`. The template requires `reflect.target: struct`. The seed is
+an expression evaluated for the first field. The step body is a block whose
+first statement directly initializes a local binding from `previous`; the
+placeholder may occur only as that initializer. Both recipes admit the
+active observed field's `of`, `name`, `ordinal` and written `Type`. These
+parameters are structural descriptors and placeholders, with no callable
+annotation or explicit capture. The three operands are positional and no
+call or fallible-construction marker may prefix the structural operation.
+The fold expands each step by placing the
+already folded ordinary expression in its first initializer, with distinct
+recipe-local names and component origins. The expansion preserves the fold
+call's grouping as an expression. One field evaluates only the seed;
+a product with no fields cannot derive the trait ([T-Derive]). The first
+binding can use `defer let` to settle an owned prefix before additional
+fallible operations. The ordinary checker decides every generated expression,
+including ownership and any failures. A recipe cannot nest a reflected fold,
+construction or reflected component loop. Ordinary scoped blocks and loops
+retain their existing rules.
 
 Template expansion erases every reflection operation: reflection roots,
 descriptors and reflected control constructs do not reach type checking,
@@ -4593,8 +4651,13 @@ two types, where the body uses it. A type written with a parameter's default
 is filled before the check. At a call, after the receiver and the arguments
 have settled what they settle, a side still holding a parameter of the callee
 is matched against the other side's settled type, and settles the parameters
-it holds as an argument would, so a default fills only a parameter neither
-settles: `fn split[L, R, S: Sequence](sink s: S) where S.Iter.Item
+it holds as an argument would. A member's equality is read through both its
+own arguments and the enclosing implementation's arguments, or its selected
+trait key, so an associated type of its receiver can determine an open type
+or length parameter of the method. If the receiver itself is unknown, its
+associated type does not determine which implementation it names. A default
+fills only a parameter neither the arguments nor an equality settles:
+`fn split[L, R, S: Sequence](sink s: S) where S.Iter.Item
 == (L, R)` settles `L` and `R` from the items. A settled side whose shape the
 other cannot take is refused at the equality. A parameter settled this way can
 settle another equality, regardless of their written order. An implementation's equality
@@ -6142,11 +6205,11 @@ that element. Only the vector's internal release walk may call it. An
 explicit release runs its selected operation.
 
 The private `std.mem` selectors `linea_gpu_function`,
-`linea_gpu_reduce_function`, `linea_gpu_zip_words_function` and
+`linea_gpu_reduce_function`, `linea_gpu_zip_uniform_function` and
 `linea_gpu_matmul_function` are checked compiler primitives. They
 return `UInt64`. The first takes `fn(value: Float32) -> Float32`,
 the second takes `fn(left: Float32, right: Float32) -> Float32`,
-the third takes `fn(left: Float32, right: Float32) -> UInt32`, and
+the third takes `fn(left: Float32, right: Float32, scalar: Float32) -> Float32`, and
 the fourth takes no arguments.
 Their private, nongeneric signatures, read conventions and absence of defaults
 or contracts are certified under [T-Extern]. A malformed declaration is refused
@@ -6154,8 +6217,7 @@ by that existing rule. Their result selects an immutable compiled device image;
 zero means that no image is available for the requested function and profile.
 An ordinary user declaration does not acquire this primitive capability.
 
-The private `std.scalar` declarations `linea_math_sqrt`, `linea_math_floor`,
-`linea_math_ceil`, `linea_math_trunc`, `linea_math_round`, `linea_math_sin`,
+The private `std.scalar` declarations `linea_math_sqrt`, `linea_math_sin`,
 `linea_math_cos`, `linea_math_ln`, and `linea_math_exp` have the exact signature
 `(value: Float64) -> Float64`; `linea_math_pow` additionally takes
 `exponent: Float64`. These checked primitives are compiler-owned rather than
@@ -6370,7 +6432,11 @@ argument and environment counts and lengths, `linea_errno` and
 formatting that reads only a float's bits. The compiler's table states for
 every symbol which declarations may name it, and marks every parameter or
 result that is such a number, so a symbol added to the runtime is confined or
-opened by a decision, not by omission. Which root is the standard library is
+opened by a decision, not by omission. The diagnostic invocation identities
+and association calls are confined to `std.profile`. Their registered
+UInt64-returning runtime boundaries lower to zero without native effects in
+an ordinary compilation, and operate on the current logical continuation in
+a profiling compilation ([ADR 0361](adr/0361-profiling-origins-link-recorded-and-executed-operations.md)). Which root is the standard library is
 [M-Standard]'s to say. A declaration
 agreeing with the runtime's
 signature agrees with every other declaration of the symbol, so
@@ -6424,7 +6490,10 @@ for a buffer, the members of an implementation of `mem.Allocator` for a
 buffer of that allocator, the test allocators and arena handle the table names
 for their backing allocator's buffers, `Storage.from_buffer` and the
 declarations that hand its bytes out as numbers; for a slice,
-`foreign_address`; for a view, `Vec.split`; for a vector, the
+`foreign_address`; for a view, `Vec.split` and the standard library’s internal
+`Vec[Float32, A].initialize_reserved_tail`, which lends only spare slots within
+allocated, initialized backing storage and publishes their length after its
+fill succeeds; for a vector, the
 declarations that make a byte vector from a buffer and take it back; and for a
 kept body, `keep_body` and `task.Slot.start`. A `Storage` literal with no
 buffer, `at = address.nowhere()` and `len = 0` is written anywhere. Everything
@@ -8222,14 +8291,93 @@ Admitted Float32 device combiners execute the fold on the device. Whole-tensor
 `reduce` keeps its existing tree reduction order.
 See [ADR 0339](adr/0339-tensor-axis-reductions-fold-in-row-major-order.md).
 
+Float32 matrices also expose `sum_axis_blocked(axis, block)`, an explicitly
+grouped sum in the input's allocation domain. When the axis extent is
+divisible by the block size and contains more than one block of at least two
+elements, each consecutive block is summed from positive zero in increasing
+axis order. The partial sums are then summed from positive zero in block
+order. Both folds use ordinary separately rounded Float32 addition. The
+selected extent becomes one. Empty axes, unaligned extents, block size one
+and a single block use the ordinary ordered positive-zero fold. An invalid
+axis or zero block size reports a shape error. This algorithm specifies a
+different accumulation order, including the effects of cancellation,
+overflow, subnormals, NaNs and signed zeros. It leaves the generic seeded
+fold's numerical contract intact.
+See [ADR 0365](adr/0365-blocked-matrix-sums-specify-their-order.md).
+
+Float32 `softmax(axis: index)` preserves shape and normalizes across the
+selected axis. It subtracts the group maximum before exponentiating and
+divides each weight by the group's sum. The sum visits weights in axis order
+and carries a Float32 correction for rounding in each addition. A finite
+maximum gives negative infinity a positive zero weight. A group containing
+a NaN or a positive infinity, or consisting only of negative infinities,
+produces canonical NaNs. An invalid axis returns the storage's shape error
+before allocation. An empty tensor keeps its shape without forming
+intermediate reduction groups. The result stays in the input's allocation
+domain.
+CPU and resident GPU storage implement `SoftmaxStorage[Float32]`. A custom
+implementation must sum Float32 weights with the same correction and return
+one value per kept-axis output coordinate in plan order. The tensor attaches
+the plan's dimensions to those values. Start each group's sum `s` and
+correction `c` at positive zero. For each weight `w`, compute
+`y = w - c` and `t = s + y` before setting `c = (t - s) - y` and `s = t`.
+
+For a pending Float32 result, `then_masked_softmax(mask, axis)` requires an
+equal-shaped resident Float32 mask on the same device. A zero mask keeps a
+score. Other entries exclude it before computing the maximum. With finite
+visible scores the excluded probabilities are positive zero. A fully
+excluded line returns positive zeros. When a visible logit is NaN or positive
+infinity, or the kept logits are all negative infinities, kept probabilities
+are canonical NaNs and excluded probabilities remain positive zeros.
+The kept weights use the same compensated sum as eager softmax, in axis
+order. Excluded entries do not advance either the sum or its correction.
+A kept exponential that rounds to positive zero still participates in the
+sum. The operation consumes the pending result and retains the mask
+dependency. `then_softmax_backward(saved, axis)`
+consumes an upstream gradient and the corresponding saved probabilities.
+Within each line it subtracts the probability-weighted sum of gradients
+from each gradient and multiplies by the probability. A zero probability
+contributes positive zero even for a nonfinite upstream gradient.
+
+`tensor.fixed_matrix[rows, columns, T]` copies a host slice in row-major
+order. The product of the extents must equal the slice length, or the
+operation returns `None`. The copy preserves element bits.
+
+`tensor.mean_cross_entropy_with_gradient` accepts fixed Float32 scores and
+one zero-based UInt32 target per row. It returns `None` for empty axes,
+nonfinite scores or invalid labels. It centers each row before exponentiation
+and uses Float64 to accumulate the weights of competing classes and the
+batch loss. The result contains a Float32 mean and its gradient with
+respect to every score. `gpu.mean_cross_entropy_pending` takes a queued
+matrix and a host slice of targets. It validates every target before
+submitting the loss computation and snapshots one UInt32 column index per
+row. The submitted operations retain this index storage until settlement.
+The target gradient uses the negative sum of competing probabilities,
+so a target probability that rounds to one can still have a nonzero
+gradient. Invalid shapes and indices return
+`Shape`. A nonfinite score marks its row's gradient and the loss with
+NaNs, without forcing a host synchronization to inspect the scores. The
+caller owns both pending results. Device reductions use Float32, so
+numerical comparisons with the host require a tolerance.
+
 `left.batched_matmul(right)` requires `BatchedMatmulStorage[T]` and two tensors
 of the same rank, at least two. The leading dimensions must agree. The last
 two axes have the ordinary matrix product contract. For dimensions
 `[..., rows, inner]` and `[..., inner, columns]`, the result has dimensions
 `[..., rows, columns]`. Each matrix reads only its corresponding batch.
-Each output starts at the additive identity and folds separate products in
-increasing inner-axis order. An inner extent of zero leaves that identity
-in every output element. Floating-point products start at positive zero.
+`matmul` and `batched_matmul` take `policy: tensor.MatrixArithmetic = .Accelerated`.
+With `.Strict`, each output starts at the additive identity and folds separate
+products in increasing inner-axis order. An inner extent of zero leaves that
+identity in every output element. Strict floating-point products start at
+positive zero. For Float32, `.Accelerated` permits additional full-precision
+binary32 evaluation algorithms satisfying [ADR 0364](adr/0364-matrix-products-select-a-numerical-contract.md).
+An implementation may always execute the strict product. An algorithm using
+hardware matrix instructions must check the admitted finite operand range and
+contraction length, retain declared operand precision, and meet the specified
+absolute error bound. Nonfinite or subnormal operands and operands outside
+that region execute the strict product. Floating zero results on the admitted
+accelerated path may have either sign; an empty contraction is positive zero.
+Other element types retain their existing ordered evaluation.
 CPU integer products use checked arithmetic. Boolean products start at
 `false` and accumulate the disjunction of pairwise conjunctions.
 Resident products use Float32 or device-supported Float64. A valid integer
@@ -8343,7 +8491,16 @@ input elements, subject to device allocation limits.
 `tensor.random_uniform(key, shape)` generates an owned Float32 tensor in
 row-major order. `RandomKey.from_seed(seed)` selects a UInt64 seed and
 stream zero. `key.with_stream(stream)` selects a UInt32 stream with the
-same seed. Philox4x32-10 uses the low and high 32 bits of the seed as key
+same seed and sample offset. `key.with_offset(i)` selects an absolute
+UInt64 sample offset, initially zero, preserving the seed and stream.
+For `key.uniform_block(n)` the first sample lies in block
+`(n + floor(i / 4)) mod 2^64` at lane `i mod 4`. The next three samples
+continue in order, wrapping the 64-bit block counter after its final
+lane. Row-major sampling starts at block index `n = 0`. Initializer offsets
+count output samples after the distribution transform, preserving the
+original normal pairs. No operation advances the caller's key.
+
+Philox4x32-10 uses the low and high 32 bits of the seed as key
 words zero and one. The counter holds the low and high 32 bits of the
 block number, the stream, and zero, in that order. Each block contributes
 its four words in order. Each output takes the upper 24 bits of one word
@@ -8461,7 +8618,9 @@ the same compensation for that weighted sum when its arithmetic stays
 finite. A nonfinite intermediate uses the ordinary scalar addition and
 clears the correction. Empty lines produce no values or gradients.
 `log_softmax` preserves the shape and subtracts the logarithm of the centered
-weight sum from each centered logit. A finite centered logit can therefore
+weight sum from each centered logit. The Float32 normalization uses
+`Float32.ln()` for this sum on both the eager tape and resident replay.
+A finite centered logit can therefore
 produce a finite log probability even when its exponential rounds to zero.
 Backward subtracts the exponentiated log probability times the sum of the
 incoming line gradients from each incoming gradient. It uses the same axis
@@ -8481,6 +8640,16 @@ target reports `Shape`. An empty set of lines produces an empty result.
 
 `backward(output)` starts with gradient one for a one-element output.
 `backward_seeded(output, seed)` accepts a seed tensor of the output shape.
+`backward_many(seeds)` accepts a nonempty slice of `GradientSeed[T, rank]`.
+Each record names a local output, its exact shape and a row-major slice of
+one derivative per element. An empty list, mismatched shape or wrong
+element count reports `Shape`. An invalid output reports `UnknownNode`.
+The tape validates records in caller order before the backward pass. It
+copies the first seed for each output and adds subsequent seeds for that
+output in caller order before propagating derivatives in reverse node order.
+Each pass has fresh adjoints. `detach(node)` records a new leaf sharing the
+immutable forward snapshot. The new leaf receives its own adjoints and
+passes none of them back to the source node.
 Backward evaluation visits active nodes in reverse recording order and
 accumulates contributions at shared parents. For a division `x / y` with
 incoming gradient `g`, it adds `g / y` to the left gradient and subtracts
@@ -8942,9 +9111,17 @@ input order, and allocation domain rules as `then_reduce_map`.
 with its compiled epilogue. It checks the matrix extents at that step and
 retains the right operand's observation just as `then_matmul_map` does.
 
+`gpu.ready(input)` creates an independent, already completed pending
+chain from a published resident tensor. It shares the immutable storage
+and preserves the shape, element type and allocation domain. The caller
+keeps the input. Creating the chain can fail to allocate host bookkeeping
+but requires no device allocation, transfer, dispatch or queue credit.
+An arena-backed result continues to borrow the arena. The first operation
+on the chain follows the ordinary admission and settlement rules.
+
 `gpu.submit_map(input, body)` queues a map and returns a pending result with
 the input shape and the callable's result element type.
-`then_map(body)`, `then_zip(right, body)`, `then_matmul_map(right, body)` and
+`map(body)`, `then_zip(right, body)`, `then_matmul_map(right, body)` and
 `then_reduce_map(initial, map, combine)` consume a pending result and queue
 a dependent operation. Each infers the next pending element type from
 the callable's result and sizes its output in the original allocation domain.
@@ -8954,23 +9131,64 @@ produces a rank-zero pending tensor and preserves the ordinary reduction's
 combine order and empty input result. A matrix product takes a rank-two
 pending tensor and applies the callable to each completed dot product.
 Each operation retains its own queue-acceptance boundary.
-`gpu.zip_pending(left, right, body)` consumes two pending tensors of
+For Float32, `pending.then_map_uniform_pair(body, first, second)` applies
+`body(value, first, second)` to each element in the original shape and
+allocation domain. Both scalars are Float32 snapshots at submission.
+`saved.map_uniform_pair(body, first, second)` consumes the saved input
+and leaves the original producer's advancement rights intact. Both forms
+consume their input on failure and report `UnsupportedFunction` when the
+ternary callable has no admitted device image.
+`left.zip(right, body)` consumes two pending tensors of
 matching shape and queues a binary map on their results.
-`gpu.zip_pending_compiled(left, right, plan)` uses the same join with an
+`left.then_broadcast_zip_pending(right, body)` consumes both chains
+and broadcasts the left input to the right shape at the same rank.
+`left.then_broadcast_zip_retained(saved, body)` instead consumes a saved
+right dependency, leaving its producer free to advance. Both forms call
+`body(left_value, right_value)` in that order and use the left allocation
+domain. Incompatible dimensions give `Shape`. A trailing run of repeated
+values can be read directly without allocating an expanded tensor.
+`left.zip_compiled(right, plan)` uses the same join with an
 admitted binary plan, including a fused zip and map. Both inputs have to
 settle if the join rejects their shapes. A successful join carries both
 dependencies until settlement and places the result in the left allocation
 domain.
-`gpu.matmul_pending(left, right, body)` consumes two pending matrices of
+`left.matmul_map(right, body)` consumes two pending matrices of
 compatible dimensions and applies the callable to each completed dot
-product. `gpu.batched_matmul_pending(left, right)` consumes two pending
+product. `left.batched_matmul(right)` consumes two pending
 tensors according to the ordinary batched matrix shape and contraction
 rules. Each join requires the inputs to use the same device.
-`gpu.matmul_pending_compiled(left, right, plan)` uses the same operation
+`left.batched_matmul_right_transposed(right)` accepts Float32
+pending tensors with the same leading dimensions and equal final dimensions.
+It contracts those final dimensions, producing the left penultimate and
+right penultimate dimensions. The right operand is read in its original
+row-major storage. Each output preserves the same increasing-axis sequence
+of separately rounded products and sums as an explicit right transpose
+followed by the ordinary product. The result belongs to the left allocation
+domain; both dependencies remain live through settlement.
+`left.matmul_compiled(right, plan)` uses the same operation
 with an epilogue admitted by `gpu.compile_matmul_map`.
 The successor retains both dependencies through settlement and uses the
 left allocation domain. If its own dispatch succeeds, a failure in either
 input still prevents publication.
+A saved input from `retain_output()` can start a separate pending chain
+with `reduce_axes_keep_dims(axes, initial, body)`. The operation consumes
+one saved reference and uses the same shape, seed, order and allocation
+domain as `then_reduce_axes_keep_dims`. It leaves the producer's right to
+advance intact. The reduction retains the input dependencies and propagates
+producer failure even when the output is empty.
+
+A pending Float32 matrix can advance through `then_sum_axis_blocked(axis,
+block)`; its saved input can independently start `sum_axis_blocked(axis,
+block)`. Both use the grouped sum algorithm above and retain dependencies
+through settlement. Their intermediate block sums remain resident.
+The same independent submission rule applies to a saved input's
+`map` and `permute_axes` and a saved Float32 matrix's `scatter_add_rows`. All three
+produce new storage and follow the corresponding pending operation's
+shape and ordering rules. The indices need only live through submission.
+Calling `wait()` on the saved input consumes that reference and publishes
+the producer's immutable device tensor without copying its contents.
+It waits for the producer alone. Other pending consumers can still be
+using that buffer, so the host must settle them before reading it back.
 `wait()` consumes the pending chain and returns its completed tensor or
 failure. The completed tensor carries the allocation domain of the
 original input, so an independent right arena can reset after the wait.
@@ -8980,7 +9198,7 @@ result.
 `gpu.prepare_pipeline(input)` creates a deferred plan with an input
 observation and no operations. `gpu.prepare_map(input, body)` starts with
 one map. `prepare_pipeline_in` and `prepare_map_in` take the host allocator
-for the description. `plan.then_map(body)` and
+for the description. `plan.map(body)` and
 `plan.then_reduce_map(initial, map, combine)` consume the old description
 and append an operation. `plan.then_zip(right, body)` appends a binary map
 over matching shapes. `plan.then_matmul_map(right, body)` appends a matrix
@@ -9044,12 +9262,19 @@ fits both the destination and its device representation. On a device with
 Int64 shader support, typed callables may use Int64 and UInt64 scalar
 intermediates in checked integer arithmetic and integer-to-integer conversions
 when each operation is proved in its declared type. Each address still
-requires an independent device index proof.
+requires an independent device index proof. Typed device maps, zips and
+reductions requiring Int64 may independently select qualified Float32
+profiles under the same arithmetic contract
+([ADR 0368](adr/0368-device-int64-and-float32-capabilities-are-independent.md)).
 Internal helpers may accept fixed Float32, Int32 or UInt32 arrays and fixed Float32
-matrices by read or sink and return them by value. Each argument is an
+matrices by read or sink and return them by value. Internal helpers may also
+accept and return homogeneous records, including tuples, with nonempty fields
+of a single admitted numeric scalar type and no padding. Each argument is an
 independent copy. Results use caller-owned storage. Parameters that require
 a stable address remain outside admission
 ([ADR 0316](adr/0316-device-aggregate-calls-use-independent-caller-storage.md)).
+Device callables admit UInt32 AND, OR and XOR over the full word range.
+The result retains all 32 bits, including when composed with Float32 bit conversions.
 Local fixed Float32, Int32 and UInt32 arrays admit loads, stores and copies when
 device admission proves word alignment, matching element storage and
 containment within the originating allocation. A UInt32 index converted to
@@ -9103,9 +9328,11 @@ absent. For nonempty input the result is `body(initial, tree_result)`. Empty
 input returns the initial bits unchanged. No identity or associativity property
 is assumed, and a sequential fold can produce a different result.
 
-Matrix multiplication visits `k = 0` through `K - 1` in ascending order for
-each output. Floating-point products start with positive zero and round each
-product before the separately rounded addition. Integer products use checked
+Strict matrix multiplication visits `k = 0` through `K - 1` in ascending order for
+each output. Strict floating-point products start with positive zero and round each
+product before the separately rounded addition. Accelerated Float32 tensor products
+have the explicitly bounded evaluation contract documented in ADR 0364; generic
+folds, ordinary arithmetic and fixed-order numerical APIs retain their contracts. Integer products use checked
 multiplication and addition. A zero K produces positive zero for floating-point
 elements, zero for integers and false for Booleans. A zero M or N produces
 an empty tensor. The current

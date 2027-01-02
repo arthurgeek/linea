@@ -1,0 +1,430 @@
+import std.mem
+import std.testing
+
+/// Transpose a fixed matrix into independent storage without a heap allocation.
+pub fn fixed_transpose[T: CpuArithmetic + Owned, let rows: UInt64, let columns: UInt64](values: [[T; columns]; rows]) -> [[T; rows]; columns] {
+    let zero: [T; rows] = mem.filled(T.cpu_zero())
+    var output: [[T; rows]; columns] = mem.filled(zero)
+    if columns != 0 {
+        for row in UInt64(0)..rows {
+            for column in UInt64(0)..columns {
+                output[column][row] = copy(values[row][column])
+            }
+        }
+    }
+    output
+}
+
+test "fixed transpose exchanges rectangular axes and copies every bit" {
+    let values = [[UInt32(1), 2, 3], [4, 5, 6]]
+    let transposed = fixed_transpose(values)
+    testing.assert_eq(transposed, [[UInt32(1), 4], [2, 5], [3, 6]], "index order")?
+    testing.assert_eq(fixed_transpose(transposed), values, "round trip")?
+    let special = [[Float32.from_bits(2147483648), Float32.from_bits(2143289345)]]
+    let column = fixed_transpose(special)
+    testing.assert_eq(column[0][0].to_bits(), UInt32(2147483648), "negative zero")?
+    testing.assert_eq(column[1][0].to_bits(), UInt32(2143289345), "NaN payload")
+}
+
+test "fixed transpose retains the other dimension of an empty matrix" {
+    let empty: [[Bool; 3]; 0] = []
+    let columns: [[Bool; 0]; 3] = fixed_transpose(empty)
+    testing.assert_eq(columns.length(), UInt64(3), "lost empty rows")?
+    testing.assert_eq(fixed_transpose(columns).length(), UInt64(0), "lost empty columns")
+}
+
+/// Copy exactly rows × columns row-major host elements into a fixed matrix.
+/// An empty axis requires an empty slice. A size mismatch returns None.
+pub fn fixed_matrix[let rows: UInt64, let columns: UInt64, T: CpuArithmetic + Owned](values: mem.Slice[T]) -> Option[[[T; columns]; rows]] {
+    let count = element_count([rows, columns])?
+    if count != values.length() {
+        return .None
+    }
+    let zero: [T; columns] = mem.filled(T.cpu_zero())
+    var matrix: [[T; columns]; rows] = mem.filled(zero)
+    if count != 0 {
+        for row in UInt64(0)..rows {
+            for column in UInt64(0)..columns {
+                matrix[row][column] = copy(values[row * columns + column])
+            }
+        }
+    }
+    .Some(matrix)
+}
+
+test "fixed matrix preserves row order and rejects missing or trailing elements" {
+    let values = [UInt32(1), 2, 3, 4, 5, 6]
+    let matrix = fixed_matrix[2, 3, UInt32](values.as_slice()).unwrap()
+    testing.assert_eq(matrix, [[UInt32(1), 2, 3], [4, 5, 6]], "row order changed")?
+    testing.assert(fixed_matrix[2, 2, UInt32](values.as_slice()).is_none(), "extra values ignored")?
+    testing.assert(fixed_matrix[3, 3, UInt32](values.as_slice()).is_none(), "missing values supplied")?
+}
+
+test "fixed matrix preserves float bits and empty dimensions" {
+    let values = [Float32.from_bits(2143289345), Float32.from_bits(2147483648)]
+    let matrix = fixed_matrix[2, 1, Float32](values.as_slice()).unwrap()
+    testing.assert_eq(matrix[0][0].to_bits(), values[0].to_bits(), "NaN payload changed")?
+    testing.assert_eq(matrix[1][0].to_bits(), values[1].to_bits(), "negative zero changed")?
+    let empty: [Float32; 0] = []
+    testing.assert_eq(fixed_matrix[2, 0, Float32](empty.as_slice()).unwrap().length(), UInt64(2), "empty columns lost rows")?
+    testing.assert_eq(fixed_matrix[0, 3, Float32](empty.as_slice()).unwrap().length(), UInt64(0), "empty rows gained values")?
+}
+
+/// Multiply fixed matrices using the same ordered dot products as CPU tensors.
+/// The two input matrices are borrowed and the result needs no allocator.
+pub fn fixed_matmul[T: CpuArithmetic + Owned, let rows: UInt64, let inner: UInt64, let columns: UInt64](left: [[T; inner]; rows], right: [[T; columns]; inner]) -> [[T; columns]; rows] {
+    let zero: [T; columns] = mem.filled(T.cpu_zero())
+    var output: [[T; columns]; rows] = mem.filled(zero)
+    if T.cpu_interleave_products() {
+        // Visit adjacent right-hand cells together. Each sum still sees k
+        // in order. Checked arithmetic keeps the cell-first failure order.
+        if columns != 0 {
+            for i in UInt64(0)..rows {
+                var sums = copy(zero)
+                for k in UInt64(0)..inner {
+                    let factor = copy(left[i][k])
+                    for j in UInt64(0)..columns {
+                        sums[j] = sums[j].cpu_add_product(factor, right[k][j])
+                    }
+                }
+                output[i] = sums
+            }
+        }
+        return output
+    }
+
+    let a = left.as_slice().flatten()
+    let b = right.as_slice().flatten()
+    for i in UInt64(0)..rows {
+        for j in UInt64(0)..columns {
+            output[i][j] = product_cell(a, b, i * inner, j, inner, columns)
+        }
+    }
+    output
+}
+
+test "fixed matmul contracts in source order with rectangular and shared operands" {
+    let a = [[Int32(2), -1], [3, 4]]
+    let b = [[Int32(1), 0, 3], [2, 5, -1]]
+    testing.assert_eq(fixed_matmul(a, b), [[Int32(0), -5, 7], [11, 20, 5]], "rectangular product")?
+    testing.assert_eq(fixed_matmul(a, a), [[Int32(1), -6], [18, 13]], "shared input")?
+    let terms = [[Float32(100000000.0), 1.0, -100000000.0]]
+    let ones = [[Float32(1.0)], [1.0], [1.0]]
+    testing.assert_eq(fixed_matmul(terms, ones)[0][0].to_bits(), UInt32(0), "reassociated product")?
+}
+
+test "fixed matmul keeps strict rounding across contiguous columns" {
+    let left = [[Float32(-1.0), Float32.from_bits(1065353217)], [0.5, 2.0]]
+    let right = [
+        [Float32(1.0), -0.0, 2.0, 3.0, Float32.from_bits(2143289345)],
+        [Float32.from_bits(1065353214), 0.0, -2.0, -3.0, 1.0],
+    ]
+    let output = fixed_matmul(left, right)
+    for row in UInt64(0)..2 {
+        for column in UInt64(0)..5 {
+            var sum = Float32(0.0)
+            for k in UInt64(0)..2 {
+                sum += left[row][k] * right[k][column]
+            }
+            testing.assert_eq(output[row][column].to_bits(), sum.to_bits(), "matrix product bits changed")?
+        }
+    }
+    testing.assert_eq(output[0][0].to_bits(), UInt32(0), "matrix product contracted")?
+    let a = [[Float64(16777217.0), 1.0]]
+    let b = [[Float64(1.0), -1.0], [2.0, 3.0]]
+    testing.assert_eq(fixed_matmul(a, b), [[Float64(16777219.0), -16777214.0]], "Float64 product narrowed")?
+}
+
+test "fixed matmul preserves zero dimensions and returns positive zero for empty sums" {
+    let no_inner: [[Float32; 0]; 2] = [[], []]
+    let no_right_rows: [[Float32; 3]; 0] = []
+    let zero = fixed_matmul(no_inner, no_right_rows)
+    testing.assert_eq(zero, [[Float32(0.0), 0.0, 0.0], [0.0, 0.0, 0.0]], "empty dot products")?
+    testing.assert_eq(zero[1][2].to_bits(), UInt32(0), "empty sum sign")?
+    let no_columns: [[Float32; 0]; 1] = [[]]
+    testing.assert_eq(fixed_matmul([[Float32(1.0)]], no_columns), no_columns, "empty columns")?
+}
+
+/// Return the left and right derivatives of a fixed matrix product.
+/// Transpose the access strides, keeping the original matrices in place.
+pub fn fixed_matmul_backward[T: CpuFloat + Owned, let rows: UInt64, let inner: UInt64, let columns: UInt64](left: [[T; inner]; rows], right: [[T; columns]; inner], upstream: [[T; columns]; rows]) -> ([[T; inner]; rows], [[T; columns]; inner]) {
+    (fixed_linear(upstream, right), column_products(left, upstream))
+}
+
+// Multiply left-transpose by right without allocating a transpose.
+fn column_products[T: CpuFloat + Owned, let rows: UInt64, let inputs: UInt64, let outputs: UInt64](left: [[T; inputs]; rows], right: [[T; outputs]; rows]) -> [[T; outputs]; inputs] {
+    let a = left.as_slice().flatten()
+    let b = right.as_slice().flatten()
+    let zero: [T; outputs] = mem.filled(T.cpu_zero())
+    var result: [[T; outputs]; inputs] = mem.filled(zero)
+    for i in UInt64(0)..inputs {
+        for j in UInt64(0)..outputs {
+            result[i][j] = product_cell(a, b, i, j, rows, outputs, inputs)
+        }
+    }
+    result
+}
+
+// Pack one group of output features in contraction order. Reuse that tile
+// for all input rows, then scatter the contiguous result columns once.
+let linear_tile_columns: UInt64 = 32
+
+fn fixed_linear_tiled[T: CpuArithmetic + Owned, let rows: UInt64, let inputs: UInt64, let outputs: UInt64](input: [[T; inputs]; rows], weights: [[T; inputs]; outputs]) -> [[T; outputs]; rows] {
+    let zero: [T; outputs] = mem.filled(T.cpu_zero())
+    var result: [[T; outputs]; rows] = mem.filled(zero)
+    let tile_zero: [T; linear_tile_columns] = mem.filled(T.cpu_zero())
+    var tile: [[T; linear_tile_columns]; inputs] = mem.filled(tile_zero)
+    let tiles = outputs / linear_tile_columns + UInt64(
+        if outputs % linear_tile_columns == 0 {
+            0
+        } else {
+            1
+        },
+    )
+    for group in UInt64(0)..tiles {
+        let first = group * linear_tile_columns
+        let count = if outputs - first < linear_tile_columns {
+            outputs - first
+        } else {
+            linear_tile_columns
+        }
+        for i in UInt64(0)..inputs {
+            for j in UInt64(0)..count {
+                tile[i][j] = copy(weights[first + j][i])
+            }
+        }
+        // Unused columns in the tail are independent and never copied out.
+        let projected = fixed_matmul(input, tile)
+        for i in UInt64(0)..rows {
+            for j in UInt64(0)..count {
+                result[i][first + j] = copy(projected[i][j])
+            }
+        }
+    }
+    result
+}
+
+/// Project a batch of rows through one weight row per output feature.
+/// Computes input times weights-transpose, without a bias or activation.
+pub fn fixed_linear[T: CpuArithmetic + Owned, let rows: UInt64, let inputs: UInt64, let outputs: UInt64](input: [[T; inputs]; rows], weights: [[T; inputs]; outputs]) -> [[T; outputs]; rows] {
+    // Few rows cannot amortize packing. Bound the two tile arrays together
+    // to 256 KiB of elements, independent of the number of output features.
+    let scratch_rows = 262144 / (linear_tile_columns * T.cpu_bytes())
+    if T.cpu_interleave_products() && rows >= linear_tile_columns && inputs >= linear_tile_columns && outputs >= linear_tile_columns && rows <= scratch_rows && inputs <= scratch_rows - rows {
+        return fixed_linear_tiled(input, weights)
+    }
+
+    let a = input.as_slice().flatten()
+    let b = weights.as_slice().flatten()
+    let zero: [T; outputs] = mem.filled(T.cpu_zero())
+    var result: [[T; outputs]; rows] = mem.filled(zero)
+    // Independent accumulators hide the latency of a strict sum. Keep
+    // each output in input order. Eight is a software unroll factor,
+    // independent of SIMD admission and the target register width.
+    let groups = if T.cpu_interleave_products() {
+        outputs / 8
+    } else {
+        UInt64(0)
+    }
+    for i in UInt64(0)..rows {
+        for group in UInt64(0)..groups {
+            let first = group * 8
+            var s0 = T.cpu_zero()
+            var s1 = T.cpu_zero()
+            var s2 = T.cpu_zero()
+            var s3 = T.cpu_zero()
+            var s4 = T.cpu_zero()
+            var s5 = T.cpu_zero()
+            var s6 = T.cpu_zero()
+            var s7 = T.cpu_zero()
+            for k in UInt64(0)..inputs {
+                s0 = s0.cpu_add_product(input[i][k], weights[first][k])
+                s1 = s1.cpu_add_product(input[i][k], weights[first + 1][k])
+                s2 = s2.cpu_add_product(input[i][k], weights[first + 2][k])
+                s3 = s3.cpu_add_product(input[i][k], weights[first + 3][k])
+                s4 = s4.cpu_add_product(input[i][k], weights[first + 4][k])
+                s5 = s5.cpu_add_product(input[i][k], weights[first + 5][k])
+                s6 = s6.cpu_add_product(input[i][k], weights[first + 6][k])
+                s7 = s7.cpu_add_product(input[i][k], weights[first + 7][k])
+            }
+            result[i][first] = s0
+            result[i][first + 1] = s1
+            result[i][first + 2] = s2
+            result[i][first + 3] = s3
+            result[i][first + 4] = s4
+            result[i][first + 5] = s5
+            result[i][first + 6] = s6
+            result[i][first + 7] = s7
+        }
+        for j in groups * 8..outputs {
+            result[i][j] = product_cell(a, b, i * inputs, j * inputs, inputs, 1)
+        }
+    }
+    result
+}
+
+test "fixed linear projects rectangular weights in output order" {
+    let weights = [[Float32(1.0), 2.0], [0.0, 3.0], [-2.0, 1.0]]
+    let values = [[Float32(2.0), -1.0], [0.5, 1.0]]
+    testing.assert_eq(fixed_linear(values, weights), [[Float32(0.0), -3.0, -5.0], [2.5, 3.0, 0.0]], "feature order")?
+    let empty: [UInt32; 0] = []
+    testing.assert_eq(fixed_linear([copy(empty)], [copy(empty), empty]), [[UInt32(0), 0]], "empty dot products")?
+}
+
+test "fixed linear preserves ordered sums across output groups and tails" {
+    let input = [[Float32(100000000.0), 1.0, -100000000.0], [0.5, 0.25, 0.125]]
+    var weights: [[Float32; 3]; 19] = mem.filled([Float32(1.0), 1.0, 1.0])
+    for i in UInt64(0)..19 {
+        weights[i][1] = Float32(i)
+    }
+    weights[7][0] = Float32.from_bits(2143289345)
+    weights[16][0] = Float32.from_bits(2143289345)
+    let y = fixed_linear(input, weights)
+    for i in UInt64(0)..2 {
+        for j in UInt64(0)..19 {
+            var reference = Float32(0.0)
+            for k in UInt64(0)..3 {
+                reference += input[i][k] * weights[j][k]
+            }
+            testing.assert_eq(y[i][j].to_bits(), reference.to_bits(), "output order, rounding or NaN bits changed")?
+        }
+    }
+}
+
+test "fixed linear rounds products before adding in groups and tails" {
+    // (1 + 2^-23) * (1 - 2^-23) rounds to 1 before cancellation.
+    let input = [[Float32(-1.0), Float32.from_bits(1065353217)]]
+    let weights: [[Float32; 2]; 9] = mem.filled([Float32(1.0), Float32.from_bits(1065353214)])
+    let output = fixed_linear(input, weights)
+    for j in UInt64(0)..9 {
+        testing.assert_eq(output[0][j].to_bits(), UInt32(0), "multiply and add contracted")?
+    }
+    testing.assert_eq(fixed_matmul([[true, false]], [[false, true], [true, false]]), [[false, true]], "Boolean product")?
+}
+
+test "fixed linear packs tall inputs with bitwise strict products and a tail" {
+    var row: [Float32; 32] = mem.filled(0.0)
+    row[0] = -1.0
+    row[1] = Float32.from_bits(1065353217)
+    var input: [[Float32; 32]; 32] = mem.filled(row)
+    input[31][5] = -2.0
+    var weight: [Float32; 32] = mem.filled(0.0)
+    weight[0] = 1.0
+    weight[1] = Float32.from_bits(1065353214)
+    var weights: [[Float32; 32]; 33] = mem.filled(weight)
+    weights[7][3] = Float32.from_bits(2143289345)
+    weights[32][5] = 9.0
+    let output = fixed_linear(input, weights)
+    testing.assert_eq(output[0][0].to_bits(), UInt32(0), "packed product contracted")?
+    testing.assert_eq(output[31][32], Float32(-18.0), "packed tail lost the last feature")?
+    for i in UInt64(0)..32 {
+        for j in UInt64(0)..33 {
+            var sum = Float32(0.0)
+            for k in UInt64(0)..32 {
+                sum += input[i][k] * weights[j][k]
+            }
+            testing.assert_eq(output[i][j].to_bits(), sum.to_bits(), "packed projection changed bits")?
+        }
+    }
+}
+
+test "fixed linear covers complete Float64 groups and integer rows" {
+    let weights: [[Float64; 2]; 8] = mem.filled([Float64(-1.0), 0.5])
+    let expected: [Float64; 8] = mem.filled(-2.5)
+    testing.assert_eq(fixed_linear([[Float64(3.0), 1.0]], weights)[0], expected, "complete group")?
+    let ints: [[Int32; 2]; 9] = mem.filled([Int32(-1), 2])
+    let answers: [Int32; 9] = mem.filled(5)
+    testing.assert_eq(fixed_linear([[Int32(1), 3]], ints)[0], answers, "integer path")?
+}
+
+/// Return the input and weight derivatives in the original layouts.
+pub fn fixed_linear_backward[T: CpuFloat + Owned, let rows: UInt64, let inputs: UInt64, let outputs: UInt64](input: [[T; inputs]; rows], weights: [[T; inputs]; outputs], upstream: [[T; outputs]; rows]) -> ([[T; inputs]; rows], [[T; inputs]; outputs]) {
+    (fixed_matmul(upstream, weights), column_products(upstream, input))
+}
+
+test "fixed linear backward sums weight contributions across rows" {
+    let weights = [[Float64(1.0), 2.0], [0.0, 3.0], [-2.0, 1.0]]
+    let values = [[Float64(2.0), -1.0], [0.5, 1.0]]
+    let (dx, dw) = fixed_linear_backward(values, weights, [[Float64(1.0), 0.0, 2.0], [-1.0, 3.0, 0.0]])
+    testing.assert_eq(dx, [[Float64(-3.0), 4.0], [-1.0, 7.0]], "input gradients")?
+    testing.assert_eq(dw, [[Float64(1.5), -2.0], [1.5, 3.0], [4.0, -2.0]], "weight gradients")?
+    let empty: [[Float64; 2]; 0] = []
+    let seed: [[Float64; 3]; 0] = []
+    let (none, zero) = fixed_linear_backward(empty, weights, seed)
+    testing.assert_eq(none.length(), UInt64(0), "empty input")?
+    testing.assert_eq(zero, [[Float64(0.0), 0.0], [0.0, 0.0], [0.0, 0.0]], "empty batch")?
+}
+
+test "fixed matmul backward contracts different axes with a nonuniform seed" {
+    let a = [[Float64(1.0), 2.0, -1.0], [3.0, 0.0, 4.0]]
+    let b = [[Float64(2.0)], [-1.0], [0.5]]
+    let (da, db) = fixed_matmul_backward(a, b, [[Float64(2.0)], [-3.0]])
+    testing.assert_eq(da, [[Float64(4.0), -2.0, 1.0], [-6.0, 3.0, -1.5]], "left derivative")?
+    testing.assert_eq(db, [[Float64(-7.0)], [4.0], [-14.0]], "right derivative")?
+}
+
+test "fixed matmul handles empty contractions and empty gradient reductions" {
+    let empty: [Float32; 0] = []
+    let none: [[Float32; 2]; 0] = []
+    testing.assert_eq(fixed_matmul([empty], none), [[Float32(0.0), 0.0]], "empty contraction")?
+    let (_, db) = fixed_matmul_backward(none, [[Float32(1.0), 2.0], [3.0, 4.0]], none)
+    testing.assert_eq(db, [[Float32(0.0), 0.0], [0.0, 0.0]], "empty gradient reduction")?
+}
+
+/// Gather fixed rows in index order, validating indices even for empty rows.
+pub fn fixed_gather_rows[T: CpuArithmetic + Owned, let rows: UInt64, let columns: UInt64, let count: UInt64](table: [[T; columns]; rows], ids: [UInt32; count]) -> Option[[[T; columns]; count]] {
+    let plan = row_gather_plan([rows, columns], ids.as_slice())?
+    let indices = plan.indices()
+    let zero: [T; columns] = mem.filled(T.cpu_zero())
+    var output: [[T; columns]; count] = mem.filled(zero)
+    for i in UInt64(0)..count {
+        output[i] = copy(table[UInt64(indices[i])])
+    }
+    .Some(output)
+}
+
+/// Accumulate into zero-filled fixed rows. Repeated destinations receive
+/// their contributions in source order, just like Tensor.scatter_add_rows.
+pub fn fixed_scatter_add_rows[T: CpuArithmetic + Owned, let rows: UInt64, let columns: UInt64, let count: UInt64](values: [[T; columns]; count], ids: [UInt32; count]) -> Option[[[T; columns]; rows]] {
+    let plan = row_scatter_plan([count, columns], ids.as_slice(), rows)?
+    let indices = plan.indices()
+    let zero: [T; columns] = mem.filled(T.cpu_zero())
+    var output: [[T; columns]; rows] = mem.filled(zero)
+    for i in UInt64(0)..count {
+        let row = UInt64(indices[i])
+        for j in UInt64(0)..columns {
+            output[row][j] = output[row][j].cpu_add(values[i][j])
+        }
+    }
+    .Some(output)
+}
+
+test "fixed row gather preserves source order and refuses invalid indices" {
+    let table = [[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]]
+    let found = fixed_gather_rows(table, [UInt32(2), 0, 2]).unwrap()
+    testing.assert_eq(found, [[Float32(5.0), 6.0], [1.0, 2.0], [5.0, 6.0]], "lookup changed the input token order")?
+    testing.assert(fixed_gather_rows(table, [UInt32(3)]).is_none(), "an out-of-range token was accepted")?
+}
+
+test "fixed row scatter sums repeated destinations in source order" {
+    let tokens = [UInt32(2), 0, 2, 2]
+    let upstream = [[Float32(100000000.0), 2.0], [3.0, 7.0], [1.0, 5.0], [-100000000.0, -1.0]]
+    let result: Option[[[Float32; 2]; 3]] = fixed_scatter_add_rows(upstream, tokens)
+    let gradient = result.unwrap()
+    testing.assert_eq(gradient, [[Float32(3.0), 7.0], [0.0, 0.0], [0.0, 6.0]], "the repeated token gradient used the wrong additions")?
+}
+
+test "fixed row plans check empty rows and empty selections" {
+    let empty: [Int32; 0] = []
+    let table = [empty]
+    let invalid = [UInt32(1)]
+    testing.assert(fixed_gather_rows(table, invalid).is_none(), "zero width hid a bad source")?
+    let bad: Option[[[Int32; 0]; 1]] = fixed_scatter_add_rows(table, invalid)
+    testing.assert(bad.is_none(), "zero width hid a bad destination")?
+    let indices: [UInt32; 0] = []
+    let data = [[Int32(3), 5]]
+    let gathered = fixed_gather_rows(data, indices).unwrap()
+    testing.assert_eq(gathered.length(), UInt64(0), "empty gather gained rows")?
+    let scattered: Option[[[Int32; 2]; 1]] = fixed_scatter_add_rows(gathered, indices)
+    testing.assert_eq(scattered.unwrap(), [[Int32(0), 0]], "empty scatter did not initialize the destination")?
+}

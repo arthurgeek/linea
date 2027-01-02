@@ -1,0 +1,72 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+fn check_replay(device: gpu.Device) -> Bool {
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let a = &tape.input_slice([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let b = &tape.input_slice([Float32(3.0), 4.0, 5.0, 6.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let dynamic = &tape.binary(b, b, .Add).unwrap()
+    let transposed = &tape.permute_axes(dynamic, [UInt64(1), 0]).unwrap()
+    let y = &tape.matmul(a, transposed).unwrap()
+    let program = tape.matrix_program(y).unwrap()
+    let output = program.output()
+    let ga = program.gradient(a).unwrap()
+    let gb = program.gradient(b).unwrap()
+    let retained = [output, ga, gb]
+    defer let selection = gpu.MatrixSelection.compile(program, retained.as_slice()).unwrap()
+    defer let primal_a = device.matrix([[Float32(1.0), 2.0]]).unwrap()
+    defer let primal_b = device.matrix([[Float32(3.0), 4.0], [5.0, 6.0]]).unwrap()
+    defer let seed = device.matrix([[Float32(1.0), 1.0]]).unwrap()
+    var inputs: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    &inputs.push(gpu.ready(primal_a).unwrap()).unwrap()
+    &inputs.push(gpu.ready(primal_b).unwrap()).unwrap()
+    let indices: [UInt32; 0] = []
+    var replay = selection.queue(inputs, gpu.ready(seed).unwrap(), .None, indices.as_slice(), .None).unwrap()
+    defer let result = (&replay.take(output)).unwrap().wait().unwrap()
+    defer let da = (&replay.take(ga)).unwrap().wait().unwrap()
+    defer let db = (&replay.take(gb)).unwrap().wait().unwrap()
+    replay.complete().unwrap()
+    defer let values = gpu.download(result).unwrap()
+    defer let dx = gpu.download(da).unwrap()
+    defer let dw = gpu.download(db).unwrap()
+    values.as_slice() == [Float32(22.0), 34.0].as_slice() && dx.as_slice() == [Float32(16.0), 20.0].as_slice() && dw.as_slice() == [Float32(2.0), 4.0, 2.0, 4.0].as_slice()
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    // Two independent rectangular planes. Preserve increasing-k contraction
+    // and compare the exact stored output to the explicit transpose path.
+    let a = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, 0.5, 2.0, 1.0, -4.0, 3.0]
+    let b = [Float32(1.0), 2.0, -3.0, -2.0, 1.0, 3.0, 2.0, 4.0, 5.0, -1.0, 3.0, 1.0, 2.0, -3.0, 4.0, 1.0, 1.0, 2.0, -3.0, -1.0, 2.0, 4.0, 0.0, -2.0]
+    defer let left = device.upload(a.as_slice(), [UInt64(2), 2, 3]).unwrap()
+    defer let right = device.upload(b.as_slice(), [UInt64(2), 4, 3]).unwrap()
+    defer let pending_right = gpu.ready(right).unwrap()
+    let columns = pending_right.retain_output().unwrap().permute_axes([UInt64(0), 2, 1]).unwrap()
+    defer let expected = gpu.ready(left).unwrap().batched_matmul(columns).unwrap().wait().unwrap()
+    defer let actual = gpu.ready(left).unwrap().batched_matmul_right_transposed(gpu.ready(right).unwrap()).unwrap().wait().unwrap()
+    if actual.dimensions() != [UInt64(2), 2, 4] {
+        return 2
+    }
+    defer let x = gpu.download(actual).unwrap()
+    defer let y = gpu.download(expected).unwrap()
+    for i in UInt64(0)..x.length() {
+        if x[i].to_bits() != y[i].to_bits() {
+            return 3
+        }
+    }
+    if !check_replay(device) {
+        return 4
+    }
+    0
+}

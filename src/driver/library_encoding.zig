@@ -30,7 +30,7 @@ const Expressions = std.MultiArrayList(Expr).Slice;
 /// Raised when the entry's header or the encoding's rules change while the
 /// encoded types stay as they are. A change to an encoded type changes the
 /// compiler's image, and so the entry's key, by itself.
-pub const format_version: u32 = 1;
+pub const format_version: u32 = 2;
 
 /// The parts of a `CheckedLibrary` that are data, in the order they are
 /// written.
@@ -330,7 +330,8 @@ test "slow: checked library encoding: a decoded library checks and emits every p
         .{ .text = "fn main() -> UInt8 { let n = \"42\".parse[UInt8]().unwrap_or(0); n - 42 }", .reused = true },
         .{ .text = "import std.io\nfn main() -> Result[UInt8, io.IoError] { let name = \"Ada\"\n io.println(\"Hello, {name}!\")?\n .Ok(0) }" },
         .{ .text = "import std.collections\nfn main() -> UInt8 { var v: collections.Vec[UInt8] = .new(); v.push(3); defer v.release(); v.len().to[UInt8]().unwrap_or(0) - 1 }" },
-        .{ .text = "fn main() -> UInt8 { let held: UInt8 = 7; let apply = [held] || held; apply() }", .reused = false },
+        .{ .text = "fn main() -> UInt8 { let held: UInt8 = 7; let apply = [held] || held; apply() }", .reused = true },
+        .{ .text = "fn main() -> UInt8 { let _linea_trait_0: UInt8 = 0; _linea_trait_0 }", .reused = false },
         .{ .text = "@derive(Equatable)\nstruct Value {}\nfn main() -> UInt8 { let _value: Value = .{}; 0 }", .reused = true },
         .{ .text = "export fn square(num: Int32) -> Int32 { num * num }", .reused = true, .library = true },
         .{ .text = "fn main() -> UInt8 { 1 + false }" },

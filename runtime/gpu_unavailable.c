@@ -7,8 +7,27 @@ long linea_gpu_open(void) {
     return -ENODEV;
 }
 
+long linea_gpu_open_backend(unsigned long request) {
+    if (request > LINEA_GPU_BACKEND_VULKAN) return -EINVAL;
+    return -ENODEV;
+}
+
 void linea_gpu_close(unsigned long device) {
     (void)device;
+}
+
+/* No physical identity can be established without a device. */
+uint64_t linea_gpu_execution_identity(unsigned long device, unsigned long field) {
+    (void)device;
+    (void)field;
+    return 0;
+}
+
+long linea_gpu_storage_observation(unsigned long device, unsigned long words_at, unsigned long count) {
+    (void)device;
+    (void)words_at;
+    (void)count;
+    return -ENODEV;
 }
 
 int linea_gpu_supports_int64(unsigned long device) {
@@ -24,6 +43,18 @@ long linea_gpu_buffer_new(unsigned long device, unsigned long bytes) {
 
 void linea_gpu_buffer_drop(unsigned long buffer) {
     (void)buffer;
+}
+
+unsigned long linea_gpu_buffers_share_device(unsigned long first, unsigned long second) {
+    (void)first;
+    (void)second;
+    return 0;
+}
+
+unsigned long linea_gpu_buffer_matches_device(unsigned long buffer, unsigned long device) {
+    (void)buffer;
+    (void)device;
+    return 0;
 }
 
 long linea_gpu_buffer_write(unsigned long buffer, const void *source, unsigned long bytes) {
@@ -49,18 +80,41 @@ long linea_gpu_submit(unsigned long input, unsigned long output, const void *ima
     return -ENODEV;
 }
 
+long linea_gpu_submission_retain_output(unsigned long submission, unsigned long buffer) {
+    (void)submission;
+    (void)buffer;
+    return -ENODEV;
+}
+
+long linea_gpu_ready(unsigned long buffer) {
+    (void)buffer;
+    return -ENODEV;
+}
+
 long linea_gpu_wait(unsigned long submission) {
     (void)submission;
     return -ENODEV;
 }
 
-void linea_gpu_submission_drop(unsigned long submission) {
+long linea_gpu_submission_drop(unsigned long submission) {
     (void)submission;
+    return -ENODEV;
 }
 
 long linea_gpu_buffer_like(unsigned long buffer) {
     (void)buffer;
     return -ENODEV;
+}
+
+long linea_gpu_matrix_padding(unsigned long buffer, unsigned long kernel, unsigned long batches,
+                                     unsigned long rows, unsigned long inner, unsigned long columns) {
+    (void)buffer;
+    (void)kernel;
+    (void)batches;
+    (void)rows;
+    (void)inner;
+    (void)columns;
+    return 0;
 }
 
 long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes) {
@@ -148,6 +202,42 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
     (void)uniform_bits;
     return -ENODEV;
 }
+long linea_gpu_uniform_zip_program(unsigned long inputs_at, unsigned long input_count,
+        unsigned long destinations_at, unsigned long destination_count,
+        unsigned long stages_at, unsigned long stage_count) {
+    (void)inputs_at; (void)input_count; (void)destinations_at; (void)destination_count;
+    (void)stages_at; (void)stage_count;
+    return -ENODEV;
+}
+
+long linea_gpu_uniform_map_group(unsigned long descriptors_at, unsigned long count) {
+    (void)descriptors_at; (void)count;
+    return -ENODEV;
+}
+
+long linea_gpu_map_split_retained(unsigned long predecessor, unsigned long input,
+                                  unsigned long output, unsigned long second,
+                                  unsigned long kernel, unsigned long count) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)second;
+    (void)kernel;
+    (void)count;
+    return -ENODEV;
+}
+long linea_gpu_map_retained(unsigned long predecessor, unsigned long input, unsigned long output,
+                         unsigned long kernel, unsigned long count, unsigned long use_uniform,
+                         unsigned long uniform_bits) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)kernel;
+    (void)count;
+    (void)use_uniform;
+    (void)uniform_bits;
+    return -ENODEV;
+}
 
 long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count, unsigned long initial_bits) {
     (void)input;
@@ -191,6 +281,31 @@ long linea_gpu_batched_matmul_join(unsigned long left_pending, unsigned long rig
     return linea_gpu_batched_matmul(left, right, output, kernel, batches, rows, inner, columns);
 }
 
+long linea_gpu_batched_matmul_retained_pair(unsigned long left_pending, unsigned long right_pending,
+                                  unsigned long left, unsigned long right, unsigned long output,
+                                  unsigned long kernel, unsigned long batches, unsigned long rows,
+                                  unsigned long inner, unsigned long columns) {
+    (void)left_pending;
+    (void)right_pending;
+    return linea_gpu_batched_matmul(left, right, output, kernel, batches, rows, inner, columns);
+}
+long linea_gpu_batched_matmul_rhs_transposed_join(unsigned long left_pending, unsigned long right_pending,
+                                  unsigned long left, unsigned long right, unsigned long output,
+                                  unsigned long kernel, unsigned long batches, unsigned long rows,
+                                  unsigned long inner, unsigned long columns, unsigned long retained_pair) {
+    (void)retained_pair;
+    return linea_gpu_batched_matmul_join(left_pending, right_pending, left, right, output, kernel, batches, rows, inner, columns);
+}
+
+
+long linea_gpu_batched_matmul_policy(unsigned long left_pending, unsigned long right_pending,
+                                  unsigned long left, unsigned long right, unsigned long output,
+                                  unsigned long kernel, unsigned long batches, unsigned long rows,
+                                  unsigned long inner, unsigned long columns, unsigned long flags) {
+    (void)left_pending; (void)right_pending; (void)flags;
+    return linea_gpu_batched_matmul(left, right, output, kernel, batches, rows, inner, columns);
+}
+
 long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
                             unsigned long output, unsigned long kernel, unsigned long rows,
                             unsigned long inner, unsigned long columns) {
@@ -199,6 +314,14 @@ long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsig
 }
 
 long linea_gpu_matmul_join(unsigned long left_pending, unsigned long right_pending,
+                           unsigned long left, unsigned long right, unsigned long output,
+                           unsigned long kernel, unsigned long rows, unsigned long inner,
+                           unsigned long columns) {
+    (void)left_pending;
+    (void)right_pending;
+    return linea_gpu_matmul(left, right, output, kernel, rows, inner, columns);
+}
+long linea_gpu_matmul_retained_pair(unsigned long left_pending, unsigned long right_pending,
                            unsigned long left, unsigned long right, unsigned long output,
                            unsigned long kernel, unsigned long rows, unsigned long inner,
                            unsigned long columns) {
@@ -231,7 +354,72 @@ long linea_gpu_zip_after(unsigned long predecessor, unsigned long left, unsigned
     return linea_gpu_zip(left, right, output, kernel, count);
 }
 
+long linea_gpu_zip_rows_join(unsigned long left_pending, unsigned long right_pending,
+                             unsigned long left, unsigned long right, unsigned long output,
+                             unsigned long kernel, unsigned long count, unsigned long width) {
+    (void)width;
+    return linea_gpu_zip_join(left_pending, right_pending, left, right, output, kernel, count);
+}
+
+long linea_gpu_zip_rows_retained_pair(unsigned long left_pending, unsigned long right_pending,
+                             unsigned long left, unsigned long right, unsigned long output,
+                             unsigned long kernel, unsigned long count, unsigned long width) {
+    return linea_gpu_zip_rows_join(left_pending, right_pending, left, right, output, kernel, count, width);
+}
+
+long linea_gpu_zip_columns_join(unsigned long left_pending, unsigned long right_pending,
+                                unsigned long left, unsigned long right, unsigned long output,
+                                unsigned long kernel, unsigned long count, unsigned long width, unsigned long retained) {
+    (void)retained;
+    return linea_gpu_zip_rows_join(left_pending, right_pending, left, right, output, kernel, count, width);
+}
+
+long linea_gpu_zip_uniform_shared(unsigned long common_pending, unsigned long first_pending,
+        unsigned long second_pending, unsigned long common, unsigned long first, unsigned long second,
+        unsigned long first_output, unsigned long second_output, unsigned long first_kernel,
+        unsigned long second_kernel, unsigned long count, unsigned long first_scalar, unsigned long second_scalar) {
+    (void)common_pending; (void)first_pending; (void)second_pending; (void)common; (void)first; (void)second;
+    (void)first_output; (void)second_output; (void)first_kernel; (void)second_kernel;
+    (void)count; (void)first_scalar; (void)second_scalar;
+    return -ENODEV;
+}
+
+long linea_gpu_zip_uniform_chain(unsigned long first_pending, unsigned long second_pending,
+        unsigned long late_pending, unsigned long first, unsigned long second, unsigned long late,
+        unsigned long scratch, unsigned long output, unsigned long first_kernel, unsigned long second_kernel,
+        unsigned long count, unsigned long first_scalar, unsigned long first_remaining, unsigned long second_scalars) {
+    (void)first_pending; (void)second_pending; (void)late_pending; (void)first; (void)second; (void)late;
+    (void)scratch; (void)output; (void)first_kernel; (void)second_kernel;
+    (void)count; (void)first_scalar; (void)first_remaining; (void)second_scalars;
+    return -ENODEV;
+}
+
+long linea_gpu_zip_uniform_join(unsigned long left_pending, unsigned long right_pending,
+                                unsigned long left, unsigned long right, unsigned long output,
+                                unsigned long kernel, unsigned long count, unsigned long scalar_bits) {
+    (void)scalar_bits;
+    return linea_gpu_zip_join(left_pending, right_pending, left, right, output, kernel, count);
+}
+
+long linea_gpu_zip_uniforms_join(unsigned long left_pending, unsigned long right_pending,
+                                 unsigned long left, unsigned long right, unsigned long output,
+                                 unsigned long kernel, unsigned long count, unsigned long uniform_count,
+                                 unsigned long first_bits, unsigned long remaining_bits, unsigned long retained) {
+    (void)uniform_count;
+    (void)first_bits;
+    (void)remaining_bits;
+    (void)retained;
+    return linea_gpu_zip_join(left_pending, right_pending, left, right, output, kernel, count);
+}
+
 long linea_gpu_zip_join(unsigned long left_pending, unsigned long right_pending,
+                        unsigned long left, unsigned long right, unsigned long output,
+                        unsigned long kernel, unsigned long count) {
+    (void)left_pending;
+    (void)right_pending;
+    return linea_gpu_zip(left, right, output, kernel, count);
+}
+long linea_gpu_zip_retained_pair(unsigned long left_pending, unsigned long right_pending,
                         unsigned long left, unsigned long right, unsigned long output,
                         unsigned long kernel, unsigned long count) {
     (void)left_pending;
@@ -263,6 +451,37 @@ long linea_gpu_gather_rows(unsigned long input, unsigned long output, unsigned l
     return -ENODEV;
 }
 
+long linea_gpu_gather_rows_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                                 unsigned long indices_at, unsigned long index_count, unsigned long rows,
+                                 unsigned long columns, unsigned long element_bytes) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)indices_at;
+    (void)index_count;
+    (void)rows;
+    (void)columns;
+    (void)element_bytes;
+    return -ENODEV;
+}
+
+long linea_gpu_gather_rows_retained(unsigned long predecessor, unsigned long input, unsigned long output,
+                                 unsigned long indices_at, unsigned long index_count, unsigned long rows,
+                                 unsigned long columns, unsigned long element_bytes) {
+    return linea_gpu_gather_rows_after(predecessor, input, output, indices_at, index_count, rows, columns, element_bytes);
+}
+
+long linea_gpu_indexed_columns(unsigned long predecessor, unsigned long input, unsigned long output,
+                                unsigned long indices, unsigned long columns, unsigned long mode) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)indices;
+    (void)columns;
+    (void)mode;
+    return -ENODEV;
+}
+
 long linea_gpu_scatter_add_rows(unsigned long predecessor, unsigned long input, unsigned long output,
                                 unsigned long indices_at, unsigned long index_count, unsigned long rows,
                                 unsigned long columns) {
@@ -273,6 +492,36 @@ long linea_gpu_scatter_add_rows(unsigned long predecessor, unsigned long input, 
     (void)index_count;
     (void)rows;
     (void)columns;
+    return -ENODEV;
+}
+long linea_gpu_scatter_add_rows_retained(unsigned long predecessor, unsigned long input, unsigned long output,
+                                unsigned long indices_at, unsigned long index_count, unsigned long rows,
+                                unsigned long columns) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)indices_at;
+    (void)index_count;
+    (void)rows;
+    (void)columns;
+    return -ENODEV;
+}
+
+long linea_gpu_store_words(unsigned long predecessor, unsigned long input,
+                           unsigned long output, unsigned long first) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)first;
+    return -ENODEV;
+}
+
+long linea_gpu_store_scalar_after(unsigned long predecessor, unsigned long input,
+                                  unsigned long output, unsigned long index) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)index;
     return -ENODEV;
 }
 
@@ -288,9 +537,35 @@ long linea_gpu_copy_strided(unsigned long input, unsigned long output, unsigned 
     return -ENODEV;
 }
 
+long linea_gpu_broadcast_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                               unsigned long shape_at, unsigned long strides_at, unsigned long rank,
+                               unsigned long element_bytes) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)shape_at;
+    (void)strides_at;
+    (void)rank;
+    (void)element_bytes;
+    return -ENODEV;
+}
+long linea_gpu_broadcast_retained(unsigned long predecessor, unsigned long input, unsigned long output,
+                               unsigned long shape_at, unsigned long strides_at, unsigned long rank,
+                               unsigned long element_bytes) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)shape_at;
+    (void)strides_at;
+    (void)rank;
+    (void)element_bytes;
+    return -ENODEV;
+}
+
 long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned long kernel,
                            unsigned long input_shape_at, unsigned long kept_shape_at,
-                           unsigned long rank, unsigned long initial_bits) {
+                           unsigned long rank, unsigned long initial_bits, unsigned long flags) {
+    (void)flags;
     (void)input;
     (void)output;
     (void)kernel;
@@ -298,6 +573,40 @@ long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned l
     (void)kept_shape_at;
     (void)rank;
     (void)initial_bits;
+    return -ENODEV;
+}
+
+long linea_gpu_reduce_axes_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                                 unsigned long kernel, unsigned long input_shape_at, unsigned long kept_shape_at,
+                                 unsigned long rank, unsigned long initial_bits, unsigned long flags) {
+    (void)predecessor;
+    return linea_gpu_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, flags);
+}
+long linea_gpu_reduce_axes_retained(unsigned long predecessor, unsigned long input, unsigned long output,
+                                 unsigned long kernel, unsigned long input_shape_at, unsigned long kept_shape_at,
+                                 unsigned long rank, unsigned long initial_bits, unsigned long flags) {
+    (void)predecessor;
+    return linea_gpu_reduce_axes(input, output, kernel, input_shape_at, kept_shape_at, rank, initial_bits, flags);
+}
+
+long linea_gpu_compact_pending(unsigned long input, unsigned long mask, unsigned long output,
+                               unsigned long count, unsigned long map, unsigned long scan) {
+    (void)input;
+    (void)mask;
+    (void)output;
+    (void)count;
+    (void)map;
+    (void)scan;
+    return -ENODEV;
+}
+
+long linea_gpu_scan_words(unsigned long input, unsigned long output, unsigned long kernel,
+                          unsigned long initial, unsigned long exclusive) {
+    (void)input;
+    (void)output;
+    (void)kernel;
+    (void)initial;
+    (void)exclusive;
     return -ENODEV;
 }
 
@@ -335,10 +644,37 @@ long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned lon
     return -ENODEV;
 }
 
-long linea_gpu_random_uniform(unsigned long output, unsigned long seed, unsigned long stream) {
+long linea_gpu_map_indexed_words(unsigned long predecessor, unsigned long input, unsigned long output,
+                                unsigned long kernel, unsigned long retained,
+                                unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                                unsigned long e, unsigned long f, unsigned long g) {
+    (void)predecessor;
+    (void)input;
     (void)output;
-    (void)seed;
-    (void)stream;
+    (void)kernel;
+    (void)retained;
+    (void)a;
+    (void)b;
+    (void)c;
+    (void)d;
+    (void)e;
+    (void)f;
+    (void)g;
+    return -ENODEV;
+}
+
+long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
+                              unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                              unsigned long e, unsigned long f, unsigned long g) {
+    (void)output;
+    (void)kernel;
+    (void)a;
+    (void)b;
+    (void)c;
+    (void)d;
+    (void)e;
+    (void)f;
+    (void)g;
     return -ENODEV;
 }
 
@@ -361,6 +697,54 @@ long linea_gpu_window(unsigned long input, unsigned long output, unsigned long s
     (void)strides_at;
     (void)rank;
     (void)operation;
+    return -ENODEV;
+}
+
+long linea_gpu_copy_strided_retained(unsigned long predecessor, unsigned long input, unsigned long output,
+                                     unsigned long shape_at, unsigned long strides_at, unsigned long rank,
+                                     unsigned long element_bytes, unsigned long first) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)shape_at;
+    (void)strides_at;
+    (void)rank;
+    (void)element_bytes;
+    (void)first;
+    return -ENODEV;
+}
+
+long linea_gpu_concat_join(unsigned long left_pending, unsigned long right_pending, unsigned long left,
+                           unsigned long right, unsigned long output, unsigned long left_words,
+                           unsigned long right_words) {
+    (void)left_pending;
+    (void)right_pending;
+    (void)left;
+    (void)right;
+    (void)output;
+    (void)left_words;
+    (void)right_words;
+    return -ENODEV;
+}
+
+long linea_gpu_concat_retained_pair(unsigned long left_pending, unsigned long right_pending, unsigned long left,
+                           unsigned long right, unsigned long output, unsigned long left_words,
+                           unsigned long right_words) {
+    return linea_gpu_concat_join(left_pending, right_pending, left, right, output, left_words, right_words);
+}
+
+long linea_gpu_pad_retained(unsigned long predecessor, unsigned long input, unsigned long output,
+                            unsigned long input_at, unsigned long output_at, unsigned long low_at,
+                            unsigned long rank, unsigned long element_bytes, unsigned long fill_bits) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)input_at;
+    (void)output_at;
+    (void)low_at;
+    (void)rank;
+    (void)element_bytes;
+    (void)fill_bits;
     return -ENODEV;
 }
 

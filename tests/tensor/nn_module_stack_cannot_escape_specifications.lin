@@ -1,0 +1,11 @@
+import std.nn
+
+fn escaped() -> nn.ModuleStackSpec[nn.SeededDense[2, 2]] {
+    let layers = [nn.seeded_dense[2, 2]("projection")]
+    nn.module_stack(layers.as_slice())
+}
+
+fn main() -> UInt8 {
+    defer let stack = escaped()
+    0
+}

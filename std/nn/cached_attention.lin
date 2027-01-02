@@ -1,0 +1,62 @@
+import std.gpu
+import std.mem
+import std.tensor
+import std.testing
+
+alias CachedHeadInput = gpu.Pending[mem.GpuBuffer, Float32, 2]
+
+@(opaque, linear, derive(Release))
+struct ResidentProjectedHead {
+    cache: gpu.ResidentAttentionCache,
+    scale: Float32,
+    arithmetic: tensor.MatrixArithmetic,
+}
+
+impl ResidentProjectedHead {
+    pub fn open(device: gpu.Device, capacity: UInt64, width: UInt64, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None) -> Result[Self, gpu.GpuError] {
+        if width == 0 {
+            return .Err(.Shape)
+        }
+        let cache = gpu.ResidentAttentionCache.open(device, capacity, width, width)?
+        .Ok(.{ cache, scale = Float32(1.0 / Float64(width).sqrt()), arithmetic = copy(matrix_arithmetic).unwrap_or(numerics.matrix()) })
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.cache.length()
+    }
+
+    pub fn reset(inout self: Self) -> Result[(), gpu.GpuError] {
+        &self.cache.reset()
+    }
+
+    /// Synchronous single-head convenience for an already projected
+    /// query, key and value. Incremental model plans use the corresponding
+    /// queued cache advance to keep subsequent layers resident.
+    pub fn append(inout self: Self, device: gpu.Device, sink query: CachedHeadInput, sink key: CachedHeadInput, sink value: CachedHeadInput) -> Result[tensor.Matrix[Float32, gpu.Storage], gpu.GpuError] where carries() {
+        &self.cache.append(device, query, key, value, self.scale, self.arithmetic)
+    }
+}
+
+test "resident projected head reuses its cache and matches independent attention" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer var head = ResidentProjectedHead.open(device, capacity: 4, width: 2, numerics: .Strict).unwrap()
+    let query = [Float32(1.0), 2.0]
+    let keys = [[Float32(3.0), 4.0], [5.0, 6.0]]
+    let values = [[Float32(1.0), 2.0], [7.0, 8.0]]
+    defer let resident_query = device.matrix([copy(query)]).unwrap()
+    defer let resident_keys = device.matrix(keys).unwrap()
+    defer let resident_values = device.matrix(values).unwrap()
+    defer let result = &head.append(device, gpu.ready(resident_query).unwrap(), gpu.ready(resident_keys).unwrap(), gpu.ready(resident_values).unwrap()).unwrap()
+    defer let actual = gpu.download(result).unwrap()
+    let expected = tensor.attend_prefix(query, keys, values, 2, Float32(1.0 / Float64(2).sqrt())).unwrap()
+    for column in UInt64(0)..2 {
+        testing.assert((actual[column] - expected.output[column]).abs() <= 0.00001, "projected cache attention differs from oracle")?
+    }
+    testing.assert_eq(head.length(), UInt64(2), "head cache did not retain the prefix")?
+    &head.reset().unwrap()
+    testing.assert_eq(head.length(), UInt64(0), "head cache reset was incomplete")?
+}

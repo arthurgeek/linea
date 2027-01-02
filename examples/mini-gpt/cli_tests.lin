@@ -1,0 +1,275 @@
+import std.cli
+import std.io
+import std.mem
+import std.nn
+import std.testing
+
+use nn.GenerationSink
+
+fn parse_cli_test(words: mem.Slice[Str]) -> DecoderArguments {
+    defer let schema = cli.argument_schema[DecoderArguments]().unwrap()
+    var cursor = cli.ArgCursor.from_slice(words)
+    match schema.parse(&cursor).unwrap() {
+        Parsed(values) => values,
+        Help(text) => {
+            text.release()
+            panic("expected parsed command instead of help")
+        },
+        Version(text) => {
+            text.release()
+            panic("expected parsed command instead of version")
+        },
+    }
+}
+
+fn derived_train(values: DecoderArguments) -> borrow TrainArguments where borrows(values) {
+    match read values.actions.command {
+        Some(Train(args)) => borrow args,
+        _ => panic("expected train command"),
+    }
+}
+
+fn derived_evaluation(values: DecoderArguments) -> borrow EvaluationArguments where borrows(values) {
+    match read values.actions.command {
+        Some(Evaluate(args)) => borrow args,
+        _ => panic("expected evaluate command"),
+    }
+}
+
+fn derived_generation(values: DecoderArguments) -> borrow GenerationArguments where borrows(values) {
+    match read values.actions.command {
+        Some(Generate(args)) => borrow args,
+        _ => panic("expected generate command"),
+    }
+}
+
+test "gradient profiling is opt-in and requires an update" {
+    let plain = ["train", "corpus", "model"]
+    defer let ordinary = parse_cli_test(plain.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(ordinary)).unwrap().profile_updates == 0, "profiling enabled by default")?
+    let requested = ["train", "corpus", "model", "--profile-gradients"]
+    defer let matches = parse_cli_test(requested.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(matches)).unwrap().profile_updates > 0, "profile request ignored")?
+    let long = ["train", "corpus", "model", "--profile-gradients", "--steps", "1000000000"]
+    defer let bounded = parse_cli_test(long.as_slice())
+    testing.assert_eq(TrainingInvocation.decode(*derived_train(bounded)).unwrap().profile_updates, UInt64(10000), "unbounded profile")?
+    let window = ["train", "corpus", "model", "--profile-gradients", "--steps", "1000000000", "--profile-skip", "999999900", "--profile-updates", "100"]
+    defer let selected = parse_cli_test(window.as_slice())
+    let interval = TrainingInvocation.decode(*derived_train(selected)).unwrap()
+    testing.assert(interval.profile_skip == 999999900 && interval.profile_updates == 100, "wrong profile interval")?
+    let past = ["train", "corpus", "model", "--profile-gradients", "--steps", "10", "--profile-skip", "9", "--profile-updates", "2"]
+    defer let invalid = parse_cli_test(past.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(invalid)).is_err(), "profile extends beyond the run")?
+    let empty = ["train", "corpus", "model", "--profile-gradients", "--steps", "0"]
+    defer let conflict = parse_cli_test(empty.as_slice())
+    let result = TrainingInvocation.decode(*derived_train(conflict))
+    testing.assert(match result { Err(InvalidValue(text)) => text == "--profile-gradients requires positive steps", _ => false }, "empty profile accepted")
+}
+
+test "canonical CLI resolves independent archived numerical overrides" {
+    let config = fresh_config()
+    let strict = PolicyRequest { device = .Cpu, numerics = .Some(.Strict), matrix = .None }
+    let fresh = resolve_policy(config, strict, archived: false)
+    let continued = resolve_policy(config, strict, archived: true)
+    testing.assert(fresh.numerics == .Strict && fresh.arithmetic == .Strict, "fresh numerics must choose its default matrix policy")?
+    testing.assert(continued.numerics == .Strict && continued.arithmetic == .Accelerated, "an omitted archive matrix policy changed")?
+    let request = PolicyRequest { device = .Cpu, numerics = .None, matrix = .Some(.Strict) }
+    let selected = resolve_policy(config, request, archived: true)
+    testing.assert(selected.numerics == .Accelerated && selected.arithmetic == .Strict, "explicit independent matrix override was lost")
+}
+
+test "canonical CLI shares custom and full byte geometry and explicit training settings" {
+    let words = ["train", "corpus", "checkpoint", "--device", "cpu", "--vocabulary", "bytes", "--split", "20", "--context", "8", "--depth", "2", "--width", "8", "--heads", "2", "--feed", "16", "--batch", "2", "--effective-batch", "4", "--dropout", "0", "--clip-norm", "0", "--workers", "2", "--steps", "2", "--report-every", "0"]
+    defer let matches = parse_cli_test(words.as_slice())
+    let child = derived_train(matches)
+    let options = policy_request(matches.globals)
+    let invocation = TrainingInvocation.decode(*child).unwrap()
+    let config = invocation.overrides.resolve(fresh_config(), options, archived: false).unwrap()
+    testing.assert(options.device == .Cpu && config.geometry.vocabulary == byte_vocabulary && config.split == 20, "canonical device, encoding or split changed")?
+    testing.assert(config.geometry.context == 8 && config.geometry.width == 8 && config.geometry.heads == 2 && config.geometry.depth == 2 && config.geometry.feed == 16, "geometry overrides were lost")?
+    testing.assert(config.batch.physical() == 2 && config.batch.effective() == 4 && config.dropout == 0.0 && config.workers.worker_limit() == 2, "training overrides were lost")?
+    testing.assert(match copy(config.clipping) { Disabled => true, GlobalNorm(_) => false }, "explicit zero clipping was lost")?
+    testing.assert(invocation.corpus == "corpus" && invocation.destination == "checkpoint", "training paths changed")?
+    testing.assert(invocation.steps == 2 && invocation.report_every == 0, "reporting interval was lost")
+}
+
+test "canonical CLI reports invalid model and training options at the option boundary" {
+    for (field, value, message) in [
+        ("--split", "100", "--split must be a validation percentage from 1 to 99"),
+        ("--heads", "5", "--width and --heads must be positive and --width must be divisible by --heads"),
+        ("--batch", "3", "--batch and --effective-batch must be positive and --effective-batch must be a multiple of --batch"),
+        ("--replay-depth", "3", "--replay-depth must be 1 or 2"),
+        ("--sampling-seed", "0", "--sampling-seed must be nonzero"),
+        ("--dropout", "1", "--dropout must be at least 0 and less than 1"),
+        ("--clip-norm", "-1", "--clip-norm must be finite and nonnegative"),
+    ] {
+        let words = ["train", "corpus", "checkpoint", field, value]
+        defer let matches = parse_cli_test(words.as_slice())
+        let child = derived_train(matches)
+        let result = TrainingInvocation.decode(*child)
+        testing.assert(match result { Err(InvalidValue(text)) => text == message, _ => false }, "missing contextual training diagnostic")?
+    }
+    .Ok(())
+}
+
+test "archive requests reject independent errors before opening a checkpoint" {
+    for (field, value) in [("--split", "100"), ("--batch", "0"), ("--effective-batch", "0"), ("--heads", "0"), ("--width", "0"), ("--dropout", "1")] {
+        let words = ["train", "corpus", "checkpoint", "--resume", "missing", field, value]
+        defer let parsed = parse_cli_test(words.as_slice())
+        testing.assert(TrainingInvocation.decode(*derived_train(parsed)).is_err(), "invalid override reached archive inspection")?
+    }
+    let bad_batch = ["train", "corpus", "checkpoint", "--resume", "missing", "--batch", "3", "--effective-batch", "8"]
+    defer let batch = parse_cli_test(bad_batch.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(batch)).is_err(), "invalid batch pair")?
+    let bad_heads = ["train", "corpus", "checkpoint", "--init-from", "missing", "--width", "8", "--heads", "3"]
+    defer let heads = parse_cli_test(bad_heads.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(heads)).is_err(), "invalid attention geometry")?
+    let inherited = ["train", "corpus", "checkpoint", "--resume", "missing", "--batch", "3", "--heads", "5"]
+    defer let partial = parse_cli_test(inherited.as_slice())
+    testing.assert(TrainingInvocation.decode(*derived_train(partial)).is_ok(), "fresh defaults replaced inherited values")?
+    for archive in ["--resume", "--init-from"] {
+        for (field, value) in [("--width", "32768"), ("--context", "65536"), ("--feed", "1073741824"), ("--depth", "342")] {
+            let words = ["train", "corpus", "checkpoint", copy(archive), "missing", field, value]
+            defer let parsed = parse_cli_test(words.as_slice())
+            let result = TrainingInvocation.decode(*derived_train(parsed))
+            testing.assert(match result { Err(InvalidValue(text)) => text == "invalid model or training geometry", _ => false }, "impossible geometry reached archive inspection")?
+        }
+    }
+    .Ok(())
+}
+
+test "canonical CLI preserves inherited values and explicit default overrides" {
+    var base = fresh_config()
+    base.geometry.tied = false
+    base.geometry.vocabulary = byte_vocabulary
+    base.split = 20
+    base.numerics = .Strict
+    base.arithmetic = .Strict
+    base.batch = nn.BatchGeometry.new(2, 8).unwrap()
+    base.dropout = 0.0
+    base.clipping = .Disabled
+    let omitted = ["train", "corpus", "checkpoint"]
+    defer let inherited = parse_cli_test(omitted.as_slice())
+    let first = TrainingOverrides.decode(*derived_train(inherited)).unwrap()
+    let retained = first.resolve(base, policy_request(inherited.globals), archived: true).unwrap()
+    testing.assert(retained.geometry == base.geometry && retained.split == base.split, "omitted geometry changed")?
+    testing.assert(retained.batch == base.batch && retained.dropout == 0.0, "omitted training setting changed")?
+    testing.assert(retained.numerics == .Strict && retained.arithmetic == .Strict, "omitted policy changed")?
+    let explicit = ["train", "corpus", "checkpoint", "--tied", "--vocabulary", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .\n", "--split", "10", "--numerics", "accelerated", "--batch", "8", "--effective-batch", "64", "--dropout", "0.2", "--clip-norm", "1", "--workers", "sequential"]
+    defer let supplied = parse_cli_test(explicit.as_slice())
+    let second = TrainingOverrides.decode(*derived_train(supplied)).unwrap()
+    let updated = second.resolve(base, policy_request(supplied.globals), archived: true).unwrap()
+    testing.assert(updated.geometry.tied && updated.geometry.vocabulary == test_vocabulary() && updated.split == 10, "explicit geometry lost")?
+    testing.assert(updated.numerics == .Accelerated && updated.arithmetic == .Strict, "independent numerical overrides lost")?
+    testing.assert(updated.batch.physical() == 8 && updated.batch.effective() == 64 && updated.dropout == fresh_config().dropout, "explicit defaults lost")?
+    testing.assert(updated.workers.worker_limit() == 1, "worker override lost")?
+    testing.assert(match copy(updated.clipping) { GlobalNorm(value) => value == 1.0, Disabled => false }, "clip override lost")
+}
+
+test "canonical CLI identifies malformed typed overrides by their public flag" {
+    defer let schema = cli.argument_schema[DecoderArguments]().unwrap()
+    for (field, value) in [("--split", "half"), ("--workers", "0"), ("--workers", "parallel"), ("--steps", "bad"), ("--batch", "many"), ("--device", "unknown"), ("--numerics", "fast"), ("--matrix-arithmetic", "fast")] {
+        let words = ["train", "corpus", "checkpoint", copy(field), copy(value)]
+        var cursor = cli.ArgCursor.from_slice(words.as_slice())
+        defer let result = schema.parse(&cursor)
+        testing.assert(match read result { Err(InvalidOptionValue(name, bad)) => name == field && bad == value, _ => false }, "malformed option did not identify the public spelling")?
+    }
+    let words = ["train", "corpus", "checkpoint", "--vocabulary", "aa"]
+    defer let matches = parse_cli_test(words.as_slice())
+    let result = TrainingOverrides.decode(*derived_train(matches))
+    testing.assert(match result { Err(InvalidOptionValue(name, bad)) => name == "--vocabulary" && bad == "aa", _ => false }, "invalid alphabet")?
+    .Ok(())
+}
+
+test "canonical CLI reports policy and step errors before later training settings" {
+    defer let schema = cli.argument_schema[DecoderArguments]().unwrap()
+    let words = ["train", "corpus", "checkpoint", "--batch", "many", "--steps", "bad", "--device", "unknown"]
+    var cursor = cli.ArgCursor.from_slice(words.as_slice())
+    defer let policy = schema.parse(&cursor)
+    testing.assert(match read policy { Err(InvalidOptionValue(name, spelling)) => name == "--device" && spelling == "unknown", _ => false }, "device error lost precedence")?
+    let counts = ["train", "corpus", "checkpoint", "--batch", "many", "--steps", "bad"]
+    var next = cli.ArgCursor.from_slice(counts.as_slice())
+    defer let invocation = schema.parse(&next)
+    testing.assert(match read invocation { Err(InvalidOptionValue(name, spelling)) => name == "--steps" && spelling == "bad", _ => false }, "invalid step count lost its public flag or precedence")
+}
+
+test "canonical CLI resolves evaluation and generation requests" {
+    let evaluate = ["evaluate", "model", "corpus", "--training-probe", "train.txt"]
+    defer let eval_matches = parse_cli_test(evaluate.as_slice())
+    let evaluation = EvaluationInvocation.decode(*derived_evaluation(eval_matches)).unwrap()
+    testing.assert(evaluation.corpus == "corpus", "evaluation corpus changed")?
+    testing.assert(evaluation.span.is_none() && evaluation.samples == 0 && evaluation.seed == 17, "evaluation defaults changed")?
+    testing.assert(evaluation.split == 100 && evaluation.probe == .Some("train.txt") && evaluation.training_seed == .Some(UInt64(23)) && !evaluation.profile, "probe defaults changed")?
+    testing.assert_eq(evaluation.profile_windows, UInt64(1), "profile default")?
+    testing.assert(!evaluation.scored_attention, "default attention population")?
+    let explicit = ["evaluate", "model", "data file", "--training-probe", "original", "--split", "20", "--training-seed", "5", "--provenance", "receipt file", "--profile", "--profile-windows", "2", "--profile-distributed", "--profile-scored-attention"]
+    defer let explicit_matches = parse_cli_test(explicit.as_slice())
+    let probe = EvaluationInvocation.decode(*derived_evaluation(explicit_matches)).unwrap()
+    testing.assert(probe.split == 20 && probe.probe == .Some("original") && probe.training_seed == .Some(UInt64(5)) && probe.profile, "explicit probe settings changed")?
+    testing.assert(probe.profile_windows == 2 && probe.distributed && probe.scored_attention, "explicit profile windows")?
+    testing.assert(probe.corpus == "data file" && probe.provenance == .Some("receipt file"), "evaluation paths changed")?
+    let generate = ["generate", "model", "prompt", "--top-k", "200"]
+    defer let gen_matches = parse_cli_test(generate.as_slice())
+    let child = derived_generation(gen_matches)
+    let characters = GenerationInvocation.decode(*child).unwrap().for_vocabulary(test_vocabulary())
+    let bytes = GenerationInvocation.decode(*child).unwrap()
+    testing.assert(characters.sampling.top_k == test_vocabulary().size() && bytes.sampling.top_k == 200, "sampling must respect the archive vocabulary")?
+    testing.assert(bytes.sampling.top_p == 1.0 && bytes.sampling.temperature == 0.8, "sampling defaults changed")?
+    testing.assert(bytes.count == 500 && bytes.seed == 1337 && bytes.prompt == "prompt", "generation defaults changed")?
+    testing.assert(!characters.buffered && !bytes.buffered, "generation should stream by default")?
+    let buffered = ["generate", "model", "prompt", "--buffered"]
+    defer let buffered_matches = parse_cli_test(buffered.as_slice())
+    let request = GenerationInvocation.decode(*derived_generation(buffered_matches)).unwrap()
+    testing.assert(request.buffered, "buffered generation was ignored")
+}
+
+test "streaming generation reports a failed output descriptor" {
+    defer var receiver = TokenOutput { vocabulary = byte_vocabulary, output = io.descriptor(-1), failure = .None }
+    testing.assert(!&receiver.accept(195), "accepted a token on a closed descriptor")?
+    testing.assert(receiver.failure.is_some(), "lost the output error")
+}
+
+test "canonical CLI rejects invalid command relationships and sampling" {
+    for (flag, value) in [("--top-k", "0"), ("--temperature", "0"), ("--top-p", "1.1")] {
+        let words = ["generate", "model", "prompt", flag, value]
+        defer let matches = parse_cli_test(words.as_slice())
+        let result = GenerationInvocation.decode(*derived_generation(matches))
+        testing.assert(match result { Err(InvalidValue(text)) => text == "invalid generation sampling policy", _ => false }, "invalid sampling accepted")?
+    }
+    let evaluate = ["evaluate", "model", "corpus", "--training-seed", "5"]
+    defer let eval_matches = parse_cli_test(evaluate.as_slice())
+    let evaluation = EvaluationInvocation.decode(*derived_evaluation(eval_matches))
+    testing.assert(match evaluation { Err(InvalidValue(text)) => text == "--training-seed requires --training-probe", _ => false }, "probe seed without probe accepted")?
+    for words in [
+        ["evaluate", "model", "corpus", "--context", "0", "--samples", "1"],
+        ["evaluate", "model", "corpus", "--context", "65536", "--samples", "1"],
+        ["evaluate", "model", "corpus", "--context", "2", "--samples", "18446744073709551615"],
+        ["evaluate", "model", "corpus", "--seed", "0", "--samples", "1"],
+        ["evaluate", "model", "corpus", "--training-probe", "training", "--training-seed", "0"],
+    ] {
+        defer let matches = parse_cli_test(words.as_slice())
+        let result = EvaluationInvocation.decode(*derived_evaluation(matches))
+        testing.assert(match result { Err(InvalidValue(_)) => true, _ => false }, "invalid evaluation accepted")?
+    }
+    for words in [
+        ["train", "corpus", "model", "--resume", "model1", "--init-from", "model2"],
+        ["train", "corpus", "model", "--numerical-continuation", "--steps", "3", "--tied"],
+    ] {
+        defer let matches = parse_cli_test(words.as_slice())
+        let result = TrainingInvocation.decode(*derived_train(matches))
+        testing.assert(match result { Err(InvalidValue(_)) => true, _ => false }, "invalid training relationship accepted")?
+    }
+    for (words, message) in [
+        (["train", "corpus", "model", "--tied", "--untied"], "--tied and --untied are mutually exclusive"),
+        (["train", "corpus", "model", "--export", "model"], "checkpoint and weights export paths must differ"),
+    ] {
+        defer let matches = parse_cli_test(words.as_slice())
+        let result = TrainingInvocation.decode(*derived_train(matches))
+        testing.assert(match result { Err(InvalidValue(text)) => text == message, _ => false }, "missing training relationship diagnostic")?
+    }
+    let continuation = ["train", "corpus", "model", "--numerical-continuation"]
+    defer let resumed = parse_cli_test(continuation.as_slice())
+    let invocation = TrainingInvocation.decode(*derived_train(resumed))
+    testing.assert(match invocation { Err(InvalidValue(text)) => text == "--numerical-continuation requires --resume", _ => false }, "continuation without resume accepted")?
+    .Ok(())
+}

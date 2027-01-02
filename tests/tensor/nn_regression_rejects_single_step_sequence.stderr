@@ -1,0 +1,5 @@
+error[T-Mismatch]: `Target` was already settled as `nn.Features[2]`, and this is a `nn.Sequence[1, 2]`
+  --> tests/tensor/nn_regression_rejects_single_step_sequence.lin:14:46
+   |
+14 |             &session.step_continuous(inputs, sequence)
+   |                                              ^^^^^^^^ one type parameter, two types

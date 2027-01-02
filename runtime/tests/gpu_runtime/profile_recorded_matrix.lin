@@ -1,0 +1,42 @@
+import std.gpu
+import std.mem
+import std.tensor
+
+fn record_product(inout tape: tensor.GradientTape[Float32, 2], left: UInt64, right: UInt64) -> UInt64 {
+    &tape.matmul(left, right).unwrap()
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.plan_only()
+    let left = &tape.input_slice([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let right = &tape.input_slice([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let result = record_product(&tape, left, right)
+    defer let program = tape.matrix_program(result).unwrap()
+    &tape.reset()
+    defer let a = device.matrix([[Float32(2.0)]]).unwrap()
+    defer let b = device.matrix([[Float32(3.0)]]).unwrap()
+    defer let seed = device.matrix([[Float32(1.0)]]).unwrap()
+    var inputs: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    &inputs.push(gpu.ready(a).unwrap()).unwrap()
+    &inputs.push(gpu.ready(b).unwrap()).unwrap()
+    defer var jobs = gpu.queue_matrix_program(program, inputs, gpu.ready(seed).unwrap()).unwrap()
+    while jobs.length() > 0 {
+        let slot = jobs.length() - 1
+        defer let value = &jobs.pop().unwrap().wait().unwrap()
+        if slot == program.output() || slot == program.gradient(left).unwrap() || slot == program.gradient(right).unwrap() {
+            defer let data = gpu.download(value).unwrap()
+            let expected: Float32 = if slot == program.output() {
+                6.0
+            } else if slot == program.gradient(left).unwrap() {
+                3.0
+            } else {
+                2.0
+            }
+            if data[0] != expected {
+                return 1
+            }
+        }
+    }
+    0
+}

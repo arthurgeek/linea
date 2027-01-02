@@ -1,0 +1,52 @@
+import std.mem
+
+@derive(Release)
+enum BuildError {
+    Refused,
+    Allocation,
+}
+
+trait Recipe {
+    type Built: Release
+
+    fn build(self: Self) -> Result[Self.Built, BuildError] where carries()
+}
+
+fn build_stack[S: Recipe](items: mem.Slice[S]) -> Result[mem.Vec[S.Built], BuildError] where S.Built: Owned, carries() {
+    defer var built: mem.Vec[S.Built] = mem.Vec.new()
+    &built.reserve(items.length()).map_err(|sink _| BuildError.Allocation)?
+    for read item in items {
+        &built.push(item.build()?).settled().map_err(|sink _| BuildError.Allocation)?
+    }
+    .Ok(built)
+}
+
+struct TextRecipe {
+    value: Str,
+    refuse: Bool,
+}
+
+impl Recipe for TextRecipe {
+    type Built = String
+
+    fn build(self: Self) -> Result[String, BuildError] where carries() {
+        if self.refuse {
+            return .Err(.Refused)
+        }
+        self.value.to_owned().map_err(|sink _| BuildError.Allocation)
+    }
+}
+
+fn main() -> UInt8 {
+    let good = [TextRecipe { value = "first", refuse = false }, TextRecipe { value = "second", refuse = false }]
+    defer let built = build_stack(good.as_slice()).unwrap()
+    if built.length() != 2 || built[0].view() != "first" || built[1].view() != "second" {
+        return 1
+    }
+    let bad = [TextRecipe { value = "first", refuse = false }, TextRecipe { value = "second", refuse = true }]
+    defer let failed = build_stack(bad.as_slice())
+    if !failed.is_err() {
+        return 1
+    }
+    0
+}

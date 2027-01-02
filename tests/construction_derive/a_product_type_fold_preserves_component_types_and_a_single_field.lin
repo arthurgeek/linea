@@ -1,0 +1,44 @@
+// The element recipe may preserve the component's written type itself.
+alias Pair[A, B] = (A, B)
+
+trait Packed {
+    type Layout
+
+    fn accept(_self: Self, sink value: Self.Layout) -> Self.Layout where carries(value)
+}
+
+template impl Packed where reflect.target: struct {
+    type Layout = reflect.product.fold[Pair, reflect.component.Type]
+
+    fn accept(_self: Self, sink value: Self.Layout) -> Self.Layout where carries(value) {
+        value
+    }
+}
+
+@derive(Release, Packed)
+struct Record {
+    number: UInt8,
+    text: String,
+    active: Bool,
+}
+
+@derive(Packed)
+struct Single {
+    number: UInt16,
+}
+
+fn main() -> UInt8 {
+    defer let record = Record { number = 7, text = "data".to_owned().unwrap(), active = true }
+    let nested: ((UInt8, String), Bool) = record.accept(((UInt8(9), "result".to_owned().unwrap()), false))
+    let ((number, text), active) = nested
+    defer let held = text
+    if number != 9 || held.view() != "result" || active {
+        return 1
+    }
+    let single = Single { number = 3 }
+    let value: UInt16 = single.accept(UInt16(513))
+    if value != 513 {
+        return 1
+    }
+    0
+}

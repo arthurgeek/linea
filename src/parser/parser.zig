@@ -4684,7 +4684,7 @@ const Parser = struct {
 
     fn parseNamedType(self: *Parser) std.mem.Allocator.Error!node.TypeRef {
         const head = self.cursor.current();
-        if (!self.cursor.at(.identifier)) {
+        if (!self.cursor.at(.identifier) and !self.cursor.at(.keyword_reflect)) {
             const introduces: []const u8 = switch (self.cursor.previousTag()) {
                 .equal => "an `=` settles a declared type",
                 .arrow => "a `->` is followed by a result type",
@@ -4768,7 +4768,7 @@ const Parser = struct {
     }
 
     fn startsWrittenType(self: *const Parser) bool {
-        return self.cursor.at(.identifier) or self.cursor.at(.l_bracket) or
+        return self.cursor.at(.identifier) or self.cursor.at(.keyword_reflect) or self.cursor.at(.l_bracket) or
             self.cursor.at(.l_paren) or self.cursor.at(.keyword_borrow) or
             self.startsCallableType() or self.arrayTypeQualifier() != null;
     }

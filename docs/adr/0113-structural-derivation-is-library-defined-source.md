@@ -19,6 +19,10 @@ for literals and conditions a template's descriptors settle.
 Extended by [0419](0419-type-only-product-components-expand-without-a-subject.md)
 for type-only traversal of a struct product, reusing written component types.
 
+Extended by [0449](0449-structural-product-type-folds-answer-associated-types.md).
+Extended by [0451](0451-structural-templates-inherit-provided-operations.md)
+for inherited provided functions.
+
 ## Context
 
 A derive mechanism has to generate behavior without creating a second trait

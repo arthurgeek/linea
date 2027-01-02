@@ -13,7 +13,7 @@ X-axis workgroup limit.
   $ grep -Eq 'OpEntryPoint GLCompute .* "linea_matmul" .* %dispatch_groups' matrix.dis
   $ found_batched=
   $ for image in matrix.gpu-*.spv; do
-  >   case "$image" in *_matmul_map*) continue;; esac
+  >   case "$image" in *_matmul_map*|*.spv.*.spv) continue;; esac
   >   spirv-val --target-env vulkan1.1 "$image" || exit 1
   >   spirv-dis "$image" > matrix-entry.dis || exit 1
   >   grep -Eq 'OpEntryPoint GLCompute .* "linea_batched_matmul" .* %dispatch_groups' matrix-entry.dis || exit 1

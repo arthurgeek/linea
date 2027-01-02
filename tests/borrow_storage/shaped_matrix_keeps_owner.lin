@@ -1,0 +1,9 @@
+import std.tensor.execution
+
+fn main() -> UInt8 {
+    defer let context = execution.Context.open(.Cpu).unwrap()
+    let matrix = context.matrix([[Float32(1.0), 2.0]]).unwrap()
+    let array = matrix.as_array()
+    matrix.release()
+    UInt8(array.dimensions()[0])
+}

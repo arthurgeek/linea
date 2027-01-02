@@ -1,0 +1,284 @@
+// Independent scalar Float64 oracle for a small two-block pre-norm decoder.
+// The fixture does not use tensor operations for its reference computation.
+import std.mem
+import std.tensor
+import std.testing
+
+alias DecoderOracleWeights = [Float64; 272]
+alias DecoderOracleRows[let width: UInt64] = [[Float64; width]; 3]
+
+fn decoder_oracle_weights() -> DecoderOracleWeights {
+    var weights: DecoderOracleWeights = mem.filled(0.0)
+    for i in UInt64(0)..weights.length() {
+        weights[i] = Float64(Int64((i * 17 + 3) % 23) - 11) / 64.0
+    }
+    for start in [UInt64(28), 96, 140, 208, 252] {
+        for feature in UInt64(0)..4 {
+            weights[start + feature] += 1.0
+        }
+    }
+    weights
+}
+
+fn decoder_oracle_linear[let inner: UInt64, let width: UInt64](input: DecoderOracleRows[inner], weights: DecoderOracleWeights, start: UInt64) -> DecoderOracleRows[width] {
+    var result: DecoderOracleRows[width] = mem.filled(mem.filled[Float64, width](0.0))
+    for row in UInt64(0)..3 {
+        for feature in UInt64(0)..width {
+            for k in UInt64(0)..inner {
+                result[row][feature] += input[row][k] * weights[start + feature * inner + k]
+            }
+        }
+    }
+    result
+}
+
+fn decoder_oracle_norm(input: DecoderOracleRows[4], weights: DecoderOracleWeights, gain: UInt64) -> DecoderOracleRows[4] {
+    var result: DecoderOracleRows[4] = mem.filled(mem.filled[Float64, 4](0.0))
+    for row in UInt64(0)..3 {
+        var mean = Float64(0.0)
+        for feature in UInt64(0)..4 {
+            mean += input[row][feature]
+        }
+        mean /= 4.0
+        var squares = Float64(0.0)
+        for feature in UInt64(0)..4 {
+            let centered = input[row][feature] - mean
+            squares += centered * centered
+        }
+        let denominator = (squares / 4.0 + 0.25).sqrt()
+        for feature in UInt64(0)..4 {
+            result[row][feature] = (input[row][feature] - mean) / denominator * weights[gain + feature]
+        }
+    }
+    result
+}
+
+// The chosen bounded fixture keeps preactivations small; the independent
+// convergent erf series has far more precision here than Float32 GELU.
+fn decoder_oracle_gelu(value: Float64) -> Float64 {
+    let x = value / Float64(2.0).sqrt()
+    var term = x
+    var sum = x
+    for n in UInt64(1)..24 {
+        term *= -x * x / Float64(n)
+        sum += term / Float64(2 * n + 1)
+    }
+    0.5 * value * (1.0 + 1.1283791670955125739 * sum)
+}
+
+fn decoder_oracle_block(input: DecoderOracleRows[4], weights: DecoderOracleWeights, start: UInt64) -> DecoderOracleRows[4] {
+    let norm = decoder_oracle_norm(input, weights, start)
+    let qkv = decoder_oracle_linear[4, 12](norm, weights, start + 4)
+    var attended: DecoderOracleRows[4] = mem.filled(mem.filled[Float64, 4](0.0))
+    for row in UInt64(0)..3 {
+        for head in UInt64(0)..2 {
+            let first = 2 * head
+            var scores: [Float64; 3] = mem.filled(0.0)
+            for column in UInt64(0)..row + 1 {
+                scores[column] = (qkv[row][first] * qkv[column][4 + first] + qkv[row][first + 1] * qkv[column][5 + first]) / Float64(2.0).sqrt()
+            }
+            var maximum = scores[0]
+            for column in UInt64(1)..row + 1 {
+                if scores[column] > maximum {
+                    maximum = scores[column]
+                }
+            }
+            var total = Float64(0.0)
+            for column in UInt64(0)..row + 1 {
+                scores[column] = (scores[column] - maximum).exp()
+                total += scores[column]
+            }
+            for channel in UInt64(0)..2 {
+                for column in UInt64(0)..row + 1 {
+                    attended[row][first + channel] += (scores[column] / total) * qkv[column][8 + first + channel]
+                }
+            }
+        }
+    }
+    let branch = decoder_oracle_linear[4, 4](attended, weights, start + 52)
+    var residual: DecoderOracleRows[4] = mem.filled(mem.filled[Float64, 4](0.0))
+    for row in UInt64(0)..3 {
+        for channel in UInt64(0)..4 {
+            residual[row][channel] = input[row][channel] + branch[row][channel]
+        }
+    }
+    let normalized = decoder_oracle_norm(residual, weights, start + 68)
+    var expanded = decoder_oracle_linear[4, 5](normalized, weights, start + 72)
+    for row in UInt64(0)..3 {
+        for channel in UInt64(0)..5 {
+            expanded[row][channel] = decoder_oracle_gelu(expanded[row][channel])
+        }
+    }
+    let contracted = decoder_oracle_linear[5, 4](expanded, weights, start + 92)
+    for row in UInt64(0)..3 {
+        for channel in UInt64(0)..4 {
+            residual[row][channel] += contracted[row][channel]
+        }
+    }
+    residual
+}
+
+fn decoder_oracle_logits(weights: DecoderOracleWeights, ids: [UInt32; 3], tied: Bool) -> DecoderOracleRows[4] {
+    var hidden: DecoderOracleRows[4] = mem.filled(mem.filled[Float64, 4](0.0))
+    for row in UInt64(0)..3 {
+        for channel in UInt64(0)..4 {
+            hidden[row][channel] = weights[UInt64(ids[row]) * 4 + channel] + weights[16 + row * 4 + channel]
+        }
+    }
+    hidden = decoder_oracle_block(hidden, weights, 28)
+    hidden = decoder_oracle_block(hidden, weights, 140)
+    let normalized = decoder_oracle_norm(hidden, weights, 252)
+    decoder_oracle_linear[4, 4](
+        normalized,
+        weights,
+        if tied {
+            UInt64(0)
+        } else {
+            256
+        },
+    )
+}
+
+fn decoder_oracle_loss(weights: DecoderOracleWeights, ids: [UInt32; 3], labels: [UInt32; 3], tied: Bool) -> Float64 {
+    let logits = decoder_oracle_logits(weights, ids, tied)
+    var loss = Float64(0.0)
+    for row in UInt64(0)..3 {
+        var max = logits[row][0]
+        for class in UInt64(1)..4 {
+            if logits[row][class] > max {
+                max = logits[row][class]
+            }
+        }
+        var total = Float64(0.0)
+        for class in UInt64(0)..4 {
+            total += (logits[row][class] - max).exp()
+        }
+        loss += max + total.ln() - logits[row][UInt64(labels[row])]
+    }
+    loss / 3.0
+}
+
+// The tested graph is constructed only with the reusable nn layers. Its
+// registration order is independently checked against the scalar offsets.
+fn decoder_oracle_parameter[let rows: UInt64, let columns: UInt64](inout model: Parameters, name: Str, weights: DecoderOracleWeights, inout offset: UInt64, group: tensor.ParameterGroup) -> Parameter {
+    var values: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
+    for row in UInt64(0)..rows {
+        for column in UInt64(0)..columns {
+            values[row][column] = Float32(weights[offset + row * columns + column])
+        }
+    }
+    offset += rows * columns
+    &model.register_rows(name, values, group).unwrap()
+}
+
+fn decoder_oracle_layer(inout model: Parameters, names: [Str; 6], weights: DecoderOracleWeights, inout offset: UInt64, group: tensor.ParameterGroup) -> PreNormTransformerBlock[2] {
+    let norm1 = LayerNorm.new(0.25, gain: .Some(decoder_oracle_parameter[1, 4](&model, names[0], weights, &offset, group)), bias: .None)
+    let qkv = Linear.new(decoder_oracle_parameter[12, 4](&model, names[1], weights, &offset, group))
+    let projection = Linear.new(decoder_oracle_parameter[4, 4](&model, names[2], weights, &offset, group))
+    let attention: CausalSelfAttention[2] = CausalSelfAttention.new(qkv, projection, head_width: 2)
+    let norm2 = LayerNorm.new(0.25, gain: .Some(decoder_oracle_parameter[1, 4](&model, names[3], weights, &offset, group)), bias: .None)
+    let expansion = Linear.new(decoder_oracle_parameter[5, 4](&model, names[4], weights, &offset, group))
+    let contraction = Linear.new(decoder_oracle_parameter[4, 5](&model, names[5], weights, &offset, group))
+    PreNormTransformerBlock.new(attention, norm1: norm1, norm2: norm2, expansion: expansion, contraction: contraction, activation: .Gelu)
+}
+
+fn decoder_oracle_record(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], tokens: Embedding, positions: Parameter, first: PreNormTransformerBlock[2], second: PreNormTransformerBlock[2], norm: LayerNorm, output: Linear, ids: [UInt32; 3]) -> Value where carries(graph), carries(graph.identity) {
+    let embedding = tokens.forward(&graph, bindings, ids.as_slice()).unwrap()
+    let hidden = &graph.add(embedding, bindings.resolve(positions).unwrap()).unwrap()
+    let scale = &graph.input([Float32(1.0 / Float64(2.0).sqrt())].as_slice(), []).unwrap()
+    let one = first.forward(&graph, bindings, hidden, scale, time: 3, windows: 1).unwrap()
+    let two = second.forward(&graph, bindings, one, scale, time: 3, windows: 1).unwrap()
+    let normalized = norm.forward(&graph, bindings, two).unwrap()
+    output.forward(&graph, bindings, normalized).unwrap()
+}
+
+test "two block decoder agrees with independent Float64 logits and every finite difference" {
+    let weights = decoder_oracle_weights()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    for tied in [true, false] {
+        defer var model = Parameters.new()
+        var offset = UInt64(0)
+        defer let tokens = Embedding.new(decoder_oracle_parameter[4, 4](&model, "tokens", weights, &offset, group))
+        defer let positions = decoder_oracle_parameter[3, 4](&model, "positions", weights, &offset, group)
+        defer let first = decoder_oracle_layer(&model, ["0.norm1", "0.qkv", "0.project", "0.norm2", "0.up", "0.down"], weights, &offset, group)
+        defer let second = decoder_oracle_layer(&model, ["1.norm1", "1.qkv", "1.project", "1.norm2", "1.up", "1.down"], weights, &offset, group)
+        defer let norm = LayerNorm.new(0.25, gain: .Some(decoder_oracle_parameter[1, 4](&model, "final.norm", weights, &offset, group)), bias: .None)
+        defer let output = Linear.new(
+            if tied {
+                &model.tie_parameter("output", *tokens.weight()).unwrap()
+            } else {
+                decoder_oracle_parameter[4, 4](&model, "output", weights, &offset, group)
+            },
+        )
+        let unique = if tied {
+            UInt64(256)
+        } else {
+            272
+        }
+        testing.assert_eq(offset, unique, "fixture canonical scalar count")?
+        testing.assert_eq(model.find("tokens") == model.find("output"), tied, "fixture tying")?
+        for batch in UInt64(0)..2 {
+            let ids = if batch == 0 {
+                [UInt32(1), 1, 2]
+            } else {
+                [UInt32(2), 0, 2]
+            }
+            let labels = if batch == 0 {
+                [UInt32(1), 2, 3]
+            } else {
+                [UInt32(0), 2, 1]
+            }
+            var alternate = copy(ids)
+            alternate[2] = (alternate[2] + 1) % 4
+            var scope = GraphScope.new()
+            defer var graph = &scope.record(numerics: .Strict, matrix_arithmetic: .Some(.Strict))
+            defer let bindings = model.bind(&graph).unwrap()
+            let logits = decoder_oracle_record(&graph, bindings, tokens, positions, first, second, norm, output, ids)
+            let changed = decoder_oracle_record(&graph, bindings, tokens, positions, first, second, norm, output, alternate)
+            let loss = &graph.cross_entropy(logits, labels.as_slice()).unwrap()
+            let first_row = &graph.slice(logits, [UInt64(0), 0], [UInt64(1), 4]).unwrap()
+            let first_loss = &graph.cross_entropy(first_row, [labels[0]].as_slice()).unwrap()
+            let expected = decoder_oracle_logits(weights, ids, tied)
+            let actual = graph.values(logits, [UInt64(3), 4]).unwrap()
+            let future = graph.values(changed, [UInt64(3), 4]).unwrap()
+            for row in UInt64(0)..3 {
+                for channel in UInt64(0)..4 {
+                    let index = row * 4 + channel
+                    testing.assert((Float64(actual[index]) - expected[row][channel]).abs() <= 0.000002, "decoder Float64 logit differs")?
+                    if row < 2 {
+                        testing.assert_eq(actual[index].to_bits(), future[index].to_bits(), "future token changed causal prefix")?
+                    }
+                }
+            }
+            testing.assert((Float64(graph.values(loss, []).unwrap()[0]) - decoder_oracle_loss(weights, ids, labels, tied)).abs() <= 0.000002, "decoder Float64 loss differs")?
+            {
+                defer let prefix_gradients = graph.backward(first_loss).unwrap()
+                let positional = prefix_gradients.value_slice(graph, bindings.resolve(positions).unwrap(), [UInt64(3), 4]).unwrap()
+                for index in UInt64(4)..12 {
+                    testing.assert(positional[index] == 0.0, "causal adjoint reached a future position")?
+                }
+            }
+            defer let gradients = graph.backward(loss).unwrap()
+            // Preserve the independent historical perturbation and tolerance.
+            let step = Float64(0.0000152587890625)
+            var perturbed = copy(weights)
+            var scalar = UInt64(0)
+            for slot in UInt64(0)..model.length() {
+                let parameter = model.at(slot).unwrap()
+                let gradient = gradients.value_slice(graph, bindings.resolve(*parameter).unwrap(), parameter.shape()).unwrap()
+                for value in gradient {
+                    perturbed[scalar] = weights[scalar] + step
+                    let upper = decoder_oracle_loss(perturbed, ids, labels, tied)
+                    perturbed[scalar] = weights[scalar] - step
+                    let lower = decoder_oracle_loss(perturbed, ids, labels, tied)
+                    perturbed[scalar] = weights[scalar]
+                    let slope = (upper - lower) / (2.0 * step)
+                    testing.assert((Float64(*value) - slope).abs() <= 0.000002, "decoder parameter differs from Float64 finite difference")?
+                    scalar += 1
+                }
+            }
+            testing.assert_eq(scalar, unique, "finite differences omitted a canonical scalar")?
+        }
+    }
+    .Ok(())
+}

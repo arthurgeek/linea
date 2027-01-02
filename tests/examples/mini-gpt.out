@@ -1,2 +1,22 @@
-Training: 80 bytes, 2 windows of 64 transitions. First pair: 102 -> 111.
-Validation: 71 bytes, 1 window of 64 transitions. First pair: 105 -> 110.
+usage: mini-gpt <command> [options]
+
+Train, evaluate and generate with one configurable causal decoder.
+
+commands:
+  train <corpus> <checkpoint>       Train or continue a model and save its checkpoint.
+  evaluate <checkpoint> <corpus>    Evaluate a model on a compatible corpus.
+  generate <checkpoint> <prompt>    Generate a continuation from a checkpoint.
+  describe <checkpoint>             Inspect archived architecture and execution identity.
+  help                              display this help message
+
+options:
+  --device <value>                  cpu, gpu, metal, vulkan or auto
+  --numerics <value>                accelerated or strict
+  --matrix-arithmetic <value>       accelerated or strict
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+
+choices:
+  --device: cpu, gpu, metal, vulkan, auto
+  --numerics: strict, accelerated
+  --matrix-arithmetic: strict, accelerated

@@ -30,7 +30,7 @@ fn compare(device: gpu.Device, length: UInt64) -> Bool {
             let start = time.Instant.now()
             let pending = match mode {
                 0 => gpu.submit_map(source, shift).unwrap().then_reduce_map(0.0, transform, combine).unwrap(),
-                1 => gpu.submit_map(source, shift).unwrap().then_map(transform).unwrap().then_reduce_map(0.0, identity, combine).unwrap(),
+                1 => gpu.submit_map(source, shift).unwrap().map(transform).unwrap().then_reduce_map(0.0, identity, combine).unwrap(),
                 _ => gpu.prepare_map(source, shift).unwrap().then_reduce_map(0.0, transform, combine).unwrap().submit().unwrap(),
             }
             defer let result = pending.wait().unwrap()

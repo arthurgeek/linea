@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+ --> tests/borrow_storage/shaped_matrix_keeps_owner.lin:7:5
+  |
+7 |     matrix.release()
+  |     ^^^^^^ keep this place available until the last use of its observation
+8 |     UInt8(array.dimensions()[0])
+  |           ----- the observation is still used here

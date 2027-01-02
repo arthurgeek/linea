@@ -898,6 +898,10 @@ refused`, and reports `1 passed, 0 failed`. Quote a filter that holds spaces,
 as any shell argument: `--filter "the port"`. A filter that matches no test
 says so, and the command succeeds.
 
+To inspect the same selection without running it, use
+`linea emit-mlir --tests --filter refused ports.lin`. The compiler checks
+the whole source before selecting the tests and the code they call.
+
 A filter is matched against the name as the report spells it, and the report
 writes a `.` inside a test's name as `\.`, so that it is not read as the dot
 before a module's directory. Save this as `rounding.lin`:
@@ -972,6 +976,8 @@ missing prerequisite; allocation, submission and computation errors fail tests.
   an inherent `impl`, or inside a trait, beside the operation it tests.
 - `test trap` marks a test that must stop the program.
 - `linea test --filter TEXT` runs only the tests whose names hold `TEXT`.
+- `linea test std --shard 2/4` compiles and runs the second of four groups
+  in report order. With `--filter`, the runner divides only the matching tests.
 - `testing.each_allocation_failure(allocator, body, is_refusal)` refuses each
   allocation in turn and checks that every one is handled.
 - `testing.TestAllocator.open(backing, fail_at: .Some(n))` counts what its

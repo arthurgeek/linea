@@ -1,0 +1,947 @@
+import std.mem
+import std.tensor
+import std.task
+import std.testing
+
+pub alias Numerics = tensor.Numerics
+
+/// Owns the identity of one live recording. Its loan prevents a second
+/// recording from sharing the identity while the first or its values live.
+@opaque
+struct GraphScope {
+    marker: [UInt8; 1],
+}
+
+impl GraphScope {
+    pub fn new() -> Self {
+        .{ marker = [UInt8(0)] }
+    }
+
+    /// Create an eager graph, or record only shapes for later resident replay.
+    pub fn record(inout self: Self, planning: Bool = false, workers: task.Policy = .Sequential, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, numerics: Numerics = .Accelerated, training: Bool = true) -> Graph where borrows(self) {
+        let tape: tensor.GradientTape[Float32, 2] = if planning {
+            tensor.GradientTape.plan_only(matrix_arithmetic, numerics: numerics)
+        } else {
+            tensor.GradientTape.new_with_policy(workers, matrix_arithmetic, numerics: numerics)
+        }
+        .{ tape, identity = self.marker.as_slice(), generation = 0, training }
+    }
+}
+
+/// A graph-associated value. The borrowed marker belongs to the graph
+/// scope, independently of the tape's mutable buffers.
+@(opaque, copyable, derive(Release))
+struct Value {
+    identity: mem.Slice[UInt8],
+    generation: UInt64,
+    node: UInt64,
+}
+
+@(opaque, linear, derive(Release))
+struct Graph {
+    tape: tensor.GradientTape[Float32, 2],
+    identity: mem.Slice[UInt8],
+    generation: UInt64,
+    training: Bool,
+}
+
+impl Graph {
+    /// Training and inference are distinct recordings of the same module.
+    pub fn training(self: Self) -> Bool {
+        self.training
+    }
+
+    pub fn numerics(self: Self) -> Numerics {
+        self.tape.numerics()
+    }
+
+    /// GELU under the recording's numerical contract.
+    pub fn gelu(inout self: Self, input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let node = &self.tape.gelu(source)?
+        .Ok(self.wrap(node))
+    }
+
+    fn wrap(self: Self, node: UInt64) -> Value where carries(self.identity) {
+        .{ identity = copy(self.identity), generation = self.generation, node }
+    }
+
+    /// For advanced replay and binding inspection, resolve a value to its
+    /// current tape node. Foreign or expired values answer UnknownNode.
+    pub fn node_id(self: Self, value: Value) -> Result[UInt64, tensor.GradientError] {
+        if !self.identity.same_storage(value.identity) || self.generation != value.generation {
+            return .Err(.UnknownNode)
+        }
+        .Ok(value.node)
+    }
+
+    /// Inspect or bind a compiled recording through the existing tensor APIs.
+    pub fn recording(self: Self) -> borrow tensor.GradientTape[Float32, 2] where borrows(self) {
+        borrow self.tape
+    }
+
+    /// Explicitly import a current recording's node number for low-level
+    /// binding adapters. Ordinary layer composition uses Value directly.
+    pub fn value_at(self: Self, node: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let _ = self.tape.node_shape(node)?
+        .Ok(self.wrap(node))
+    }
+
+    /// Preserve the tape's allocated capacity and expire its old values.
+    pub fn reset(inout self: Self) -> Result[(), tensor.GradientError] {
+        if self.generation == UInt64.max {
+            return .Err(.UnknownNode)
+        }
+        self.generation += 1
+        &self.tape.reset()
+        .Ok(())
+    }
+
+    pub fn input[let rank: UInt64](inout self: Self, values: mem.Slice[Float32], shape: [UInt64; rank]) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let node = &self.tape.input_slice(values, shape)?
+        .Ok(self.wrap(node))
+    }
+
+    /// Record an input's geometry without retaining its primal values.
+    /// Only a planning graph admits a shape-only input. Compiled callers
+    /// must provide the corresponding authoritative values at execution.
+    pub fn input_shape(inout self: Self, shape: [UInt64; 2]) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let node = &self.tape.input_shape(shape)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn shape(self: Self, value: Value) -> Result[[UInt64; 2], tensor.GradientError] {
+        self.tape.node_shape(self.node_id(value)?)
+    }
+
+    pub fn add(inout self: Self, left: Value, right: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let a = self.node_id(left)?
+        let b = self.node_id(right)?
+        let node = &self.tape.binary_broadcast(a, b, .Add)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn subtract(inout self: Self, left: Value, right: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let a = self.node_id(left)?
+        let b = self.node_id(right)?
+        let node = &self.tape.binary_broadcast(a, b, .Subtract)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn mean(inout self: Self, input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let node = &self.tape.mean_axes_keep_dims(source, [UInt64(0), 1])?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn multiply(inout self: Self, left: Value, right: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let a = self.node_id(left)?
+        let b = self.node_id(right)?
+        let node = &self.tape.binary_broadcast(a, b, .Multiply)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn project(inout self: Self, input: Value, weight: Value, bias: Option[Value] = .None) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let rows = self.node_id(weight)?
+        let offset: Option[UInt64] = match read bias {
+            Some(value) => .Some(self.node_id(value)?),
+            None => .None,
+        }
+        let node = linear_layer(&self.tape, source, rows, bias: offset)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn activation(inout self: Self, input: Value, activation: tensor.GradientActivation) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let node = &self.tape.activate(source, activation)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn dropout(inout self: Self, input: Value, rule: tensor.Dropout, key: tensor.RandomKey) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        if !self.training {
+            return .Ok(self.wrap(source))
+        }
+        let node = &self.tape.dropout(source, rule, key)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn slice(inout self: Self, input: Value, origin: [UInt64; 2], extent: [UInt64; 2]) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let node = &self.tape.slice(source, origin, extent)?
+        .Ok(self.wrap(node))
+    }
+
+    /// Exchange the two row dimensions in each consecutive group of
+    /// outer × inner rows. The feature columns stay together.
+    pub fn swap_row_groups(inout self: Self, input: Value, outer: UInt64, inner: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let node = &self.tape.swap_row_groups(source, outer, inner)?
+        .Ok(self.wrap(node))
+    }
+
+    /// Gather rows from an existing recorded value using the same indexed
+    /// binding as Embedding. This also admits independently indexed
+    /// position tables and other non-token lookup data.
+    pub fn gather_rows(inout self: Self, table: Value, ids: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let input = self.node_id(table)?
+        let node = &self.tape.gather_rows(input, ids)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn position_rows(inout self: Self, input: Value, windows: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(input)?
+        let node = repeat_position_rows(&self.tape, source, windows)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn causal_attention[let heads: UInt64](inout self: Self, joined: Value, scale: Value, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        &self.causal_attention_dynamic(joined, scale, heads, time, windows, head_width, dropout: dropout, softmax: softmax)
+    }
+
+    pub fn causal_attention_dynamic(inout self: Self, joined: Value, scale: Value, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(joined)?
+        let factor = self.node_id(scale)?
+        let node = causal_self_attention_dynamic(
+            &self.tape,
+            source,
+            factor,
+            heads,
+            time,
+            windows,
+            head_width,
+            dropout: if self.training {
+                dropout
+            } else {
+                .None
+            },
+            softmax: softmax,
+        )?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn causal_projected_attention[let heads: UInt64](inout self: Self, query: Value, key: Value, value: Value, scale: Value, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        &self.causal_projected_attention_dynamic(query, key, value, scale, heads, time, windows, head_width, dropout: dropout, softmax: softmax)
+    }
+
+    pub fn causal_projected_attention_dynamic(inout self: Self, query: Value, key: Value, value: Value, scale: Value, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let q = self.node_id(query)?
+        let k = self.node_id(key)?
+        let v = self.node_id(value)?
+        let factor = self.node_id(scale)?
+        let node = causal_projected_attention_dynamic(
+            &self.tape,
+            q,
+            k,
+            v,
+            factor,
+            heads,
+            time,
+            windows,
+            head_width,
+            dropout: if self.training {
+                dropout
+            } else {
+                .None
+            },
+            softmax: softmax,
+        )?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn cross_entropy(inout self: Self, logits: Value, labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.node_id(logits)?
+        let node = &self.tape.mean_cross_entropy(source, 1, labels)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn values[let rank: UInt64](self: Self, value: Value, shape: [UInt64; rank]) -> Result[mem.Slice[Float32], tensor.GradientError] where borrows(.Ok: self) {
+        self.tape.value_slice(self.node_id(value)?, shape)
+    }
+
+    pub fn backward(self: Self, loss: Value) -> Result[Gradients, tensor.GradientError] where carries(.Ok: self.identity) {
+        let gradients = self.tape.backward(self.node_id(loss)?)?
+        .Ok(.{ values = gradients, identity = copy(self.identity), generation = .Some(self.generation) })
+    }
+
+    /// Allocate reusable adjoint storage associated with this recording scope.
+    pub fn gradients_workspace(self: Self) -> Gradients where carries(self.identity) {
+        .{ values = tensor.Gradients.new(), identity = copy(self.identity), generation = .None }
+    }
+
+    /// Reuse a scope's gradient storage through successive graph generations.
+    /// Failed evaluation by its owning scope makes the values unavailable.
+    /// A foreign scope cannot modify the workspace or invalidate its results.
+    pub fn backward_into(self: Self, loss: Value, inout result: Gradients) -> Result[(), tensor.GradientError] {
+        if !self.identity.same_storage(result.identity) {
+            return .Err(.UnknownNode)
+        }
+        result.generation = .None
+        self.tape.backward_into(self.node_id(loss)?, &result.values)?
+        result.generation = .Some(self.generation)
+        .Ok(())
+    }
+
+    pub fn compile(self: Self, output: Value) -> Result[CompiledGraph, tensor.GradientError] where carries(.Ok: self.identity) {
+        let program = self.tape.matrix_program(self.node_id(output)?)?
+        .Ok(.{ program, identity = copy(self.identity), generation = self.generation, parameters = mem.Vec.new() })
+    }
+}
+
+/// Eager adjoints retain the recording identity independently of the tape.
+@(opaque, linear, derive(Release))
+struct Gradients {
+    values: tensor.Gradients[Float32, 2],
+    identity: mem.Slice[UInt8],
+    generation: Option[UInt64],
+}
+
+impl Gradients {
+    pub fn value_slice[let rank: UInt64](self: Self, graph: Graph, value: Value, shape: [UInt64; rank]) -> Result[mem.Slice[Float32], tensor.GradientError] where borrows(.Ok: self) {
+        if !self.identity.same_storage(graph.identity) || self.generation != .Some(graph.generation) {
+            return .Err(.UnknownNode)
+        }
+        self.values.value_slice(graph.node_id(value)?, shape)
+    }
+
+    /// Explicit escape to the lower-level tape API.
+    pub fn into_gradients(sink self: Self) -> tensor.Gradients[Float32, 2] where carries() {
+        let { values, identity: _, generation: _ } = self
+        values
+    }
+}
+
+/// A compiled program tied to the recording and its canonical parameter order.
+@(opaque, linear, derive(Release))
+struct CompiledGraph {
+    program: tensor.MatrixProgram,
+    identity: mem.Slice[UInt8],
+    generation: UInt64,
+    parameters: mem.Vec[UInt64],
+}
+
+impl CompiledGraph {
+    fn matches(self: Self, graph: Graph) -> Bool {
+        self.identity.same_storage(graph.identity) && self.generation == graph.generation
+    }
+
+    pub fn program(self: Self) -> borrow tensor.MatrixProgram where borrows(self) {
+        borrow self.program
+    }
+
+    /// The low-level program has no recording identity. Use this only with
+    /// independently validated input and output bindings.
+    pub fn into_program(sink self: Self) -> tensor.MatrixProgram where carries() {
+        let { program, identity: _, generation: _, parameters } = self
+        parameters.release()
+        program
+    }
+}
+
+/// A projection may share its weight with another layer. Reusing the same
+/// graph value accumulates one adjoint into that parameter.
+/// A reusable output-major projection. Its persistent parameter names and
+/// logical shapes are checked against the current recording's bindings.
+@(opaque, derive(Release))
+struct Linear {
+    weight: Parameter,
+    bias: Option[Parameter],
+}
+
+impl Linear {
+    pub fn new(sink weight: Parameter) -> Self {
+        .{ weight, bias = .None }
+    }
+
+    pub fn with_bias(sink weight: Parameter, sink bias: Parameter) -> Self {
+        .{ weight, bias = .Some(bias) }
+    }
+
+    /// Declare an output-major projection with inferred fixed dimensions.
+    /// The optional second declaration is rolled back on failure.
+    pub fn from_rows[let inputs: UInt64, let outputs: UInt64](inout parameters: Parameters, name: Str, weights: [[Float32; inputs]; outputs], bias: [Float32; outputs], group: tensor.ParameterGroup) -> Result[Self, tensor.GradientError] {
+        if name.length() == 0 {
+            return .Err(.Shape)
+        }
+        Linear.from_scope_rows(&parameters, name, weights, bias, group)
+    }
+
+    // Only specifications may select the active scope using an empty name.
+    fn from_scope_rows[let inputs: UInt64, let outputs: UInt64](inout parameters: Parameters, name: Str, weights: [[Float32; inputs]; outputs], bias: [Float32; outputs], group: tensor.ParameterGroup) -> Result[Self, tensor.GradientError] {
+        if inputs == 0 || outputs == 0 {
+            return .Err(.Shape)
+        }
+        defer let weight_name = parameters.layer_parameter_name(name, "weight")?
+        defer let bias_name = parameters.layer_parameter_name(name, "bias")?
+        let before = parameters.length()
+        defer let weight = &parameters.register_owned_rows(weight_name, weights, group)?
+        let offset = &parameters.register_owned_rows(bias_name, [copy(bias)], group) else |error| {
+            &parameters.entries.truncate(before)
+            &parameters.weights.truncate(before)
+            return .Err(error)
+        }
+        .Ok(Linear.with_bias(weight, offset))
+    }
+
+    /// Initialize deterministic weights from an explicit random key and
+    /// zero the biases. The caller chooses fan scaling and a stream per layer.
+    pub fn seeded[let inputs: UInt64, let outputs: UInt64](inout parameters: Parameters, name: Str, key: tensor.RandomKey, initializer: tensor.Initializer, group: tensor.ParameterGroup) -> Result[Self, tensor.GradientError] {
+        Linear.from_rows(&parameters, name, initializer.matrix[outputs, inputs](key), mem.filled[Float32, outputs](0.0), group)
+    }
+
+    pub fn weight(self: Self) -> borrow Parameter where borrows(self) {
+        borrow self.weight
+    }
+
+    pub fn bias(self: Self) -> Option[borrow Parameter] where borrows(.Some: self) {
+        match read self.bias {
+            Some(value) => .Some(borrow value),
+            None => .None,
+        }
+    }
+
+    pub fn forward[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let weight = parameters.resolve(self.weight)?
+        let bias: Option[Value] = match read self.bias {
+            Some(value) => .Some(parameters.resolve(value)?),
+            None => .None,
+        }
+        &graph.project(input, weight, bias: bias)
+    }
+}
+
+@(opaque, derive(Release))
+struct Embedding {
+    weight: Parameter,
+}
+
+impl Embedding {
+    pub fn new(sink weight: Parameter) -> Self {
+        .{ weight }
+    }
+
+    pub fn weight(self: Self) -> borrow Parameter where borrows(self) {
+        borrow self.weight
+    }
+
+    pub fn forward[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], ids: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph.identity) {
+        let table = parameters.resolve(self.weight)?
+        &graph.gather_rows(table, ids)
+    }
+}
+
+@derive(Release)
+enum AttentionProjections {
+    Packed(Linear),
+    Separate(Linear, Linear, Linear),
+}
+
+/// A recorded projection before the attention operation. Packed layouts
+/// retain their single projection; separate layouts keep independent values.
+@(copyable, derive(Release))
+pub enum AttentionProjectionValues {
+    Packed(Value),
+    Separate(Value, Value, Value),
+}
+
+impl AttentionProjectionValues {
+    /// Expose token-major query, key and value rows from this recording.
+    /// A packed projection still performs a single linear operation; the
+    /// cache selects the three recorded column ranges from that value.
+    pub fn split(self: Self, inout graph: Graph) -> Result[(Value, Value, Value), tensor.GradientError] where carries(.Ok: graph.identity) {
+        match read self {
+            Packed(joined) => {
+                let node = graph.node_id(joined)?
+                let dimensions = graph.tape.node_shape(node)?
+                if dimensions[0] == 0 || dimensions[1] == 0 || dimensions[1] % 3 != 0 {
+                    return .Err(.Shape)
+                }
+                let shape = [dimensions[0], dimensions[1] / 3]
+                let q = packed_attention_projection(&graph.tape, node, shape, 0)?
+                let k = packed_attention_projection(&graph.tape, node, shape, 1)?
+                let v = packed_attention_projection(&graph.tape, node, shape, 2)?
+                .Ok((graph.wrap(q), graph.wrap(k), graph.wrap(v)))
+            },
+            Separate(q, k, v) => {
+                let shape = graph.shape(q)?
+                if shape[0] == 0 || shape[1] == 0 || graph.shape(k)? != shape || graph.shape(v)? != shape {
+                    return .Err(.Shape)
+                }
+                .Ok((graph.value_at(graph.node_id(q)?)?, graph.value_at(graph.node_id(k)?)?, graph.value_at(graph.node_id(v)?)?))
+            },
+        }
+    }
+}
+
+/// A reusable causal attention layer. Its projection storage is
+/// output-major; the semantic attention operation owns head arrangement.
+@(opaque, derive(Release))
+struct CausalSelfAttention[phantom let heads: UInt64] {
+    projections: AttentionProjections,
+    output: Linear,
+    head_width: UInt64,
+    head_count: UInt64,
+}
+
+/// Runtime-head specialization. Static layers retain their declared count.
+pub alias DynamicCausalSelfAttention = CausalSelfAttention[0]
+
+impl[let heads: UInt64] CausalSelfAttention[heads] {
+    pub fn new(sink qkv: Linear, sink output: Linear, head_width: UInt64) -> Self {
+        .{ projections = .Packed(qkv), output, head_width, head_count = heads }
+    }
+
+    pub fn separate(sink query: Linear, sink key: Linear, sink value: Linear, sink output: Linear, head_width: UInt64) -> Self {
+        .{ projections = .Separate(query, key, value), output, head_width, head_count = heads }
+    }
+
+    /// Observe the three separately owned projections when this layer uses
+    /// separate storage. Packed attention keeps a single projection.
+    pub fn separate_projections(self: Self) -> Option[(borrow Linear, borrow Linear, borrow Linear)] where borrows(.Some: self) {
+        match read self.projections {
+            Separate(query, key, value) => .Some((borrow query, borrow key, borrow value)),
+            Packed(_) => .None,
+        }
+    }
+
+    pub fn output_projection(self: Self) -> borrow Linear where borrows(self) {
+        borrow self.output
+    }
+
+    /// A compiled model may share one scale value across its attention layers.
+    pub fn forward[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], input: Value, scale: Value, time: UInt64, windows: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let (output, _) = self.forward_projected(&graph, parameters, input, scale, time, windows, dropout: dropout, softmax: softmax)?
+        .Ok(output)
+    }
+
+    /// Preserve the recorded projection values for callers selecting
+    /// resident inference observations, while constructing the same forward
+    /// computation and output projection as the ordinary layer.
+    pub fn forward_projected[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], input: Value, scale: Value, time: UInt64, windows: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[(Value, AttentionProjectionValues), tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let projected = self.project(&graph, parameters, input)?
+        let features = self.attend(&graph, projected, scale, time, windows, dropout: dropout, softmax: softmax)?
+        let output = self.project_output(&graph, parameters, features)?
+        .Ok((output, projected))
+    }
+
+    /// The same projections used by full-sequence attention, exposed for
+    /// resident inference to select cache inputs or execute an append.
+    pub fn project[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], input: Value) -> Result[AttentionProjectionValues, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        match read self.projections {
+            Packed(qkv) => .Ok(.Packed(qkv.forward(&graph, parameters, input)?)),
+            Separate(query, key, value) => {
+                let q = query.forward(&graph, parameters, input)?
+                let k = key.forward(&graph, parameters, input)?
+                let v = value.forward(&graph, parameters, input)?
+                .Ok(.Separate(q, k, v))
+            },
+        }
+    }
+
+    /// Build the existing semantic attention operation over projections from
+    /// this recording, preserving the packed or separate physical layout.
+    pub fn attend(self: Self, inout graph: Graph, projected: AttentionProjectionValues, scale: Value, time: UInt64, windows: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        let nodes = self.attend_nodes(&graph, projected, scale, time, windows, dropout: dropout, softmax: softmax)?
+        .Ok(graph.wrap(nodes.output))
+    }
+
+    fn attend_nodes(self: Self, inout graph: Graph, projected: AttentionProjectionValues, scale: Value, time: UInt64, windows: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[tensor.AttentionNodes, tensor.GradientError] where carries(graph) {
+        let count = if heads == 0 {
+            self.head_count
+        } else {
+            heads
+        }
+        let factor = graph.node_id(scale)?
+        let active_dropout = if graph.training() {
+            copy(dropout)
+        } else {
+            .None
+        }
+        match read projected {
+            Packed(joined) => {
+                let source = graph.node_id(joined)?
+                packed_attention_nodes(
+                    &graph.tape,
+                    source,
+                    factor,
+                    count,
+                    time,
+                    windows,
+                    self.head_width,
+                    dropout: active_dropout,
+                    softmax: softmax,
+                )
+            },
+            Separate(query, key, value) => {
+                let q = graph.node_id(query)?
+                let k = graph.node_id(key)?
+                let v = graph.node_id(value)?
+                projected_attention_nodes(
+                    &graph.tape,
+                    q,
+                    k,
+                    v,
+                    factor,
+                    count,
+                    time,
+                    windows,
+                    self.head_width,
+                    dropout: active_dropout,
+                    softmax: softmax,
+                )
+            },
+        }
+    }
+
+    pub fn project_output[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], features: Value) -> Result[Value, tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        self.output.forward(&graph, parameters, features)
+    }
+}
+
+/// Construct a packed projection with validated runtime head geometry.
+pub fn dynamic_causal_attention(sink qkv: Linear, sink output: Linear, heads: UInt64, head_width: UInt64) -> Result[DynamicCausalSelfAttention, tensor.GradientError] {
+    defer let qkv = qkv
+    defer let output = output
+    let shape = attention_shape(heads, 1, 1, head_width)?
+    let width = shape[1]
+    let projected = qkv.weight().shape()
+    let restored = output.weight().shape()
+    if width > UInt64.max / 3 || projected[0] != width * 3 || projected[1] == 0 || restored[0] == 0 || restored[1] != width {
+        return .Err(.Shape)
+    }
+    .Ok(.{ projections = .Packed(qkv), output, head_width, head_count = heads })
+}
+
+/// Construct independent projections with validated runtime head geometry.
+pub fn dynamic_projected_attention(sink query: Linear, sink key: Linear, sink value: Linear, sink output: Linear, heads: UInt64, head_width: UInt64) -> Result[DynamicCausalSelfAttention, tensor.GradientError] {
+    defer let query = query
+    defer let key = key
+    defer let value = value
+    defer let output = output
+    let shape = attention_shape(heads, 1, 1, head_width)?
+    let width = shape[1]
+    let projected = query.weight().shape()
+    let restored = output.weight().shape()
+    if projected[0] != width || projected[1] == 0 || key.weight().shape() != projected || value.weight().shape() != projected || restored[0] == 0 || restored[1] != width {
+        return .Err(.Shape)
+    }
+    .Ok(.{ projections = .Separate(query, key, value), output, head_width, head_count = heads })
+}
+
+@(opaque, derive(Release))
+struct LayerNorm {
+    epsilon: Float32,
+    gain: Option[Parameter],
+    bias: Option[Parameter],
+}
+
+impl LayerNorm {
+    pub fn new(epsilon: Float32, sink gain: Option[Parameter], sink bias: Option[Parameter]) -> Self {
+        .{ epsilon, gain, bias }
+    }
+
+    /// Construct a normalization without owned affine parameter handles.
+    pub fn without_affine(epsilon: Float32) -> Self {
+        LayerNorm.new(epsilon, gain: .None, bias: .None)
+    }
+
+    pub fn gain(self: Self) -> Option[borrow Parameter] where borrows(.Some: self) {
+        match read self.gain {
+            Some(value) => .Some(borrow value),
+            None => .None,
+        }
+    }
+
+    pub fn bias(self: Self) -> Option[borrow Parameter] where borrows(.Some: self) {
+        match read self.bias {
+            Some(value) => .Some(borrow value),
+            None => .None,
+        }
+    }
+
+    pub fn forward[A: Allocator](self: Self, inout graph: Graph, parameters: ParameterBindings[A], input: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph.identity) {
+        let source = graph.node_id(input)?
+        let gain: Option[UInt64] = match read self.gain {
+            Some(value) => .Some(graph.node_id(parameters.resolve(value)?)?),
+            None => .None,
+        }
+        let bias: Option[UInt64] = match read self.bias {
+            Some(value) => .Some(graph.node_id(parameters.resolve(value)?)?),
+            None => .None,
+        }
+        let node = layer_norm(&graph.tape, source, self.epsilon, gain: gain, bias: bias)?
+        .Ok(graph.wrap(node))
+    }
+}
+
+test "packed QKV cache projections preserve token-major ranges and graph identity" {
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    let packed = &graph.input([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0].as_slice(), [UInt64(2), 6]).unwrap()
+    let projected = AttentionProjectionValues.Packed(packed)
+    let (q, k, v) = projected.split(&graph).unwrap()
+    let shape = [UInt64(2), 2]
+    testing.assert_eq(graph.values(q, shape).unwrap(), [Float32(1.0), 2.0, 7.0, 8.0].as_slice(), "query columns")?
+    testing.assert_eq(graph.values(k, shape).unwrap(), [Float32(3.0), 4.0, 9.0, 10.0].as_slice(), "key columns")?
+    testing.assert_eq(graph.values(v, shape).unwrap(), [Float32(5.0), 6.0, 11.0, 12.0].as_slice(), "value columns")?
+    let invalid = &graph.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    testing.assert(AttentionProjectionValues.Packed(copy(invalid)).split(&graph).is_err(), "nontriplet packed width admitted")?
+    testing.assert(AttentionProjectionValues.Separate(q, k, invalid).split(&graph).is_err(), "mismatched projection shape admitted")?
+    var other_scope = GraphScope.new()
+    defer var other = &other_scope.record()
+    testing.assert(projected.split(&other).is_err(), "foreign packed value admitted")
+}
+
+test "graph values reject foreign and expired recording identities" {
+    var first_scope = GraphScope.new()
+    var second_scope = GraphScope.new()
+    defer var first = &first_scope.record()
+    defer var second = &second_scope.record()
+    let a = &first.input([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let b = &second.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    testing.assert((&first.add(a, b)).is_err(), "foreign value accepted")?
+    let doubled = &first.add(a, a).unwrap()
+    testing.assert_eq(first.values(doubled, []).unwrap()[0], Float32(4.0), "same recording")?
+    &first.reset().unwrap()
+    let current = &first.input([Float32(7.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    testing.assert((&first.add(current, a)).is_err(), "expired value accepted at reused node")?
+    testing.assert_eq(first.values(current, []).unwrap()[0], Float32(7.0), "current value")
+}
+
+test "composed layers share persistent parameters across recordings" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.001).unwrap() }
+    defer var model = Parameters.new()
+    var storage: mem.Vec[Float32] = mem.Vec.new()
+    &storage.append_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice()).unwrap()
+    let _ = &model.register("tokens", [UInt64(2), 2], group, storage).unwrap()
+    let _ = &model.tie("output", "tokens").unwrap()
+    defer let embedding = Embedding.new(model.parameter("tokens").unwrap())
+    defer let output = Linear.new(model.parameter("output").unwrap())
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer var bindings = ParameterBindings.new()
+    for _ in UInt64(0)..2 {
+        &graph.reset().unwrap()
+        model.bind_into(&graph, &bindings).unwrap()
+        let input = embedding.forward(&graph, bindings, [UInt32(0)].as_slice()).unwrap()
+        let logits = output.forward(&graph, bindings, input).unwrap()
+        testing.assert_eq(graph.values(logits, [UInt64(1), 2]).unwrap(), [Float32(5.0), 11.0].as_slice(), "tied logits")?
+        let loss = &graph.cross_entropy(logits, [UInt32(1)].as_slice()).unwrap()
+        defer let gradients = graph.backward(loss).unwrap()
+        let weights = bindings.at(0).unwrap().value()
+        let delta = gradients.value_slice(graph, weights, [UInt64(2), 2]).unwrap()
+        testing.assert(delta[0].abs() > 0.0 && delta[2].abs() > 0.0, "both uses contribute to one gradient")?
+    }
+    defer var foreign = Parameters.new()
+    let _ = &foreign.register("unrelated", [UInt64(2), 2], group, mem.Vec.filled(4, Float32(1.0)).unwrap()).unwrap()
+    &graph.reset().unwrap()
+    defer let other = foreign.bind(&graph).unwrap()
+    testing.assert(embedding.forward(&graph, other, [UInt32(0)].as_slice()).is_err(), "same-shaped foreign parameter accepted")
+}
+
+test "eager gradients reject foreign and expired recordings" {
+    var scope = GraphScope.new()
+    var other_scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer var other = &other_scope.record()
+    let first = &graph.input([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let foreign = &other.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let output = &graph.multiply(first, first).unwrap()
+    defer let gradients = graph.backward(output).unwrap()
+    testing.assert_eq(gradients.value_slice(graph, first, [UInt64(1), 1]).unwrap()[0], Float32(4.0), "local derivative")?
+    testing.assert(gradients.value_slice(other, foreign, [UInt64(1), 1]).is_err(), "foreign gradient accepted")?
+    &graph.reset().unwrap()
+    let current = &graph.input([Float32(5.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    testing.assert(gradients.value_slice(graph, current, [UInt64(1), 1]).is_err(), "expired gradient accepted")
+}
+
+test "persistent affine layer uses rectangular output-major weights and checked bias" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.001).unwrap() }
+    defer var model = Parameters.new()
+    var weights: mem.Vec[Float32] = mem.Vec.new()
+    &weights.append_slice([Float32(2.0), 1.0, -1.0, 3.0, 0.5, -2.0].as_slice()).unwrap()
+    var bias: mem.Vec[Float32] = mem.Vec.new()
+    &bias.append_slice([Float32(1.0), -1.0, 0.25].as_slice()).unwrap()
+    let _ = &model.register("weight", [UInt64(3), 2], group, weights).unwrap()
+    let _ = &model.register("bias", [UInt64(1), 3], group, bias).unwrap()
+    defer let projection = Linear.with_bias(model.parameter("weight").unwrap(), model.parameter("bias").unwrap())
+    defer let incorrect = Linear.with_bias(model.parameter("weight").unwrap(), model.parameter("weight").unwrap())
+    for planning in [false, true] {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: planning)
+        defer let bindings = model.bind(&graph).unwrap()
+        let features = &graph.input([Float32(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
+        let output = projection.forward(&graph, bindings, features).unwrap()
+        testing.assert_eq(graph.shape(output).unwrap(), [UInt64(2), 3], "output-major shape")?
+        if !planning {
+            testing.assert_eq(graph.values(output, [UInt64(2), 3]).unwrap(), [Float32(5.0), 4.0, -3.25, 11.0, 8.0, -6.25].as_slice(), "rectangular projection")?
+        }
+        testing.assert(incorrect.forward(&graph, bindings, features).is_err(), "invalid bias binding accepted")?
+        let loss = &graph.cross_entropy(output, [UInt32(1), 2].as_slice()).unwrap()
+        defer let compiled = bindings.compile(graph, loss).unwrap()
+        testing.assert(bindings.gradient_slot(graph, compiled, 0).is_ok(), "weight gradient omitted")?
+        testing.assert(bindings.gradient_slot(graph, compiled, 1).is_ok(), "bias gradient omitted")?
+    }
+}
+
+test "graph planning preserves explicit and default matrix arithmetic" {
+    var scope = GraphScope.new()
+    defer var default_graph = &scope.record(planning: true)
+    testing.assert_eq(default_graph.numerics(), Numerics.Accelerated, "default graph numerics")?
+    let input = &default_graph.input([Float32(1.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let default_program = default_graph.compile(input).unwrap()
+    testing.assert_eq(default_program.program().arithmetic(), tensor.MatrixArithmetic.Accelerated, "default planned policy")?
+    for policy in [tensor.MatrixArithmetic.Strict, tensor.MatrixArithmetic.Accelerated] {
+        var explicit_scope = GraphScope.new()
+        defer var graph = &explicit_scope.record(planning: true, matrix_arithmetic: .Some(policy))
+        let value = &graph.input([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+        defer let compiled = graph.compile(value).unwrap()
+        testing.assert_eq(compiled.program().arithmetic(), policy, "explicit planned policy")?
+    }
+}
+
+test "graph numerics record inherited operations and independent overrides" {
+    for numerics in [Numerics.Strict, .Accelerated] {
+        let accelerated = numerics == .Accelerated
+        for overridden in [false, true] {
+            let selected = accelerated != overridden
+            let matrix: tensor.MatrixArithmetic = if selected {
+                .Accelerated
+            } else {
+                .Strict
+            }
+            let softmax: tensor.SoftmaxArithmetic = if selected {
+                .Accelerated
+            } else {
+                .Strict
+            }
+            var scope = GraphScope.new()
+            defer var graph = &scope.record(
+                planning: true,
+                numerics: numerics,
+                matrix_arithmetic: if overridden {
+                    .Some(matrix)
+                } else {
+                    .None
+                },
+            )
+            defer let parameters = ParameterBindings.new()
+            defer let norm = LayerNorm.without_affine(0.00001)
+            let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+            let input = &graph.input(values.as_slice(), [UInt64(2), 3]).unwrap()
+            let features = norm.forward(&graph, parameters, input).unwrap()
+            let activated = &graph.gelu(features).unwrap()
+            let scale = &graph.input([Float32(1.0)].as_slice(), []).unwrap()
+            let attended = &graph.causal_attention[1](
+                activated,
+                scale,
+                2,
+                1,
+                1,
+                softmax: if overridden {
+                    .Some(softmax)
+                } else {
+                    .None
+                },
+            ).unwrap()
+            defer let compiled = graph.compile(attended).unwrap()
+            testing.assert_eq(graph.numerics(), numerics, "graph policy changed")?
+            testing.assert_eq(compiled.program().arithmetic(), matrix, "matrix policy")?
+            var saw_normalization = false
+            var saw_activation = false
+            var saw_softmax = false
+            var saw_adjoint = false
+            let program = compiled.program()
+            for index in UInt64(0)..program.steps().length() {
+                match copy(program.steps()[index].operation) {
+                    LayerNorm(_) => {
+                        saw_normalization = true
+                    },
+                    Activate((kind, _)) => {
+                        testing.assert(match kind { GeluAccelerated => accelerated, Gelu => !accelerated, _ => false }, "GELU must inherit graph policy")?
+                        saw_activation = true
+                    },
+                    AcceleratedMaskedRowSoftmax(_) => {
+                        testing.assert(selected, "unexpected accelerated softmax")?
+                        saw_softmax = true
+                    },
+                    Softmax(_) => {
+                        testing.assert(!selected, "unexpected ordered softmax")?
+                        saw_softmax = true
+                    },
+                    SoftmaxBackward((_, _, _, policy)) => {
+                        testing.assert(policy == softmax, "softmax adjoint policy")?
+                        saw_adjoint = true
+                    },
+                    _ => (),
+                }
+            }
+            testing.assert(saw_normalization && saw_activation && saw_softmax && saw_adjoint, "compiled graph omitted numerical evidence")?
+        }
+    }
+    .Ok(())
+}
+
+test "gradient workspace reuses adjoints across resets and rejects invalid results" {
+    var scope = GraphScope.new()
+    var foreign_scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer var foreign = &foreign_scope.record()
+    defer var gradients = graph.gradients_workspace()
+    let first = &graph.input([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let outside = &foreign.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    testing.assert(gradients.value_slice(graph, first, []).is_err(), "uncomputed workspace yielded values")?
+    let loss = &graph.add(first, first).unwrap()
+    graph.backward_into(loss, &gradients).unwrap()
+    testing.assert_eq(gradients.value_slice(graph, first, []).unwrap()[0], Float32(2.0), "tied input adjoint")?
+    testing.assert(foreign.backward_into(outside, &gradients).is_err(), "foreign graph reused a workspace")?
+    testing.assert_eq(gradients.value_slice(graph, first, []).unwrap()[0], Float32(2.0), "foreign evaluation invalidated the owner's gradients")?
+    testing.assert(graph.backward_into(outside, &gradients).is_err(), "foreign output accepted by owner")?
+    testing.assert(gradients.value_slice(graph, first, []).is_err(), "owner's failed evaluation exposed the previous gradients")?
+    graph.backward_into(loss, &gradients).unwrap()
+    let nonscalar = &graph.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    testing.assert(graph.backward_into(nonscalar, &gradients).is_err(), "non-scalar unseeded backward accepted")?
+    testing.assert(gradients.value_slice(graph, first, []).is_err(), "invalid loss exposed prior gradients")?
+    &graph.reset().unwrap()
+    let second = &graph.input([Float32(4.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    testing.assert(gradients.value_slice(graph, second, []).is_err(), "previous generation was visible")?
+    graph.backward_into(second, &gradients).unwrap()
+    testing.assert_eq(gradients.value_slice(graph, second, []).unwrap()[0], Float32(1.0), "second adjoint")?
+    testing.assert(graph.backward_into(first, &gradients).is_err(), "expired output accepted")?
+    testing.assert(gradients.value_slice(graph, second, []).is_err(), "failed evaluation exposed prior gradients")
+}
+
+test "linear declaration infers dimensions and rolls back a conflicting bias" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.05).unwrap() }
+    defer var parameters = Parameters.new()
+    defer let existing = &parameters.register_rows("conflict.bias", [[Float32(0.0), 0.0]], group).unwrap()
+    let weights = [[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let bias = [Float32(0.5), -0.5]
+    defer let refused = Linear.from_rows(&parameters, "conflict", weights, bias, group)
+    testing.assert(refused.is_err(), "colliding bias")?
+    testing.assert_eq(parameters.length(), UInt64(1), "partial weight publication")?
+    testing.assert(parameters.find("conflict.weight").is_none(), "rolled back name")?
+    defer let layer = Linear.from_rows(&parameters, "valid", weights, bias, group).unwrap()
+    testing.assert_eq(parameters.values(1).unwrap(), weights.as_slice().flatten(), "output-major weights")?
+    testing.assert_eq(parameters.values(2).unwrap(), bias.as_slice(), "bias values")?
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = parameters.bind(&graph).unwrap()
+    let input = &graph.input([Float32(1.0), 0.0, 2.0].as_slice(), [UInt64(1), 3]).unwrap()
+    let result = layer.forward(&graph, bindings, input).unwrap()
+    testing.assert_eq(graph.values(result, [UInt64(1), 2]).unwrap(), [Float32(7.5), 15.5].as_slice(), "inferred projection dimensions")
+}
+
+test "seeded linear declarations use deterministic independent streams" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.05).unwrap() }
+    let key = tensor.RandomKey.from_seed(42)
+    let initializer = tensor.Initializer.xavier(3, 2, .Uniform).unwrap()
+    defer var parameters = Parameters.new()
+    defer let first = Linear.seeded[3, 2](&parameters, "first", key, initializer, group).unwrap()
+    defer let second = Linear.seeded[3, 2](&parameters, "second", key, initializer, group).unwrap()
+    defer let third = Linear.seeded[3, 2](&parameters, "third", key.with_stream(1), initializer, group).unwrap()
+    testing.assert_eq(parameters.values(0).unwrap(), parameters.values(2).unwrap(), "same key")?
+    testing.assert(parameters.values(0).unwrap() != parameters.values(4).unwrap(), "independent stream")?
+    testing.assert_eq(parameters.values(1).unwrap(), [Float32(0.0), 0.0].as_slice(), "zero biases")
+}

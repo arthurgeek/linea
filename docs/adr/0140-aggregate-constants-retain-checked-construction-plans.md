@@ -1,6 +1,6 @@
 # 140. Aggregate constants retain shared data and checked construction plans
 
-Status: Accepted — 2026-09-21; materialization clause superseded by [0178](0178-a-constant-is-a-static-place.md); unit-expression clause superseded by [0188](0188-the-unit-value-is-written-as-its-type.md)
+Status: Accepted — 2026-09-21; materialization clause superseded by [0178](0178-a-constant-is-a-static-place.md); unit-expression clause superseded by [0188](0188-the-unit-value-is-written-as-its-type.md); float exclusion superseded by [0420](0420-floating-literal-constants-retain-checked-bits.md)
 
 Extends [0020](0020-a-constant-expression-is-defined.md),
 [0059](0059-one-table-answers-both-questions-about-a-constant-expression.md)

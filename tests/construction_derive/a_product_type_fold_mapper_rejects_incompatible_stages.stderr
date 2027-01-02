@@ -1,0 +1,22 @@
+error[T-Bound]: `Built` requires `Stage`, and `pipeline.Chain[pipeline.Label, pipeline.Scale]` does not implement it
+   --> tests/construction_derive/a_product_type_fold_mapper_rejects_incompatible_stages/main.lin:3:27
+    |
+3   | @derive(Release, pipeline.StageSpec)
+    |                           ^^^^^^^^^ implement it for that type in `pipeline`, or drop the bound
+6   |     last: pipeline.ScaleSpec,
+    |     ---- the code was generated for this field
+   ::: tests/construction_derive/a_product_type_fold_mapper_rejects_incompatible_stages/pipeline/pipeline.lin
+135 |     type Built = reflect.product.fold[Chain, BuiltOf[reflect.component.Type]]
+    |                                       ----- generated from this template code for `Invalid.last`
+error[T-Equal]: `L.Output` must be the same type as `R.Input`, and here they are `String[mem.SystemAllocator]` and `UInt8`
+   --> tests/construction_derive/a_product_type_fold_mapper_rejects_incompatible_stages/main.lin:3:27
+    |
+3   | @derive(Release, pipeline.StageSpec)
+    |                           ^^^^^^^^^ both sides of the equality must settle to one type
+6   |     last: pipeline.ScaleSpec,
+    |     ---- the code was generated for this field
+   ::: tests/construction_derive/a_product_type_fold_mapper_rejects_incompatible_stages/pipeline/pipeline.lin
+117 | pub fn compose[L: Stage, R: Stage](sink first: L, sink next: R) -> Chain[L, R] where L.Output == R.Input, carries(first, ...
+    |                                                                                      ------------------- required by this `where` clause
+147 |                     |previous, field| {
+    |                                       - generated from this template code for `Invalid.last`

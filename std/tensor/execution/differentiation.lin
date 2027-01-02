@@ -1,0 +1,687 @@
+import std.gpu
+import std.mem
+import std.tensor
+import std.testing
+
+/// A value belongs to one objective recording. Its marker is independent
+/// of the tape's storage, so growing the tape cannot invalidate the value.
+@(opaque, copyable, derive(Release))
+struct ObjectiveValue {
+    identity: mem.Slice[UInt8],
+    node: UInt64,
+}
+
+/// Only scalar reductions can be returned from a typed objective.
+@(opaque, copyable, derive(Release))
+struct ScalarValue {
+    value: ObjectiveValue,
+}
+
+@(opaque, linear, derive(Release))
+struct ObjectiveGraph {
+    tape: tensor.GradientTape[Float32, 2],
+    identity: mem.Slice[UInt8],
+}
+
+impl ObjectiveGraph {
+    fn wrap(self: Self, node: UInt64) -> ObjectiveValue where carries(self.identity) {
+        .{ identity = copy(self.identity), node }
+    }
+
+    fn resolve(self: Self, value: ObjectiveValue) -> Result[UInt64, tensor.GradientError] {
+        if !self.identity.same_storage(value.identity) {
+            return .Err(.UnknownNode)
+        }
+        .Ok(value.node)
+    }
+
+    pub fn subtract(inout self: Self, left: ObjectiveValue, right: ObjectiveValue) -> Result[ObjectiveValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let a = self.resolve(left)?
+        let b = self.resolve(right)?
+        let node = &self.tape.binary_broadcast(a, b, .Subtract)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn square(inout self: Self, input: ObjectiveValue) -> Result[ObjectiveValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(input)?
+        let node = &self.tape.binary(source, source, .Multiply)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn mean(inout self: Self, input: ObjectiveValue) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(input)?
+        let node = &self.tape.mean_axes_keep_dims(source, [UInt64(0), 1])?
+        .Ok(.{ value = self.wrap(node) })
+    }
+
+    pub fn sum(inout self: Self, input: ObjectiveValue) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(input)?
+        let node = &self.tape.sum(source)?
+        .Ok(.{ value = self.wrap(node) })
+    }
+
+    pub fn gather_rows(inout self: Self, input: ObjectiveValue, indices: mem.Slice[UInt32]) -> Result[ObjectiveValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(input)?
+        let node = &self.tape.gather_rows(source, indices)?
+        .Ok(self.wrap(node))
+    }
+
+    pub fn cross_entropy(inout self: Self, logits: ObjectiveValue, labels: mem.Slice[UInt32]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: self.identity) {
+        let source = self.resolve(logits)?
+        let node = &self.tape.mean_cross_entropy(source, 1, labels)?
+        .Ok(.{ value = self.wrap(node) })
+    }
+}
+
+impl Context {
+    /// Record a scalar objective and return its value and selected gradient
+    /// in the context's execution domain. The callback cannot forge a node ID.
+    /// The last axis supplies columns. Leading axes are grouped into rows,
+    /// with a scalar represented by a single cell. The gradient retains the
+    /// input's logical dimensions. Outside rank two, all inputs must have
+    /// identical dimensions so flattening cannot change broadcast semantics.
+    pub fn differentiate[let count: UInt64, let rank: UInt64](self: Self, inputs: [borrow Array[Float32, rank]; count], wrt: UInt64, objective: fn(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; count]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph)) -> Result[(Array[Float32, 2], Array[Float32, rank]), ExecutionError] {
+        let record = [objective] |inout tape: tensor.GradientTape[Float32, 2], nodes: [UInt64; count]| -> Result[UInt64, tensor.GradientError] {
+            let marker = [UInt8(0)]
+            let empty: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+            let active = mem.replace(&tape, empty)
+            defer var graph = ObjectiveGraph { tape = active, identity = marker.as_slice() }
+            var values: [ObjectiveValue; count] = mem.filled(graph.wrap(0))
+            for i in UInt64(0)..count {
+                values[i] = graph.wrap(nodes[i])
+            }
+            let scalar = objective(&graph, values)?
+            let root = graph.resolve(scalar.value)?
+            let ObjectiveGraph { tape: recorded, identity: _ } = graph
+            mem.replace(&tape, recorded).release()
+            .Ok(root)
+        }
+        self.differentiate_with(inputs, wrt, record)
+    }
+}
+
+// The public result stays in the selected domain. The same typed recording
+// callback runs on the eager CPU tape or on a shape-only resident tape.
+impl Context {
+    /// The raw tape permits CPU-only operations. A resident request whose
+    /// reachable graph cannot be compiled returns Gradient(UnsupportedDerivative)
+    /// without downloading the inputs or evaluating the objective on the host.
+    pub fn value_and_grad[let count: UInt64](self: Self, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]) -> Result[(Array[Float32, 2], Array[Float32, 2]), ExecutionError] {
+        self.differentiate_with(inputs, wrt, objective)
+    }
+
+    fn differentiate_with[let count: UInt64, let rank: UInt64, F: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]](self: Self, inputs: [borrow Array[Float32, rank]; count], wrt: UInt64, objective: F) -> Result[(Array[Float32, 2], Array[Float32, rank]), ExecutionError] {
+        if wrt >= count {
+            return .Err(.Gradient(.Shape))
+        }
+        if rank != 2 {
+            let shape = (*inputs[wrt]).dimensions()
+            for i in UInt64(0)..count {
+                if (*inputs[i]).dimensions() != shape {
+                    return .Err(.Shape)
+                }
+            }
+        }
+        match read self.device {
+            None => self.cpu_value_and_grad(inputs, wrt, objective),
+            Some(device) => self.device_value_and_grad(device, inputs, wrt, objective),
+        }
+    }
+
+    /// Return only the selected derivative, without observing the scalar on
+    /// the host. Both backends use the same recording callback.
+    pub fn grad[let count: UInt64](self: Self, inputs: [borrow Array[Float32, 2]; count], wrt: UInt64, objective: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]) -> Result[Array[Float32, 2], ExecutionError] {
+        let (value, derivative) = self.value_and_grad(inputs, wrt, objective)?
+        value.release()
+        .Ok(derivative)
+    }
+
+    fn cpu_value_and_grad[let count: UInt64, let rank: UInt64, F: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]](self: Self, inputs: [borrow Array[Float32, rank]; count], wrt: UInt64, objective: F) -> Result[(Array[Float32, 2], Array[Float32, rank]), ExecutionError] {
+        defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new_with_policy(.Sequential, .Some(self.arithmetic), numerics: self.numerics)
+        var nodes: [UInt64; count] = mem.filled(0)
+        for i in UInt64(0)..count {
+            match read *inputs[i] {
+                Host(value) => nodes[i] = &tape.input_slice(value.values(), objective_shape(value.dimensions())?)?,
+                Device(_, _) => return .Err(.DeviceMismatch),
+            }
+        }
+        let (value, derivative) = tensor.evaluate_scalar_objective(&tape, nodes, wrt, objective)?
+        defer let gradient = derivative.reshape((*inputs[wrt]).dimensions()) else |original| {
+            original.release()
+            return .Err(.Shape)
+        }
+        .Ok((.Host(tensor.matrix([[value]])?), .Host(gradient)))
+    }
+
+    fn device_value_and_grad[let count: UInt64, let rank: UInt64, F: fn(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; count]) -> Result[UInt64, tensor.GradientError]](self: Self, device: gpu.Device, inputs: [borrow Array[Float32, rank]; count], wrt: UInt64, objective: F) -> Result[(Array[Float32, 2], Array[Float32, rank]), ExecutionError] {
+        let instance = device.instance()
+        let selected = match read *inputs[wrt] {
+            Host(_) => return .Err(.DeviceMismatch),
+            Device(identity, value) => {
+                if identity != instance {
+                    return .Err(.DeviceMismatch)
+                }
+                borrow value
+            },
+        }
+        defer var tape = tensor.GradientTape.plan_only(.Some(self.arithmetic), numerics: self.numerics)
+        var nodes: [UInt64; count] = mem.filled(0)
+        for i in UInt64(0)..count {
+            match read *inputs[i] {
+                Host(_) => return .Err(.DeviceMismatch),
+                Device(identity, value) => {
+                    if identity != instance {
+                        return .Err(.DeviceMismatch)
+                    }
+                    nodes[i] = &tape.input_shape(objective_shape(value.dimensions())?)?
+                },
+            }
+        }
+        let root = tensor.record_scalar_objective(&tape, nodes, objective)?
+        let target = nodes[wrt]
+        let requested = [target]
+        let no_targets: [UInt64; 0] = []
+        let (program, indices, targets) = tape.recorded_matrix_training(
+            root,
+            if target > root {
+                no_targets.as_slice()
+            } else {
+                requested.as_slice()
+            },
+        )?
+        defer program.release()
+        defer indices.release()
+        defer targets.release()
+        defer let labels = gpu.bind_class_targets(device, program, targets.as_slice())?
+        let output = program.output()
+        let adjoint = program.gradient(target)
+        let retained = [output, copy(adjoint).unwrap_or(output)]
+        defer var pending: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2], mem.SystemAllocator] = mem.Vec.new()
+        &pending.reserve(program.binding_count())?
+        let steps = program.steps()
+        for slot in UInt64(0)..program.binding_count() {
+            let shape = copy(steps[slot].shape)
+            let bound = match copy(steps[slot].operation) {
+                Input(node) => {
+                    if node < count {
+                        match read *inputs[node] {
+                            Host(_) => return .Err(.DeviceMismatch),
+                            Device(_, value) => gpu.ready(value)?.reshape_or_release(shape)?,
+                        }
+                    } else {
+                        defer let constant = device.upload(tape.value_slice(node, shape)?, shape)?
+                        gpu.ready(constant)?
+                    }
+                },
+                Mask(_) => {
+                    defer let constant = device.upload(program.mask(slot).unwrap(), shape)?
+                    gpu.ready(constant)?
+                },
+                DropoutMask(site) => {
+                    let (rule, key) = site
+                    let generated = device.dropout_mask_pending(rule, key, shape)? else {
+                        return .Err(.Gradient(.Shape))
+                    }
+                    generated
+                },
+                _ => return .Err(.Gradient(.UnsupportedDerivative)),
+            }
+            &pending.push(bound).unwrap()
+        }
+        defer let seed = device.matrix([[Float32(1.0)]])?
+        defer let upstream = gpu.ready(seed)?
+        defer let selection = gpu.MatrixSelection.compile(program, retained.as_slice())?
+        defer var replay = selection.queue(pending, upstream, .Some(labels.as_slice()), indices.as_slice(), .None)?
+        defer let value = (&replay.take(output)).unwrap().wait()?
+        defer let gradient = match adjoint {
+            Some(slot) => {
+                let result = if slot == output {
+                    gpu.ready(value)?.wait()?
+                } else {
+                    (&replay.take(slot)).unwrap().wait()?
+                }
+                let shaped = result.reshape((*selected).dimensions()) else |original| {
+                    original.release()
+                    return .Err(.Shape)
+                }
+                shaped
+            },
+            None => gpu.map(*selected, zero_value)?,
+        }
+        replay.complete()?
+        .Ok((.Device(instance, value), .Device(instance, gradient)))
+    }
+}
+
+fn objective_shape[let rank: UInt64](shape: [UInt64; rank]) -> Result[[UInt64; 2], ExecutionError] {
+    var leading = copy(shape)
+    var columns = UInt64(1)
+    for axis in UInt64(0)..rank {
+        if axis + 1 == rank {
+            columns = shape[axis]
+            leading[axis] = 1
+        }
+    }
+    let rows = tensor.element_count(leading) else {
+        if columns == 0 {
+            return .Ok([UInt64(0), 0])
+        }
+        return .Err(.Shape)
+    }
+    .Ok([rows, columns])
+}
+
+fn zero_value(_value: Float32) -> Float32 where carries() {
+    0.0
+}
+
+fn square_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    &tape.binary(inputs[0], inputs[0], .Multiply)
+}
+
+fn matrix_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 2]) -> Result[UInt64, tensor.GradientError] {
+    let projected = &tape.matmul(inputs[1], inputs[0])?
+    &tape.sum(projected)
+}
+
+fn ignores_second(inout _tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 2]) -> Result[UInt64, tensor.GradientError] {
+    .Ok(inputs[0])
+}
+
+fn verify_function_derivatives(context: Context) -> Result[(), testing.Failure] {
+    defer let input = context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let (output, derivative) = context.value_and_grad([borrow input], 0, square_objective).unwrap()
+    defer output.release()
+    defer derivative.release()
+    defer let scalar = output.snapshot().unwrap()
+    defer let gradient = derivative.snapshot().unwrap()
+    testing.assert_eq(scalar.as_slice(), [Float32(9.0)].as_slice(), "square value")?
+    testing.assert_eq(gradient.as_slice(), [Float32(6.0)].as_slice(), "square derivative")?
+    defer let weights = context.input([Float32(2.0), 4.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let data = context.input([Float32(3.0), 5.0, 7.0, 11.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let (matrix_loss, weight_gradient) = context.value_and_grad([borrow weights, borrow data], 0, matrix_objective).unwrap()
+    defer matrix_loss.release()
+    defer weight_gradient.release()
+    defer let loss = matrix_loss.snapshot().unwrap()
+    defer let dx = weight_gradient.snapshot().unwrap()
+    testing.assert_eq(loss.as_slice(), [Float32(84.0)].as_slice(), "matrix objective")?
+    testing.assert_eq(dx.as_slice(), [Float32(10.0), 16.0].as_slice(), "matrix derivative")?
+    let (unchanged, zero) = context.value_and_grad([borrow input, borrow weights], 1, ignores_second).unwrap()
+    defer unchanged.release()
+    defer zero.release()
+    defer let zeros = zero.snapshot().unwrap()
+    testing.assert_eq(zeros.as_slice(), [Float32(0.0), 0.0].as_slice(), "disconnected derivative")
+}
+
+test "execution context recorded differentiation uses CPU tape" {
+    defer let context = Context.open(.Cpu).unwrap()
+    verify_function_derivatives(context)?
+    verify_sum_edges(context)?
+    verify_indexed_derivative(context)?
+    verify_paired_gathers(context)?
+    verify_objective_values(context)?
+    verify_binding_edges(context)
+}
+
+test "execution context recorded differentiation retains GPU inputs and results" {
+    defer let context = match Context.open(.Gpu) {
+        Ok(value) => value,
+        Err(Gpu(Unavailable)) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU device opening failed"),
+    }
+    verify_function_derivatives(context)?
+    verify_sum_edges(context)?
+    verify_indexed_derivative(context)?
+    verify_paired_gathers(context)?
+    verify_objective_values(context)?
+    verify_binding_edges(context)?
+    defer let host_context = Context.open(.Cpu).unwrap()
+    defer let host = host_context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let mixed = context.value_and_grad([borrow host], 0, square_objective)
+    testing.assert(match read mixed { Err(DeviceMismatch) => true, _ => false }, "resident gradient accepted mixed domain")?
+    defer let foreign_context = Context.open(.Gpu).unwrap()
+    defer let foreign = foreign_context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let wrong_instance = context.value_and_grad([borrow foreign], 0, square_objective)
+    testing.assert(match read wrong_instance { Err(DeviceMismatch) => true, _ => false }, "resident gradient accepted foreign instance")?
+    defer let input = context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let unsupported = context.value_and_grad([borrow input], 0, scan_objective)
+    testing.assert(match read unsupported { Err(Gradient(UnsupportedDerivative)) => true, _ => false }, "resident tape accepted unsupported scan")?
+    defer let after = input.snapshot().unwrap()
+    testing.assert_eq(after.as_slice(), [Float32(3.0)].as_slice(), "refused objective changed the input")
+}
+
+fn scan_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let scan = &tape.cumulative_sum(inputs[0], 1)?
+    &tape.sum(scan)
+}
+
+fn sum_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    &tape.sum(inputs[0])
+}
+
+fn constant_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let constant = &tape.input_slice([Float32(2.0)].as_slice(), [UInt64(1), 1])?
+    &tape.binary(inputs[0], constant, .Multiply)
+}
+
+fn detach_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    &tape.detach(inputs[0])
+}
+
+fn second_objective(inout _tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 2]) -> Result[UInt64, tensor.GradientError] {
+    .Ok(inputs[1])
+}
+
+fn dropout_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let rule = tensor.Dropout.new(0.5).unwrap()
+    let masked = &tape.dropout(inputs[0], rule, tensor.RandomKey.from_seed(42))?
+    &tape.sum(masked)
+}
+
+fn reset_objective(inout tape: tensor.GradientTape[Float32, 2], _inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    &tape.reset()
+    &tape.input_slice([Float32(10.0)].as_slice(), [UInt64(1), 1])
+}
+
+fn verify_sum_edges(context: Context) -> Result[(), testing.Failure] {
+    let terms = [[Float32(1e20), 1.0, -1e20, 3.0], [Float32.from_bits(1), Float32.from_bits(1), 0.0, 0.0], [Float32.from_bits(2147483648), Float32.from_bits(2147483648), 0.0, 0.0]]
+    let answers = [Float32(3.0).to_bits(), UInt32(2), UInt32(0)]
+    for index in UInt64(0)..terms.length() {
+        defer let input = context.input(terms[index].as_slice(), [UInt64(2), 2]).unwrap()
+        let (value, derivative) = context.value_and_grad([borrow input], 0, sum_objective).unwrap()
+        defer value.release()
+        defer derivative.release()
+        defer let total = value.snapshot().unwrap()
+        defer let dx = derivative.snapshot().unwrap()
+        testing.assert_eq(total[0].to_bits(), answers[index], "ordered whole sum bits")?
+        testing.assert_eq(dx.as_slice(), [Float32(1.0), 1.0, 1.0, 1.0].as_slice(), "whole sum derivative")?
+    }
+    let empty: [Float32; 0] = []
+    defer let input = context.input(empty.as_slice(), [UInt64(0), 3]).unwrap()
+    let (value, derivative) = context.value_and_grad([borrow input], 0, sum_objective).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let total = value.snapshot().unwrap()
+    defer let dx = derivative.snapshot().unwrap()
+    testing.assert_eq(total[0].to_bits(), UInt32(0), "empty sum")?
+    testing.assert_eq(derivative.dimensions(), [UInt64(0), 3], "empty derivative shape")?
+    testing.assert_eq(dx.length(), UInt64(0), "empty derivative storage")
+}
+
+fn verify_binding_edges(context: Context) -> Result[(), testing.Failure] {
+    defer let input = context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let (value, derivative) = context.value_and_grad([borrow input], 0, constant_objective).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let scalar = value.snapshot().unwrap()
+    defer let dx = derivative.snapshot().unwrap()
+    testing.assert_eq(scalar.as_slice(), [Float32(6.0)].as_slice(), "concrete leaf value")?
+    testing.assert_eq(dx.as_slice(), [Float32(2.0)].as_slice(), "concrete leaf derivative")?
+    defer let gradient_only = context.grad([borrow input], 0, constant_objective).unwrap()
+    defer let gradient_snapshot = gradient_only.snapshot().unwrap()
+    testing.assert_eq(gradient_snapshot.as_slice(), [Float32(2.0)].as_slice(), "gradient-only result")?
+    let (detached, zero) = context.value_and_grad([borrow input], 0, detach_objective).unwrap()
+    defer detached.release()
+    defer zero.release()
+    defer let detached_grad = zero.snapshot().unwrap()
+    testing.assert_eq(detached_grad.as_slice(), [Float32(0.0)].as_slice(), "detached derivative")?
+    let (second, unused) = context.value_and_grad([borrow input, borrow input], 0, second_objective).unwrap()
+    defer second.release()
+    defer unused.release()
+    defer let unused_gradient = unused.snapshot().unwrap()
+    testing.assert_eq(unused_gradient.as_slice(), [Float32(0.0)].as_slice(), "earlier disconnected derivative")?
+    let (same, direct) = context.value_and_grad([borrow input, borrow input], 1, second_objective).unwrap()
+    defer same.release()
+    defer direct.release()
+    defer let direct_gradient = direct.snapshot().unwrap()
+    testing.assert_eq(direct_gradient.as_slice(), [Float32(1.0)].as_slice(), "direct root derivative")?
+    defer let batch = context.input([Float32(1.0), 1.0, 1.0, 1.0].as_slice(), [UInt64(1), 4]).unwrap()
+    let (masked, masked_derivative) = context.value_and_grad([borrow batch], 0, dropout_objective).unwrap()
+    defer masked.release()
+    defer masked_derivative.release()
+    defer let actual_mask = masked_derivative.snapshot().unwrap()
+    let rule = tensor.Dropout.new(0.5).unwrap()
+    defer let expected = rule.mask_in(mem.system(), tensor.RandomKey.from_seed(42), [UInt64(1), 4]).unwrap().unwrap()
+    testing.assert_eq(actual_mask.as_slice(), expected.values(), "replayed dropout mask")?
+    defer let refused = context.value_and_grad([borrow input], 0, reset_objective)
+    testing.assert(match read refused { Err(Gradient(UnknownNode)) => true, _ => false }, "objective reset escaped identity validation")?
+
+    let (value, derivative) = context.value_and_grad([borrow batch], 0, log_sum_objective[1]).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let scalar = value.snapshot().unwrap()
+    defer let dx = derivative.snapshot().unwrap()
+    testing.assert_close(scalar[0], -4.0 * Float32(4.0).ln(), .NativeF32(0.00001), "log-softmax value")?
+    testing.assert_close(dx.as_slice(), [Float32(0.0), 0.0, 0.0, 0.0].as_slice(), .NativeF32(0.00001), "log-softmax derivative")?
+    defer let after = batch.snapshot().unwrap()
+    testing.assert_eq(after.as_slice(), [Float32(1.0), 1.0, 1.0, 1.0].as_slice(), "objective changed the input")?
+
+    // The low probabilities round to zero. The log probabilities must still
+    // be finite, including when the normalized axis is strided.
+    let logits = [Float32(1000.0), -1000.0, -1000.0, 1000.0]
+    defer let scores = context.input(logits.as_slice(), [UInt64(2), 2]).unwrap()
+    for objective in [log_sum_objective[0], log_sum_objective[1]] {
+        let (loss, gradient) = context.value_and_grad([borrow scores], 0, objective).unwrap()
+        defer loss.release()
+        defer gradient.release()
+        defer let total = loss.snapshot().unwrap()
+        defer let values = gradient.snapshot().unwrap()
+        testing.assert_eq(total[0], Float32(-4000.0), "centered log probability underflow")?
+        testing.assert_eq(values.as_slice(), [Float32(-1.0), 1.0, 1.0, -1.0].as_slice(), "log-softmax axis derivative")?
+    }
+    .Ok(())
+}
+
+fn log_sum_objective[let axis: UInt64](inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let logs = &tape.log_softmax(inputs[0], axis)?
+    &tape.sum(logs)
+}
+
+fn squared_error(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 2]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+    let error = &graph.subtract(inputs[0], inputs[1])?
+    let squared = &graph.square(error)?
+    &graph.mean(squared)
+}
+
+fn indexed_loss(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+    let rows = &graph.gather_rows(inputs[0], [UInt32(2), 0, 2].as_slice())?
+    &graph.cross_entropy(rows, [UInt32(1), 0, 1].as_slice())
+}
+
+fn foreign_objective(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+    let marker = [UInt8(0)]
+    defer var other = ObjectiveGraph { tape = tensor.GradientTape.new(), identity = marker.as_slice() }
+    // Node zero exists in both recordings. A numeric bounds check alone
+    // would accept the foreign value.
+    defer let local = tensor.matrix([[Float32(1.0), 2.0]]).unwrap()
+    let _ = &other.tape.input(local)?
+    let _ = &other.square(inputs[0])?
+    &graph.mean(inputs[0])
+}
+
+// The live gathers have the same length but different coordinates. Reversing
+// their construction order must not change how replay binds the derivatives.
+fn paired_gathers(inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1], reverse: Bool) -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+    let source = copy(inputs[0])
+    let _ = &graph.gather_rows(source, [UInt32(0), 0, 1].as_slice())?
+    let left = [UInt32(2), 0, 2]
+    let right = [UInt32(1), 1, 0]
+    let first = if reverse {
+        &graph.gather_rows(source, right.as_slice())?
+    } else {
+        &graph.gather_rows(source, left.as_slice())?
+    }
+    let _ = &graph.gather_rows(source, [UInt32(2), 2, 0].as_slice())?
+    let second = if reverse {
+        &graph.gather_rows(source, left.as_slice())?
+    } else {
+        &graph.gather_rows(source, right.as_slice())?
+    }
+    let difference = if reverse {
+        &graph.subtract(second, first)?
+    } else {
+        &graph.subtract(first, second)?
+    }
+    let squared = &graph.square(difference)?
+    &graph.sum(squared)
+}
+
+fn verify_paired_gathers(context: Context) -> Result[(), testing.Failure] {
+    defer let input = context.input([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 7.0].as_slice(), [UInt64(3), 2]).unwrap()
+    for reverse in [false, true] {
+        let (value, derivative) = if reverse {
+            context.differentiate(
+                [borrow input],
+                0,
+                |inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]| -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+                    paired_gathers(&graph, inputs, true)
+                },
+            ).unwrap()
+        } else {
+            context.differentiate(
+                [borrow input],
+                0,
+                |inout graph: ObjectiveGraph, inputs: [ObjectiveValue; 1]| -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+                    paired_gathers(&graph, inputs, false)
+                },
+            ).unwrap()
+        }
+        defer value.release()
+        defer derivative.release()
+        defer let loss = value.snapshot().unwrap()
+        defer let gradient = derivative.snapshot().unwrap()
+        // The row differences are [2, 3], [-2, -2] and [4, 5].
+        testing.assert_eq(loss.as_slice(), [Float32(62.0)].as_slice(), "paired gather loss")?
+        let expected = [Float32(-12.0), -14.0, 0.0, -2.0, 12.0, 16.0]
+        testing.assert_eq(gradient.as_slice(), expected.as_slice(), "paired gather adjoints")?
+    }
+    .Ok(())
+}
+
+fn verify_objective_values(context: Context) -> Result[(), testing.Failure] {
+    let empty: [Float32; 0] = []
+    let empty_shape = [UInt64.max, 2, 0, 3]
+    defer let batch = context.input(empty.as_slice(), empty_shape).unwrap()
+    let (sum, empty_gradient) = context.differentiate(
+        [borrow batch],
+        0,
+        |inout graph: ObjectiveGraph, values: [ObjectiveValue; 1]| -> Result[ScalarValue, tensor.GradientError] where carries(.Ok: graph) {
+            &graph.sum(values[0])
+        },
+    ).unwrap()
+    defer sum.release()
+    defer empty_gradient.release()
+    defer let observed = sum.snapshot().unwrap()
+    testing.assert_eq(observed.as_slice()[0], Float32(0.0), "empty ranked sum")?
+    testing.assert_eq(empty_gradient.dimensions(), empty_shape, "empty ranked gradient geometry")?
+    let shape = [UInt64(2), 1, 2]
+    let values = [Float32(2.0), -1.0, 4.0, 3.0]
+    defer let sequence = context.input(values.as_slice(), shape).unwrap()
+    defer let zeros = context.input([Float32(0.0), 0.0, 0.0, 0.0].as_slice(), shape).unwrap()
+    let (score, direction) = context.differentiate([borrow sequence, borrow zeros], 1, squared_error).unwrap()
+    defer score.release()
+    defer direction.release()
+    testing.assert_eq(direction.dimensions(), shape, "sequence gradient geometry")?
+    defer let scalar = score.snapshot().unwrap()
+    defer let gradient_values = direction.snapshot().unwrap()
+    testing.assert_eq(scalar.as_slice(), [Float32(7.5)].as_slice(), "sequence loss")?
+    testing.assert_eq(gradient_values.as_slice(), [Float32(-1.0), 0.5, -2.0, -1.5].as_slice(), "sequence derivative")?
+    defer let other_shape = context.input(values.as_slice(), [UInt64(1), 2, 2]).unwrap()
+    defer let mismatch = context.differentiate([borrow sequence, borrow other_shape], 0, squared_error)
+    testing.assert(match read mismatch { Err(Shape) => true, _ => false }, "accepted incompatible logical axes")?
+    defer let vector = context.input(values.as_slice(), [UInt64(4)]).unwrap()
+    defer let vector_target = context.input([Float32(0.0), 0.0, 0.0, 0.0].as_slice(), [UInt64(4)]).unwrap()
+    let (vector_loss, vector_derivative) = context.differentiate([borrow vector, borrow vector_target], 1, squared_error).unwrap()
+    defer vector_loss.release()
+    defer vector_derivative.release()
+    testing.assert_eq(vector_derivative.dimensions(), [UInt64(4)], "vector gradient geometry")?
+    defer let vector_values = vector_derivative.snapshot().unwrap()
+    testing.assert_eq(vector_values.as_slice(), gradient_values.as_slice(), "vector gradient")?
+    defer let prediction = context.input([Float32(2.0), -1.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let foreign = context.differentiate([borrow prediction], 0, foreign_objective)
+    testing.assert(match read foreign { Err(Gradient(UnknownNode)) => true, _ => false }, "accepted a value from another recording")?
+    defer let target = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let (value, derivative) = context.differentiate([borrow prediction, borrow target], 0, squared_error).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let loss = value.snapshot().unwrap()
+    defer let dx = derivative.snapshot().unwrap()
+    testing.assert_eq(loss.as_slice(), [Float32(5.0)].as_slice(), "typed scalar loss")?
+    testing.assert_eq(dx.as_slice(), [Float32(1.0), -3.0].as_slice(), "typed gradient")?
+    defer let table = context.input([Float32(0.0), 0.0, 0.0, 0.0, 0.0, 0.0].as_slice(), [UInt64(3), 2]).unwrap()
+    let (indexed, gradient) = context.differentiate([borrow table], 0, indexed_loss).unwrap()
+    defer indexed.release()
+    defer gradient.release()
+    defer let rows = gradient.snapshot().unwrap()
+    testing.assert_close(rows.as_slice()[4], Float32(1.0) / 3.0, .Absolute(0.00001), "typed indexed gradient")
+}
+
+fn indexed_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let _ = &tape.gather_rows(inputs[0], [UInt32(1)].as_slice())?
+    let rows = &tape.gather_rows(inputs[0], [UInt32(2), 0, 2].as_slice())?
+    &tape.mean_cross_entropy(rows, 1, [UInt32(1), 0, 1].as_slice())
+}
+
+fn verify_indexed_derivative(context: Context) -> Result[(), testing.Failure] {
+    defer let input = context.input([Float32(0.0), 0.0, 0.0, 0.0, 0.0, 0.0].as_slice(), [UInt64(3), 2]).unwrap()
+    let (value, derivative) = context.value_and_grad([borrow input], 0, indexed_objective).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let loss = value.snapshot().unwrap()
+    defer let actual = derivative.snapshot().unwrap()
+    testing.assert_close(loss.as_slice()[0], Float32(2.0).ln(), .Absolute(0.00001), "indexed mean loss")?
+    let expected = [Float32(-1.0) / 6.0, 1.0 / 6.0, 0.0, 0.0, 1.0 / 3.0, -1.0 / 3.0]
+    testing.assert_eq(actual.length(), expected.length(), "indexed gradient shape")?
+    for i in UInt64(0)..expected.length() {
+        testing.assert_close(actual.as_slice()[i], expected[i], .Absolute(0.00001), "repeated row adjoint")?
+    }
+    .Ok(())
+}
+
+fn policy_objective(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    let scale: Float32 = if tape.numerics() == .Accelerated {
+        2.0
+    } else {
+        3.0
+    }
+    let coefficient = &tape.input_slice([scale].as_slice(), [UInt64(1), 1])?
+    let result = &tape.binary_broadcast(inputs[0], coefficient, .Multiply)?
+    &tape.sum(result)
+}
+
+fn verify_context_policy(context: Context, numerics: tensor.Numerics) -> Result[(), testing.Failure] {
+    defer let input = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let (value, derivative) = context.value_and_grad([borrow input], 0, policy_objective).unwrap()
+    defer value.release()
+    defer derivative.release()
+    defer let result = value.snapshot().unwrap()
+    defer let gradient = derivative.snapshot().unwrap()
+    let expected: Float32 = if numerics == .Accelerated {
+        2.0
+    } else {
+        3.0
+    }
+    testing.assert_eq(context.numerics(), numerics, "execution policy")?
+    testing.assert_eq(result.as_slice(), [3.0 * expected].as_slice(), "callback sees inherited policy")?
+    testing.assert_eq(gradient.as_slice(), [expected, expected].as_slice(), "derivative sees inherited policy")
+}
+
+test "CPU function differentiation inherits numerical execution policy" {
+    for numerics in [tensor.Numerics.Strict, .Accelerated] {
+        defer let context = Context.open(.Cpu, arithmetic: .Some(.Accelerated), numerics: numerics).unwrap()
+        verify_context_policy(context, numerics)?
+    }
+    .Ok(())
+}
+
+test "resident function differentiation inherits numerical execution policy" {
+    for numerics in [tensor.Numerics.Strict, .Accelerated] {
+        defer let context = match Context.open(.Gpu, arithmetic: .Some(.Accelerated), numerics: numerics) {
+            Ok(value) => value,
+            Err(Gpu(Unavailable)) => return .Err(testing.skip("GPU device unavailable")),
+            Err(_) => return testing.assert(false, "GPU device opening failed"),
+        }
+        verify_context_policy(context, numerics)?
+    }
+    .Ok(())
+}

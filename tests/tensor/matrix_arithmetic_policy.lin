@@ -1,0 +1,45 @@
+import std.tensor
+
+fn main() -> UInt8 {
+    let a = Float32.from_bits(1065353217)
+    let b = Float32.from_bits(1065353214)
+    defer let left = tensor.matrix([[Float32(-1.0), a]]).unwrap()
+    defer let right = tensor.matrix([[Float32(1.0)], [b]]).unwrap()
+    defer let strict = left.matmul(right, policy: .Strict).unwrap()
+    defer let accelerated = left.matmul(right, policy: .Accelerated).unwrap()
+    defer let default_result = left.matmul(right).unwrap()
+    if strict.values()[0].to_bits() != 0 {
+        return 1
+    }
+    // The admitted evaluation family allows cancellation rounding to differ.
+    if accelerated.values()[0].abs() > 0.000001 || default_result.values()[0].abs() > 0.000001 {
+        return 2
+    }
+    let smallest = Float32.from_bits(1)
+    defer let tiny = tensor.matrix([[smallest]]).unwrap()
+    defer let one = tensor.matrix([[Float32(1.0)]]).unwrap()
+    defer let exceptional = tiny.matmul(one, policy: .Accelerated).unwrap()
+    if exceptional.values()[0].to_bits() != 1 {
+        return 3
+    }
+    let infinity = Float32.from_bits(2139095040)
+    defer let infinite = tensor.matrix([[infinity]]).unwrap()
+    defer let zero = tensor.matrix([[Float32(0.0)]]).unwrap()
+    defer let invalid = infinite.matmul(zero, policy: .Accelerated).unwrap()
+    if invalid.values()[0].to_bits() != 2143289344 {
+        return 4
+    }
+    let empty: [Float32; 0] = []
+    defer let no_left = tensor.from_slice(empty.as_slice(), [UInt64(2), 3, 0]).unwrap()
+    defer let no_right = tensor.from_slice(empty.as_slice(), [UInt64(2), 0, 4]).unwrap()
+    defer let empty_result = no_left.batched_matmul(no_right, policy: .Accelerated).unwrap()
+    if empty_result.dimensions() != [UInt64(2), 3, 4] {
+        return 5
+    }
+    for i in UInt64(0)..24 {
+        if empty_result.values()[i].to_bits() != 0 {
+            return 6
+        }
+    }
+    0
+}

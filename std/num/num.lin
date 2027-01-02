@@ -101,6 +101,24 @@ impl Multiplicative for UInt64 {
     }
 }
 
+// The low word of a product modulo 2^64. Each limb product fits in
+// UInt64, and only the low 32 bits of each cross term can contribute.
+internal fn low_product(a: UInt64, b: UInt64) -> UInt64 {
+    let mask = UInt64(4294967295)
+    let left = a & mask
+    let right = b & mask
+    let product = left * right
+    let cross = ((a >> 32) * right & mask) + (left * (b >> 32) & mask)
+    ((product >> 32) + cross) << 32 | (product & mask)
+}
+
+test "low product preserves carries and discards overflow" {
+    testing.assert_eq(low_product(UInt64.max, UInt64.max), UInt64(1), "two full words")?
+    testing.assert_eq(low_product(UInt64.max, 2), UInt64.max - 1, "overflow at the high limb")?
+    testing.assert_eq(low_product(4294967296, 4294967296), UInt64(0), "high limbs only")?
+    testing.assert_eq(low_product(4294967295, 4294967295), UInt64.max - 8589934590, "carry from the low limb")?
+}
+
 impl Additive for Int8 {
     fn zero() -> Int8 {
         0

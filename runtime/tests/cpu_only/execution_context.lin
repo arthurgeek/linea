@@ -1,0 +1,56 @@
+import std.gpu
+import std.mem
+import std.nn
+import std.tensor
+import std.tensor.execution
+
+fn square(inout tape: tensor.GradientTape[Float32, 2], inputs: [UInt64; 1]) -> Result[UInt64, tensor.GradientError] {
+    &tape.binary(inputs[0], inputs[0], .Multiply)
+}
+
+fn indexed_inference() -> Bool {
+    defer let device: Option[gpu.Device] = .None
+    defer var model = nn.Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05, weight_decay: 0.0).unwrap()
+    let table = &model.register_rows("table", [[Float32(1.0), 2.0], [3.0, 4.0]], group).unwrap()
+    defer let embedding = nn.Embedding.new(table)
+    let held = borrow embedding
+    var forward = inout [held] |inout graph: nn.Graph, bindings: nn.ParameterBindings[mem.SystemAllocator], indices: mem.Slice[UInt32], _labels: mem.Slice[UInt32]| -> Result[nn.Value, tensor.GradientError] where carries(.Ok: graph) {
+        (*held).forward(&graph, bindings, indices)
+    }
+    let first = [UInt32(0), 1]
+    let labels: [UInt32; 0] = []
+    defer var inference = nn.IndexedInference.prepare(device, model, first.as_slice(), labels.as_slice(), &forward).unwrap()
+    defer let result = &inference.run(device, [UInt32(1), 0].as_slice(), labels.as_slice()).unwrap()
+    inference.output_shape() == [UInt64(2), 2] && result.values() == [Float32(3.0), 4.0, 1.0, 2.0].as_slice()
+}
+
+fn main() -> Result[UInt8, execution.ExecutionError] {
+    for request in [execution.DeviceRequest.Gpu, .Metal, .Vulkan] {
+        match execution.Context.open(request) {
+            Err(Gpu(Unavailable)) => (),
+            Err(_) => return .Ok(1),
+            Ok(context) => {
+                context.release()
+                return .Ok(2)
+            },
+        }
+    }
+    defer let context = execution.Context.open(.Auto)?
+    if context.is_gpu() || context.execution_identity().is_some() {
+        return .Ok(3)
+    }
+    defer let input = context.input([Float32(3.0)].as_slice(), [UInt64(1), 1])?
+    let (value, derivative) = context.value_and_grad([borrow input], wrt: 0, objective: square)?
+    defer value.release()
+    defer derivative.release()
+    defer let y = value.snapshot()?
+    defer let dy = derivative.snapshot()?
+    .Ok(
+        if y[0] == 9.0 && dy[0] == 6.0 && indexed_inference() {
+            0
+        } else {
+            4
+        },
+    )
+}

@@ -1,0 +1,4 @@
+Heat diffusion: 255 interior cells, 4 steps
+First four temperatures: [20.2500, 20.0000, 19.7500, 20.0000]
+Mean temperature: 20.0000
+All temperatures match the discrete analytic solution.

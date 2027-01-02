@@ -1,0 +1,13 @@
+alias Wrap[A] = [A; 1]
+
+trait Packed {
+    type Layout
+}
+
+template impl Packed where reflect.target: struct {
+    type Layout = reflect.product.fold[Wrap, reflect.component.Type]
+}
+
+fn main() -> UInt8 {
+    0
+}

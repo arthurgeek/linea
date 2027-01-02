@@ -1,0 +1,105 @@
+import std.hash
+import std.mem
+import std.num
+import std.testing
+
+/// A window sampler counts accepted selections independently of the raw
+/// generator transitions. Its checkpoint validates internal consistency;
+/// proving the historical rejection count requires explicit offline replay.
+@(opaque, copyable, derive(Release))
+struct WindowSampler {
+    cursor: num.XorShift64,
+    accepted: UInt64,
+}
+
+impl WindowSampler {
+    pub fn new(seed: UInt64) -> Option[Self] {
+        let cursor = num.XorShift64.new(seed)?
+        .Some(.{ cursor, accepted = 0 })
+    }
+
+    /// Restore in logarithmic time. The caller must additionally check the
+    /// saved word, digest and accepted count against the training clock.
+    pub fn restore(seed: UInt64, draws: UInt64, accepted: UInt64) -> Option[Self] {
+        if accepted > draws || (accepted == 0 && draws != 0) {
+            return .None
+        }
+        let cursor = num.XorShift64.at_draw(seed, draws)?
+        .Some(.{ cursor, accepted })
+    }
+
+    /// Reconstruct the exact number of rejected draws when the original
+    /// bound is known. This is an explicit offline operation, not part of
+    /// normal checkpoint load or resume.
+    pub fn replay(seed: UInt64, bound: UInt64, accepted: UInt64) -> Option[Self] {
+        if bound == 0 {
+            return .None
+        }
+        var cursor = num.XorShift64.new(seed)?
+        for _ in UInt64(0)..accepted {
+            let previous = cursor.draws()
+            let _ = &cursor.index(bound)?
+            if cursor.draws() <= previous {
+                return .None
+            }
+        }
+        .Some(.{ cursor, accepted })
+    }
+
+    pub fn state_word(self: Self) -> UInt64 {
+        self.cursor.state_word()
+    }
+
+    pub fn draws(self: Self) -> UInt64 {
+        self.cursor.draws()
+    }
+
+    pub fn accepted(self: Self) -> UInt64 {
+        self.accepted
+    }
+
+    /// Propose a packed batch and its new cursor together. Conservatively
+    /// refuse a request that could cross the raw word limit in its first
+    /// transitions. Also reject a wrap caused by additional rejected draws.
+    pub fn next_windows[T: Copyable + Owned, A: mem.Allocator, B: mem.Allocator](self: Self, source: mem.Slice[T], span: UInt64, inout inputs: mem.Vec[T, A], inout targets: mem.Vec[T, B]) -> Option[Self] {
+        if span == 0 {
+            return .None
+        }
+        let count = inputs.length() / span
+        if count > UInt64.max - self.draws() {
+            return .None
+        }
+        let cursor = self.cursor.next_windows(source, span, &inputs, &targets)?
+        if cursor.draws() < self.draws() + count {
+            return .None
+        }
+        .Some(.{ cursor, accepted = self.accepted + count })
+    }
+
+    /// Check the stored words against accidental corruption. This
+    /// digest is neither a signature nor evidence of the original draws.
+    pub fn integrity(self: Self, seed: UInt64, effective: UInt64, completed: UInt64) -> hash.DigestWords {
+        let words = [seed, effective, completed, self.draws(), self.state_word(), self.accepted]
+        var bytes: [UInt8; 48] = mem.filled(0)
+        for i in UInt64(0)..words.length() {
+            for j in UInt64(0)..8 {
+                bytes[8 * i + j] = UInt8((words[i] >> (8 * j)) & 255)
+            }
+        }
+        hash.DigestWords.from_digest(hash.sha256(bytes.as_slice()).unwrap())
+    }
+}
+
+test "window sampler separates accepted selections and raw cursor transitions" {
+    let sampler = WindowSampler.new(1337).unwrap()
+    let source: [UInt32; 94] = mem.filled(0)
+    defer var inputs = mem.Vec.filled(256, UInt32(0)).unwrap()
+    defer var targets = mem.Vec.filled(256, UInt32(0)).unwrap()
+    let after = sampler.next_windows(source.as_slice(), 4, &inputs, &targets).unwrap()
+    testing.assert_eq(after.accepted(), UInt64(64), "accepted windows")?
+    testing.assert_eq(after.draws(), UInt64(64), "raw transition count")?
+    testing.assert(WindowSampler.restore(1337, 63, 64).is_none(), "too few raw transitions")?
+    testing.assert(WindowSampler.restore(1337, 1, 0).is_none(), "nonzero cursor at zero updates")?
+    let full = WindowSampler.restore(1337, UInt64.max, 64).unwrap()
+    testing.assert(full.next_windows(source.as_slice(), 4, &inputs, &targets).is_none(), "sampling crossed the representable count")
+}

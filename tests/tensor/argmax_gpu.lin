@@ -157,7 +157,8 @@ impl tensor.Storage[Float32] for MismatchedStorage {
         .Err(.Shape)
     }
 
-    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: tensor.MatrixArithmetic) -> Result[Self, Self.Error] {
+        let _ = borrow policy
         let _ = borrow self
         let _ = borrow right
         let _ = (rows, inner, columns)

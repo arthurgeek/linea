@@ -1,0 +1,350 @@
+import std.mem
+import std.testing
+
+internal trait Element: Copyable + Release {
+    fn dtype() -> Str where carries()
+
+    fn encode_bits(self: Self) -> UInt64
+
+    fn decode_bits(bits: UInt64) -> Self where carries()
+}
+
+impl Element for Float32 {
+    fn dtype() -> Str where carries() {
+        "F32"
+    }
+
+    fn encode_bits(self: Self) -> UInt64 {
+        UInt64(self.to_bits())
+    }
+
+    fn decode_bits(bits: UInt64) -> Self where carries() {
+        Float32.from_bits(UInt32(bits))
+    }
+}
+
+impl Element for Float64 {
+    fn dtype() -> Str where carries() {
+        "F64"
+    }
+
+    fn encode_bits(self: Self) -> UInt64 {
+        self.to_bits()
+    }
+
+    fn decode_bits(bits: UInt64) -> Self where carries() {
+        Float64.from_bits(bits)
+    }
+}
+
+impl Element for UInt32 {
+    fn dtype() -> Str where carries() {
+        "U32"
+    }
+
+    fn encode_bits(self: Self) -> UInt64 {
+        UInt64(self)
+    }
+
+    fn decode_bits(bits: UInt64) -> Self where carries() {
+        UInt32(bits)
+    }
+}
+
+impl Element for UInt64 {
+    fn dtype() -> Str where carries() {
+        "U64"
+    }
+
+    fn encode_bits(self: Self) -> UInt64 {
+        self
+    }
+
+    fn decode_bits(bits: UInt64) -> Self where carries() {
+        bits
+    }
+}
+
+impl Element for UInt8 {
+    fn dtype() -> Str where carries() {
+        "U8"
+    }
+
+    fn encode_bits(self: Self) -> UInt64 {
+        UInt64(self)
+    }
+
+    fn decode_bits(bits: UInt64) -> Self where carries() {
+        UInt8(bits)
+    }
+}
+
+impl Element for Int32 {
+    fn dtype() -> Str where carries() {
+        "I32"
+    }
+
+    fn encode_bits(self: Self) -> UInt64 {
+        UInt64(Int64(self) + 4294967296) % 4294967296
+    }
+
+    fn decode_bits(bits: UInt64) -> Self where carries() {
+        if bits > 2147483647 {
+            Int32(Int64(bits) - 4294967296)
+        } else {
+            Int32(bits)
+        }
+    }
+}
+
+impl Element for Int64 {
+    fn dtype() -> Str where carries() {
+        "I64"
+    }
+
+    fn encode_bits(self: Self) -> UInt64 {
+        if self < 0 {
+            UInt64(self - Int64.min) + 9223372036854775808
+        } else {
+            UInt64(self)
+        }
+    }
+
+    fn decode_bits(bits: UInt64) -> Self where carries() {
+        if bits > 9223372036854775807 {
+            Int64(bits - 9223372036854775808) + Int64.min
+        } else {
+            Int64(bits)
+        }
+    }
+}
+
+impl Element for Bool {
+    fn dtype() -> Str where carries() {
+        "BOOL"
+    }
+
+    fn encode_bits(self: Self) -> UInt64 {
+        if self {
+            UInt64(1)
+        } else {
+            UInt64(0)
+        }
+    }
+
+    fn decode_bits(bits: UInt64) -> Self where carries() {
+        bits != 0
+    }
+}
+
+impl Builder {
+    /// Write fixed rows directly into the reserved payload.
+    pub fn add_matrix[T: Element + Owned, let rows: UInt64, let columns: UInt64](inout self: Self, name: Str, values: [[T; columns]; rows]) -> Result[(), ArchiveError] {
+        let size = width(T.dtype()).unwrap()
+        if rows != 0 && columns > UInt64.max / rows / size {
+            return .Err(.Shape)
+        }
+        &self.reserve_record(name, T.dtype(), [rows, columns], rows * columns * size)?
+        if columns == 0 {
+            return .Ok(())
+        }
+        for row in UInt64(0)..rows {
+            for col in UInt64(0)..columns {
+                write_word(&self.payload, values[row][col].encode_bits(), size)
+            }
+        }
+        .Ok(())
+    }
+
+    test "matrix encoding preserves NaN payloads and negative zero in little endian order" {
+        var writer = Builder.new()
+        &writer.add_matrix("bits", [[Float32.from_bits(2143289345), Float32.from_bits(2147483648)]]).unwrap()
+        defer let bytes = writer.finish().unwrap()
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        let raw = archive.bytes("bits", "F32", [UInt64(1), 2]).unwrap()
+        testing.assert_eq(raw, [UInt8(1), 0, 192, 127, 0, 0, 0, 128].as_slice(), "float bits changed")?
+    }
+
+    pub fn add[T: Element + Owned, let rank: UInt64](inout self: Self, name: Str, shape: [UInt64; rank], values: mem.Slice[T]) -> Result[(), ArchiveError] {
+        let size = width(T.dtype()).unwrap()
+        if values.length() > UInt64.max / size {
+            return .Err(.Shape)
+        }
+        &self.reserve_record(name, T.dtype(), shape, values.length() * size)?
+        for i in UInt64(0)..values.length() {
+            write_word(&self.payload, values[i].encode_bits(), size)
+        }
+        .Ok(())
+    }
+
+    test "typed tensors handle scalar and empty shapes in one archive" {
+        var writer = Builder.new()
+        let no_axes: [UInt64; 0] = []
+        let empty: [Float64; 0] = []
+        &writer.add("empty", [UInt64(0), 3], empty.as_slice()).unwrap()
+        &writer.add("iteration", no_axes, [UInt64.max].as_slice()).unwrap()
+        defer let bytes = writer.finish().unwrap()
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        let raw = archive.bytes("iteration", "U64", no_axes).unwrap()
+        testing.assert_eq(word(raw, 0, 8), UInt64.max, "scalar truncated")?
+        testing.assert_eq(archive.bytes("empty", "F64", [UInt64(0), 3]).unwrap().length(), UInt64(0), "empty tensor has bytes")?
+    }
+}
+
+/// A flat row-major view of a checked tensor. The bytes can be unaligned.
+/// Decode each requested scalar in little-endian order.
+@opaque
+struct Elements[phantom T: Element + Owned] {
+    bytes: mem.Slice[UInt8],
+    size: UInt64,
+}
+
+impl[T: Element + Owned] Elements[T] {
+    pub fn length(self: Self) -> UInt64 {
+        self.bytes.length() / self.size
+    }
+
+    pub fn at(self: Self, index: UInt64) -> Option[T] where carries() {
+        if index >= self.length() {
+            return .None
+        }
+        .Some(decode_element[T](self.bytes, index * self.size, self.size))
+    }
+}
+
+fn decode_element[T: Element + Owned](bytes: mem.Slice[UInt8], offset: UInt64, size: UInt64) -> T where carries() {
+    T.decode_bits(word(bytes, offset, size))
+}
+
+/// Walk verified payload bytes in row-major order. Each item is an owned
+/// scalar, including when the original little-endian bytes are unaligned.
+@(opaque, derive(Release))
+struct ElementIter[phantom T: Element + Owned] {
+    bytes: mem.Slice[UInt8],
+    size: UInt64,
+    offset: UInt64,
+}
+
+impl[T: Element + Owned] Sequence for Elements[T] {
+    type Iter = ElementIter[T]
+
+    fn iterate(sink self: Self) -> ElementIter[T] where carries(self) {
+        let Elements { bytes, size } = self
+        .{ bytes, size, offset = 0 }
+    }
+}
+
+impl[T: Element + Owned] Iterator for ElementIter[T] {
+    type Item = T
+
+    fn next(inout self: Self) -> Option[T] where carries() {
+        if self.offset == self.bytes.length() {
+            return .None
+        }
+        let value = decode_element[T](self.bytes, self.offset, self.size)
+        self.offset += self.size
+        .Some(value)
+    }
+}
+
+impl Archive {
+    /// Check the dtype and all axes once. Reading the view needs no allocation.
+    pub fn elements[T: Element + Owned, let rank: UInt64](self: Self, name: Str, shape: [UInt64; rank]) -> Result[Elements[T], ArchiveError] where carries(.Ok: self.payload) {
+        let bytes = self.bytes(name, T.dtype(), shape)?
+        .Ok(.{ bytes, size = width(T.dtype()).unwrap() })
+    }
+
+    test "borrowed elements decode unaligned float bits and check indices" {
+        let header = r#"{"x":{"dtype":"F32","shape":[1,2],"data_offsets":[1,9]},"pad":{"dtype":"U8","shape":[],"data_offsets":[0,1]}}"#
+        let data = [UInt8(7), 0, 0, 0, 128, 1, 0, 192, 127]
+        defer let bytes = fixture(header, data.as_slice())
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        let values = archive.elements[Float32, 2]("x", [UInt64(1), 2]).unwrap()
+        testing.assert_eq(values.length(), UInt64(2), "wrong flat count")?
+        testing.assert_eq(values.at(1).unwrap().to_bits(), UInt32(2143289345), "NaN payload changed")?
+        testing.assert_eq(values.at(0).unwrap().to_bits(), UInt32(2147483648), "lost negative zero")?
+        testing.assert(values.at(2).is_none() && values.at(UInt64.max).is_none(), "out of bounds access")?
+        testing.assert(archive.elements[UInt32, 2]("x", [UInt64(1), 2]).is_err(), "wrong dtype")?
+        testing.assert(archive.elements[Float32, 2]("x", [UInt64(2), 1]).is_err(), "wrong shape")?
+        var walking = values.iterate()
+        testing.assert_eq((&walking.next()).unwrap().to_bits(), UInt32(2147483648), "iterator lost negative zero")?
+        testing.assert_eq((&walking.next()).unwrap().to_bits(), UInt32(2143289345), "iterator lost NaN payload")?
+        testing.assert((&walking.next()).is_none() && (&walking.next()).is_none(), "iterator did not remain exhausted")
+    }
+
+    test "borrowed elements distinguish a scalar from an empty tensor" {
+        let header = r#"{"x":{"dtype":"U8","shape":[],"data_offsets":[0,1]},"empty":{"dtype":"I64","shape":[0],"data_offsets":[1,1]}}"#
+        let data = [UInt8(42)]
+        defer let bytes = fixture(header, data.as_slice())
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        let scalar = archive.elements[UInt8, 0]("x", []).unwrap()
+        testing.assert_eq(scalar.at(0), .Some(UInt8(42)), "scalar lost its only element")?
+        let empty = archive.elements[Int64, 1]("empty", [UInt64(0)]).unwrap()
+        testing.assert_eq(empty.length(), UInt64(0), "empty tensor has elements")?
+        testing.assert(empty.at(0).is_none(), "read an empty tensor")?
+        var one = scalar.iterate()
+        var none = empty.iterate()
+        // The iterators borrow the payload, so releasing the parsed header
+        // does not invalidate them while the original bytes remain alive.
+        archive.release()
+        testing.assert_eq(&one.next(), .Some(UInt8(42)), "scalar iterator")?
+        testing.assert((&one.next()).is_none(), "scalar yielded more than one element")?
+        testing.assert((&none.next()).is_none(), "empty iterator yielded an element")
+    }
+
+    /// Decode a checked shape into owned row-major storage.
+    pub fn values[T: Element + Owned, let rank: UInt64](self: Self, name: Str, shape: [UInt64; rank]) -> Result[mem.Vec[T, mem.SystemAllocator], ArchiveError] where carries() {
+        let view = self.elements[T, rank](name, shape)?
+        let count = view.length()
+        defer var output: mem.Vec[T] = mem.Vec.new()
+        &output.reserve(count).map_err(oom)?
+        for value in view {
+            &output.push(value).unwrap()
+        }
+        .Ok(output)
+    }
+
+    test "owned values preserve integer extremes booleans and subnormals" {
+        var writer = Builder.new()
+        let shape = [UInt64(2)]
+        let limits = [Int64.min, Int64.max]
+        let flags = [false, true]
+        &writer.add("limits", shape, limits.as_slice()).unwrap()
+        &writer.add("flags", shape, flags.as_slice()).unwrap()
+        &writer.add("tiny", shape, [Float64.from_bits(1), Float64.from_bits(9223372036854775808)].as_slice()).unwrap()
+        defer let bytes = writer.finish().unwrap()
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        defer let signed = archive.values[Int64, 1]("limits", shape).unwrap()
+        defer let mask = archive.values[Bool, 1]("flags", shape).unwrap()
+        defer let floats = archive.values[Float64, 1]("tiny", shape).unwrap()
+        testing.assert_eq(signed.as_slice(), limits.as_slice(), "signed limits changed")?
+        testing.assert_eq(mask.as_slice(), flags.as_slice(), "mask changed")?
+        testing.assert_eq(floats[0].to_bits(), UInt64(1), "subnormal lost")?
+        testing.assert_eq(floats[1].to_bits(), UInt64(1) << 63, "zero lost its sign")?
+    }
+
+    pub fn matrix[T: Element + Owned, let rows: UInt64, let columns: UInt64](self: Self, name: Str) -> Result[[[T; columns]; rows], ArchiveError] where carries() {
+        let values = self.elements[T, 2](name, [rows, columns])?
+        let zero: [T; columns] = mem.filled(T.decode_bits(0))
+        var output: [[T; columns]; rows] = mem.filled(zero)
+        if columns == 0 {
+            return .Ok(output)
+        }
+        var walking = values.iterate()
+        for row in UInt64(0)..rows {
+            for column in UInt64(0)..columns {
+                output[row][column] = (&walking.next()).unwrap()
+            }
+        }
+        .Ok(output)
+    }
+
+    test "matrix reads independent little endian signed data" {
+        let header = r#"{"x":{"dtype":"I32","shape":[2,1],"data_offsets":[0,8]}}"#
+        let raw = [UInt8(255), 255, 255, 255, 0, 0, 0, 128]
+        defer let bytes = fixture(header, raw.as_slice())
+        defer let archive = Archive.open(bytes.as_slice()).unwrap()
+        testing.assert_eq(archive.matrix[Int32, 2, 1]("x").unwrap(), [[Int32(-1)], [Int32.min]], "wrong signed values")?
+        testing.assert(archive.matrix[UInt32, 2, 1]("x").is_err(), "ignored sign")?
+    }
+}

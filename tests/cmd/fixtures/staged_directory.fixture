@@ -1,0 +1,35 @@
+import std.env
+import std.fs
+import std.io
+import std.mem
+
+use io.Reader
+
+fn main() -> UInt8 {
+    let path = fs.Path.from_str("original/checkpoint").unwrap()
+    defer var file = fs.StagedFile.new(path).unwrap()
+    &file.write(["first".as_bytes()].as_slice()).unwrap()
+    io.println(file.recovery_name()).unwrap()
+    io.println("ready").unwrap()
+    defer var bytes = mem.system().acquire(1).unwrap()
+    var input = io.stdin()
+    if (&input.read_some(&bytes, offset: 0, count: 1)).unwrap() != 1 {
+        return 1
+    }
+    if file.recovery_status() != .Verified {
+        return 2
+    }
+    let contents = env.args().at(1).unwrap_or("second")
+    &file.write([contents.as_bytes()].as_slice()).unwrap()
+    match file.publish() {
+        Ok(_) => 0,
+        Err(failure) => match read failure.primary {
+            Some(Io(error)) => if !failure.published && error.category == .AlreadyExists {
+                3
+            } else {
+                4
+            },
+            _ => 4,
+        },
+    }
+}

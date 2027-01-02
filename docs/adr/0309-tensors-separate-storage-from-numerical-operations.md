@@ -7,8 +7,10 @@ Extended by [0310](0310-device-admission-is-sealed-from-public-callables.md),
 [0322](0322-device-allocation-domains-retain-arena-observations.md),
 [0329](0329-device-tensors-preserve-their-element-type.md),
 [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md),
-[0342](0342-batched-matrix-products-share-strict-contraction.md), and
-[0344](0344-row-gathers-stage-checked-host-indices.md).
+[0342](0342-batched-matrix-products-share-strict-contraction.md),
+[0344](0344-row-gathers-stage-checked-host-indices.md), and
+[0382](0382-model-parameters-outlive-graph-recordings.md)
+Extended by [0473](0473-typed-elementwise-operations-share-storage-polymorphic-entry-points.md).
 
 ## Context
 

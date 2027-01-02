@@ -1,0 +1,834 @@
+import std.gpu
+import std.hash
+import std.json
+import std.mem
+import std.num
+import std.testing
+import std.tensor
+
+/// One independent window of indexed classifier inputs and target classes.
+/// The active span is set by the plan. A leading context prefix is evaluated
+/// but excluded from the score.
+pub struct ClassWindow[let capacity: UInt64] {
+    indices: [UInt32; capacity],
+    targets: [UInt32; capacity],
+    first: UInt64,
+}
+
+/// A fixed-span window in two caller-owned index/target slices. The
+/// window does not own or allocate storage, and cannot resize the scorer's
+/// packed buffers. The scorer checks both ranges before copying either.
+@(copyable, derive(Release))
+pub struct ClassWindowRange {
+    index_start: UInt64,
+    target_start: UInt64,
+    first: UInt64,
+}
+
+@derive(Release)
+enum WindowSelection {
+    Full(num.WindowCover),
+    Sampled(mem.Vec[UInt64]),
+}
+
+/// A selected evaluation window, including the context prefix that did
+/// not contribute to its score.
+@(copyable, derive(json.Encode, Release))
+pub struct ProfileWindow {
+    index: UInt64,
+    start: UInt64,
+    first_scored_query: UInt64,
+}
+
+/// Packed inputs and the corresponding query population for a decoder profile.
+@derive(Release)
+pub struct ProfileInputs {
+    windows: mem.Vec[ProfileWindow, mem.SystemAllocator],
+    ids: mem.Vec[UInt32, mem.SystemAllocator],
+    ranges: mem.Vec[AttentionQueryRange, mem.SystemAllocator],
+    attention_queries_per_head: UInt64,
+}
+
+impl ProfileInputs {
+    pub fn attention_queries(self: Self) -> Option[mem.Slice[AttentionQueryRange]] where borrows(.Some: self) {
+        if self.ranges.length() == 0 {
+            return .None
+        }
+        .Some(self.ranges.as_slice())
+    }
+}
+
+// Split the ordered selection into groups differing in size by at most one.
+// Each start and midpoint is bounded by total, even for very large selections.
+fn profile_index(index: UInt64, count: UInt64, total: UInt64) -> UInt64 {
+    let width = total / count
+    let extra = total % count
+    if index < extra {
+        return index * (width + 1) + (width + 1) / 2
+    }
+    index * width + extra + width / 2
+}
+
+/// Fixed offsets for comparing model snapshots on the same targets.
+/// An exhaustive cover keeps constant storage. A positive sample count
+/// draws starts with replacement and retains their order across evaluations.
+@(opaque, derive(Release))
+struct EvaluationWindows {
+    selection: WindowSelection,
+    region_length: UInt64,
+    sample_seed: Option[UInt64],
+    span: UInt64,
+    targets: UInt64,
+}
+
+impl EvaluationWindows {
+    pub fn new(region: mem.Slice[UInt32], span: UInt64, samples: UInt64 = 0, seed: UInt64 = 17) -> Result[Self, TrainingError] {
+        let region_length = region.length()
+        if span == 0 || span >= region_length || samples > UInt64.max / span {
+            return .Err(.InvalidState)
+        }
+        if samples == 0 {
+            let targets = region_length - 1
+            let cover = num.WindowCover.new(targets, span).unwrap()
+            return .Ok(.{ selection = .Full(cover), region_length, sample_seed = .None, span, targets })
+        }
+        var cursor = num.XorShift64.new(seed) else {
+            return .Err(.InvalidState)
+        }
+        var starts = mem.Vec.filled(samples, UInt64(0))?
+        for i in UInt64(0)..samples {
+            starts[i] = (&cursor.index(region_length - span)).unwrap()
+        }
+        .Ok(.{ selection = .Sampled(starts), region_length, sample_seed = .Some(seed), span, targets = samples * span })
+    }
+
+    pub fn span(self: Self) -> UInt64 {
+        self.span
+    }
+
+    pub fn targets(self: Self) -> UInt64 {
+        self.targets
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        match read self.selection {
+            Full(cover) => cover.length(),
+            Sampled(starts) => starts.length(),
+        }
+    }
+
+    /// Start and repeated prefix length. Only rows after that prefix score.
+    pub fn at(self: Self, index: UInt64) -> Option[(UInt64, UInt64)] {
+        match read self.selection {
+            Full(cover) => cover.at(index),
+            Sampled(starts) => {
+                let start = starts.as_slice().get(index) else {
+                    return .None
+                }
+                .Some((*start, 0))
+            },
+        }
+    }
+
+    /// Pack the first windows or the midpoint of each consecutive group.
+    /// Preserve the original sample order, including repeated starts. Restrict
+    /// attention statistics to scored queries only when explicitly requested.
+    pub fn profile_inputs(self: Self, region: mem.Slice[UInt32], count: UInt64, distributed: Bool = false, scored_attention: Bool = false) -> Result[ProfileInputs, TrainingError] {
+        let total = self.length()
+        if region.length() != self.region_length || count == 0 || count > total || count > UInt64.max / self.span {
+            return .Err(.InvalidState)
+        }
+        defer var windows: mem.Vec[ProfileWindow] = mem.Vec.new()
+        defer var ids: mem.Vec[UInt32] = mem.Vec.new()
+        defer var ranges: mem.Vec[AttentionQueryRange] = mem.Vec.new()
+        &windows.reserve(count)?
+        &ids.reserve(count * self.span)?
+        if scored_attention {
+            &ranges.reserve(count)?
+        }
+        for position in UInt64(0)..count {
+            let index = if distributed {
+                profile_index(position, count, total)
+            } else {
+                position
+            }
+            let (start, first_scored_query) = self.at(index).unwrap()
+            &windows.push(.{ index, start, first_scored_query }).unwrap()
+            &ids.append_slice(region.subspan(start, self.span).unwrap())?
+            if scored_attention {
+                &ranges.push(.{ first = first_scored_query, end = self.span }).unwrap()
+            }
+        }
+        let queries = if scored_attention {
+            Option.Some(ranges.as_slice())
+        } else {
+            .None
+        }
+        let attention_queries_per_head = selected_queries(count, self.span, queries)?
+        .Ok(.{ windows, ids, ranges, attention_queries_per_head })
+    }
+}
+
+/// Digest of the actual token sequence in canonical little-endian order.
+pub alias TokenIdentity = hash.DigestWords
+
+/// Compute the same identity used by a scored region without running a model.
+pub fn token_identity(tokens: mem.Slice[UInt32]) -> Result[TokenIdentity, TrainingError] {
+    var digest = hash.Sha256.new()
+    var bytes: [UInt8; 64] = mem.filled(0)
+    var used = UInt64(0)
+    for index in UInt64(0)..tokens.length() {
+        let token = tokens[index]
+        for byte in UInt64(0)..4 {
+            bytes[used + byte] = UInt8((UInt64(token) >> (byte * 8)) & 255)
+        }
+        used += 4
+        if used == 64 {
+            if !(&digest.update(bytes.as_slice())) {
+                return .Err(.InvalidState)
+            }
+            used = 0
+        }
+    }
+    if !(&digest.update(bytes.as_slice().subspan(0, used).unwrap())) {
+        return .Err(.InvalidState)
+    }
+    .Ok(hash.DigestWords.from_digest(digest.finish()))
+}
+
+@(copyable, derive(Release))
+struct ScoredRegion {
+    tokens: mem.Slice[UInt32],
+    identity: TokenIdentity,
+}
+
+fn scored_region(tokens: mem.Slice[UInt32]) -> Result[ScoredRegion, TrainingError] where carries(.Ok: tokens) {
+    .Ok(.{ tokens = copy(tokens), identity = token_identity(tokens)? })
+}
+
+/// A read-only view and its digest travel together. The caller can
+/// score new model snapshots and window selections without rehashing
+/// either region. The token storage is borrowed for the view's lifetime.
+@(opaque, copyable, derive(Release))
+struct EvaluationRegions {
+    validation: ScoredRegion,
+    training: Option[ScoredRegion],
+}
+
+impl EvaluationRegions {
+    pub fn new(validation: mem.Slice[UInt32], training: Option[mem.Slice[UInt32]] = .None) -> Result[Self, TrainingError] where carries(.Ok: validation, training) {
+        let probe = match read training {
+            Some(tokens) => Option.Some(scored_region(tokens)?),
+            None => .None,
+        }
+        .Ok(.{ validation = scored_region(validation)?, training = probe })
+    }
+}
+
+/// Full covers have no seed. A sampled cover's seed, region and geometry
+/// reproduce every start in order, including repeated draws.
+@(copyable, derive(Release, json.Encode))
+pub struct EvaluationSpec {
+    span: UInt64,
+    windows: UInt64,
+    targets: UInt64,
+    sample_seed: Option[UInt64],
+    source: TokenIdentity,
+}
+
+impl EvaluationSpec {
+    pub fn compatible(self: Self, other: Self) -> Bool {
+        self.span == other.span && self.windows == other.windows && self.targets == other.targets && self.sample_seed == other.sample_seed && self.source == other.source
+    }
+}
+
+/// Resample starts in a separate region while keeping the held-out
+/// query positions, including the overlap in the final window.
+pub struct TrainingProbeInput {
+    tokens: mem.Slice[UInt32],
+    seed: UInt64,
+}
+
+@(copyable, derive(Release, json.Encode))
+pub struct TrainingProbe {
+    seed: UInt64,
+    targets: UInt64,
+    loss: Float64,
+    gap_bits_per_token: Float64,
+    source: TokenIdentity,
+    validation: EvaluationSpec,
+}
+
+impl TrainingProbe {
+    /// Compare the positions and source regions behind both scores. Losses
+    /// and physical batch sizes can differ between comparable runs.
+    pub fn compatible(self: Self, other: Self) -> Bool {
+        self.validation.compatible(other.validation) && self.seed == other.seed && self.targets == other.targets && self.source == other.source
+    }
+}
+
+@(copyable, derive(Release))
+pub struct Evaluation {
+    spec: EvaluationSpec,
+    loss: Float64,
+    training: Option[TrainingProbe],
+}
+
+impl Evaluation {
+    /// Both runs must include a probe matching their own validation selection.
+    pub fn comparable_gap(self: Self, other: Self) -> Bool {
+        let left = copy(self.training) else {
+            return false
+        }
+        let right = copy(other.training) else {
+            return false
+        }
+        self.spec.compatible(left.validation) && other.spec.compatible(right.validation) && left.compatible(right)
+    }
+
+    pub fn perplexity(self: Self) -> Float64 {
+        self.loss.exp()
+    }
+
+    pub fn bits_per_token(self: Self) -> Float64 {
+        self.loss / Float64(2.0).ln()
+    }
+
+    /// Count only scored target bytes, including repeated sampled targets
+    /// and excluding context prefixes. A zero byte count has no rate.
+    pub fn bits_per_byte(self: Self, target_bytes: UInt64) -> Option[Float64] {
+        if target_bytes == 0 {
+            return .None
+        }
+        .Some(self.bits_per_token() * Float64(self.spec.targets) / Float64(target_bytes))
+    }
+
+    /// The two regions can represent different byte counts even when
+    /// their target counts match.
+    pub fn gap_bits_per_byte(self: Self, validation_bytes: UInt64, training_bytes: UInt64) -> Option[Float64] {
+        let probe = copy(self.training) else {
+            return .None
+        }
+        let held_out = self.bits_per_byte(validation_bytes) else {
+            return .None
+        }
+        if training_bytes == 0 {
+            return .None
+        }
+        .Some(held_out - probe.loss / Float64(2.0).ln() * Float64(probe.targets) / Float64(training_bytes))
+    }
+}
+
+/// Reuse one fixed-geometry indexed inference plan and bounded sample
+/// buffers. Each physical window has one input index per scored row.
+@(opaque, derive(Release))
+struct IndexedWindowScorer {
+    inference: IndexedInference,
+    span: UInt64,
+    ids: mem.Vec[UInt32],
+    targets: mem.Vec[UInt32],
+    skips: mem.Vec[UInt64],
+}
+
+impl IndexedWindowScorer {
+    pub fn new(sink inference: IndexedInference, span: UInt64, batch: UInt64, sink indices: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[Self, TrainingError] {
+        defer let plan = inference
+        defer let ids = indices
+        let shape = plan.output_shape()
+        let rows = tensor.element_count([span, batch]) else {
+            return .Err(.InvalidState)
+        }
+        if rows == 0 || shape[0] != rows || shape[1] == 0 || ids.length() != rows {
+            return .Err(.InvalidState)
+        }
+        defer let targets = mem.Vec.filled(rows, UInt32(0))?
+        let skips = mem.Vec.filled(batch, UInt64(0))?
+        .Ok(.{ inference = plan, span, ids, targets, skips })
+    }
+
+    pub fn span(self: Self) -> UInt64 {
+        self.span
+    }
+
+    /// Score next-token targets on the prepared plan. Validate both
+    /// regions before replay so a malformed probe cannot spend a pass.
+    pub fn evaluate(inout self: Self, windows: EvaluationWindows, validation: mem.Slice[UInt32], device: Option[gpu.Device], training: Option[TrainingProbeInput] = .None) -> Result[Evaluation, TrainingError] {
+        let regions = match read training {
+            Some(probe) => EvaluationRegions.new(validation, training: .Some(copy(probe.tokens)))?,
+            None => EvaluationRegions.new(validation)?,
+        }
+        let seed = match read training {
+            Some(probe) => Option.Some(probe.seed),
+            None => .None,
+        }
+        &self.evaluate_regions(windows, regions, device, training_seed: seed)
+    }
+
+    /// Reuse the prepared regions with any compatible window selection.
+    pub fn evaluate_regions(inout self: Self, windows: EvaluationWindows, regions: EvaluationRegions, device: Option[gpu.Device], training_seed: Option[UInt64] = .None) -> Result[Evaluation, TrainingError] {
+        if windows.span != self.span || windows.region_length != regions.validation.tokens.length() {
+            return .Err(.InvalidState)
+        }
+        if training_seed.is_some() {
+            let region = copy(regions.training) else {
+                return .Err(.InvalidState)
+            }
+            if copy(training_seed).unwrap() == 0 || region.tokens.length() <= self.span {
+                return .Err(.InvalidState)
+            }
+        }
+        let spec = EvaluationSpec {
+            span = windows.span,
+            windows = windows.length(),
+            targets = windows.targets,
+            sample_seed = copy(windows.sample_seed),
+            source = copy(regions.validation.identity),
+        }
+        let loss = &self.score_tokens(windows, regions.validation.tokens, device, seed: .None)?
+        let measured: Option[TrainingProbe] = match read training_seed {
+            Some(seed) => {
+                let sampled = &self.score_tokens(windows, copy(regions.training).unwrap().tokens, device, seed: .Some(seed))?
+                .Some(TrainingProbe { seed, targets = windows.targets, loss = sampled, gap_bits_per_token = (loss - sampled) / Float64(2.0).ln(), source = copy(regions.training).unwrap().identity, validation = copy(spec) })
+            },
+            None => .None,
+        }
+        .Ok(.{ spec, loss, training = measured })
+    }
+
+    fn score_tokens(inout self: Self, windows: EvaluationWindows, region: mem.Slice[UInt32], device: Option[gpu.Device], seed: Option[UInt64]) -> Result[Float64, TrainingError] {
+        let bound = region.length() - self.span
+        var cursor = num.XorShift64.new(copy(seed).unwrap_or(1)).unwrap()
+        let selection = borrow windows
+        let available = region.length() - 1
+        let result = &self.mean_loss_ranges(
+            windows.length(),
+            windows.targets,
+            device,
+            region.subspan(0, available).unwrap(),
+            region.subspan(1, available).unwrap(),
+            inout [selection, bound, seed, inout cursor] |index: UInt64| -> Result[ClassWindowRange, FixedStepError] {
+                let (offset, skip) = selection.at(index).unwrap()
+                let start = if seed.is_some() {
+                    (&cursor.index(bound)).unwrap()
+                } else {
+                    offset
+                }
+                .Ok(.{ index_start = start, target_start = start, first = skip })
+            },
+        )
+        match result {
+            Ok(loss) => .Ok(loss),
+            Err(Training(error)) => .Err(error),
+        }
+    }
+
+    /// Sample each real window exactly once, preserving the caller's sample
+    /// order and the Float64 per-target addition order. Unused final slots
+    /// use valid zero coordinates and never contribute to the mean.
+    pub fn mean_loss[let capacity: UInt64, F: inout fn(index: UInt64) -> ClassWindow[capacity]](inout self: Self, windows: UInt64, expected_targets: UInt64, device: Option[gpu.Device], inout sample: F) -> Result[Float64, TrainingError] {
+        if self.span > capacity {
+            return .Err(.InvalidState)
+        }
+        let result = &self.mean_loss_filled(
+            windows,
+            expected_targets,
+            device,
+            inout [inout sample] |index: UInt64, start: UInt64, span: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[UInt64, FixedStepError] {
+                let row = &sample(index)
+                for column in UInt64(0)..span {
+                    ids[start + column] = row.indices[column]
+                    targets[start + column] = row.targets[column]
+                }
+                .Ok(row.first)
+            },
+        )
+        match result {
+            Ok(loss) => .Ok(loss),
+            Err(Training(error)) => .Err(error),
+        }
+    }
+
+    /// Score runtime-sized ranges from immutable caller-owned sources.
+    /// Each callback names two complete windows and the excluded context
+    /// prefix, or returns an application error. No per-window allocation
+    /// or writable access outside that window is necessary.
+    pub fn mean_loss_ranges[E: Owned + Release + From[TrainingError], F: inout fn(index: UInt64) -> Result[ClassWindowRange, E]](inout self: Self, windows: UInt64, expected_targets: UInt64, device: Option[gpu.Device], indices: mem.Slice[UInt32], targets: mem.Slice[UInt32], inout sample: F) -> Result[Float64, E] {
+        &self.mean_loss_filled(
+            windows,
+            expected_targets,
+            device,
+            inout [inout sample, indices, targets] |index: UInt64, start: UInt64, span: UInt64, inout ids: mem.Vec[UInt32], inout labels: mem.Vec[UInt32]| -> Result[UInt64, E] {
+                let row = &sample(index)?
+                let input = indices.subspan(row.index_start, span) else {
+                    return .Err(E.from(TrainingError.InvalidState))
+                }
+                let target = targets.subspan(row.target_start, span) else {
+                    return .Err(E.from(TrainingError.InvalidState))
+                }
+                for column in UInt64(0)..span {
+                    ids[start + column] = input[column]
+                    labels[start + column] = target[column]
+                }
+                .Ok(row.first)
+            },
+        )
+    }
+
+    // Only the two adapters above can write these prevalidated ranges.
+    fn mean_loss_filled[E: Owned + Release + From[TrainingError], F: inout fn(index: UInt64, start: UInt64, span: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]) -> Result[UInt64, E]](inout self: Self, windows: UInt64, expected_targets: UInt64, device: Option[gpu.Device], inout sample: F) -> Result[Float64, E] {
+        if windows == 0 || expected_targets == 0 {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        let batch = self.skips.length()
+        var total = Float64(0.0)
+        var counted = UInt64(0)
+        var offset = UInt64(0)
+        let empty: [UInt32; 0] = []
+        while offset < windows {
+            let size = if windows - offset < batch {
+                windows - offset
+            } else {
+                batch
+            }
+            for slot in UInt64(0)..size {
+                let first = &sample(offset + slot, slot * self.span, self.span, &self.ids, &self.targets)?
+                if first > self.span || self.span - first > expected_targets - counted {
+                    return .Err(E.from(TrainingError.InvalidState))
+                }
+                self.skips[slot] = first
+                counted += self.span - first
+            }
+            for position in (size * self.span)..self.ids.length() {
+                self.ids[position] = 0
+                self.targets[position] = 0
+            }
+            defer let losses = &self.inference.class_losses(device, self.ids.as_slice(), empty.as_slice(), self.targets.as_slice()).map_err(|sink error| E.from(error))?
+            for slot in UInt64(0)..size {
+                let first = self.skips[slot]
+                let scores = losses.as_slice().subspan(slot * self.span + first, self.span - first).unwrap()
+                for loss in scores {
+                    if !(*loss).is_finite() {
+                        return .Err(E.from(TrainingError.Nonfinite))
+                    }
+                    total += *loss
+                }
+            }
+            offset += size
+        }
+        if counted != expected_targets {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        .Ok(total / Float64(counted))
+    }
+}
+
+@derive(Release, From[TrainingError])
+enum ScoreTestError {
+    Training(TrainingError),
+    Refused,
+}
+
+fn check_window_scoring(device: Option[gpu.Device], numerics: Numerics) -> Result[(), testing.Failure] where carries() {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    let rows = [[Float32.from_bits(2143289344), 0.0], [Float32(0.0), -45.0], [1.0, 2.0]]
+    defer var model = Parameters.new()
+    defer let layer = Embedding.new(&model.register_rows("logits", rows, group).unwrap())
+    let held = borrow layer
+    let indices = mem.Vec.filled(6, UInt32(0)).unwrap()
+    let empty: [UInt32; 0] = []
+    let inference = IndexedInference.prepare(
+        device,
+        model,
+        indices.as_slice(),
+        empty.as_slice(),
+        inout [held] |inout graph, bindings, ids, _labels| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            held.forward(&graph, bindings, ids)
+        },
+        numerics: numerics,
+    ).unwrap()
+    defer var scorer = IndexedWindowScorer.new(inference, 2, 3, indices).unwrap()
+    var calls = UInt64(0)
+    let actual = &scorer.mean_loss(
+        5,
+        9,
+        device,
+        inout [inout calls] |index| -> ClassWindow[2] {
+            calls += 1
+            if index == 4 {
+                .{ indices = [UInt32(0), 2], targets = [UInt32(0), 1], first = 1 }
+            } else {
+                .{ indices = [UInt32(1), 2], targets = [UInt32(0), 1], first = 0 }
+            }
+        },
+    )
+    let observed = actual.unwrap()
+    testing.assert_eq(calls, UInt64(5), "padding invoked sampler")?
+    let first = tensor.class_loss(rows[1].as_slice(), 0).unwrap()
+    let second = tensor.class_loss(rows[2].as_slice(), 1).unwrap()
+    var total = Float64(0.0)
+    for _ in UInt64(0)..4 {
+        total += first
+        total += second
+    }
+    total += second
+    let expected = total / 9.0
+    if numerics == .Strict {
+        testing.assert_eq(observed.to_bits(), expected.to_bits(), "ordered target score changed")?
+    } else {
+        testing.assert((observed - expected).abs() <= 0.00001, "resident target score changed")?
+    }
+    // One adjacent-token sequence with an overlapping final window.
+    // All positions are scored exactly once, including the short last batch.
+    let tokens = [UInt32(1), 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let region = tokens.as_slice()
+    defer let windows = EvaluationWindows.new(region, 2).unwrap()
+    let short = [UInt32(1), 1]
+    let probe = TrainingProbeInput { tokens = short.as_slice(), seed = 23 }
+    testing.assert((&scorer.evaluate(windows, region, device, training: .Some(probe))).is_err(), "short probe accepted")?
+    testing.assert((&scorer.evaluate(windows, short.as_slice(), device)).is_err(), "mismatched validation accepted")?
+    let measured = (&scorer.evaluate(windows, region, device, training: .Some(.{ tokens = copy(region), seed = 23 }))).unwrap()
+    let train = copy(measured.training).unwrap()
+    testing.assert_eq(train.targets, UInt64(9), "probe counted overlapping context")?
+    testing.assert_eq(train.loss, measured.loss, "same token stream changed its mean")?
+    testing.assert_eq(train.gap_bits_per_token, Float64(0.0), "same token stream has a gap")?
+    testing.assert(train.validation.compatible(measured.spec), "probe lost the validation geometry")?
+    testing.assert(measured.comparable_gap(measured), "identical probes refused")?
+    var changed = copy(train)
+    changed.loss = train.loss + 1.0
+    testing.assert(train.compatible(changed), "different scores prevented comparison")?
+    changed.seed = 24
+    testing.assert(!train.compatible(changed), "different probe seeds compared as identical")?
+    changed = copy(train)
+    changed.targets = 8
+    testing.assert(!train.compatible(changed), "different probe target counts compared as identical")?
+    changed = copy(train)
+    changed.source = token_identity(short.as_slice()).unwrap()
+    testing.assert(!train.compatible(changed), "different training regions compared as identical")?
+    changed = copy(train)
+    changed.validation.span = 3
+    testing.assert(!train.compatible(changed), "different query geometry compared as identical")?
+    var inconsistent = copy(measured)
+    inconsistent.spec.sample_seed = .Some(1)
+    testing.assert(!inconsistent.comparable_gap(measured), "mismatched probe and validation compared as identical")?
+    testing.assert_eq(measured.spec.span, UInt64(2), "context span changed")?
+    testing.assert_eq(measured.spec.windows, UInt64(5), "window count changed")?
+    testing.assert(measured.spec.sample_seed.is_none(), "full validation recorded a sample seed")?
+    testing.assert(measured.bits_per_byte(0).is_none(), "zero byte count accepted")?
+    testing.assert_eq(measured.bits_per_byte(18).unwrap(), measured.bits_per_token() / 2.0, "byte conversion ignored the represented length")?
+    testing.assert_close(measured.gap_bits_per_byte(9, 18).unwrap(), measured.bits_per_token() / 2.0, .Absolute(1e-12), "gap reused the same byte count")?
+    let target = tensor.class_loss(rows[1].as_slice(), 1).unwrap()
+    testing.assert_close(measured.loss, target, .Absolute(0.00001), "adjacent token target differs from reference")?
+    let regions = EvaluationRegions.new(region, training: .Some(copy(region))).unwrap()
+    let reused = (&scorer.evaluate_regions(windows, regions, device, training_seed: .Some(23))).unwrap()
+    testing.assert(measured.comparable_gap(reused), "reusing the regions changed the probe identity")?
+    testing.assert_eq(measured.loss, reused.loss, "reusing the regions changed the score")?
+    let plain = (&scorer.evaluate_regions(windows, regions, device)).unwrap()
+    testing.assert(plain.training.is_none(), "unexpected probe")?
+    testing.assert(!plain.comparable_gap(measured), "missing probe compared as a gap")?
+    testing.assert_eq(plain.loss, measured.loss, "probe changed the held-out score")?
+    // The embedding accepts three input IDs but predicts two classes.
+    // Use the third ID at the first position only, never as a target.
+    let varied = [UInt32(2), 1, 1, 1, 1, 1, 1, 1, 1, 0]
+    let scored = (&scorer.evaluate(windows, varied.as_slice(), device)).unwrap()
+    testing.assert(!scored.spec.compatible(measured.spec), "equal-length regions with different tokens compared as identical")?
+    let sampled = EvaluationWindows.new(region, 2, samples: 5, seed: 17).unwrap()
+    defer let selection = sampled
+    let sample = (&scorer.evaluate(selection, region, device)).unwrap()
+    testing.assert_eq(sample.spec.sample_seed, .Some(UInt64(17)), "sampled selection lost its seed")?
+    testing.assert(!sample.spec.compatible(measured.spec), "sampled and full validation compared as identical")?
+    var ordered = Float64(0.0)
+    for row in UInt64(0)..9 {
+        ordered += tensor.class_loss(rows[UInt64(varied[row])].as_slice(), varied[row + 1]).unwrap()
+    }
+    if numerics == .Strict {
+        testing.assert_eq(scored.loss.to_bits(), (ordered / 9.0).to_bits(), "exhaustive score counted a prefix twice")?
+    } else {
+        testing.assert_close(scored.loss, ordered / 9.0, .Absolute(0.00001), "exhaustive score counted a prefix twice")?
+    }
+    let source = [UInt32(1), 2, 0, 2]
+    let targets = [UInt32(0), 1]
+    var dynamic_calls = UInt64(0)
+    let dynamic = &scorer.mean_loss_ranges(
+        5,
+        9,
+        device,
+        source.as_slice(),
+        targets.as_slice(),
+        inout [inout dynamic_calls] |index| -> Result[ClassWindowRange, ScoreTestError] {
+            dynamic_calls += 1
+            if index == 4 {
+                .Ok(.{ index_start = 2, target_start = 0, first = 1 })
+            } else {
+                .Ok(.{ index_start = 0, target_start = 0, first = 0 })
+            }
+        },
+    ).unwrap()
+    testing.assert_eq(dynamic_calls, UInt64(5), "dynamic padding invoked sampler")?
+    testing.assert_eq(dynamic.to_bits(), observed.to_bits(), "runtime range changed target order or score")?
+    match &scorer.mean_loss_ranges(
+        1,
+        2,
+        device,
+        source.as_slice(),
+        targets.as_slice(),
+        inout [] |_index| -> Result[ClassWindowRange, ScoreTestError] {
+            .Ok(.{ index_start = UInt64.max, target_start = 0, first = 0 })
+        },
+    ) {
+        Err(Training(InvalidState)) => (),
+        _ => return testing.assert(false, "overflowing range accepted"),
+    }
+    match &scorer.mean_loss_ranges(
+        1,
+        2,
+        device,
+        source.as_slice(),
+        targets.as_slice(),
+        inout [] |_index| -> Result[ClassWindowRange, ScoreTestError] {
+            .Ok(.{ index_start = 0, target_start = 1, first = 0 })
+        },
+    ) {
+        Err(Training(InvalidState)) => (),
+        _ => return testing.assert(false, "short target range accepted"),
+    }
+    match &scorer.mean_loss_ranges(
+        1,
+        2,
+        device,
+        source.as_slice(),
+        targets.as_slice(),
+        inout [] |_index| -> Result[ClassWindowRange, ScoreTestError] {
+            .Err(.Refused)
+        },
+    ) {
+        Err(Refused) => (),
+        _ => return testing.assert(false, "sampler error was not propagated"),
+    }
+    match &scorer.mean_loss_ranges(
+        1,
+        2,
+        device,
+        source.as_slice(),
+        targets.as_slice(),
+        inout [] |_index| -> Result[ClassWindowRange, ScoreTestError] {
+            .Ok(.{ index_start = 0, target_start = 0, first = 3 })
+        },
+    ) {
+        Err(Training(InvalidState)) => (),
+        _ => return testing.assert(false, "invalid skip accepted"),
+    }
+    match &scorer.mean_loss(
+        1,
+        2,
+        device,
+        inout [] |_index| -> ClassWindow[2] {
+            .{ indices = [UInt32(0), 2], targets = [UInt32(0), 1], first = 0 }
+        },
+    ) {
+        Err(Nonfinite) => (),
+        _ => return testing.assert(false, "nonfinite scored row accepted"),
+    }
+    let next = &scorer.mean_loss(
+        1,
+        2,
+        device,
+        inout [] |_index| -> ClassWindow[2] {
+            .{ indices = [UInt32(1), 2], targets = [UInt32(0), 1], first = 0 }
+        },
+    ).unwrap()
+    let expected_next = (first + second) / 2.0
+    if numerics == .Strict {
+        testing.assert_eq(next.to_bits(), expected_next.to_bits(), "refused score polluted shorter replay")
+    } else {
+        testing.assert((next - expected_next).abs() <= 0.00001, "refused resident score polluted shorter replay")
+    }
+}
+
+test "evaluation windows reject invalid geometry and keep sampled starts" {
+    let tokens = [UInt32(0), 1, 2, 3, 4, 5]
+    let region = tokens.as_slice()
+    defer let zero = EvaluationWindows.new(region, 0)
+    testing.assert(zero.is_err(), "accepted zero span")?
+    defer let short = EvaluationWindows.new(region, 6)
+    testing.assert(short.is_err(), "accepted a span without targets")?
+    defer let overflow = EvaluationWindows.new(region, 2, samples: UInt64.max)
+    testing.assert(overflow.is_err(), "accepted overflowing sample count")?
+    defer let unseeded = EvaluationWindows.new(region, 2, samples: 1, seed: 0)
+    testing.assert(unseeded.is_err(), "accepted a zero sample seed")?
+    defer let full = EvaluationWindows.new(region, 2).unwrap()
+    testing.assert_eq(full.targets(), UInt64(5), "full count")?
+    testing.assert_eq(full.at(2).unwrap(), (UInt64(3), UInt64(1)), "tail coverage")?
+    testing.assert(full.at(3).is_none(), "accepted out-of-bounds window")?
+    testing.assert_eq([profile_index(0, 3, 10), profile_index(1, 3, 10), profile_index(2, 3, 10)], [UInt64(2), 5, 8], "distributed profile midpoints")?
+    testing.assert_eq(profile_index(0, 1, UInt64.max), UInt64.max / 2, "single midpoint")?
+    defer let prefix = full.profile_inputs(region, 2).unwrap()
+    testing.assert_eq(prefix.ids.as_slice(), [UInt32(0), 1, 2, 3].as_slice(), "packed initial windows")?
+    testing.assert(prefix.attention_queries().is_none(), "unexpected query filter")?
+    testing.assert_eq(prefix.attention_queries_per_head, UInt64(4), "all queries")?
+    defer let distributed = full.profile_inputs(region, 2, distributed: true, scored_attention: true).unwrap()
+    testing.assert_eq(distributed.ids.as_slice(), [UInt32(2), 3, 3, 4].as_slice(), "ordered midpoints")?
+    testing.assert_eq(distributed.windows[1].first_scored_query, UInt64(1), "tail prefix")?
+    testing.assert_eq(distributed.attention_queries().unwrap()[1].first, UInt64(1), "tail attention range")?
+    testing.assert_eq(distributed.attention_queries_per_head, UInt64(3), "scored queries")?
+    defer let empty = full.profile_inputs(region, 0)
+    defer let excess = full.profile_inputs(region, 4)
+    defer let mismatch = full.profile_inputs(region.subspan(1, 5).unwrap(), 1)
+    testing.assert(empty.is_err() && excess.is_err() && mismatch.is_err(), "invalid profile selection")?
+    defer let sampled = EvaluationWindows.new(region, 2, samples: 9, seed: 42).unwrap()
+    testing.assert_eq(sampled.targets(), UInt64(18), "sampled count")?
+    var independent = num.XorShift64.new(42).unwrap()
+    for i in UInt64(0)..9 {
+        let start = (&independent.index(4)).unwrap()
+        testing.assert_eq(sampled.at(i).unwrap(), (start, UInt64(0)), "sample order")?
+    }
+    .Ok(())
+}
+
+test "indexed window scoring preserves ordered rows, skips nonfinite context and pads tails" {
+    defer let cpu: Option[gpu.Device] = .None
+    check_window_scoring(cpu, .Strict)
+}
+
+test "resident indexed window scoring excludes nonfinite padding but refuses scored rows" {
+    defer let device: Option[gpu.Device] = match gpu.Device.open() {
+        Ok(value) => .Some(value),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    check_window_scoring(device, .Accelerated)
+}
+
+test "indexed window scorer refuses empty and overflowing layouts" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    defer var model = Parameters.new()
+    defer let layer = Embedding.new(&model.register_rows("logits", [[Float32(0.0), 1.0]], group).unwrap())
+    let held = borrow layer
+    defer let device: Option[gpu.Device] = .None
+    let empty: [UInt32; 0] = []
+    for (span, batch) in [(UInt64(0), UInt64(1)), (1, 0), (UInt64.max, 2), (2, 1)] {
+        let ids = mem.Vec.filled(1, UInt32(0)).unwrap()
+        let inference = IndexedInference.prepare(
+            device,
+            model,
+            ids.as_slice(),
+            empty.as_slice(),
+            inout [held] |inout graph, bindings, indices, _labels| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+                held.forward(&graph, bindings, indices)
+            },
+            numerics: .Strict,
+        ).unwrap()
+        let refused = match IndexedWindowScorer.new(inference, span, batch, ids) {
+            Err(InvalidState) => true,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(scorer) => {
+                scorer.release()
+                false
+            },
+        }
+        testing.assert(refused, "invalid scorer layout did not return InvalidState")?
+    }
+    .Ok(())
+}

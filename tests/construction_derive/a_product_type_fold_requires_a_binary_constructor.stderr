@@ -1,0 +1,5 @@
+error[T-Reflection]: write reflect.product.fold[Constructor, reflect.component.Type] or select one associated type of a component
+ --> tests/construction_derive/a_product_type_fold_requires_a_binary_constructor.lin:8:19
+  |
+8 |     type Layout = reflect.product.fold[Wrap, reflect.component.Type]
+  |                   ^^^^^^^^^^^^^^^^^^^^ the fold's constructor must accept exactly two type parameters

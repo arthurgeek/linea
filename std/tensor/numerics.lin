@@ -1,0 +1,62 @@
+import std.text
+
+/// Arithmetic defaults for ordinary numerical execution and recording.
+@(copyable, derive(Release, Equatable, Debug, text.Choice))
+pub enum Numerics {
+    Strict,
+    Accelerated,
+}
+
+impl text.Parse for Numerics {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        if text == "accelerated" {
+            .Ok(.Accelerated)
+        } else if text == "strict" {
+            .Ok(.Strict)
+        } else {
+            .Err(.Syntax(0))
+        }
+    }
+}
+
+impl text.Parse for MatrixArithmetic {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        .Ok(text.parse[Numerics]()?.matrix())
+    }
+}
+
+impl MatrixArithmetic {
+    pub fn name(self: Self) -> Str {
+        match self {
+            Accelerated => "accelerated",
+            Strict => "strict",
+        }
+    }
+}
+
+impl Numerics {
+    pub fn name(self: Self) -> Str {
+        self.matrix().name()
+    }
+
+    pub fn matrix(self: Self) -> MatrixArithmetic {
+        match self {
+            Strict => .Strict,
+            Accelerated => .Accelerated,
+        }
+    }
+
+    pub fn softmax(self: Self) -> SoftmaxArithmetic {
+        match self {
+            Strict => .Strict,
+            Accelerated => .Accelerated,
+        }
+    }
+
+    pub fn gelu(self: Self) -> GradientActivation {
+        match self {
+            Strict => .Gelu,
+            Accelerated => .GeluAccelerated,
+        }
+    }
+}

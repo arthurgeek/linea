@@ -39,7 +39,8 @@ impl tensor.Storage[Float32] for EmptyStorage {
         .Err(.Shape)
     }
 
-    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64, policy: tensor.MatrixArithmetic) -> Result[Self, Self.Error] {
+        let _ = borrow policy
         let _ = borrow self
         let _ = borrow right
         let _ = rows + inner + columns
@@ -48,7 +49,8 @@ impl tensor.Storage[Float32] for EmptyStorage {
 }
 
 impl tensor.BatchedMatmulStorage[Float32] for EmptyStorage {
-    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, policy: tensor.MatrixArithmetic) -> Result[Self, Self.Error] {
+        let _ = borrow policy
         let _ = borrow self
         let _ = borrow right
         if batches == 2 && rows == 0 && inner == 3 && columns == 0 {

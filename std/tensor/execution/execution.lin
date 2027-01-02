@@ -1,0 +1,397 @@
+// Device selection for ordinary numerical functions. This leaf module uses
+// tensor's host implementation and gpu's resident implementation without a
+// dependency from either implementation back to this module.
+import std.gpu
+import std.io
+import std.mem
+import std.tensor
+import std.testing
+
+pub alias DeviceRequest = gpu.DeviceRequest
+
+@derive(Display, Release, From[mem.Oom], From[tensor.GradientError])
+pub enum ExecutionError {
+    Cpu(tensor.CpuError),
+    Gpu(gpu.GpuError),
+    Allocation(mem.Oom),
+    Gradient(tensor.GradientError),
+    Shape,
+    DeviceMismatch,
+}
+
+impl From[tensor.CpuError] for ExecutionError {
+    fn from(sink source: tensor.CpuError) -> Self {
+        match source {
+            Shape => .Shape,
+            Allocation(reason) => .Cpu(.Allocation(reason)),
+        }
+    }
+}
+
+impl From[gpu.GpuError] for ExecutionError {
+    fn from(sink source: gpu.GpuError) -> Self {
+        if source == .Shape {
+            return .Shape
+        }
+        .Gpu(source)
+    }
+}
+
+@(opaque, derive(Release))
+struct Context {
+    device: Option[gpu.Device],
+    arithmetic: tensor.MatrixArithmetic,
+    numerics: tensor.Numerics,
+}
+
+/// Owned values with a stable execution location. Running a plan never
+/// implicitly uploads or downloads this storage.
+@(opaque, derive(Release))
+enum Array[T: tensor.CpuArithmetic + gpu.Element + Owned, let rank: UInt64] {
+    Host(tensor.Tensor[T, rank, tensor.Cpu[mem.SystemAllocator, T]]),
+    Device(UInt64, tensor.Tensor[T, rank, gpu.Storage[T]]),
+}
+
+/// The existing CPU expression or admitted GPU kernel, bound to one execution
+/// location. Shape and input contents are supplied by each run.
+@(opaque, derive(Release))
+enum Pointwise[I: tensor.CpuArithmetic + gpu.Element + Owned, T: tensor.CpuArithmetic + gpu.Element + Owned] {
+    Host(tensor.CompiledPointwise[I, T]),
+    Device(borrow gpu.Device, gpu.CompiledPointwise[I, T]),
+}
+
+impl Context {
+    pub fn open(request: DeviceRequest = .Auto, arithmetic: Option[tensor.MatrixArithmetic] = .None, numerics: tensor.Numerics = .Accelerated) -> Result[Self, ExecutionError] {
+        .Ok(.{ device = request.open()?, arithmetic = copy(arithmetic).unwrap_or(numerics.matrix()), numerics })
+    }
+
+    pub fn is_gpu(self: Self) -> Bool {
+        self.device.is_some()
+    }
+
+    pub fn execution_identity(self: Self) -> Option[gpu.ExecutionDeviceIdentity] {
+        match read self.device {
+            None => .None,
+            Some(device) => device.execution_identity(),
+        }
+    }
+
+    pub fn arithmetic(self: Self) -> tensor.MatrixArithmetic {
+        self.arithmetic
+    }
+
+    pub fn numerics(self: Self) -> tensor.Numerics {
+        self.numerics
+    }
+
+    /// Copy input data into the selected domain. Keep the returned array for
+    /// repeated runs of a plan when the data does not change.
+    pub fn input[T: tensor.CpuArithmetic + gpu.Element + Owned, let rank: UInt64](self: Self, values: mem.Slice[T], shape: [UInt64; rank]) -> Result[Array[T, rank], ExecutionError] {
+        match read self.device {
+            None => .Ok(.Host(tensor.from_slice_typed(values, shape)?)),
+            Some(device) => .Ok(.Device(device.instance(), device.upload(values, shape)?)),
+        }
+    }
+
+    /// Compile an ordinary pure scalar function into a reusable pointwise
+    /// traversal. Unsupported device expressions fail at compile or provider
+    /// admission, without a host fallback. The plan borrows the context to
+    /// keep its device instance alive.
+    pub fn compile[I: tensor.CpuArithmetic + gpu.Element + Owned, T: tensor.CpuArithmetic + gpu.Element + Owned](self: Self, body: fn(value: I) -> T where carries()) -> Result[Pointwise[I, T], ExecutionError] where borrows(.Ok: self) {
+        match read self.device {
+            None => .Ok(.Host(tensor.compile_pointwise(body))),
+            Some(device) => .Ok(.Device(borrow device, gpu.compile_pointwise(body)?)),
+        }
+    }
+
+    /// Multiply matrices in the selected domain using this context's policy.
+    pub fn matmul[T: tensor.CpuArithmetic + gpu.Element + Owned](self: Self, left: Array[T, 2], right: Array[T, 2]) -> Result[Array[T, 2], ExecutionError] {
+        match read self.device {
+            None => match read left {
+                Host(l) => match read right {
+                    Host(r) => .Ok(.Host(l.matmul(r, policy: self.arithmetic)?)),
+                    Device(_, _) => .Err(.DeviceMismatch),
+                },
+                Device(_, _) => .Err(.DeviceMismatch),
+            },
+            Some(device) => match read left {
+                Host(_) => .Err(.DeviceMismatch),
+                Device(left_id, l) => match read right {
+                    Host(_) => .Err(.DeviceMismatch),
+                    Device(right_id, r) => {
+                        let instance = device.instance()
+                        if left_id != instance || right_id != instance {
+                            return .Err(.DeviceMismatch)
+                        }
+                        .Ok(.Device(instance, l.matmul(r, policy: self.arithmetic)?))
+                    },
+                },
+            },
+        }
+    }
+}
+
+impl[I: tensor.CpuArithmetic + gpu.Element + Owned, T: tensor.CpuArithmetic + gpu.Element + Owned] Pointwise[I, T] {
+    pub fn run[let rank: UInt64](self: Self, value: Array[I, rank]) -> Result[Array[T, rank], ExecutionError] {
+        match read self {
+            Host(plan) => match read value {
+                Host(input) => .Ok(.Host(plan.run(input)?)),
+                Device(_, _) => .Err(.DeviceMismatch),
+            },
+            Device(device, plan) => match read value {
+                Host(_) => .Err(.DeviceMismatch),
+                Device(input_instance, input) => {
+                    if input_instance != (*device).instance() {
+                        return .Err(.DeviceMismatch)
+                    }
+                    .Ok(.Device(input_instance, plan.run(input)?))
+                },
+            },
+        }
+    }
+}
+
+impl[T: tensor.CpuArithmetic + gpu.Element + Owned, let rank: UInt64] Array[T, rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        match read self {
+            Host(value) => value.dimensions(),
+            Device(_, value) => value.dimensions(),
+        }
+    }
+
+    /// Combine broadcast-compatible arrays in their existing domain. Both
+    /// operands must belong to the same device instance, when resident.
+    pub fn zip_broadcast[let right_rank: UInt64, let output_rank: UInt64, B: tensor.BinaryBody](self: Self, right: Array[T, right_rank], body: B) -> Result[Array[T, output_rank], ExecutionError] where B.Element == T {
+        match read self {
+            Host(left) => match read right {
+                Host(value) => .Ok(.Host(left.zip_broadcast(value, body)?)),
+                Device(_, _) => .Err(.DeviceMismatch),
+            },
+            Device(instance, left) => match read right {
+                Host(_) => .Err(.DeviceMismatch),
+                Device(right_instance, value) => {
+                    if instance != right_instance {
+                        return .Err(.DeviceMismatch)
+                    }
+                    .Ok(.Device(instance, left.zip_broadcast(value, body)?))
+                },
+            },
+        }
+    }
+
+    /// Reorder axes on this array's existing storage domain. No transfer is
+    /// performed, and a malformed permutation leaves the input usable.
+    pub fn permute_axes(self: Self, axes: [UInt64; rank]) -> Result[Self, ExecutionError] {
+        match read self {
+            Host(value) => .Ok(.Host(value.permute_axes(axes)?)),
+            Device(instance, value) => .Ok(.Device(instance, value.permute_axes(axes)?)),
+        }
+    }
+
+    /// Explicitly observe the data in independent host storage.
+    pub fn snapshot(self: Self) -> Result[mem.Vec[T, mem.SystemAllocator], ExecutionError] {
+        match read self {
+            Host(value) => {
+                defer var result: mem.Vec[T] = mem.Vec.new()
+                &result.append_slice(value.values())?
+                .Ok(result)
+            },
+            Device(_, value) => .Ok(gpu.download(value)?),
+        }
+    }
+}
+
+impl[let rank: UInt64] Array[Float32, rank] {
+    /// Multiply each element on its existing device, preserving the shape.
+    pub fn scale(self: Self, factor: Float32) -> Result[Self, ExecutionError] {
+        let body = tensor.uniform(scale_element, factor)
+        match read self {
+            Host(value) => .Ok(.Host(value.map(body)?)),
+            Device(instance, value) => .Ok(.Device(instance, value.map(body)?)),
+        }
+    }
+
+    /// Require equal extents and a shared execution location.
+    pub fn add(self: Self, right: Self) -> Result[Self, ExecutionError] {
+        if self.dimensions() != right.dimensions() {
+            return .Err(.Shape)
+        }
+        self.zip_broadcast(right, tensor.add_elements)
+    }
+
+    /// Keep the scalar result resident until the caller requests its value.
+    pub fn sum(self: Self) -> Result[Array[Float32, 0], ExecutionError] {
+        match read self {
+            Host(value) => .Ok(.Host(value.reduce(0.0, tensor.add_elements)?)),
+            Device(instance, value) => .Ok(.Device(instance, value.reduce(0.0, tensor.add_elements)?)),
+        }
+    }
+
+    /// Normalize along an arbitrary axis using the selected storage's
+    /// existing stable softmax contract; the shape and domain are preserved.
+    pub fn softmax(self: Self, axis: UInt64) -> Result[Self, ExecutionError] {
+        match read self {
+            Host(value) => .Ok(.Host(value.softmax(axis: axis)?)),
+            Device(instance, value) => .Ok(.Device(instance, value.softmax(axis: axis)?)),
+        }
+    }
+
+    /// Reduce each selected axis to a singleton extent in the same domain.
+    pub fn mean_keep_dims[let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Self, ExecutionError] {
+        match read self {
+            Host(value) => .Ok(.Host(value.mean_keep_dims(axes)?)),
+            Device(instance, value) => .Ok(.Device(instance, value.mean_keep_dims(axes)?)),
+        }
+    }
+}
+
+impl Array[Float32, 0] {
+    /// Explicit host observation of one scalar.
+    pub fn item(self: Self) -> Result[Float32, ExecutionError] {
+        match read self {
+            Host(value) => .Ok(value.values()[0]),
+            Device(_, value) => {
+                defer let scalar = gpu.download(value)?
+                .Ok(scalar[0])
+            },
+        }
+    }
+}
+
+fn scale_element(value: Float32, factor: Float32) -> Float32 where carries() {
+    value * factor
+}
+
+fn subtract(left: Float32, right: Float32) -> Float32 where carries() {
+    left - right
+}
+
+fn square_plus_one(value: Float32) -> Float32 where carries() {
+    value * value + 1.0
+}
+
+fn host_effect(value: Float32) -> Float32 where carries() {
+    io.eprintln("host-only callback: {value}")
+    value
+}
+
+fn to_word(value: Float32) -> UInt32 where carries() {
+    value.to_bits()
+}
+
+fn unsafe_integer(value: Float32) -> Int32 where carries() {
+    Int32(value)
+}
+
+fn verify_plan(context: Context) -> Result[(), testing.Failure] {
+    defer let plan = context.compile[Float32, Float32](square_plus_one).unwrap()
+    defer let input = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let first = plan.run(input).unwrap()
+    defer let second = plan.run(first).unwrap()
+    defer let original_again = plan.run(input).unwrap()
+    defer let values = second.snapshot().unwrap()
+    defer let repeated = original_again.snapshot().unwrap()
+    testing.assert_eq(values.as_slice(), [Float32(5.0), 26.0].as_slice(), "reused plan")?
+    testing.assert_eq(repeated.as_slice(), [Float32(2.0), 5.0].as_slice(), "immutable input changed")?
+    defer let fresh = context.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let changed = plan.run(fresh).unwrap()
+    testing.assert_eq(changed.dimensions(), [UInt64(1), 1], "fresh input shape")?
+    defer let conversion = context.compile[Float32, UInt32](to_word).unwrap()
+    defer let converted = conversion.run(changed).unwrap()
+    defer let integers = converted.snapshot().unwrap()
+    testing.assert_eq(integers.as_slice(), [Float32(10.0).to_bits()].as_slice(), "typed output")?
+    defer let left = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = context.input([Float32(3.0), 4.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let invalid_reduction = left.mean_keep_dims([UInt64(0), 0])
+    testing.assert(match read invalid_reduction { Err(Shape) => true, _ => false }, "reduction axes error")?
+    defer let invalid_permutation = left.permute_axes([UInt64(0), 0])
+    testing.assert(match read invalid_permutation { Err(Shape) => true, _ => false }, "permutation error")?
+    defer let wrong_shape = left.add(right)
+    testing.assert(match read wrong_shape { Err(Shape) => true, _ => false }, "addition shape error")?
+    defer let product = context.matmul(left, right).unwrap()
+    defer let scalar = product.snapshot().unwrap()
+    testing.assert_eq(scalar.as_slice(), [Float32(11.0)].as_slice(), "matrix product uses selected context")?
+    defer let rows = context.input([Float32(1.0), 2.0, 3.0, 4.0, 7.0, 10.0].as_slice(), [UInt64(2), 3]).unwrap()
+    defer let means = rows.mean_keep_dims([UInt64(1)]).unwrap()
+    testing.assert_eq(means.dimensions(), [UInt64(2), 1], "mean keeps rank")?
+    defer let centered: Array[Float32, 2] = rows.zip_broadcast(means, subtract).unwrap()
+    defer let observed = centered.snapshot().unwrap()
+    testing.assert_eq(observed.as_slice(), [Float32(-1.0), 0.0, 1.0, -3.0, 0.0, 3.0].as_slice(), "broadcast subtracts row means")?
+    defer let invalid_axis = rows.mean_keep_dims([UInt64(2)])
+    testing.assert(match read invalid_axis { Err(Shape) => true, _ => false }, "out-of-range axis error")?
+    defer let columns = context.input([Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(3)]).unwrap()
+    defer let shifted: Array[Float32, 2] = rows.zip_broadcast(columns, subtract).unwrap()
+    defer let shifted_values = shifted.snapshot().unwrap()
+    testing.assert_eq(shifted_values.as_slice(), [Float32(0.0), 0.0, 0.0, 3.0, 5.0, 7.0].as_slice(), "rank-one column broadcast")?
+    let empty_values: [Float32; 0] = []
+    defer let empty_rows = context.input(empty_values.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let empty_means = empty_rows.mean_keep_dims([UInt64(1)]).unwrap()
+    testing.assert_eq(empty_means.dimensions(), [UInt64(2), 1], "empty mean geometry")?
+    defer let empty_result = empty_means.snapshot().unwrap()
+    testing.assert_eq(empty_result[0].to_bits(), UInt32(2143289344), "empty mean is canonical NaN")?
+    testing.assert_eq(empty_result[1].to_bits(), UInt32(2143289344), "second empty mean is canonical NaN")?
+    defer let equal_columns = context.input([Float32(1000.0), -1000.0, 1000.0, -1000.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let normalized = equal_columns.softmax(axis: 0).unwrap()
+    testing.assert_eq(normalized.dimensions(), [UInt64(2), 2], "softmax preserves dimensions")?
+    defer let probabilities = normalized.snapshot().unwrap()
+    testing.assert_eq(probabilities.as_slice(), [Float32(0.5), 0.5, 0.5, 0.5].as_slice(), "nontrailing axis softmax")?
+    defer let invalid_softmax = equal_columns.softmax(axis: 2)
+    testing.assert(match read invalid_softmax { Err(Shape) => true, _ => false }, "invalid softmax axis error")?
+    defer let empty_normalized = empty_rows.softmax(axis: 1).unwrap()
+    testing.assert_eq(empty_normalized.dimensions(), [UInt64(2), 0], "empty softmax retains shape")?
+    defer let wrong_width = context.input([Float32(0.0), 1.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let invalid_shape: Result[Array[Float32, 2], ExecutionError] = rows.zip_broadcast(wrong_width, subtract)
+    testing.assert(match read invalid_shape { Err(Shape) => true, _ => false }, "incompatible broadcast error")
+}
+
+test "ordinary execution context reuses CPU pointwise functions and typed values" {
+    defer let context = Context.open(.Cpu).unwrap()
+    testing.assert(!context.is_gpu() && context.execution_identity().is_none(), "CPU opened a GPU")?
+    testing.assert_eq(context.arithmetic(), tensor.MatrixArithmetic.Accelerated, "default arithmetic")?
+    verify_plan(context)
+}
+
+test "ordinary execution context reuses resident functions and rejects mixed devices" {
+    defer let context = match Context.open(.Gpu) {
+        Ok(value) => value,
+        Err(Gpu(Unavailable)) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU device opening failed"),
+    }
+    testing.assert(context.is_gpu() && context.execution_identity().is_some(), "physical identity unavailable")?
+    verify_plan(context)?
+    defer let unsupported = context.compile[Float32, Float32](host_effect)
+    testing.assert(match read unsupported {
+        Err(Gpu(UnsupportedFunction)) => true,
+        _ => false,
+    }, "unsupported device function reached the host")?
+    defer let unsafe_conversion = context.compile[Float32, Int32](unsafe_integer)
+    testing.assert(match read unsafe_conversion {
+        Err(Gpu(UnsupportedFunction)) => true,
+        _ => false,
+    }, "unchecked numeric conversion was admitted")?
+    defer let cpu = Context.open(.Cpu, numerics: .Strict).unwrap()
+    defer let plan = context.compile[Float32, Float32](square_plus_one).unwrap()
+    defer let host = cpu.input([Float32(1.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let device = context.input([Float32(1.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let mixed = plan.run(host)
+    testing.assert(match read mixed {
+        Err(DeviceMismatch) => true,
+        _ => false,
+    }, "device plan accepted CPU input")?
+    defer let mixed_product = context.matmul(device, host)
+    testing.assert(match read mixed_product {
+        Err(DeviceMismatch) => true,
+        _ => false,
+    }, "matrix plan accepted a CPU operand")?
+    defer let independent = Context.open(.Gpu).unwrap()
+    defer let foreign = independent.input([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let mixed_zip: Result[Array[Float32, 2], ExecutionError] = device.zip_broadcast(host, subtract)
+    testing.assert(match read mixed_zip { Err(DeviceMismatch) => true, _ => false }, "broadcast accepted host input")?
+    defer let foreign_zip: Result[Array[Float32, 2], ExecutionError] = device.zip_broadcast(foreign, subtract)
+    testing.assert(match read foreign_zip { Err(DeviceMismatch) => true, _ => false }, "broadcast accepted a foreign device")?
+    defer let wrong_instance = plan.run(foreign)
+    testing.assert(match read wrong_instance {
+        Err(DeviceMismatch) => true,
+        _ => false,
+    }, "device plan accepted a foreign device instance")
+}

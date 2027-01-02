@@ -136,11 +136,65 @@ extern fn linea_random_bytes(at: UInt64, len: UInt64) -> Int64
 // leaves both and answers a negated errno.
 extern fn linea_random_words(inout high: UInt64, inout low: UInt64) -> Int64
 
+extern fn linea_executable_open() -> Int64
+
+extern fn linea_executable_validate(fd: Int32) -> Int64
+
+extern fn linea_host_fields(at: UInt64, extent: UInt64) -> UInt64
+
+impl[A: Allocator] Buffer[A] {
+    internal fn host_fields(inout self: Self) -> Option[UInt64] {
+        let capacity = self.length()
+        if capacity == 0 {
+            return .None
+        }
+        let used = linea_host_fields(address.raw(bytes_in(self, 0)), capacity)
+        if used == 0 || used > capacity {
+            return .None
+        }
+        .Some(used)
+    }
+}
+
+internal fn validate_executable_fd(fd: Int32) -> Int64 {
+    linea_executable_validate(fd)
+}
+
+internal fn open_executable_fd() -> Int64 {
+    linea_executable_open()
+}
+
 extern fn linea_open_parent(at: UInt64, extent: UInt64) -> Int64
 
 extern fn linea_open_at(parent: Int32, at: UInt64, extent: UInt64, policy: UInt8, mode: UInt64) -> Int64
 
 extern fn linea_mode_at(parent: Int32, at: UInt64, extent: UInt64) -> Int64
+
+extern fn linea_duplicate_fd(fd: Int32) -> Int64
+
+extern fn linea_same_file_at(fd: Int32, parent: Int32, at: UInt64, extent: UInt64) -> Int64
+
+extern fn linea_sync_fd(fd: Int32) -> Int64
+
+extern fn linea_sync_directory(parent: Int32) -> Int64
+
+internal fn duplicate_fd(fd: Int32) -> Int64 {
+    linea_duplicate_fd(fd)
+}
+
+internal fn sync_fd(fd: Int32) -> Int64 {
+    linea_sync_fd(fd)
+}
+
+internal fn sync_directory(parent: Int32) -> Int64 {
+    linea_sync_directory(parent)
+}
+
+impl[A: Allocator] Buffer[A] {
+    internal fn same_file_at(self: Self, fd: Int32, parent: Int32) -> Int64 {
+        linea_same_file_at(fd, parent, address.raw(bytes_in(self, 0)), self.length())
+    }
+}
 
 extern fn linea_publish_at(parent: Int32, from: UInt64, from_extent: UInt64, to: UInt64, to_extent: UInt64, replace: UInt8) -> Int64
 
@@ -260,6 +314,8 @@ extern fn linea_dir_reopen(anchor: UInt64, names_at: UInt64, names_extent: UInt6
 
 extern fn linea_dir_open_up(stream: UInt64, inout parent: UInt64) -> Int64
 
+extern fn linea_dir_case_insensitive(stream: UInt64) -> Int64
+
 extern fn linea_dir_identity(stream: UInt64, inout device: UInt64, inout inode: UInt64, inout birth_seconds: UInt64, inout birth_nanoseconds: UInt64) -> Int64
 
 extern fn linea_dir_close(stream: UInt64) -> Int64
@@ -354,6 +410,11 @@ internal fn open_dir_up(stream: DirStream) -> Result[DirStream, Int32] {
 }
 
 impl DirStream {
+    // True only on filesystems that explicitly report insensitive lookup.
+    internal fn case_insensitive(self: Self) -> Bool {
+        linea_dir_case_insensitive(self.handle) == 1
+    }
+
     // Open the directory `name`, one NUL-terminated component, inside the
     // directory this stream reads.
     internal fn open_at[A: Allocator](self: Self, name: Buffer[A], follow: Bool) -> Result[DirStream, Int32] {

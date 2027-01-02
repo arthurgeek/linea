@@ -243,18 +243,19 @@ pub const CheckedValue = union(enum) {
 /// What a constant expression is worth.
 ///
 /// The definition is a list of forms and this folds that list: an integer
-/// literal, a truth value, a string literal, a selected payload-free enum
-/// variant, a parenthesised constant expression, a negation or a conversion of
-/// one, arithmetic over two of them, and a reference to an immutable binding
-/// whose initialiser is one.
+/// literal, a checked float literal, a truth value, a string literal, a selected
+/// payload-free enum variant, a parenthesised constant expression, a negation,
+/// an integer conversion or integer arithmetic, and a reference to an immutable
+/// binding whose initialiser is one.
 ///
 /// Being on the list and having a value are two answers, so they are two
 /// variants: an operation with no result and a ring of constants each waiting
 /// on the next are forms the definition admits, and a caller that reports "this
 /// is not a constant expression" about either would report one mistake twice.
 ///
-/// Integers, truth values, text and variants remain distinct. Only an integer
-/// can supply a count; its fixed-width type belongs to the checked declaration.
+/// Integers, floating values, truth values, text and variants remain distinct.
+/// Only an integer can supply a count; its fixed-width type belongs to the
+/// checked declaration.
 pub const Value = union(enum) {
     /// A form the definition does not admit.
     not_constant,
@@ -1046,7 +1047,7 @@ fn booleanValue(op: node.Expr.Tag, operation: ?ScalarOperation, left: Value, rig
 /// off it; an operand on the list with no value, or one that is not a number,
 /// leaves an operation with no value.
 fn combined(op: node.Expr.Tag, a: Value, b: Value) Value {
-    if (a == .not_constant or b == .not_constant) return .not_constant;
+    if (a == .not_constant or b == .not_constant or a == .floating or b == .floating) return .not_constant;
     const lhs = a.number() orelse return .absent;
     const rhs = b.number() orelse return .absent;
     return if (arithmetic(op, lhs, rhs)) |v| .{ .integer = v } else .absent;

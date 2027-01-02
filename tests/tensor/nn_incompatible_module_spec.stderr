@@ -1,0 +1,34 @@
+error[T-Equal]: `Self.Built.Output` must be the same type as `N.Built.Input`, and here they are `nn.Features[4]` and `nn.Features[8]`
+ --> tests/tensor/nn_incompatible_module_spec.lin:9:7
+  |
+9 |     a.then(b).release()
+  |       ^^^^ both sides of the equality must settle to one type
+ ::: std/nn/model_facade.lin
+L |     fn then[N: ModuleSpec](sink self: Self, sink next: N) -> SequenceSpec[Self, N] where Self.Built.Output == N.Built.In ...
+  |                                                                                          ------------------------------- required by this `where` clause
+error[M-Opaque]: `Sequential` is opaque outside `nn`
+  --> tests/tensor/nn_incompatible_module_spec.lin:13:5
+   |
+13 |     .{ first = left, second = right }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ only its own module can build one
+error[T-Equal]: `L.Output` must be the same type as `R.Input`, and here they are `L.Output` and `R.Input`
+  --> tests/tensor/nn_incompatible_module_spec.lin:17:19
+   |
+17 |     nn.Sequential.new(left, right)
+   |                   ^^^ both sides of the equality must settle to one type
+  ::: std/nn/module.lin
+L  | impl[L: Module, R: Module] Sequential[L, R] where L.Output == R.Input {
+   |                                                   ------------------- required by this `where` clause
+error[T-Equal]: `L.Built.Output` must be the same type as `R.Built.Input`, and here they are `L.Built.Output` and `R.Built.Input`
+  --> tests/tensor/nn_incompatible_module_spec.lin:21:21
+   |
+21 |     nn.SequenceSpec.new(left, right)
+   |                     ^^^ both sides of the equality must settle to one type
+  ::: std/nn/model_facade.lin
+L  | impl[L: ModuleSpec, R: ModuleSpec] SequenceSpec[L, R] where L.Built.Output == R.Built.Input {
+   |                                                             ------------------------------- required by this `where` clause
+error[M-Opaque]: `SequenceSpec` is opaque outside `nn`
+  --> tests/tensor/nn_incompatible_module_spec.lin:25:5
+   |
+25 |     .{ first = left, second = right }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ only its own module can build one

@@ -1,0 +1,36 @@
+import std.hash
+
+use hash.DigestWords
+
+// Keep this codec on the JSON side of the dependency, so hashing alone
+// does not require a JSON parser or allocator.
+impl Encode for DigestWords {
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "first")?
+        &encoder.value(&writer, self.first)?
+        &encoder.key(&writer, "second")?
+        &encoder.value(&writer, self.second)?
+        &encoder.key(&writer, "third")?
+        &encoder.value(&writer, self.third)?
+        &encoder.key(&writer, "fourth")?
+        &encoder.value(&writer, self.fourth)?
+        &encoder.end_object(&writer)
+    }
+}
+
+impl[A: Allocator] Decode[A] for DigestWords {
+    fn decode[B: Allocator](value: Value[B], allocator: A) -> Result[Self, DecodeError[A]] {
+        defer var fields = ObjectDecoder.open_in(allocator, value)?
+        let first: UInt64 = &fields.field(value, "first")?
+        let second: UInt64 = &fields.field(value, "second")?
+        let third: UInt64 = &fields.field(value, "third")?
+        let fourth: UInt64 = &fields.field(value, "fourth")?
+        fields.finish(value)?
+        .Ok(.{ first, second, third, fourth })
+    }
+
+    fn missing(allocator: A) -> Result[Self, DecodeError[A]] {
+        .Err(DecodeError.failure_in(allocator, .MissingField))
+    }
+}

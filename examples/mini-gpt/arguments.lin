@@ -1,0 +1,224 @@
+import std.cli
+import std.gpu
+import std.task
+import std.tensor
+
+@derive(Release, cli.Arguments)
+struct GlobalArguments {
+    /// cpu, gpu, metal, vulkan or auto
+    @cli.option("--device", global: true)
+    device: Option[gpu.DeviceRequest],
+    /// accelerated or strict
+    @cli.option("--numerics", global: true)
+    numerics: Option[tensor.Numerics],
+    /// accelerated or strict
+    @cli.option("--matrix-arithmetic", global: true)
+    matrix: Option[tensor.MatrixArithmetic],
+}
+
+@derive(Release, cli.Arguments)
+struct TrainArguments {
+    /// corpus path
+    @cli.positional("corpus")
+    corpus: String,
+    /// output checkpoint
+    @cli.positional("checkpoint")
+    checkpoint: String,
+    /// restore a complete checkpoint
+    @cli.option("--resume")
+    resume: Option[String],
+    /// import weights with a fresh optimizer and sampling cursor
+    @cli.option("--init-from")
+    init_from: Option[String],
+    /// also create a new weights-only archive
+    @cli.option("--export")
+    export_path: Option[String],
+    /// explicitly allow a changed execution policy on resume
+    @cli.option("--numerical-continuation")
+    continue_run: Bool,
+    /// number of additional updates
+    @cli.option("--steps")
+    steps: UInt64 = 5000,
+    /// progress interval, zero disables progress
+    @cli.option("--report-every")
+    report: UInt64 = 250,
+    /// write a numbered checkpoint every N completed updates
+    @cli.option("--checkpoint-every")
+    checkpoint_every: UInt64 = 0,
+    /// score the validation split every N completed updates
+    @cli.option("--evaluate-every")
+    evaluate_every: UInt64 = 0,
+    /// bytes (default), auto (discover from the training prefix), or distinct allowed bytes
+    @cli.option("--vocabulary")
+    vocabulary: Option[String],
+    /// read the allowed bytes from a binary alphabet file
+    @cli.option("--vocabulary-file")
+    vocabulary_file: Option[String],
+    /// percentage of the corpus reserved for validation (1–99, default 10)
+    @cli.option("--split")
+    split: Option[UInt64],
+    /// maximum sequence length
+    @cli.option("--context")
+    context: Option[UInt64],
+    /// Transformer blocks
+    @cli.option("--depth")
+    depth: Option[UInt64],
+    /// embedding width
+    @cli.option("--width")
+    width: Option[UInt64],
+    /// attention heads
+    @cli.option("--heads")
+    heads: Option[UInt64],
+    /// feed-forward width
+    @cli.option("--feed")
+    feed: Option[UInt64],
+    /// use a separate vocabulary projection
+    @cli.option("--untied")
+    untied: Bool,
+    /// share token and output weights
+    @cli.option("--tied")
+    tied: Bool,
+    /// physical windows per microbatch
+    @cli.option("--batch")
+    physical: Option[UInt64],
+    /// windows per optimizer update
+    @cli.option("--effective-batch")
+    effective: Option[UInt64],
+    /// save the lowest validation loss observed in this training segment
+    @cli.option("--keep-best")
+    keep_best: Bool,
+    /// summarize pre-clip norms and clipping frequency
+    @cli.option("--profile-gradients")
+    profile_gradients: Bool,
+    /// skip this many new updates before measuring gradients
+    @cli.option("--profile-skip")
+    profile_skip: Option[UInt64],
+    /// number of gradient norms to collect (default at most 10000)
+    @cli.option("--profile-updates")
+    profile_updates: Option[UInt64],
+    /// dropout probability
+    @cli.option("--dropout")
+    dropout: Option[Float32],
+    /// global gradient norm, zero disables clipping
+    @cli.option("--clip-norm")
+    clip: Option[Float32],
+    /// auto, sequential or positive worker count
+    @cli.option("--workers")
+    workers: Option[task.Policy],
+    /// device replay depth (1 or 2)
+    @cli.option("--replay-depth")
+    replay: Option[UInt64],
+    /// parameter initialization seed
+    @cli.option("--initialization-seed")
+    initialization_seed: Option[UInt64],
+    /// training window seed
+    @cli.option("--sampling-seed")
+    sampling_seed: Option[UInt64],
+    /// dropout seed
+    @cli.option("--dropout-seed")
+    dropout_seed: Option[UInt64],
+}
+
+@derive(Release, cli.Arguments)
+struct EvaluationArguments {
+    @cli.positional("checkpoint")
+    checkpoint: String,
+    @cli.positional("corpus")
+    corpus: String,
+    /// evaluation context (default: archived context)
+    @cli.option("--context")
+    context: Option[UInt64],
+    /// sampled windows, zero for full evaluation
+    @cli.option("--samples")
+    samples: UInt64 = 0,
+    /// validation sample seed
+    @cli.option("--seed")
+    seed: UInt64 = 17,
+    /// report residual, activation and attention statistics
+    @cli.option("--profile")
+    profile: Bool,
+    /// number of validation windows to profile together (default 1)
+    @cli.option("--profile-windows")
+    profile_windows: Option[UInt64],
+    /// select one central window from each equal-sized group of validation windows
+    @cli.option("--profile-distributed")
+    distributed: Bool,
+    /// exclude repeated validation prefixes from attention statistics
+    @cli.option("--profile-scored-attention")
+    scored_attention: Bool,
+    /// percentage of the supplied corpus to score from the end (default 100)
+    @cli.option("--split")
+    split: Option[UInt64],
+    /// original training corpus for a matched training probe
+    @cli.option("--training-probe")
+    probe: Option[String],
+    /// training probe seed (default: 23)
+    @cli.option("--training-seed")
+    training_seed: Option[UInt64],
+    /// write a new JSON evaluation receipt
+    @cli.option("--provenance")
+    provenance: Option[String],
+}
+
+@derive(Release, cli.Arguments)
+struct GenerationArguments {
+    @cli.positional("checkpoint")
+    checkpoint: String,
+    @cli.positional("prompt")
+    prompt: String,
+    /// new tokens
+    @cli.option("--tokens")
+    tokens: UInt64 = 500,
+    /// generation seed
+    @cli.option("--seed")
+    seed: UInt64 = 1337,
+    /// maximum sampled candidates
+    @cli.option("--top-k")
+    top_k: UInt64 = 200,
+    /// cumulative sample probability
+    @cli.option("--top-p")
+    top_p: Float32 = 1.0,
+    /// sampling temperature
+    @cli.option("--temperature")
+    temperature: Float32 = 0.8,
+    /// write the continuation only after generation succeeds
+    @cli.option("--buffered")
+    buffered: Bool,
+    /// write the resolved generation identity and sampling settings to stderr
+    @cli.option("--execution-receipt")
+    execution_receipt: Bool,
+}
+
+@derive(Release, cli.Arguments)
+struct DescriptionArguments {
+    @cli.positional("checkpoint")
+    checkpoint: String,
+}
+
+@derive(Release, cli.Commands)
+enum DecoderCommands {
+    /// Train or continue a model and save its checkpoint.
+    Train(TrainArguments),
+    /// Evaluate a model on a compatible corpus.
+    Evaluate(EvaluationArguments),
+    /// Generate a continuation from a checkpoint.
+    Generate(GenerationArguments),
+    /// Inspect archived architecture and execution identity.
+    Describe(DescriptionArguments),
+}
+
+// A flattened command group follows the global settings in decoding order.
+@derive(Release, cli.Arguments)
+struct DecoderActions {
+    @cli.subcommand
+    command: Option[DecoderCommands],
+}
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "mini-gpt", about: "Train, evaluate and generate with one configurable causal decoder.")
+struct DecoderArguments {
+    @cli.flatten
+    globals: GlobalArguments,
+    @cli.flatten
+    actions: DecoderActions,
+}

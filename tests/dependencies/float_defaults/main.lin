@@ -1,0 +1,22 @@
+import policy
+
+fn main() -> UInt8 {
+    let bounds = policy.selected_bounds()
+    let expected = [UInt32(1), 8388608, 2139095039, 0, 2147483648]
+    for i in UInt64(0)..5 {
+        if bounds.narrow[i].to_bits() != expected[i] {
+            return 1
+        }
+    }
+    if bounds.wide[0].to_bits() != 0 || bounds.wide[1].to_bits() != Float64(-0.0).to_bits() {
+        return 2
+    }
+    if policy.select(UInt8(1)).to_bits() != Float32(0.125).to_bits() || policy.select(UInt64(1), value: 0.5) != 0.5 {
+        return 3
+    }
+    let call: fn(value: Float64 = -0.0) -> Float64 = policy.wide
+    if call().to_bits() != Float64(-0.0).to_bits() || call(value: 0.0).to_bits() != 0 {
+        return 4
+    }
+    0
+}

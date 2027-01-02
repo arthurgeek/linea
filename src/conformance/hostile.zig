@@ -27,6 +27,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const slow_tests = @import("../support/slow_tests.zig");
+const compiler_stack = @import("../support/stack.zig");
 const Limit = @import("../support/limits.zig").Limit;
 const diagnostic = @import("../diagnostics/diagnostic.zig");
 const Code = diagnostic.Code;
@@ -1086,6 +1087,10 @@ test "no shape is covered by two findings, and every finding covers one" {
 
 test "slow: every hostile shape is answered as it states, or as a finding records" {
     try slow_tests.skipUnlessRun();
+    try (try compiler_stack.run(checkHostileShapes, .{}));
+}
+
+fn checkHostileShapes() !void {
     var per_program = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer per_program.deinit();
 
@@ -1145,6 +1150,10 @@ fn fillerSample(gpa: std.mem.Allocator) ![]const Shape {
 
 test "slow: a legal shape stays within its bound whatever is declared before it" {
     try slow_tests.skipUnlessRun();
+    try (try compiler_stack.run(checkFillerBounds, .{}));
+}
+
+fn checkFillerBounds() !void {
     // A table that grows as a file is read is charged its whole new size when
     // it grows, so the same shape costs a different amount after a different
     // number of declarations. A shape's two programs differ by a few tokens,

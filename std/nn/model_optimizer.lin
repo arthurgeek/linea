@@ -1,0 +1,198 @@
+import std.mem
+import std.tensor
+import std.testing
+
+// Check the wider value before narrowing. A negative decay must never
+// become an accepted negative zero, and a positive value must not vanish.
+fn optimizer_setting(value: Float64) -> Result[Float32, tensor.OptimizerError] {
+    if !value.is_finite() || value < 0.0 {
+        return .Err(.Configuration)
+    }
+    let narrowed = Float32(value)
+    if !narrowed.is_finite() || (value > 0.0 && narrowed == 0.0) {
+        return .Err(.Configuration)
+    }
+    .Ok(narrowed)
+}
+
+/// AdamW with a constant rate after the optional warmup.
+pub fn adamw(learning_rate: Float32, beta2: Float64 = tensor.adamw_beta2, weight_decay: Float64 = tensor.adamw_weight_decay, warmup: UInt64 = 0, beta1: Float64 = tensor.adamw_beta1, epsilon: Float64 = tensor.adamw_epsilon) -> Result[tensor.ParameterGroup, tensor.OptimizerError] {
+    let schedule = tensor.LearningRate.constant(learning_rate, warmup: warmup)?
+    scheduled_adamw(schedule, beta2: beta2, weight_decay: weight_decay, beta1: beta1, epsilon: epsilon)
+}
+
+/// Use the same AdamW defaults with an explicit learning rate schedule.
+pub fn scheduled_adamw(schedule: tensor.LearningRate, beta2: Float64 = tensor.adamw_beta2, weight_decay: Float64 = tensor.adamw_weight_decay, beta1: Float64 = tensor.adamw_beta1, epsilon: Float64 = tensor.adamw_epsilon) -> Result[tensor.ParameterGroup, tensor.OptimizerError] {
+    if beta1 >= 1.0 || beta2 >= 1.0 {
+        return .Err(.Configuration)
+    }
+    tensor.ParameterGroup.scheduled_adamw(schedule, beta1: optimizer_setting(beta1)?, beta2: optimizer_setting(beta2)?, epsilon: optimizer_setting(epsilon)?, weight_decay: optimizer_setting(weight_decay)?)
+}
+
+test "AdamW convenience preserves the common moment policy and explicit zero decay" {
+    let group = adamw(learning_rate: 0.05).unwrap()
+    let reference = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    testing.assert(group.rule == reference.rule, "AdamW default configuration changed")?
+    testing.assert(group.schedule == reference.schedule, "AdamW default schedule changed")?
+    let explicit = adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    let selected = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    testing.assert(explicit.rule == selected.rule, "AdamW explicit zero decay changed")?
+    let partial = adamw(learning_rate: 0.05, beta2: Float64(Float32(0.99)), warmup: 3).unwrap()
+    let warmup = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, warmup: 3).unwrap()
+    testing.assert(partial.rule == warmup.rule && partial.schedule == warmup.schedule, "partial override changed the remaining defaults")?
+    let tuned = adamw(learning_rate: 0.05, beta1: 0.8, epsilon: 1e-6, warmup: 3).unwrap()
+    let same = scheduled_adamw(tuned.schedule, beta1: 0.8, epsilon: 1e-6).unwrap()
+    testing.assert(tuned.rule == same.rule && tuned.schedule == warmup.schedule, "constant and scheduled settings disagree")?
+    testing.assert(adamw(learning_rate: 0.05, beta1: 1.0).is_err(), "invalid first moment admitted")?
+    testing.assert(adamw(learning_rate: 0.05, epsilon: 1e-50).is_err(), "positive epsilon disappeared")?
+    testing.assert(adamw(learning_rate: 0.05, beta2: 1.0).is_err(), "invalid AdamW decay admitted")?
+    testing.assert(adamw(learning_rate: 0.05, weight_decay: -1e-50).is_err(), "negative decay rounded to zero")?
+    testing.assert(adamw(learning_rate: 0.05, weight_decay: 1e-50).is_err(), "positive decay disappeared")?
+    testing.assert(adamw(learning_rate: 0.05, beta2: 1e-50).is_err(), "moment ratio disappeared")?
+    testing.assert(adamw(learning_rate: 0.05, weight_decay: 1e50).is_err(), "overflowed weight decay")?
+    let schedule = tensor.LearningRate.cosine(0.05, 0.001, 10, warmup: 3).unwrap()
+    let scheduled = scheduled_adamw(schedule).unwrap()
+    testing.assert(scheduled.rule == reference.rule && scheduled.schedule == schedule, "scheduled defaults changed")?
+    let custom = scheduled_adamw(schedule, beta1: 0.8, beta2: 0.99, epsilon: 1e-6, weight_decay: 0.0).unwrap()
+    let expected = tensor.ParameterGroup.scheduled_adamw(schedule, beta1: 0.8, beta2: 0.99, epsilon: 1e-6, weight_decay: 0.0).unwrap()
+    testing.assert(custom.rule == expected.rule && custom.schedule == expected.schedule, "scheduled overrides changed")
+}
+
+/// A restored optimizer state explicitly associated with its canonical
+/// model parameter. Shape and group are checked at the restoration boundary.
+@(opaque, derive(Release))
+struct NamedOptimizerState {
+    parameter: Parameter,
+    state: tensor.OptimizerState[2],
+}
+
+impl NamedOptimizerState {
+    pub fn new(sink parameter: Parameter, sink state: tensor.OptimizerState[2, mem.SystemAllocator]) -> Result[Self, TrainingError] {
+        defer let identity = parameter
+        defer let restored = state
+        if restored.dimensions() != identity.shape() || !restored.matches_group(identity.group()) {
+            return .Err(.InvalidState)
+        }
+        .Ok(.{ parameter = identity, state = restored })
+    }
+}
+
+/// Own the optimizer states of a model in its canonical unique parameter
+/// order. Public access is read-only; trainers publish the entire group.
+@(opaque, derive(Release))
+struct ModelOptimizer {
+    names: mem.Vec[String],
+    states: mem.Vec[tensor.OptimizerState[2]],
+    supervised_samples: UInt64,
+}
+
+impl ModelOptimizer {
+    pub fn new(model: Parameters) -> Result[Self, TrainingError] {
+        defer var names: mem.Vec[String] = mem.Vec.new()
+        defer var states: mem.Vec[tensor.OptimizerState[2]] = mem.Vec.new()
+        &names.reserve(model.length())?
+        &states.reserve(model.length())?
+        for index in UInt64(0)..model.length() {
+            let parameter = model.at(index).unwrap()
+            &names.push(parameter.name().to_owned()?).unwrap()
+            &states.push(parameter.group().state_in(mem.system(), parameter.shape())?).unwrap()
+        }
+        .Ok(.{ names, states, supervised_samples = 0 })
+    }
+
+    /// Restore a complete ordered named state group, refusing a missing,
+    /// swapped identity, incompatible group or inconsistent update clock
+    /// before publishing the synchronized optimizer group.
+    pub fn restore(model: Parameters, sink entries: mem.Vec[NamedOptimizerState, mem.SystemAllocator], supervised_samples: UInt64 = 0) -> Result[Self, TrainingError] {
+        defer let saved = entries
+        if saved.length() != model.length() {
+            return .Err(.InvalidState)
+        }
+        for index in UInt64(0)..model.length() {
+            let parameter = model.at(index).unwrap()
+            let entry = saved.as_slice().get(index).unwrap()
+            if entry.parameter.slot != index || entry.parameter.name() != parameter.name() || entry.parameter.shape() != parameter.shape() || !entry.state.matches_group(parameter.group()) || (index > 0 && entry.state.steps() != saved[0].state.steps()) {
+                return .Err(.InvalidState)
+            }
+        }
+        defer var names: mem.Vec[String] = mem.Vec.new()
+        defer var states: mem.Vec[tensor.OptimizerState[2]] = mem.Vec.new()
+        &names.reserve(model.length())?
+        &states.reserve(model.length())?
+        var pending = saved.drain()
+        for entry in &pending {
+            let NamedOptimizerState { parameter, state } = entry
+            let Parameter { name, slot: _, shape: _, group: _ } = parameter
+            &names.push(name).unwrap()
+            &states.push(state).unwrap()
+        }
+        pending.finish().unwrap()
+        .Ok(.{ names, states, supervised_samples })
+    }
+
+    /// Number of logical rows consumed by completed supervised updates.
+    pub fn samples_seen(self: Self) -> UInt64 {
+        self.supervised_samples
+    }
+
+    pub fn states(self: Self) -> mem.Slice[tensor.OptimizerState[2, mem.SystemAllocator]] where borrows(self) {
+        self.states.as_slice()
+    }
+
+    fn admits_updates(self: Self, model: Parameters, rows: UInt64, updates: UInt64) -> Bool {
+        if rows == 0 || model.length() == 0 || !self.matches_model(model) {
+            return false
+        }
+        updates <= UInt64.max - self.states[0].steps() && updates <= (UInt64.max - self.samples_seen()) / rows
+    }
+
+    fn matches_model(self: Self, model: Parameters) -> Bool {
+        if self.states.length() != model.length() {
+            return false
+        }
+        for index in UInt64(0)..model.length() {
+            let parameter = model.at(index).unwrap()
+            if self.names[index].view() != parameter.name() || self.states[index].dimensions() != parameter.shape() || !self.states[index].matches_group(parameter.group()) || (index > 0 && self.states[index].steps() != self.states[0].steps()) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "model optimizer rejects swapped identities and conflicting groups" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    let decay = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.1 }), schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    let shape = [UInt64(1), 1]
+    defer var model = Parameters.new()
+    let _ = &model.register("first", shape, group, mem.Vec.filled(1, Float32(1.0)).unwrap()).unwrap()
+    let _ = &model.register("second", shape, group, mem.Vec.filled(1, Float32(2.0)).unwrap()).unwrap()
+    let _ = &model.register("third", shape, group, mem.Vec.filled(1, Float32(3.0)).unwrap()).unwrap()
+    let _ = &model.tie("alias", "second").unwrap()
+    defer let fresh = ModelOptimizer.new(model).unwrap()
+    testing.assert_eq(fresh.states().length(), UInt64(3), "alias duplicated optimizer state")?
+    defer let wrong_group = NamedOptimizerState.new(model.parameter("first").unwrap(), decay.state_in(mem.system(), shape).unwrap())
+    testing.assert(wrong_group.is_err(), "different decay rule accepted")?
+    var swapped: mem.Vec[NamedOptimizerState] = mem.Vec.new()
+    &swapped.push(NamedOptimizerState.new(model.parameter("second").unwrap(), group.state_in(mem.system(), shape).unwrap()).unwrap()).unwrap()
+    &swapped.push(NamedOptimizerState.new(model.parameter("first").unwrap(), group.state_in(mem.system(), shape).unwrap()).unwrap()).unwrap()
+    &swapped.push(NamedOptimizerState.new(model.parameter("third").unwrap(), group.state_in(mem.system(), shape).unwrap()).unwrap()).unwrap()
+    defer let rejected = ModelOptimizer.restore(model, swapped)
+    testing.assert(rejected.is_err(), "same shape and policy concealed swapped identities")?
+    var ordered: mem.Vec[NamedOptimizerState] = mem.Vec.new()
+    for name in ["first", "alias", "third"] {
+        &ordered.push(NamedOptimizerState.new(model.parameter(name).unwrap(), group.state_in(mem.system(), shape).unwrap()).unwrap()).unwrap()
+    }
+    defer let restored = ModelOptimizer.restore(model, ordered).unwrap()
+    testing.assert(restored.matches_model(model), "canonical named restoration failed")?
+    var clocks: mem.Vec[NamedOptimizerState] = mem.Vec.new()
+    for name in ["first", "second", "third"] {
+        var state = group.state_in(mem.system(), shape).unwrap()
+        if name == "second" {
+            &state.restore(1, [Float32(0.0)].as_slice(), [Float32(0.0)].as_slice()).unwrap()
+        }
+        &clocks.push(NamedOptimizerState.new(model.parameter(name).unwrap(), state).unwrap()).unwrap()
+    }
+    defer let mismatched = ModelOptimizer.restore(model, clocks)
+    testing.assert(mismatched.is_err(), "inconsistent middle optimizer clock accepted")
+}

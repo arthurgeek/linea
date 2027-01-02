@@ -1,0 +1,492 @@
+import std.mem
+import std.testing
+
+/// Cover a sequence with full-width windows, reusing a prefix only
+/// when the last window would otherwise run past the end.
+@(opaque, copyable)
+struct WindowCover {
+    size: UInt64,
+    width: UInt64,
+}
+
+impl WindowCover {
+    pub fn new(size: UInt64, width: UInt64) -> Option[Self] {
+        if width == 0 || width > size {
+            return .None
+        }
+        .Some(.{ size, width })
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        1 + (self.size - 1) / self.width
+    }
+
+    /// Return (start, repeated prefix length). The bounds check
+    /// guarantees that index * width is strictly below size.
+    pub fn at(self: Self, index: UInt64) -> Option[(UInt64, UInt64)] {
+        if index >= self.length() {
+            return .None
+        }
+        let next = index * self.width
+        let last = self.size - self.width
+        if next > last {
+            .Some((last, next - last))
+        } else {
+            .Some((next, 0))
+        }
+    }
+}
+
+test "window cover scores each element once even at the integer limit" {
+    testing.assert(WindowCover.new(3, 0).is_none(), "empty width")?
+    testing.assert(WindowCover.new(2, 3).is_none(), "no full window")?
+    for size in UInt64(1)..34 {
+        for width in UInt64(1)..size + 1 {
+            let cover = WindowCover.new(size, width).unwrap()
+            var seen = UInt64(0)
+            for i in UInt64(0)..cover.length() {
+                let (start, skip) = cover.at(i).unwrap()
+                testing.assert_eq(start + skip, seen, "gap or duplicate")?
+                testing.assert(skip < width && start + width <= size, "invalid tail")?
+                seen += width - skip
+            }
+            testing.assert_eq(seen, size, "missing tail")?
+            testing.assert(cover.at(cover.length()).is_none(), "extra window")?
+        }
+    }
+    let cover = WindowCover.new(UInt64.max, 2).unwrap()
+    let (start, skip) = cover.at(cover.length() - 1).unwrap()
+    testing.assert_eq(start, UInt64.max - 2, "overflow at tail")?
+    testing.assert_eq(skip, UInt64(1), "tail overlap")?
+    testing.assert_eq(WindowCover.new(UInt64.max, 1).unwrap().length(), UInt64.max, "unit width")?
+}
+
+test "sampling rejects empty ranges without advancing the stream" {
+    testing.assert(XorShift64.new(0).is_none(), "absorbing state")?
+    var rng = XorShift64.new(1).unwrap()
+    testing.assert((&rng.index(0)).is_none(), "empty")?
+    testing.assert_eq((&rng.index(UInt64.max)).unwrap(), UInt64(1082269760), "first draw")?
+    testing.assert_eq((&rng.index(1)).unwrap(), UInt64(0), "singleton")?
+}
+
+test "sampling skips the incomplete upper interval" {
+    var a = XorShift64.new(42).unwrap()
+    var b = copy(a)
+    let n = UInt64.max / 2 + 2
+    var rejected = false
+    for _ in UInt64(0)..64 {
+        var expected = (&a.index(UInt64.max)).unwrap()
+        while expected >= n {
+            rejected = true
+            expected = (&a.index(UInt64.max)).unwrap()
+        }
+        testing.assert_eq((&b.index(n)).unwrap(), expected, "bounded draw")?
+    }
+    testing.assert(rejected, "exercise rejection")?
+}
+
+test "shuffle preserves records and consumes one bounded draw per swap" {
+    var records: mem.Vec[[UInt64; 2]] = mem.Vec.new()
+    var rng = XorShift64.new(1).unwrap()
+    &rng.shuffle(&records)
+    &records.push([0, 10]).unwrap()
+    &rng.shuffle(&records)
+    &records.push([1, 11]).unwrap()
+    &rng.shuffle(&records)
+    let last = (&records.pop()).unwrap()
+    let first = (&records.pop()).unwrap()
+    records.finish().unwrap()
+    testing.assert_eq(first[0], UInt64(1), "second record first")?
+    testing.assert_eq(last[1], UInt64(10), "first record last")?
+    var replay = XorShift64.new(1).unwrap()
+    let _draw = (&replay.index(2)).unwrap()
+    testing.assert_eq((&rng.index(UInt64.max)).unwrap(), (&replay.index(UInt64.max)).unwrap(), "stream position")?
+}
+
+// Reproducible non-cryptographic sampling. The (13,7,17) recurrence
+// permutes the nonzero states. Zero would remain zero forever.
+@(opaque, copyable)
+struct XorShift64 {
+    state: UInt64,
+    draws: UInt64,
+}
+
+fn xorshift_next(word: UInt64) -> UInt64 {
+    var x = word ^ (word << 13)
+    x = x ^ (x >> 7)
+    x ^ (x << 17)
+}
+
+// Each entry is the image of a basis bit. Composing a transition with
+// itself doubles the number of draws represented by the transform.
+fn xorshift_apply(transform: [UInt64; 64], word: UInt64) -> UInt64 {
+    var result = UInt64(0)
+    for bit in UInt64(0)..64 {
+        if ((word >> bit) & 1) != 0 {
+            result = result ^ transform[bit]
+        }
+    }
+    result
+}
+
+impl XorShift64 {
+    pub fn new(seed: UInt64) -> Option[Self] {
+        if seed == 0 {
+            return .None
+        }
+        .Some(.{ state = seed, draws = 0 })
+    }
+
+    pub fn index(inout self: Self, bound: UInt64) -> Option[UInt64] {
+        if bound == 0 {
+            return .None
+        }
+        // Shift the state range down by one and keep only complete
+        // groups of bound values, even for a full-width bound.
+        let limit = UInt64.max - UInt64.max % bound
+        var pick = UInt64.max
+        while pick >= limit {
+            self.state = xorshift_next(self.state)
+            // The nonzero xorshift stream has period UInt64.max. Keep
+            // the first complete period distinguishable from a fresh seed.
+            if self.draws == UInt64.max {
+                self.draws = 1
+            } else {
+                self.draws += 1
+            }
+            pick = self.state - 1
+        }
+        .Some(pick % bound)
+    }
+
+    pub fn shuffle[T: Copyable + Owned, A: mem.Allocator](inout self: Self, inout values: mem.Vec[T, A]) {
+        var left = values.length()
+        while left > 1 {
+            let j = (&self.index(left)).unwrap()
+            left -= 1
+            if left != j {
+                let tmp = copy(values[left])
+                values[left] = copy(values[j])
+                values[j] = tmp
+            }
+        }
+    }
+}
+
+test "sampling window batches continue after restoring the saved state" {
+    var rng = XorShift64.new(42).unwrap()
+    let both = (&rng.window_starts[2](5, 4)).unwrap()
+    testing.assert_eq(both, [UInt64(1), 0], "both endpoints")?
+    var resumed = XorShift64.new(rng.state_word()).unwrap()
+    let together = (&rng.window_starts[6](1003855, 129)).unwrap()
+    for i in UInt64(0)..6 {
+        let one = (&resumed.index(1003855 - 128)).unwrap()
+        testing.assert_eq(together[i], one, "split batch")?
+    }
+    testing.assert_eq(rng.state_word(), resumed.state_word(), "cursor")?
+}
+
+test "sampling window ranges check bounds before consuming randomness" {
+    var rng = XorShift64.new(23).unwrap()
+    testing.assert((&rng.window_starts[1](UInt64.max, 0)).is_none(), "zero width")?
+    testing.assert((&rng.window_starts[1](3, 4)).is_none(), "short input")?
+    testing.assert((&rng.window_starts[0](1, 1)).is_some(), "empty batch")?
+    testing.assert_eq(rng.state_word(), UInt64(23), "unexpected draw")?
+    let only = (&rng.window_starts[2](UInt64.max, UInt64.max)).unwrap()
+    testing.assert_eq(only, [UInt64(0), 0], "with replacement")?
+    testing.assert(rng.state_word() != 23, "singleton ranges still consume draws")?
+}
+
+impl XorShift64 {
+    /// Raw transitions since construction, including rejected index draws.
+    /// The count cycles from UInt64.max to 1 after a complete period.
+    /// at_draw(seed, draws()) therefore always reconstructs the current
+    /// state. This word alone cannot record more than one full period.
+    pub fn draws(self: Self) -> UInt64 {
+        self.draws
+    }
+
+    /// Reconstruct a cursor at a raw draw count without replaying the data.
+    /// At most 64 squarings are needed for a full-width count.
+    pub fn at_draw(seed: UInt64, draws: UInt64) -> Option[Self] {
+        if seed == 0 {
+            return .None
+        }
+        var state = seed
+        var remaining = draws
+        var transform: [UInt64; 64] = mem.filled(0)
+        for bit in UInt64(0)..64 {
+            transform[bit] = xorshift_next(UInt64(1) << bit)
+        }
+        while remaining != 0 {
+            if (remaining & 1) != 0 {
+                state = xorshift_apply(transform, state)
+            }
+            remaining = remaining >> 1
+            if remaining != 0 {
+                var doubled: [UInt64; 64] = mem.filled(0)
+                for bit in UInt64(0)..64 {
+                    doubled[bit] = xorshift_apply(transform, transform[bit])
+                }
+                transform = doubled
+            }
+        }
+        .Some(.{ state, draws })
+    }
+
+    /// Pass this word to new to continue at the next draw.
+    pub fn state_word(self: Self) -> UInt64 {
+        self.state
+    }
+
+    /// Draw starts of complete, potentially overlapping windows with replacement.
+    pub fn window_starts[let count: UInt64](inout self: Self, length: UInt64, width: UInt64) -> Option[[UInt64; count]] {
+        if width == 0 || width > length {
+            return .None
+        }
+        let bound = length - width + 1
+        var starts: [UInt64; count] = mem.filled(0)
+        for i in UInt64(0)..count {
+            starts[i] = (&self.index(bound)).unwrap()
+        }
+        .Some(starts)
+    }
+}
+
+// The input bounds and destination ranges are checked before any write.
+fn copy_next_window[T: Copyable + Owned, A: mem.Allocator, B: mem.Allocator](source: mem.Slice[T], start: UInt64, span: UInt64, destination: UInt64, inout inputs: mem.Vec[T, A], inout targets: mem.Vec[T, B]) {
+    for offset in UInt64(0)..span {
+        inputs[destination + offset] = copy(source[start + offset])
+        targets[destination + offset] = copy(source[start + offset + 1])
+    }
+}
+
+/// Fill existing buffers with one adjacent input/target window. A refusal
+/// leaves both buffers unchanged.
+pub fn next_window[T: Copyable + Owned, A: mem.Allocator, B: mem.Allocator](source: mem.Slice[T], start: UInt64, inout inputs: mem.Vec[T, A], inout targets: mem.Vec[T, B]) -> Bool {
+    let span = inputs.length()
+    if span == 0 || targets.length() != span || start >= source.length() || span >= source.length() - start {
+        return false
+    }
+    copy_next_window(source, start, span, 0, &inputs, &targets)
+    true
+}
+
+impl XorShift64 {
+    /// Fill a packed batch of next-element windows sampled with replacement.
+    /// The caller publishes the returned cursor only after its consumer
+    /// accepts the batch. Refusal changes neither the buffers nor the cursor.
+    pub fn next_windows[T: Copyable + Owned, A: mem.Allocator, B: mem.Allocator](self: Self, source: mem.Slice[T], span: UInt64, inout inputs: mem.Vec[T, A], inout targets: mem.Vec[T, B]) -> Option[Self] {
+        let rows = inputs.length()
+        if span == 0 || span >= source.length() || rows == 0 || rows % span != 0 || targets.length() != rows {
+            return .None
+        }
+        var cursor = copy(self)
+        let bound = source.length() - span
+        for window in UInt64(0)..rows / span {
+            let start = (&cursor.index(bound)).unwrap()
+            copy_next_window(source, start, span, window * span, &inputs, &targets)
+        }
+        .Some(cursor)
+    }
+}
+
+test "next-element windows reuse buffers and preserve exact sampled cursor" {
+    let source = [UInt32(0), 1, 2, 3, 4]
+    let cursor = XorShift64.new(42).unwrap()
+    defer var inputs = mem.Vec.filled(6, UInt32(99)).unwrap()
+    defer var targets = mem.Vec.filled(6, UInt32(99)).unwrap()
+    let proposed = cursor.next_windows(source.as_slice(), 3, &inputs, &targets).unwrap()
+    testing.assert_eq(inputs.as_slice(), [UInt32(1), 2, 3, 0, 1, 2].as_slice(), "window starts")?
+    testing.assert_eq(targets.as_slice(), [UInt32(2), 3, 4, 1, 2, 3].as_slice(), "adjacent targets")?
+    var independent = copy(cursor)
+    let _ = (&independent.window_starts[2](source.length(), 4)).unwrap()
+    testing.assert_eq(proposed.state_word(), independent.state_word(), "cursor after whole batch")?
+    testing.assert_eq(cursor.state_word(), UInt64(42), "proposed cursor published early")?
+    testing.assert(cursor.next_windows(source.as_slice(), 4, &inputs, &targets).is_none(), "nondivisible packed geometry admitted")?
+    testing.assert(cursor.next_windows(source.as_slice(), 0, &inputs, &targets).is_none(), "zero span admitted")?
+    testing.assert_eq(inputs.as_slice(), [UInt32(1), 2, 3, 0, 1, 2].as_slice(), "refusal changed input")?
+    testing.assert_eq(targets.as_slice(), [UInt32(2), 3, 4, 1, 2, 3].as_slice(), "refusal changed target")?
+    defer var one_input = mem.Vec.filled(3, UInt32(99)).unwrap()
+    defer var one_target = mem.Vec.filled(3, UInt32(99)).unwrap()
+    let first = cursor.next_windows(source.as_slice(), 3, &one_input, &one_target).unwrap()
+    let second = first.next_windows(source.as_slice(), 3, &one_input, &one_target).unwrap()
+    testing.assert_eq(second.state_word(), proposed.state_word(), "partition changed draws")?
+    testing.assert_eq(one_input.as_slice(), [UInt32(0), 1, 2].as_slice(), "partition input")?
+    testing.assert(next_window(source.as_slice(), 1, &one_input, &one_target), "last complete window refused")?
+    testing.assert_eq(one_target.as_slice(), [UInt32(2), 3, 4].as_slice(), "last targets")?
+    testing.assert(!next_window(source.as_slice(), 2, &one_input, &one_target), "out-of-range window accepted")?
+    testing.assert_eq(one_target.as_slice(), [UInt32(2), 3, 4].as_slice(), "refusal changed last targets")
+}
+
+/// Index batches from reproducibly shuffled epochs. A batch may cross an
+/// epoch boundary; each index occurs exactly once within each epoch.
+@(opaque, derive(Release))
+struct EpochSampler {
+    order: mem.Vec[UInt64],
+    cursor: UInt64,
+    random: XorShift64,
+}
+
+@derive(Debug, Display, Release, From[mem.Oom])
+pub enum EpochError {
+    Allocation(mem.Oom),
+    InvalidState,
+}
+
+impl EpochSampler {
+    pub fn new(count: UInt64, seed: UInt64) -> Result[Self, EpochError] {
+        var random = XorShift64.new(seed) else {
+            return .Err(.InvalidState)
+        }
+        if count == 0 {
+            return .Err(.InvalidState)
+        }
+        var order = mem.Vec.from_fn(count, |index| index)?
+        &random.shuffle(&order)
+        .Ok(.{ order, cursor = 0, random })
+    }
+
+    /// Restore a complete saved permutation and its next sampling position.
+    /// Reject duplicate or out-of-range indices before accepting the state.
+    pub fn restore(sink permutation: mem.Vec[UInt64, mem.SystemAllocator], cursor: UInt64, random_state: UInt64) -> Result[Self, EpochError] {
+        defer let order = permutation
+        let random = XorShift64.new(random_state) else {
+            return .Err(.InvalidState)
+        }
+        if order.length() == 0 || cursor > order.length() {
+            return .Err(.InvalidState)
+        }
+        defer var seen = mem.Vec.filled(order.length(), false)?
+        for read index in order {
+            if index >= seen.length() || seen[index] {
+                return .Err(.InvalidState)
+            }
+            seen[index] = true
+        }
+        .Ok(.{ order, cursor, random })
+    }
+
+    pub fn permutation(self: Self) -> mem.Slice[UInt64] where borrows(self) {
+        self.order.as_slice()
+    }
+
+    pub fn position(self: Self) -> UInt64 {
+        self.cursor
+    }
+
+    pub fn random_state(self: Self) -> UInt64 {
+        self.random.state_word()
+    }
+
+    /// Advance only after the consumer accepts the batch. A refusal leaves
+    /// the cursor, permutation and random stream intact, including at an
+    /// epoch boundary. Only a batch crossing an epoch needs a scratch order.
+    pub fn with_next[let rows: UInt64, E: Owned + Release + From[EpochError], F: inout fn(indices: [UInt64; rows]) -> Result[(), E]](inout self: Self, inout consume: F) -> Result[(), E] {
+        if rows == 0 || rows > self.order.length() {
+            return .Err(E.from(EpochError.InvalidState))
+        }
+        let remaining = self.order.length() - self.cursor
+        if rows <= remaining {
+            var batch: [UInt64; rows] = mem.filled(0)
+            for row in UInt64(0)..rows {
+                batch[row] = self.order[self.cursor + row]
+            }
+            &consume(batch)?
+            self.cursor += rows
+            return .Ok(())
+        }
+        let order = self.order.as_slice()
+        let permutation = mem.Vec.from_fn(order.length(), [order] |index| order[index]).map_err(|sink error| E.from(EpochError.Allocation(error)))?
+        defer var proposed = EpochSampler { order = permutation, cursor = self.cursor, random = copy(self.random) }
+        let batch = (&proposed.next[rows]()).map_err(|sink error| E.from(error))?
+        &consume(batch)?
+        mem.replace(&self, proposed).release()
+        .Ok(())
+    }
+
+    /// Fill a fixed-size batch without allocating. An invalid batch size
+    /// leaves the permutation, cursor and random stream untouched.
+    pub fn next[let rows: UInt64](inout self: Self) -> Result[[UInt64; rows], EpochError] {
+        if rows == 0 || rows > self.order.length() {
+            return .Err(.InvalidState)
+        }
+        var batch: [UInt64; rows] = mem.filled(0)
+        for row in UInt64(0)..rows {
+            if self.cursor == self.order.length() {
+                &self.random.shuffle(&self.order)
+                self.cursor = 0
+            }
+            batch[row] = self.order[self.cursor]
+            self.cursor += 1
+        }
+        .Ok(batch)
+    }
+}
+
+@derive(Release, From[EpochError])
+enum EpochConsumerError {
+    Sampling(EpochError),
+    Refused,
+}
+
+test "epoch sampler covers every index once and restores across boundaries" {
+    defer var sampler = EpochSampler.new(5, 42).unwrap()
+    let first = (&sampler.next[3]()).unwrap()
+    testing.assert((&sampler.next[6]()).is_err(), "invalid batch")?
+    testing.assert_eq(sampler.position(), UInt64(3), "refusal consumed rows")?
+    let order = sampler.permutation()
+    let saved = mem.Vec.from_fn(order.length(), [order] |index| order[index]).unwrap()
+    defer var restored = EpochSampler.restore(saved, sampler.position(), sampler.random_state()).unwrap()
+    var refuse = inout [] |_indices: [UInt64; 3]| -> Result[(), EpochConsumerError] {
+        .Err(.Refused)
+    }
+    testing.assert((&sampler.with_next(&refuse)).is_err(), "failed input was accepted")?
+    testing.assert_eq(sampler.position(), restored.position(), "refusal advanced cursor")?
+    testing.assert_eq(sampler.random_state(), restored.random_state(), "refusal advanced random stream")?
+    testing.assert_eq(sampler.permutation(), restored.permutation(), "refusal shuffled order")?
+    let next = (&sampler.next[3]()).unwrap()
+    testing.assert_eq(next, (&restored.next[3]()).unwrap(), "cross-epoch continuation")?
+    testing.assert_eq((&sampler.next[5]()).unwrap(), (&restored.next[5]()).unwrap(), "subsequent epoch continuation")?
+    let epoch = [first[0], first[1], first[2], next[0], next[1]]
+    var seen = [false, false, false, false, false]
+    for index in epoch {
+        testing.assert(!seen[index], "repeated index inside an epoch")?
+        seen[index] = true
+    }
+    .Ok(())
+}
+
+test "epoch sampler rejects malformed persisted state" {
+    defer let empty = EpochSampler.new(0, 42)
+    testing.assert(empty.is_err(), "empty population")?
+    defer let zero = EpochSampler.new(3, 0)
+    testing.assert(zero.is_err(), "zero random state")?
+    let duplicates = mem.Vec.filled(3, UInt64(0)).unwrap()
+    defer let repeated = EpochSampler.restore(duplicates, 0, 42)
+    testing.assert(repeated.is_err(), "duplicate index")?
+    let outside = mem.Vec.from_fn(3, |index| index + 1).unwrap()
+    defer let invalid = EpochSampler.restore(outside, 0, 42)
+    testing.assert(invalid.is_err(), "out of range")?
+    let order = mem.Vec.from_fn(3, |index| index).unwrap()
+    defer let past = EpochSampler.restore(order, 4, 42)
+    testing.assert(past.is_err(), "cursor past end")
+}
+
+test "XorShift64 reconstructs rejected draws and full-width counts without replay" {
+    var cursor = XorShift64.new(23).unwrap()
+    testing.assert(XorShift64.at_draw(0, 1).is_none(), "accepted zero seed")?
+    for _ in UInt64(0)..100 {
+        let _ = &cursor.index((UInt64(1) << 63) + 1)
+    }
+    testing.assert(cursor.draws() > 100, "index rejections were not counted")?
+    let resumed = XorShift64.at_draw(23, cursor.draws()).unwrap()
+    testing.assert_eq(resumed.state_word(), cursor.state_word(), "jump diverged after rejection")?
+    let full = XorShift64.at_draw(23, UInt64.max).unwrap()
+    testing.assert_eq(full.state_word(), UInt64(23), "full-period jump")?
+    testing.assert_eq(full.draws(), UInt64.max, "full-width draw count")?
+    var next = full
+    let _ = &next.index(UInt64.max)
+    testing.assert_eq(next.draws(), UInt64(1), "draw count did not wrap to the first transition")?
+    testing.assert_eq(next.state_word(), XorShift64.at_draw(23, next.draws()).unwrap().state_word(), "wrapped count no longer reconstructs the stream")
+}

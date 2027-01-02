@@ -2,42 +2,59 @@
 import fractal
 import std.io
 import std.mem
-import std.task
+import std.tensor
 
 let ascii_width: UInt64 = 72
 
 let ascii_height: UInt64 = 29
 
-fn ascii_row(sink y: UInt64) -> [UInt8; ascii_width] {
-    let shades = ".:-=+*#%@".as_bytes()
-    var row: [UInt8; ascii_width] = mem.filled(0)
+@copyable
+struct EscapeRounds {}
 
-    let imaginary = fractal.imaginary_at(y, ascii_height)
-    for x in UInt64(0)..ascii_width {
-        let rounds = fractal.escape_rounds(fractal.real_at(x, ascii_width), imaginary)
-        let shade: UInt64 = if rounds == fractal.round_limit() {
-            8
-        } else if rounds < 8.0 {
-            UInt64(rounds - 1.0)
-        } else {
-            7
-        }
-        row[x] = shades[shade]
+impl tensor.OuterMapKernel[Float32, Float32, Float32] for EscapeRounds {
+    fn apply(column: Float32, row: Float32) -> Float32 where carries() {
+        fractal.escape_rounds(column, row)
     }
-    row
 }
 
-fn show_ascii() -> Result[UInt8, DemoError] {
-    let indices = mem.Vec.from_fn(ascii_height, |y| y)?
-    let rows = task.map(indices, ascii_row)
-    defer {
-        var pending = rows.drain()
-        for _ in &pending {}
-        pending.finish().unwrap()
+fn ascii_shade(rounds: Float32) -> UInt8 {
+    let shades = ".:-=+*#%@".as_bytes()
+    let shade: UInt64 = if rounds == fractal.round_limit() {
+        8
+    } else if rounds < 8.0 {
+        UInt64(rounds - 1.0)
+    } else {
+        7
     }
+    shades[shade]
+}
+
+fn show_ascii(context: Context) -> Result[UInt8, DemoError] {
+    defer var cache: OuterCache[Float32, Float32, ascii_width] = OuterCache.new()
+    var bind = inout [] |inout columns: mem.Vec[[Float32; ascii_width]], inout rows: mem.Vec[Float32]| -> Result[(), DemoError] {
+        var tile: [Float32; ascii_width] = mem.filled(0.0)
+        for x in UInt64(0)..ascii_width {
+            tile[x] = fractal.real_at(x, ascii_width)
+        }
+        let _ = &columns.push(tile) else |failure| {
+            let PushFailure { reason, value: _ } = failure
+            return .Err(.Allocation(reason))
+        }
+        for y in UInt64(0)..ascii_height {
+            &rows.push(fractal.imaginary_at(y, ascii_height)).settled()?
+        }
+        .Ok(())
+    }
+    &cache.rebind(ascii_width, &bind)?
+    defer let grid = context.prepare_outer_tiles(&cache)?
+    defer var rounds = mem.Vec.filled(ascii_width * ascii_height, Float32(0.0))?
+    grid.map_into(&rounds, EscapeRounds {}, policy: .Automatic)?
     for y in UInt64(0)..ascii_height {
-        // Every palette entry is one ASCII byte, so the row is valid UTF-8.
-        io.println(Str.from_bytes(rows[y].as_slice()).unwrap())?
+        var row: [UInt8; ascii_width] = mem.filled(0)
+        for x in UInt64(0)..ascii_width {
+            row[x] = ascii_shade(rounds[y * ascii_width + x])
+        }
+        io.println(Str.from_bytes(row.as_slice()).unwrap())?
     }
     .Ok(0)
 }

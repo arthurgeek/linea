@@ -7,6 +7,7 @@ struct linea_park;
 struct linea_fiber;
 struct linea_fiber_waiter;
 struct linea_op;
+struct profile_context;
 
 typedef void (*linea_fiber_entry)(void *argument);
 typedef long (*linea_fiber_attempt)(struct linea_op *operation);
@@ -21,6 +22,11 @@ void linea_fiber_start(struct linea_fiber *fiber);
 void linea_fiber_start_compiled(struct linea_fiber *fiber);
 void linea_fiber_destroy(struct linea_fiber *fiber);
 int linea_fiber_active(void);
+/* Profiling owns this optional allocation. Its slot follows the saved
+ * continuation; null means execution outside a fiber. */
+struct profile_context **fiber_profile_slot(void);
+unsigned long *fiber_profile_origin_slot(void);
+unsigned long *fiber_profile_lane_slot(void);
 /* Opaque process-local carrier identity; zero outside a real running fiber.
  * Pure observation: preserves errno and does not bind or suspend execution. */
 unsigned long linea_fiber_current_carrier(void);

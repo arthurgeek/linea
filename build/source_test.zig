@@ -13,13 +13,14 @@ const test_roots = @import("test_roots.zig");
 comptime {
     _ = @import("pool.zig");
     _ = @import("gpu_matrix_layout.zig");
+    _ = @import("native_boundary.zig");
 }
 const runtime_symbols = @import("runtime_symbols");
 
 test "runtime archive members have stable names and separate linkage" {
     const archive = @embedFile("runtime_archive");
     try testing.expect(std.mem.startsWith(u8, archive, "!<arch>\n"));
-    const expected = [_][]const u8{ "linea_rt.o", "gpu.o", "io.o", "net.o", "process.o", "clock.o", "task.o", "park.o", "waitset.o", "signals.o", "loop.o", "fiber.o", "completion.o", "foreign.o", "parallelism.o", "context.o", "sim.o", "tls.o", "tls_config.o", "linea_float.o", "math.o" };
+    const expected = [_][]const u8{ "linea_rt.o", "gpu.o", "gpu_metal.o", "io.o", "executable.o", "net.o", "process.o", "clock.o", "profile.o", "task.o", "park.o", "waitset.o", "signals.o", "loop.o", "fiber.o", "completion.o", "foreign.o", "parallelism.o", "context.o", "sim.o", "tls.o", "tls_config.o", "linea_float.o", "math.o" };
     // The members of rustls-ffi's archive follow the runtime's own, which
     // `build.zig` appends after them; none takes a runtime member's name.
     var appended: usize = 0;
@@ -104,7 +105,12 @@ test "CI outcome snapshots preserve restore and save contracts" {
 
         const sanitizer = std.mem.eql(u8, job_name, "sanitize");
         const lane = if (sanitizer) "-${{ matrix.sanitizer }}" else "";
-        const shard = if (sanitizer) "${{ matrix.part == 'corpus-second' && '-second' || '' }}" else "";
+        const shard = if (sanitizer)
+            "${{ matrix.part == 'corpus-second' && '-second' || '' }}"
+        else if (std.mem.eql(u8, job_name, "check"))
+            "${{ matrix.part == 'corpus' && '-corpus' || '' }}"
+        else
+            "";
         const prefix = try std.mem.concat(testing.allocator, u8, &.{ "outcomes-${{ github.job }}", lane, shard, "-${{ runner.os }}-${{ hashFiles('flake.lock') }}-" });
         defer testing.allocator.free(prefix);
         const key = try std.mem.concat(testing.allocator, u8, &.{ prefix, "${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}" });
@@ -178,7 +184,7 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
     const sanitize = try workflowJob(workflow, "sanitize");
-    try testing.expectEqualStrings("timeout-minutes: ${{ matrix.part == 'transcripts' && 120 || 75 }}", try onlyLineWith(sanitize, "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: ${{ matrix.part == 'transcripts' && 300 || 75 }}", try onlyLineWith(sanitize, "timeout-minutes:"));
     try testing.expect(std.mem.indexOf(u8, sanitize, "run: .github/scripts/resource-log.sh start") != null);
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
@@ -238,12 +244,17 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=4 -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
         try onlyLineWith(check, "zig build test "),
     );
-    for ([_]struct { name: []const u8, command: []const u8 }{
-        .{ .name = "Pull request Debug checks", .command = "nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=1 -Dguide=false -Dslow-tests=false -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
-        .{ .name = "Pull request checked corpus", .command = "nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+    try testing.expectEqualStrings("name: ${{ matrix.part == 'corpus' && 'check (corpus)' || 'check' }}", try onlyLineWith(check, "name: ${{ matrix.part"));
+    try testing.expectEqualStrings(
+        \\part: ${{ fromJSON(github.event_name == 'pull_request' && '["support","corpus"]' || '["all"]') }}
+    , try onlyLineWith(check, "part: "));
+    try testing.expectEqualStrings("fail-fast: false", try onlyLineWith(check, "fail-fast: "));
+    for ([_]struct { name: []const u8, condition: []const u8, command: []const u8 }{
+        .{ .name = "Pull request Debug checks", .condition = "if: matrix.part == 'support'", .command = "nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=1 -Dguide=false -Dslow-tests=false -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+        .{ .name = "Pull request checked corpus", .condition = "if: matrix.part == 'corpus'", .command = "nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
     }) |lane| {
         const step = try stepText(check, lane.name);
-        try testing.expectEqualStrings("if: ${{ github.event_name == 'pull_request' }}", try onlyLineWith(step, "if: "));
+        try testing.expectEqualStrings(lane.condition, try onlyLineWith(step, "if: "));
         try testing.expectEqualStrings(lane.command, try onlyLineWith(step, "zig build test-"));
     }
     const unit = try workflowJob(workflow, "optimised-unit");
@@ -273,15 +284,19 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     , try stepText(unit, "The guide's programs print what it shows"));
     try testing.expectEqualStrings(
         \\      - name: The library's own tests pass
-        \\        run: nix develop --command zig build run -- test std
+        \\        run: |
+        \\          .github/scripts/resource-log.sh follow & follower=$!
+        \\          trap 'kill "$follower" 2>/dev/null || true' EXIT
+        \\          nix develop --command bash -ec 'for part in {1..192}; do echo "Library shard $part/192"; zig build run --release=safe -- test std --shard "$part/192"; done'
     , try stepText(unit, "The library's own tests pass"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, "zig build example-tests "));
     try testing.expectEqualStrings(
         \\      - name: The examples' own tests pass
+        \\        if: matrix.part != 'corpus'
         \\        run: nix develop --command zig build example-tests -Dwalkers=${{ github.event_name == 'push' && 1 || 2 }}
     , try stepText(check, "The examples' own tests pass"));
     try expectPrunesCheckedLibraries(unit);
-    try testing.expectEqualStrings("timeout-minutes: 120", try onlyLineWith(unit, "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: 240", try onlyLineWith(unit, "timeout-minutes:"));
 }
 
 test "CI runs the optimised corpus and the soundness property in lanes every pull request requires" {
@@ -297,7 +312,7 @@ test "CI runs the optimised corpus and the soundness property in lanes every pul
         \\          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
     , try stepText(try workflowJob(workflow, "optimised-corpus"), "Conformance suite, optimised"));
     try expectPrunesCheckedLibraries(try workflowJob(workflow, "optimised-corpus"));
-    try testing.expectEqualStrings("timeout-minutes: 180", try onlyLineWith(try workflowJob(workflow, "optimised-corpus"), "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: 300", try onlyLineWith(try workflowJob(workflow, "optimised-corpus"), "timeout-minutes:"));
     try testing.expectEqualStrings(
         \\      - name: Soundness matrix and generated storage programs
         \\        run: |
@@ -388,7 +403,7 @@ test "CI deletes each lane's older caches on its own ref after the lanes save" {
         \\        run: |
         \\          this_run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
         \\          lanes=()
-        \\          for lane in check sanitize-address sanitize-thread sanitize-thread-second optimised-unit optimised-corpus optimised-soundness; do
+        \\          for lane in check check-corpus sanitize-address sanitize-thread sanitize-thread-second optimised-unit optimised-corpus optimised-soundness; do
         \\            lanes+=("outcomes-$lane-$RUNNER_OS-$LOCK-$GITHUB_SHA-$this_run" "$GITHUB_SHA-$this_run")
         \\          done
         \\          .github/scripts/prune-caches.sh "${lanes[@]}" "fuzz-inputs-$RUNNER_OS-$this_run" "$this_run"
@@ -2129,6 +2144,16 @@ fn namesAddress(name: []const u8) bool {
         std.mem.endsWith(u8, name, "_at");
 }
 
+test "fixed-width runtime word declarations preserve the scalar and borrowed pointer ABI" {
+    const no_typedefs: Typedefs = .empty;
+    const word = scalarOf("uint64_t", &no_typedefs).?;
+    const pointer = scalarOf("uint64_t *", &no_typedefs).?;
+    try testing.expect(runtime_symbols.sameParameter(word, .{ .scalar = .u64 }));
+    try testing.expect(runtime_symbols.sameParameter(pointer, .{ .scalar = .u64, .passing = .inout }));
+    try testing.expect(!runtime_symbols.sameParameter(word, pointer));
+    try testing.expect(scalarOf("uint64_t **", &no_typedefs) == null);
+}
+
 test "an address parameter is named as one" {
     try testing.expect(namesAddress("at"));
     try testing.expect(namesAddress("answer_at"));
@@ -2352,6 +2377,7 @@ fn scalarOf(written: []const u8, typedefs: *const Typedefs) ?runtime_symbols.Par
     const Spelling = struct { []const u8, runtime_symbols.Parameter };
     const spellings = [_]Spelling{
         .{ "uint8_t", .{ .scalar = .u8 } },
+        .{ "uint64_t", .{ .scalar = .u64 } },
         .{ "int", .{ .scalar = .i32 } },
         .{ "long", .{ .scalar = .i64 } },
         .{ "unsigned long", .{ .scalar = .u64 } },
@@ -2369,6 +2395,7 @@ fn scalarOf(written: []const u8, typedefs: *const Typedefs) ?runtime_symbols.Par
         .{ "*u64", .{ .scalar = .u64, .passing = .inout } },
         .{ "*i64", .{ .scalar = .i64, .passing = .inout } },
         .{ "unsigned long *", .{ .scalar = .u64, .passing = .inout } },
+        .{ "uint64_t *", .{ .scalar = .u64, .passing = .inout } },
         .{ "long *", .{ .scalar = .i64, .passing = .inout } },
         .{ "int *", .{ .scalar = .i32, .passing = .inout } },
     };
@@ -2415,6 +2442,10 @@ const Unread = struct { symbol: []const u8, why: []const u8 };
 /// unread rather than skipped: a runtime function the table cannot be held to
 /// is a failure, not an omission.
 fn declaredIn(gpa: std.mem.Allocator, written: []const u8, typedefs: *const Typedefs, out: *std.ArrayList(Declared), unread: *std.ArrayList(Unread)) !void {
+    return declaredInScope(gpa, written, typedefs, out, unread, false);
+}
+
+fn declaredInScope(gpa: std.mem.Allocator, written: []const u8, typedefs: *const Typedefs, out: *std.ArrayList(Declared), unread: *std.ArrayList(Unread), private_provider: bool) !void {
     const scanned = try scannable(gpa, written);
     const text = scanned.text;
     var conditionals: Conditionals = .{};
@@ -2436,6 +2467,9 @@ fn declaredIn(gpa: std.mem.Allocator, written: []const u8, typedefs: *const Type
             continue;
         };
         if (std.mem.startsWith(u8, head, "static")) continue;
+        // The private Metal interface is reserved but is not a language
+        // call ABI. Only its registered C declarations may be skipped.
+        if (private_provider and runtime_symbols.isPrivateProviderFunction(symbol)) continue;
         if (conditionals.inside(text, line_start)) {
             try unread.append(gpa, .{ .symbol = symbol, .why = "it is declared inside a conditional block" });
             continue;
@@ -2715,6 +2749,28 @@ test "a runtime declaration the table cannot read is reported, not skipped" {
     try testing.expectEqualStrings("linea_split", unread.items[1].symbol);
 }
 
+test "private provider scope admits only registered private C functions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const prototypes =
+        \\#if defined(__APPLE__)
+        \\void linea_metal_close(struct linea_metal_device *device);
+        \\void linea_metal_unregistered(struct linea_metal_device *device);
+        \\#endif
+    ;
+    var typedefs: Typedefs = .empty;
+    var declared: std.ArrayList(Declared) = .empty;
+    var unread: std.ArrayList(Unread) = .empty;
+    try declaredInScope(gpa, prototypes, &typedefs, &declared, &unread, true);
+    try testing.expectEqual(@as(usize, 0), declared.items.len);
+    try testing.expectEqual(@as(usize, 1), unread.items.len);
+    try testing.expectEqualStrings("linea_metal_unregistered", unread.items[0].symbol);
+    unread.clearRetainingCapacity();
+    try declaredIn(gpa, prototypes, &typedefs, &declared, &unread);
+    try testing.expectEqual(@as(usize, 2), unread.items.len);
+}
+
 test "the runtime signature table is the runtime's own sources" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2727,9 +2783,18 @@ test "the runtime signature table is the runtime's own sources" {
     // typedef is read before any prototype.
     var typedefs: Typedefs = .empty;
     for (sources) |file| try callbackTypedefs(gpa, file.text, &typedefs);
-    for (sources) |file| try declaredIn(gpa, file.text, &typedefs, &declared, &unread);
+    for (sources) |file| {
+        const provider = std.mem.eql(u8, file.path, "runtime/gpu_metal.c") or
+            std.mem.eql(u8, file.path, "runtime/gpu_metal.h");
+        if (provider) {
+            for (runtime_symbols.private_provider_functions) |symbol| {
+                try testing.expect(std.mem.indexOf(u8, file.text, symbol) != null);
+            }
+        }
+        try declaredInScope(gpa, file.text, &typedefs, &declared, &unread, provider);
+    }
 
-    // Every declaration reads, so nothing the runtime provides escapes the
+    // Every language-callable declaration reads, so nothing the runtime provides escapes the
     // comparison below.
     for (unread.items) |u| std.debug.print("{s}: {s}\n", .{ u.symbol, u.why });
     try testing.expectEqual(@as(usize, 0), unread.items.len);

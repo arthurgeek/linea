@@ -1,0 +1,202 @@
+// Classify a rise or fall from three two-channel observations.
+import std.cli
+import std.env
+import std.gpu
+import std.hash
+import std.io
+import std.mem
+import std.nn
+import std.num
+import std.safetensors
+import std.tensor
+import std.testing
+
+use nn.ModuleSpec
+
+@derive(Display, Release)
+enum Error {
+    Optimizer(@from tensor.OptimizerError),
+    Training(@from nn.TrainingError),
+    Output(@from io.IoError),
+}
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "temporal_classifier", about: "Classify the direction of a signal using its two successive changes.")
+struct Options {
+    @cli.flatten
+    device: gpu.DeviceOptions,
+    /// Number of training updates
+    @cli.option("--steps", short: "-n", min: 1)
+    steps: UInt64 = 120,
+}
+
+fn data(seed: UInt64) -> ([[[Float32; 2]; 3]; 32], [UInt32; 32]) {
+    var source = num.XorShift64.new(seed).unwrap()
+    var samples: [[[Float32; 2]; 3]; 32] = mem.filled(mem.filled[[Float32; 2], 3]([Float32(0.0), 0.0]))
+    var labels: [UInt32; 32] = mem.filled(0)
+    for pair in UInt64(0)..16 {
+        let end = Float32((&source.index(101)).unwrap()) / 50.0 - 1.0
+        let delta = 0.3 + Float32((&source.index(71)).unwrap()) / 100.0
+        let offset = Float32((&source.index(101)).unwrap()) / 50.0 - 1.0
+        // Match the final observation across opposite classes.
+        samples[pair * 2] = [[end - 2.0 * delta, offset + delta], [end - delta, offset], [end, offset - delta]]
+        samples[pair * 2 + 1] = [[end + 2.0 * delta, offset - 3.0 * delta], [end + delta, offset - 2.0 * delta], [end, offset - delta]]
+        labels[pair * 2 + 1] = 1
+    }
+    (samples, labels)
+}
+
+// Shuffle time within each sequence, preserving every observation and label.
+fn shuffled(samples: [[[Float32; 2]; 3]; 32]) -> [[[Float32; 2]; 3]; 32] {
+    var random = num.XorShift64.new(2027).unwrap()
+    var result = copy(samples)
+    for row in UInt64(0)..32 {
+        for i in UInt64(0)..2 {
+            let last = 2 - i
+            let other = (&random.index(last + 1)).unwrap()
+            let value = copy(result[row][last])
+            result[row][last] = copy(result[row][other])
+            result[row][other] = value
+        }
+    }
+    result
+}
+
+fn main() -> Result[UInt8, Error] {
+    defer let schema = cli.argument_schema[Options]() else |error| {
+        io.eprintln("error: {error}")
+        return .Ok(1)
+    }
+    defer let options = schema.parse_process(env.args()) else |status| {
+        return .Ok(status)
+    }
+    let device = options.device.request()
+    let optimizer = nn.adamw(learning_rate: 0.03)?
+    let (train, labels) = data(37)
+    let (held, expected) = data(1729)
+    let training = nn.sequences(train)?
+    let validation = nn.sequences(held)?
+    let model = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
+    let trainer = nn.train_model(model, optimizer, device: device)?
+    defer let learned = trainer.fit_batch(training, nn.class_labels(labels), updates: options.steps)?
+    let baseline = nn.LastStepSpec[3, 2] {}.then(nn.seeded_dense[2, 2]())
+    let control = nn.train_model(baseline, optimizer, device: device)?
+    defer let last = control.fit_batch(training, nn.class_labels(labels), updates: options.steps)?
+    let scores = learned.evaluate_batch[32, 2](validation, expected)?
+    let reference = last.evaluate_batch[32, 2](validation, expected)?
+    let reordered = shuffled(held)
+    let control_scores = learned.evaluate_batch[32, 2](nn.sequences(reordered)?, expected)?
+    defer let logits = learned.forward(nn.sequences([copy(held[0])])?)?
+    let prediction = logits.rows()?
+    io.println("Last step: {reference.accuracy() * 100.0:.1}%")?
+    io.println("Temporal accuracy: {scores.accuracy() * 100.0:.1}%")?
+    io.println("Shuffled time: {control_scores.accuracy() * 100.0:.1}%")?
+    io.println("First logits: {prediction[0][0]:.3} {prediction[0][1]:.3}")?
+    .Ok(0)
+}
+
+test "temporal classification uses disjoint sequences and depends on their order" {
+    let (train, labels) = data(37)
+    let (held, expected) = data(1729)
+    for i in UInt64(0)..32 {
+        for j in UInt64(0)..32 {
+            testing.assert(train[i] != held[j], "training sequence leaked into validation")?
+        }
+        testing.assert_eq(held[i][2], held[i ^ 1][2], "paired final readings differ")?
+        testing.assert(expected[i] != expected[i ^ 1], "matched readings need opposite labels")?
+    }
+    let optimizer = nn.adamw(learning_rate: 0.03).unwrap()
+    let model = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
+    let trainer = nn.train_model(model, optimizer).unwrap()
+    defer let learned = trainer.fit_batch(nn.sequences(train).unwrap(), nn.class_labels(labels), updates: 120).unwrap()
+    let report = learned.evaluate_batch[32, 2](nn.sequences(held).unwrap(), expected).unwrap()
+    testing.assert_eq(report.accuracy(), Float64(1.0), "held-out direction")?
+    let rearranged = shuffled(held)
+    let perturbed = learned.evaluate_batch[32, 2](nn.sequences(rearranged).unwrap(), expected).unwrap()
+    testing.assert(perturbed.correct < report.correct, "shuffling time did not affect accuracy")?
+    var permuted = copy(held)
+    var permuted_labels = copy(expected)
+    for i in UInt64(0)..32 {
+        permuted[i] = copy(held[31 - i])
+        permuted_labels[i] = expected[31 - i]
+    }
+    let reversed_batch = learned.evaluate_batch[32, 2](nn.sequences(permuted).unwrap(), permuted_labels).unwrap()
+    for i in UInt64(0)..32 {
+        testing.assert_eq(reversed_batch.predictions[i], report.predictions[31 - i], "batch order changed a prediction")?
+    }
+    defer var predictor = learned.batch_predictor[1]().unwrap()
+    let original = copy(held[0])
+    let reversed = [copy(original[2]), copy(original[1]), copy(original[0])]
+    defer let rising_output = (&predictor.forward(nn.sequences([original]).unwrap())).unwrap()
+    let rising = rising_output.rows().unwrap()
+    defer let falling_output = (&predictor.forward(nn.sequences([reversed]).unwrap())).unwrap()
+    let falling = falling_output.rows().unwrap()
+    testing.assert(rising[0][0] > rising[0][1] && falling[0][0] < falling[0][1], "the classifier ignored temporal order")
+}
+
+@derive(Release, From[nn.TrainingError], From[num.EpochError])
+enum SampleError {
+    Training(nn.TrainingError),
+    Sampling(num.EpochError),
+}
+
+alias TemporalModel = nn.Sequential[nn.ChangePool[3, 2, 4], nn.Dense[4, 2]]
+
+fn train_sampled(sink trainer: nn.ModuleTrainer[TemporalModel], inout sampler: num.EpochSampler, updates: UInt64) -> Result[nn.ModuleTrainer[TemporalModel], SampleError] {
+    let (train, labels) = data(37)
+    var sample = inout [train, labels] |indices: [UInt64; 32], inout samples: [[[Float32; 2]; 3]; 32], inout classes: [UInt32; 32]| -> Result[(), SampleError] {
+        for row in UInt64(0)..32 {
+            samples[row] = copy(train[indices[row]])
+            classes[row] = labels[indices[row]]
+        }
+        .Ok(())
+    }
+    trainer.fit_sampled(&sampler, &sample, updates: updates)?.into_model()
+}
+
+fn check_continuation(source: gpu.DeviceRequest, destination: gpu.DeviceRequest) -> Result[(), testing.Failure] {
+    let (held, expected) = data(1729)
+    let validation = nn.sequences(held).unwrap()
+    let optimizer = nn.adamw(learning_rate: 0.03).unwrap()
+    let spec = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
+    let initial = nn.train_model(spec, optimizer, device: source).unwrap()
+    defer var sampler = num.EpochSampler.new(32, 37).unwrap()
+    defer let first = train_sampled(initial, &sampler, 60).unwrap()
+    let digest = hash.sha256("temporal-pairs-v1-seed-37-count-32".as_bytes()).unwrap()
+    defer let bytes = first.checkpoint(sampler, digest, batch_size: 32).unwrap().into_bytes().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    let resumed_spec = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
+    let (resumed, cursor) = nn.restore_model(resumed_spec, optimizer, archive, digest, sample_count: 32, batch_size: 32, device: destination).unwrap()
+    defer var restored = cursor
+    defer let result = train_sampled(resumed, &restored, 60).unwrap()
+    let control_spec = nn.ChangePoolSpec[3, 2, 4] {}.then(nn.seeded_dense[4, 2]())
+    let control = nn.train_model(control_spec, optimizer, device: source).unwrap()
+    defer var uninterrupted = num.EpochSampler.new(32, 37).unwrap()
+    defer let direct = train_sampled(control, &uninterrupted, 120).unwrap()
+    testing.assert_eq((&restored.next[32]()).unwrap(), (&uninterrupted.next[32]()).unwrap(), "restored sample order")?
+    let metrics = result.evaluate_batch[32, 2](validation, expected).unwrap()
+    testing.assert_eq(metrics.accuracy(), Float64(1.0), "continued classifier accuracy")?
+    defer var actual = result.batch_predictor[32]().unwrap()
+    defer var reference = direct.batch_predictor[32]().unwrap()
+    defer let scores_output = (&actual.forward(validation)).unwrap()
+    defer let baseline_output = (&reference.forward(validation)).unwrap()
+    let scores = scores_output.rows().unwrap()
+    let baseline = baseline_output.rows().unwrap()
+    for sample in UInt64(0)..32 {
+        for label in UInt64(0)..2 {
+            testing.assert_close(scores[sample][label], baseline[sample][label], .Absolute(0.00001), "resumed logits")?
+        }
+    }
+    .Ok(())
+}
+
+test "temporal checkpoint continuation preserves held-out predictions across devices" {
+    check_continuation(.Cpu, .Cpu)?
+    match gpu.Device.open() {
+        Ok(device) => device.release(),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    check_continuation(.Cpu, .Gpu)?
+    check_continuation(.Gpu, .Cpu)
+}

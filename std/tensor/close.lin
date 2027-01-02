@@ -1,0 +1,28 @@
+import std.num.comparison
+import std.testing
+
+use comparison.CloseComparable
+
+// Only resident host values are directly observable. Device comparisons
+// require the caller to make the existing explicit checked download first.
+impl[T: CpuArithmetic + Owned + comparison.CloseNumber, let rank: UInt64, S: CpuValues[T]] comparison.CloseComparable for Tensor[T, rank, S] {
+    fn compare_close(self: Self, candidate: Self, tolerance: comparison.CloseTolerance) -> comparison.CloseOutcome {
+        let reference = self.dimensions()
+        let actual = candidate.dimensions()
+        for axis in UInt64(0)..rank {
+            if reference[axis] != actual[axis] {
+                return .Shape(axis, reference[axis], actual[axis])
+            }
+        }
+        self.values().compare_close(candidate.values(), tolerance)
+    }
+}
+
+test "host tensor numerical assertions check shape and all values" {
+    defer let first = matrix([[Float32(1.0), 2.0], [3.0, 4.0]]).unwrap()
+    defer let second = matrix([[Float32(1.0), 2.0], [3.0, 4.0]]).unwrap()
+    defer let changed_shape = matrix([[Float32(1.0), 2.0, 3.0, 4.0]]).unwrap()
+    testing.assert_close(first, second, .Both(0.0, 0.0), "host tensor values")?
+    let wrong = testing.assert_close(first, changed_shape, .Absolute(0.0), "host tensor shape")
+    testing.assert(wrong.is_err(), "same element count concealed a tensor shape mismatch")
+}

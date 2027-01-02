@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+# Resolve the checkout from the launcher, even when invoked outside it.
+root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd -P)
+case "${LINEA_DEV_GPU:-}" in
+    true) variant=release ;;
+    false) variant=release-cpu ;;
+    *) variant= ;;
+esac
+prefix="$root/zig-out/$variant"
+if [ -n "$variant" ] && [ "${LINEA_DEV_ROOT:-}" = "$root" ] &&
+    [ "${LINEA_RELEASE_PREFIX:-}" = "$prefix" ] && [ -x "$prefix/bin/linea" ] && [ ! -L "$prefix/bin/linea" ] &&
+    [ -x "$prefix/bin/linea-identity" ] && [ ! -L "$prefix/bin/linea-identity" ]; then
+    if ! (cd "$root" && "$prefix/bin/linea-identity" launch "$prefix/bin/linea" "$LINEA_DEV_GPU") >/dev/null; then
+        echo "linea: compiler verification failed. Run linea-update in this development shell." >&2
+        exit 1
+    fi
+    if [ "$#" -eq 1 ] && [ "$1" = --print-compiler-path ]; then
+        printf '%s\n' "$prefix/bin/linea"
+        exit 0
+    fi
+    exec "$prefix/bin/linea" "$@"
+fi
+echo "linea: no release compiler for this checkout. Run linea-update in this development shell." >&2
+exit 127

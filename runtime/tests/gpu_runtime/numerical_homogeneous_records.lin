@@ -1,0 +1,74 @@
+import std.gpu
+
+fn pair(value: Float32) -> (Float32, Float32) {
+    (value, -value)
+}
+
+fn tuple_value(value: Float32) -> Float32 {
+    let (original, negated) = pair(value)
+    original - negated
+}
+
+struct Components {
+    value: Float32,
+    slope: Float32,
+}
+
+fn components(value: Float32) -> Components {
+    Components { value = value, slope = -value }
+}
+
+fn record_copy(result: Components) -> Components {
+    Components { value = result.value, slope = result.slope }
+}
+
+fn record_difference(sink result: Components) -> Float32 {
+    result.value - result.slope
+}
+
+fn record_value(value: Float32) -> Float32 {
+    record_difference(record_copy(components(value)))
+}
+
+struct Mixed {
+    value: Float32,
+    word: UInt32,
+}
+
+fn mixed(value: Float32) -> Mixed {
+    Mixed { value = value, word = value.to_bits() }
+}
+
+fn mixed_value(value: Float32) -> Float32 {
+    let result = mixed(value)
+    result.value + Float32.from_bits(result.word)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let values = [Float32(-0.0), 1.0, -3.0, Float32.from_bits(1), Float32.from_bits(2139095040), Float32.from_bits(2143289344)]
+    defer let input = device.upload(values.as_slice(), [values.length()])?
+    defer let mapped = gpu.map(input, tuple_value)?
+    defer let actual = gpu.download(mapped)?
+    for i in UInt64(0)..values.length() {
+        if actual[i].to_bits() != tuple_value(values[i]).to_bits() {
+            return .Ok(1)
+        }
+    }
+    defer let record_mapped = gpu.map(input, record_value)?
+    defer let record_actual = gpu.download(record_mapped)?
+    for i in UInt64(0)..values.length() {
+        if record_actual[i].to_bits() != record_value(values[i]).to_bits() {
+            return .Ok(2)
+        }
+    }
+    match gpu.map(input, mixed_value) {
+        Err(UnsupportedFunction) => {},
+        Err(error) => return .Err(error),
+        Ok(result) => {
+            result.release()
+            return .Ok(3)
+        },
+    }
+    .Ok(0)
+}

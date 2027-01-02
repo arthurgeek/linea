@@ -1,0 +1,20 @@
+struct Pair[A, B] {
+    first: A,
+    second: B,
+}
+
+struct Box[T] {
+    value: T,
+}
+
+trait Layout {
+    type Built
+}
+
+template impl Layout where reflect.target: struct {
+    type Built = reflect.product.fold[Pair, Box[reflect.component.Type]]
+}
+
+fn main() -> UInt8 {
+    0
+}

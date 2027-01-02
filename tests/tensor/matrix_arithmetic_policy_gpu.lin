@@ -1,0 +1,288 @@
+import std.env
+import std.gpu
+import std.mem
+import std.profile
+import std.tensor
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    if env.variable("LINEA_PROFILE_RUNTIME_TRACE").is_some() && !profile.record_executable() {
+        return 1
+    }
+    // Two planes of 256 by 512 by 512 reach the hardware selection threshold.
+    // Every dot product contains one nonzero term, including the low bit of
+    // the Float32 mantissa that a reduced-precision product would discard.
+    let exact = Float32.from_bits(1065353217)
+    defer var a = mem.Vec.filled(UInt64(2 * 256 * 512), Float32(0.0)).unwrap()
+    defer var b = mem.Vec.filled(UInt64(2 * 512 * 512), Float32(0.0)).unwrap()
+    for row in UInt64(0)..512 {
+        a[row * 512] = if row < 256 {
+            exact
+        } else {
+            -2.0
+        }
+    }
+    // A normal operand at the lower end of binary32 remains eligible.
+    // Multiplication by one must preserve its full normal value.
+    let tiny_normal = Float32.from_bits(8388608)
+    a[512] = tiny_normal
+    for column in UInt64(0)..512 {
+        b[column] = 1.0
+        b[512 * 512 + column] = 3.0
+    }
+    defer let left = device.upload(a.as_slice(), [UInt64(2), 256, 512]).unwrap()
+    defer let right = device.upload(b.as_slice(), [UInt64(2), 512, 512]).unwrap()
+    defer let accelerated = left.batched_matmul(right, policy: .Accelerated).unwrap()
+    defer let strict = left.batched_matmul(right, policy: .Strict).unwrap()
+    defer let got = gpu.download(accelerated).unwrap()
+    defer let reference = gpu.download(strict).unwrap()
+    for i in UInt64(0)..got.length() {
+        let expected = if i / 512 == 1 {
+            tiny_normal
+        } else if i < 256 * 512 {
+            exact
+        } else {
+            -6.0
+        }
+        if got[i].to_bits() != expected.to_bits() || reference[i].to_bits() != expected.to_bits() {
+            return 2
+        }
+    }
+    // The same admission and native geometry support transposed storage
+    // and a still-pending producer across consecutive native submissions.
+    defer var transposed = mem.Vec.filled(UInt64(2 * 512 * 512), Float32(0.0)).unwrap()
+    for column in UInt64(0)..512 {
+        transposed[column * 512] = 1.0
+        transposed[512 * 512 + column * 512] = 3.0
+    }
+    defer let columns = device.upload(transposed.as_slice(), [UInt64(2), 512, 512]).unwrap()
+    let first = gpu.ready(left).unwrap().batched_matmul(gpu.ready(right).unwrap(), policy: .Accelerated).unwrap()
+    defer let twice = first.batched_matmul_right_transposed(gpu.ready(columns).unwrap(), policy: .Accelerated).unwrap().wait().unwrap()
+    defer let chained = gpu.download(twice).unwrap()
+    for i in UInt64(0)..chained.length() {
+        let expected = if i / 512 == 1 {
+            tiny_normal
+        } else if i < 256 * 512 {
+            exact
+        } else {
+            -18.0
+        }
+        if chained[i].to_bits() != expected.to_bits() {
+            return 4
+        }
+    }
+    // A single exceptional operand among the two planes must force the
+    // ordered fallback. Check both NaN canonicalization and a subnormal.
+    a[0] = Float32.from_bits(2139095040)
+    a[512] = Float32.from_bits(1)
+    b[0] = 0.0
+    defer let unusual_left = device.upload(a.as_slice(), [UInt64(2), 256, 512]).unwrap()
+    defer let unusual_right = device.upload(b.as_slice(), [UInt64(2), 512, 512]).unwrap()
+    defer let fallback = unusual_left.batched_matmul(unusual_right, policy: .Accelerated).unwrap()
+    defer let values = gpu.download(fallback).unwrap()
+    if values[0].to_bits() != 2143289344 || values[1].to_bits() != 2139095040 || values[513].to_bits() != 1 || values[256 * 512] != -6.0 {
+        return 3
+    }
+    if env.args().at(2) == .Some("--native-fixtures") {
+        let tails = classifier_tails(device)
+        if tails != 0 {
+            return tails
+        }
+        let status = recorded_and_ordinary(device)
+        if status != 0 {
+            return status
+        }
+        let irregular = irregular_product(device)
+        if irregular != 0 {
+            return irregular
+        }
+        return irregular_transposed_batch(device)
+    }
+    0
+}
+
+// One rejected word at the end of either storage operand must force the
+// complete ordered product, even when every earlier word is admissible.
+fn classifier_tails(device: gpu.Device) -> UInt8 {
+    defer var left_words = mem.Vec.filled(UInt64(2 * 256 * 512), Float32(0.0)).unwrap()
+    defer var right_words = mem.Vec.filled(UInt64(2 * 512 * 512), Float32(0.0)).unwrap()
+    for operand in UInt64(0)..2 {
+        left_words[left_words.length() - 1] = if operand == 0 {
+            Float32.from_bits(2143289345)
+        } else {
+            0.0
+        }
+        right_words[right_words.length() - 1] = if operand == 1 {
+            Float32.from_bits(2139095040)
+        } else {
+            1.0
+        }
+        defer let left = device.upload(left_words.as_slice(), [UInt64(2), 256, 512]).unwrap()
+        defer let right = device.upload(right_words.as_slice(), [UInt64(2), 512, 512]).unwrap()
+        defer let accelerated = left.batched_matmul(right).unwrap()
+        defer let strict = left.batched_matmul(right, policy: .Strict).unwrap()
+        defer let actual = gpu.download(accelerated).unwrap()
+        defer let expected = gpu.download(strict).unwrap()
+        for i in UInt64(0)..actual.length() {
+            if actual[i].to_bits() != expected[i].to_bits() {
+                return 12
+            }
+        }
+    }
+    0
+}
+
+fn recorded_and_ordinary(device: gpu.Device) -> UInt8 {
+    let width = UInt64(512)
+    defer let identity = mem.Vec.from_fn(
+        width * width,
+        [width] |i| if i / width == i % width {
+            Float32(1.0)
+        } else {
+            0.0
+        },
+    ).unwrap()
+    defer let value = device.upload(identity.as_slice(), [width, width]).unwrap()
+    // Omitted policy exercises the agreed default on a completed ordinary
+    // matrix. A tiny product cannot meet the hardware admission geometry.
+    defer let ordinary = value.matmul(value).unwrap()
+    defer let ordinary_data = gpu.download(ordinary).unwrap()
+    for i in UInt64(0)..identity.length() {
+        if ordinary_data[i].to_bits() != identity[i].to_bits() {
+            return 5
+        }
+    }
+    defer let tiny = device.matrix([[Float32(3.0)]]).unwrap()
+    defer let small = tiny.matmul(tiny, policy: .Accelerated).unwrap()
+    defer let small_data = gpu.download(small).unwrap()
+    if small_data[0] != 9.0 {
+        return 6
+    }
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.plan_only()
+    let a = &tape.input_slice(identity.as_slice(), [width, width]).unwrap()
+    let b = &tape.input_slice(identity.as_slice(), [width, width]).unwrap()
+    let product = &tape.matmul(a, b).unwrap()
+    let program = tape.matrix_program(product).unwrap()
+    let result = program.output()
+    let da = program.gradient(a).unwrap()
+    let db = program.gradient(b).unwrap()
+    defer let selection = gpu.MatrixSelection.compile(program, [result, da, db].as_slice()).unwrap()
+    var inputs: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    &inputs.push(gpu.ready(value).unwrap()).unwrap()
+    &inputs.push(gpu.ready(value).unwrap()).unwrap()
+    let indices: [UInt32; 0] = []
+    defer var replay = selection.queue(inputs, gpu.ready(value).unwrap(), .None, indices.as_slice(), .None).unwrap()
+    for slot in [result, da, db] {
+        defer let resident = (&replay.take(slot)).unwrap().wait().unwrap()
+        defer let data = gpu.download(resident).unwrap()
+        for i in UInt64(0)..identity.length() {
+            if data[i].to_bits() != identity[i].to_bits() {
+                return 7
+            }
+        }
+    }
+    replay.complete().unwrap()
+    0
+}
+
+// The vocabulary projection has an unaligned output width. The native
+// backend may zero-pad it, classify the operands and crop the result.
+fn irregular_product(device: gpu.Device) -> UInt8 {
+    let rows = UInt64(8192)
+    let inner = UInt64(384)
+    let columns = UInt64(65)
+    let exact = Float32.from_bits(1065353217)
+    defer var a = mem.Vec.filled(rows * inner, Float32(0.0)).unwrap()
+    defer var b = mem.Vec.filled(inner * columns, Float32(0.0)).unwrap()
+    for row in UInt64(0)..rows {
+        a[row * inner] = exact
+    }
+    for column in UInt64(0)..columns {
+        b[column] = 1.0
+    }
+    defer let left = device.upload(a.as_slice(), [rows, inner]).unwrap()
+    defer let right = device.upload(b.as_slice(), [inner, columns]).unwrap()
+    defer let result = left.matmul(right).unwrap()
+    defer let actual = gpu.download(result).unwrap()
+    for i in UInt64(0)..actual.length() {
+        if actual[i].to_bits() != exact.to_bits() {
+            return 8
+        }
+    }
+    a[0] = Float32.from_bits(2139095040)
+    b[0] = 0.0
+    defer let exceptional_left = device.upload(a.as_slice(), [rows, inner]).unwrap()
+    defer let exceptional_right = device.upload(b.as_slice(), [inner, columns]).unwrap()
+    defer let rejected = exceptional_left.matmul(exceptional_right).unwrap()
+    defer let corrected = gpu.download(rejected).unwrap()
+    for i in UInt64(0)..corrected.length() {
+        let expected = if i == 0 {
+            UInt32(2143289344)
+        } else if i < columns {
+            UInt32(2139095040)
+        } else if i % columns == 0 {
+            UInt32(0)
+        } else {
+            exact.to_bits()
+        }
+        if corrected[i].to_bits() != expected {
+            return 9
+        }
+    }
+    0
+}
+
+// Unequal row/inner tails in independent planes exercise zero padding of
+// both operands, including physically transposed right-hand matrices.
+fn irregular_transposed_batch(device: gpu.Device) -> UInt8 {
+    let rows = UInt64(4097)
+    let inner = UInt64(65)
+    let columns = UInt64(384)
+    let batches = UInt64(2)
+    let exact = Float32.from_bits(1065353217)
+    defer var a = mem.Vec.filled(batches * rows * inner, Float32(0.0)).unwrap()
+    defer var b = mem.Vec.filled(batches * columns * inner, Float32(0.0)).unwrap()
+    for row in UInt64(0)..(batches * rows) {
+        a[row * inner + inner - 1] = if row < rows {
+            exact
+        } else {
+            -2.0
+        }
+    }
+    for column in UInt64(0)..(batches * columns) {
+        b[column * inner + inner - 1] = if column < columns {
+            1.0
+        } else {
+            3.0
+        }
+    }
+    defer let left = device.upload(a.as_slice(), [batches, rows, inner]).unwrap()
+    defer let right = device.upload(b.as_slice(), [batches, columns, inner]).unwrap()
+    defer let actual = gpu.ready(left).unwrap().batched_matmul_right_transposed(gpu.ready(right).unwrap()).unwrap().wait().unwrap()
+    defer let strict = gpu.ready(left).unwrap().batched_matmul_right_transposed(gpu.ready(right).unwrap(), policy: .Strict).unwrap().wait().unwrap()
+    if actual.dimensions() != [batches, rows, columns] {
+        return 10
+    }
+    defer let values = gpu.download(actual).unwrap()
+    defer let reference = gpu.download(strict).unwrap()
+    for i in UInt64(0)..values.length() {
+        let expected = if i < rows * columns {
+            exact
+        } else {
+            -6.0
+        }
+        if values[i].to_bits() != expected.to_bits() || reference[i].to_bits() != expected.to_bits() {
+            return 11
+        }
+    }
+    0
+}

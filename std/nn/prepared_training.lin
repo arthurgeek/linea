@@ -1,0 +1,1556 @@
+import std.gpu
+import std.mem
+import std.num
+import std.safetensors
+import std.task
+import std.tensor
+import std.testing
+
+/// The identity owner outlives any prepared training session that borrows it.
+@opaque
+struct TrainingScope {
+    graph: GraphScope,
+}
+
+impl TrainingScope {
+    pub fn new() -> Self {
+        .{ graph = GraphScope.new() }
+    }
+}
+
+@derive(Release)
+enum PreparedBackend {
+    Cpu(RecordedCpuTrainingPlan),
+    Resident(ResidentTrainingPlan),
+}
+
+@(opaque, derive(Release))
+struct PreparedTraining {
+    session: SupervisedTrainer,
+    backend: Option[PreparedBackend],
+    device: Option[borrow gpu.Device],
+    completed: UInt64,
+    multiplier: Float64,
+    // Only a successful synchronization advances these clocks. A step
+    // invalidates both by advancing completed, even for a partial batch.
+    weights_at: Option[UInt64],
+    moments_at: Option[UInt64],
+}
+
+impl PreparedTraining {
+    // An error consumes and settles the plan, preventing publication of any
+    // state from a partial update. A successful step restores the plan.
+    fn finish(sink self: Self, export_moments: Bool = true) -> Result[IndexedFit, TrainingError] {
+        let PreparedTraining { session, backend, device, completed, multiplier: _, weights_at, moments_at } = self
+        let SupervisedTrainer { model, optimizer } = session
+        defer var parameters = model
+        defer var states = optimizer
+        let active = backend else {
+            return .Err(.InvalidState)
+        }
+        match active {
+            Cpu(plan) => plan.release(),
+            Resident(plan) => {
+                defer let current = plan
+                if weights_at != .Some(completed) {
+                    current.snapshot_parameters(&parameters)?
+                }
+                if export_moments && moments_at != .Some(completed) {
+                    current.snapshot_moments(parameters, &states, completed)?
+                }
+            },
+        }
+        let _ = borrow device
+        let moments: Option[ModelOptimizer] = if export_moments {
+            .Some(states)
+        } else {
+            states.release()
+            .None
+        }
+        .Ok(.{ parameters, optimizer = moments })
+    }
+
+    pub fn clip_multiplier(self: Self) -> Float64 {
+        self.multiplier
+    }
+
+    pub fn completed(self: Self) -> UInt64 {
+        self.completed
+    }
+}
+
+/// Own the immutable matrix VJP and only the mutable canonical weights.
+/// The public session never permits replacing its recorded forward body.
+@(opaque, derive(Release))
+struct RecordedCpuTrainingPlan {
+    replay: tensor.CpuMatrixTrainingPlan,
+    inputs: mem.Vec[UInt64],
+    retained: mem.Vec[UInt64],
+    trainer: CpuTrainer,
+    target_slot: Option[UInt64],
+}
+
+impl RecordedCpuTrainingPlan {
+    fn prepare(model: Parameters, graph: Graph, bindings: ParameterBindings, output: Value, feature: Option[UInt64], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], workers: task.Policy, clipping: GradientClipping, target_node: Option[UInt64] = .None) -> Result[(Self, UInt64), TrainingError] {
+        defer let compiled = bindings.compile(graph, output, capture: .Some((copy(indices), copy(labels))))?
+        let program = compiled.program()
+        if !program.valid_indices(indices) || model.length() != bindings.length() || !matches_parameter_aliases(model, bindings.aliases.as_slice()) {
+            return .Err(.InvalidState)
+        }
+        var label_count = UInt64(0)
+        for index in UInt64(0)..program.target_count() {
+            let rows = program.target_shape(index).unwrap()[0]
+            if rows > UInt64.max - label_count {
+                return .Err(.InvalidState)
+            }
+            label_count += rows
+        }
+        if label_count != labels.length() {
+            return .Err(.InvalidState)
+        }
+        defer var mapping: mem.Vec[UInt64] = mem.Vec.new()
+        defer var retained: mem.Vec[UInt64] = mem.Vec.new()
+        &retained.push(program.output()).settled()?
+        let empty: Option[UInt64] = .None
+        defer var slots = mem.Vec.filled(program.input_count(), empty)?
+        for index in UInt64(0)..model.length() {
+            let binding = bindings.at(index).unwrap()
+            let parameter = model.at(index).unwrap()
+            if binding.name() != parameter.name() || binding.shape() != parameter.shape() {
+                return .Err(.InvalidState)
+            }
+            let node = graph.node_id(binding.value())?
+            let slot = feature_binding(*program, node) else {
+                return .Err(.InvalidState)
+            }
+            if slots[slot].is_some() || program.steps()[slot].shape != parameter.shape() {
+                return .Err(.InvalidState)
+            }
+            slots[slot] = .Some(index)
+            &mapping.push(slot).settled()?
+            &retained.push(bindings.gradient_slot(graph, compiled, index)?).settled()?
+        }
+        defer var values: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
+        &values.reserve(program.input_count())?
+        for slot in UInt64(0)..program.input_count() {
+            let step = copy(program.steps()[slot])
+            let source = match copy(slots[slot]) {
+                Some(index) => model.values(index).unwrap(),
+                None => match copy(step.operation) {
+                    Input(node) => graph.recording().value_slice(node, step.shape)?,
+                    _ => return .Err(.InvalidState),
+                },
+            }
+            &values.push(tensor.from_slice(source, step.shape)?).unwrap()
+        }
+        defer var mutable: mem.Vec[UInt64] = mem.Vec.new()
+        &mutable.append_slice(mapping.as_slice())?
+        var feature_slot = UInt64(0)
+        match copy(feature) {
+            Some(node) => {
+                let selected = feature_binding(*program, node) else {
+                    return .Err(.InvalidState)
+                }
+                feature_slot = selected
+                if slots[feature_slot].is_some() {
+                    return .Err(.InvalidState)
+                }
+                &mutable.push(feature_slot).settled()?
+            },
+            None => (),
+        }
+        // An objective can ignore the supplied target. The matrix program
+        // prunes unused inputs, so such targets have no mutable slot.
+        let target_slot = match copy(target_node) {
+            Some(node) => feature_binding(*program, node),
+            None => .None,
+        }
+        if target_slot.is_some() {
+            let selected = copy(target_slot).unwrap()
+            if slots[selected].is_some() || selected == feature_slot {
+                return .Err(.InvalidState)
+            }
+            &mutable.push(selected).settled()?
+        }
+        defer let trainer = CpuTrainer.new(workers, clipping)?
+        let replay = tensor.CpuMatrixTrainingPlan.new(compiled.into_program(), values, retained.as_slice(), mutable.as_slice(), workers)?
+        .Ok((.{ replay, inputs = mapping, retained, trainer, target_slot }, feature_slot))
+    }
+
+    fn refresh_weights(inout self: Self, model: Parameters) -> Result[(), TrainingError] {
+        if model.length() != self.inputs.length() {
+            return .Err(.InvalidState)
+        }
+        for slot in UInt64(0)..self.inputs.length() {
+            &self.replay.refresh_input(self.inputs[slot], model.values(slot).unwrap())?
+        }
+        .Ok(())
+    }
+
+    fn refresh_features(inout self: Self, slot: UInt64, values: mem.Slice[Float32]) -> Result[(), TrainingError] {
+        &self.replay.refresh_input(slot, values)?
+        .Ok(())
+    }
+
+    fn collect_batch(inout self: Self, model: Parameters, ids: mem.Slice[UInt32], labels: mem.Slice[UInt32], physical: UInt64, window_offset: UInt64, targets: UInt64) -> Result[(), TrainingError] {
+        &self.replay.run(ids, labels, physical, window_offset)?
+        let loss = self.replay.output_at(self.retained[0]).unwrap().values()[0]
+        let gradients = self.retained.as_slice().subspan(1, model.length()).unwrap()
+        &self.trainer.collect_recorded(model, self.replay, gradients, loss, targets)?
+        .Ok(())
+    }
+
+    fn publish_batch[O: GradientObservation](inout self: Self, inout model: Parameters, inout optimizer: ModelOptimizer, inout observer: O) -> Result[Float32, TrainingError] {
+        &self.trainer.step_model(&model, &optimizer, &observer)
+    }
+
+    fn clip_multiplier(self: Self) -> Float64 {
+        self.trainer.clip_multiplier()
+    }
+}
+
+/// A prepared indexed trainer retains its plan and sampled-buffer geometry
+/// through multiple independently driven updates. It borrows the identity
+/// scope and execution selection, which cannot be released before finish.
+@(opaque, derive(Release))
+struct IndexedTrainingSession {
+    training: PreparedTraining,
+    indices: mem.Vec[UInt32, mem.SystemAllocator],
+    labels: mem.Vec[UInt32, mem.SystemAllocator],
+    index_count: UInt64,
+    label_count: UInt64,
+    batch: BatchGeometry,
+    first: UInt64,
+    last: UInt64,
+}
+
+impl SupervisedTrainer {
+    pub fn prepare_indexed[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout scope: TrainingScope, device: Option[gpu.Device], index_count: UInt64, label_count: UInt64, samples: UInt64, inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[IndexedTrainingSession, TrainingError] where borrows(scope, device), carries(.Ok: scope) {
+        self.prepare_indexed_accumulated(
+            &scope,
+            device,
+            index_count: index_count,
+            label_count: label_count,
+            samples: samples,
+            microbatches: 1,
+            forward: inout [inout forward] |inout graph, bindings, ids, targets, update, _microbatch| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+                let recorded = &forward(&graph, bindings, ids, targets, update)?
+                .Ok(graph.wrap(graph.node_id(recorded)?))
+            },
+            numerics: numerics,
+            matrix_arithmetic: matrix_arithmetic,
+            workers: workers,
+            clipping: clipping,
+            replay_depth: 1,
+        )
+    }
+
+    /// Prepare one update from a fixed number of physical batches. The
+    /// recording's one-based update and zero-based physical batch identify
+    /// the same random stream on CPU and resident execution.
+    pub fn prepare_indexed_accumulated[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64, microbatch: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout scope: TrainingScope, device: Option[gpu.Device], index_count: UInt64, label_count: UInt64, samples: UInt64, microbatches: UInt64, inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[IndexedTrainingSession, TrainingError] where borrows(scope, device), carries(.Ok: scope) {
+        let SupervisedTrainer { model, optimizer } = self
+        defer let parameters = model
+        defer let states = optimizer
+        let batch = BatchGeometry.from_microbatches(samples, microbatches) else {
+            return .Err(.InvalidState)
+        }
+        if index_count == 0 || label_count == 0 || microbatches > UInt64.max / label_count || replay_depth == 0 || replay_depth > 2 || parameters.length() == 0 || !states.matches_model(parameters) {
+            return .Err(.InvalidState)
+        }
+        let previous = states.states()[0].steps()
+        if previous == UInt64.max {
+            return .Err(.InvalidState)
+        }
+        defer let indices = mem.Vec.filled(index_count, UInt32(0))?
+        defer let labels = mem.Vec.filled(label_count, UInt32(0))?
+        defer var graph = &scope.graph.record(planning: true, numerics: numerics, matrix_arithmetic: matrix_arithmetic)
+        defer let bindings = parameters.bind(&graph)?
+        let loss = &forward(&graph, bindings, indices.as_slice(), labels.as_slice(), previous + 1, 0)?
+        let (backend, host_indices, host_labels, selected_device) = match read device {
+            Some(accelerator) => {
+                let resident = ResidentPlan.prepare_training(accelerator, graph, bindings, loss, parameters, states, clipping, microbatches, indices, labels, replay_depth: replay_depth, check_capture: true)?
+                let selected: PreparedBackend = .Resident(resident)
+                let empty_indices: mem.Vec[UInt32] = mem.Vec.new()
+                let empty_labels: mem.Vec[UInt32] = mem.Vec.new()
+                (selected, empty_indices, empty_labels, Option.Some(borrow accelerator))
+            },
+            None => {
+                let (cpu, _) = RecordedCpuTrainingPlan.prepare(parameters, graph, bindings, loss, .None, indices.as_slice(), labels.as_slice(), workers, clipping)?
+                let selected: PreparedBackend = .Cpu(cpu)
+                (selected, indices, labels, .None)
+            },
+        }
+        .Ok(.{ training = .{ session = .{ model = parameters, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0, weights_at = .None, moments_at = .None }, indices = host_indices, labels = host_labels, index_count, label_count, batch, first = previous, last = UInt64.max })
+    }
+}
+
+impl IndexedTrainingSession {
+    pub fn geometry(self: Self) -> BatchGeometry {
+        copy(self.batch)
+    }
+
+    pub fn step[E: Owned + Release + From[TrainingError], S: inout fn(offset: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E]](inout self: Self, inout sample: S) -> Result[Float32, E] where retains(self: self) {
+        if self.batch.microbatches() != 1 {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        var observer = NoGradientObservation {}
+        &self.step_accumulated(
+            inout [inout sample] |offset, _microbatch, inout ids, inout targets| -> Result[(), E] {
+                &sample(offset, &ids, &targets)
+            },
+            &observer,
+        )
+    }
+
+    /// Accumulate every physical batch before publishing one optimizer update.
+    pub fn step_accumulated[E: Owned + Release + From[TrainingError], S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E], O: GradientObservation](inout self: Self, inout sample: S, inout observer: O) -> Result[Float32, E] where retains(self: self) {
+        let effective = self.batch.effective()
+        if self.training.completed >= self.last || self.training.completed - self.first > (UInt64.max - (effective - self.batch.physical())) / effective {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        let offset = self.training.completed - self.first
+        let selected = mem.exchange(&self.training.backend, .None) else {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        let result = match selected {
+            Cpu(plan) => {
+                defer var cpu = plan
+                &cpu.refresh_weights(self.training.session.model).map_err(|sink error| E.from(error))?
+                for microbatch in UInt64(0)..self.batch.microbatches() {
+                    &sample(offset, microbatch, &self.indices, &self.labels)?
+                    if self.indices.length() != self.index_count || self.labels.length() != self.label_count {
+                        return .Err(E.from(TrainingError.InvalidState))
+                    }
+                    let ids = self.indices.as_slice()
+                    let labels = self.labels.as_slice()
+                    &cpu.collect_batch(
+                        self.training.session.model,
+                        ids,
+                        labels,
+                        self.batch.physical(),
+                        offset * effective + microbatch * self.batch.physical(),
+                        self.label_count,
+                    ).map_err(|sink error| E.from(error))?
+                }
+                let value = &cpu.publish_batch(&self.training.session.model, &self.training.session.optimizer, &observer).map_err(|sink error| E.from(error))?
+                self.training.multiplier = cpu.clip_multiplier()
+                mem.exchange(&self.training.backend, .Some(.Cpu(cpu))).release()
+                value
+            },
+            Resident(plan) => {
+                defer var resident = plan
+                match read self.training.device {
+                    Some(accelerator) => {
+                        let samples = self.batch.physical()
+                        let label_count = self.label_count
+                        let value = &resident.step(
+                            *accelerator,
+                            samples,
+                            self.batch.microbatches(),
+                            inout [inout sample, offset, effective, samples, label_count] |index, inout ids, inout targets| -> Result[BatchContribution, E] {
+                                &sample(offset, index, &ids, &targets)?
+                                .Ok(.{ window_offset = offset * effective + index * samples, targets = label_count })
+                            },
+                            &observer,
+                        )?
+                        self.training.multiplier = resident.clip_multiplier()
+                        mem.exchange(&self.training.backend, .Some(.Resident(resident))).release()
+                        value
+                    },
+                    None => return .Err(E.from(TrainingError.InvalidState)),
+                }
+            },
+        }
+        self.training.completed += 1
+        .Ok(result)
+    }
+
+    /// Obtain parameters for inference while the optimizer stays resident.
+    /// The returned borrow ends before another step can begin.
+    pub fn snapshot_parameters(inout self: Self) -> Result[borrow Parameters, TrainingError] where borrows(.Ok: self) {
+        match read self.training.backend {
+            Some(Cpu(_)) => (),
+            Some(Resident(plan)) => {
+                if self.training.weights_at != .Some(self.training.completed) {
+                    plan.snapshot_parameters(&self.training.session.model)?
+                    self.training.weights_at = .Some(self.training.completed)
+                }
+            },
+            None => return .Err(.InvalidState),
+        }
+        .Ok(borrow self.training.session.model)
+    }
+
+    /// Access the last completed model and optimizer for evaluation or
+    /// checkpointing. Resident sessions synchronize weights and moments
+    /// on demand. The borrow ends before another step can begin.
+    pub fn snapshot(inout self: Self) -> Result[borrow SupervisedTrainer, TrainingError] where borrows(.Ok: self) {
+        match read self.training.backend {
+            Some(Cpu(_)) => (),
+            Some(Resident(plan)) => {
+                if self.training.moments_at != .Some(self.training.completed) {
+                    if self.training.weights_at == .Some(self.training.completed) {
+                        plan.snapshot_moments(self.training.session.model, &self.training.session.optimizer, self.training.completed)?
+                    } else {
+                        plan.snapshot(&self.training.session.model, &self.training.session.optimizer, self.training.completed)?
+                    }
+                    self.training.weights_at = .Some(self.training.completed)
+                    self.training.moments_at = .Some(self.training.completed)
+                }
+            },
+            None => return .Err(.InvalidState),
+        }
+        .Ok(borrow self.training.session)
+    }
+
+    /// Read-only access to the resident plan for optional diagnostics and
+    /// explicit warmup. Training and publication remain owned by the session.
+    pub fn resident_plan(self: Self) -> Option[borrow ResidentTrainingPlan] where borrows(self) {
+        match read self.training.backend {
+            Some(Resident(plan)) => .Some(borrow plan),
+            _ => .None,
+        }
+    }
+
+    pub fn clip_multiplier(self: Self) -> Float64 {
+        self.training.clip_multiplier()
+    }
+
+    pub fn finish(sink self: Self, export_moments: Bool = true) -> Result[IndexedFit, TrainingError] {
+        let IndexedTrainingSession { training, indices, labels, index_count: _, label_count: _, batch: _, first: _, last: _ } = self
+        indices.release()
+        labels.release()
+        training.finish(export_moments)
+    }
+}
+
+// Keep logical geometry attached until the prepared session is recorded.
+@copyable
+struct TargetShape[phantom Target: FeatureShape] {
+    physical: [UInt64; 2],
+}
+
+@(copyable, derive(Release))
+struct ContinuousTarget[phantom Target: FeatureShape] {
+    values: mem.Slice[Float32],
+    shape: [UInt64; 2],
+}
+
+/// One fixed-geometry supervised recording. Immutable batches may reuse their
+/// device bindings. Continuous updates keep the recorded logical target type.
+@(opaque, derive(Release))
+struct ModuleTrainingSession[M: Module, let rows: UInt64, phantom Target: FeatureShape] {
+    training: PreparedTraining,
+    model: borrow M,
+    labels: Option[[UInt32; rows]],
+    feature_slot: UInt64,
+    target_slot: Option[UInt64],
+    target_shape: Option[[UInt64; 2]],
+}
+
+impl[M: Module, let rows: UInt64, Target: FeatureShape] ModuleTrainingSession[M, rows, Target] {
+    fn prepare[F: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink session: SupervisedTrainer, model: M, inout scope: TrainingScope, device: Option[gpu.Device], inputs: Batch[M.Input, rows], labels: Option[[UInt32; rows]], continuous: Option[ContinuousTarget[Target]], inout objective: F, numerics: Numerics, workers: task.Policy, clipping: GradientClipping) -> Result[Self, TrainingError] where borrows(scope, device, model), carries(.Ok: scope) {
+        let SupervisedTrainer { model: parameters, optimizer } = session
+        defer let registry = parameters
+        defer let states = optimizer
+        if rows == 0 || registry.length() == 0 || !states.matches_model(registry) {
+            return .Err(.InvalidState)
+        }
+        let previous = states.states()[0].steps()
+        defer var graph = &scope.graph.record(planning: true, numerics: numerics)
+        defer let bindings = registry.bind(&graph)?
+        let shape = batch_shape[M.Input](rows)?
+        let input = &graph.input(inputs.values, shape)?
+        let input_node = graph.node_id(input)?
+        let prediction = model.forward(&graph, bindings, input)?
+        let target_shape = match read continuous { Some(value) => Option.Some(copy(value.shape)), None => .None }
+        let target = match read continuous {
+            Some(values) => {
+                Option.Some(&graph.input(values.values, values.shape)?)
+            },
+            None => .None,
+        }
+        let target_node = match read target {
+            Some(value) => Option.Some(graph.node_id(value)?),
+            None => .None,
+        }
+        let result = &objective(&graph, prediction, target)?
+        let loss = graph.wrap(graph.node_id(result)?)
+        if graph.shape(loss)? != [UInt64(1), 1] {
+            return .Err(.InvalidState)
+        }
+        let empty: [UInt32; 0] = []
+        let classes = match read labels {
+            Some(values) => values.as_slice(),
+            None => empty.as_slice(),
+        }
+        let (backend, slot, target_slot, selected_device) = match read device {
+            Some(accelerator) => {
+                defer var targets: mem.Vec[UInt32] = mem.Vec.new()
+                &targets.append_slice(classes)?
+                defer let resident = ResidentPlan.prepare_training(accelerator, graph, bindings, loss, registry, states, clipping, 1, mem.Vec.new(), targets, replay_depth: 1, check_capture: true)?
+                let feature = feature_binding(*resident.program(), input_node) else {
+                    return .Err(.InvalidState)
+                }
+                let extra = match read target_node {
+                    Some(node) => feature_binding(*resident.program(), node),
+                    None => .None,
+                }
+                (PreparedBackend.Resident(resident), feature, extra, Option.Some(borrow accelerator))
+            },
+            None => {
+                let (cpu, feature) = RecordedCpuTrainingPlan.prepare(registry, graph, bindings, loss, .Some(input_node), empty.as_slice(), classes, workers, clipping, target_node: target_node)?
+                let extra = copy(cpu.target_slot)
+                let selected: PreparedBackend = .Cpu(cpu)
+                (selected, feature, extra, .None)
+            },
+        }
+        .Ok(.{ training = .{ session = .{ model = registry, optimizer = states }, backend = .Some(backend), device = selected_device, completed = previous, multiplier = 1.0, weights_at = .None, moments_at = .None }, model = borrow model, labels = copy(labels), feature_slot = slot, target_slot, target_shape })
+    }
+
+    /// Complete one update on the bound batch; no device reupload is needed.
+    pub fn step(inout self: Self) -> Result[Float32, TrainingError] where retains(self: self) {
+        &self.step_impl(.None)
+    }
+
+    fn repeat_bound(inout self: Self, updates: UInt64) -> Result[(), FixedStepError] {
+        for _ in UInt64(0)..updates {
+            let _ = &self.step()?
+        }
+        .Ok(())
+    }
+
+    /// Complete one update with new features and labels of the same dimensions.
+    pub fn step_batch[let columns: UInt64](inout self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows]) -> Result[Float32, TrainingError] where M.Input == Features[columns], retains(self: self) {
+        &self.step_classification(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, labels)
+    }
+
+    pub fn step_classification(inout self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows]) -> Result[Float32, TrainingError] where retains(self: self) {
+        if self.labels.is_none() {
+            return .Err(.InvalidState)
+        }
+        validate_classification_batch(inputs.values, labels.as_slice(), feature_width[M.Output]())?
+        if self.training.backend.is_none() || self.training.completed == UInt64.max || self.training.session.optimizer.samples_seen() > UInt64.max - rows {
+            return .Err(.InvalidState)
+        }
+        self.labels = .Some(copy(labels))
+        &self.step_impl(.Some(copy(inputs.values)))
+    }
+
+    pub fn step_regression(inout self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows]) -> Result[Float32, TrainingError] where Target == M.Output, retains(self: self) {
+        &self.step_continuous(inputs, targets)
+    }
+
+    fn step_bound(inout self: Self, inputs: Batch[M.Input, rows], targets: StreamBinding[rows]) -> Result[Float32, TrainingError] where retains(self: self) {
+        match copy(targets) {
+            Classes(labels) => &self.step_classification(inputs, labels),
+            Values(values) => {
+                &self.step_values(inputs, values)
+            },
+        }
+    }
+
+    /// Bind the next input and target for the recorded continuous objective.
+    pub fn step_continuous(inout self: Self, inputs: Batch[M.Input, rows], targets: Batch[Target, rows]) -> Result[Float32, TrainingError] where retains(self: self) {
+        if self.target_shape != .Some(batch_shape[Target](rows)?) {
+            return .Err(.InvalidState)
+        }
+        &self.step_values(inputs, targets.values)
+    }
+
+    fn step_values(inout self: Self, inputs: Batch[M.Input, rows], values: mem.Slice[Float32]) -> Result[Float32, TrainingError] where retains(self: self) {
+        let shape = copy(self.target_shape) else {
+            return .Err(.InvalidState)
+        }
+        if self.labels.is_some() || tensor.element_count(shape) != .Some(values.length()) {
+            return .Err(.InvalidState)
+        }
+        if !state_dict_finite(values) {
+            return .Err(.Nonfinite)
+        }
+        &self.step_impl(.Some(copy(inputs.values)), continuous: .Some(copy(values)))
+    }
+
+    fn step_impl(inout self: Self, changed: Option[mem.Slice[Float32]], continuous: Option[mem.Slice[Float32]] = .None) -> Result[Float32, TrainingError] where retains(self: self) {
+        if changed.is_some() && self.target_slot.is_some() && continuous.is_none() {
+            return .Err(.InvalidState)
+        }
+        if self.training.completed == UInt64.max || self.training.session.optimizer.samples_seen() > UInt64.max - rows {
+            return .Err(.InvalidState)
+        }
+        let active = mem.exchange(&self.training.backend, .None) else {
+            return .Err(.InvalidState)
+        }
+        var observer = NoGradientObservation {}
+        let empty: [UInt32; 0] = []
+        let classes = match read self.labels {
+            Some(values) => values.as_slice(),
+            None => empty.as_slice(),
+        }
+        let result = match active {
+            Cpu(plan) => {
+                defer var cpu = plan
+                &cpu.refresh_weights(self.training.session.model)?
+                if changed.is_some() {
+                    &cpu.refresh_features(self.feature_slot, copy(changed).unwrap())?
+                    if self.target_slot.is_some() {
+                        &cpu.refresh_features(copy(self.target_slot).unwrap(), copy(continuous).unwrap())?
+                    }
+                }
+                &cpu.collect_batch(self.training.session.model, empty.as_slice(), classes, rows, self.training.session.optimizer.samples_seen(), rows)?
+                let value = &cpu.publish_batch(&self.training.session.model, &self.training.session.optimizer, &observer)?
+                self.training.multiplier = cpu.clip_multiplier()
+                mem.exchange(&self.training.backend, .Some(.Cpu(cpu))).release()
+                value
+            },
+            Resident(plan) => {
+                defer var resident = plan
+                match read self.training.device {
+                    Some(accelerator) => {
+                        let value = &resident.step_supervised(*accelerator, self.feature_slot, self.target_slot, changed, continuous, classes, rows)
+                        self.training.multiplier = resident.clip_multiplier()
+                        mem.exchange(&self.training.backend, .Some(.Resident(resident))).release()
+                        value?
+                    },
+                    None => return .Err(.InvalidState),
+                }
+            },
+        }
+        self.training.session.optimizer.supervised_samples += rows
+        self.training.completed += 1
+        .Ok(result)
+    }
+
+    pub fn clip_multiplier(self: Self) -> Float64 {
+        self.training.clip_multiplier()
+    }
+
+    fn finish(sink self: Self) -> Result[(SupervisedTrainer, Bool), TrainingError] {
+        let ModuleTrainingSession { training, model: _, labels: _, feature_slot: _, target_slot: _, target_shape: _ } = self
+        defer var current = training
+        if current.backend.is_none() && current.device.is_none() {
+            // A failed CPU plan is gone. Only completed updates can have
+            // changed the host model and its optimizer.
+            let PreparedTraining { session, backend, device: _, completed: _, multiplier: _, weights_at: _, moments_at: _ } = current
+            backend.release()
+            return .Ok((session, false))
+        }
+        var reopen = false
+        match read current.backend {
+            Some(Resident(plan)) => {
+                if plan.failed {
+                    // Only committed weights and moments are eligible for
+                    // recovery. A lost device can still refuse the download.
+                    plan.snapshot(&current.session.model, &current.session.optimizer, current.completed, committed_only: true)?
+                    current.weights_at = .Some(current.completed)
+                    current.moments_at = .Some(current.completed)
+                    reopen = true
+                }
+            },
+            _ => (),
+        }
+        let result = current.finish()?
+        let (parameters, optimizer) = result.into_parts()
+        .Ok((SupervisedTrainer.restore(parameters, optimizer.unwrap())?, reopen))
+    }
+}
+
+/// Global counters at the most recent committed optimizer update.
+@(copyable, derive(Release))
+pub struct TrainingProgress {
+    updates: UInt64,
+    samples: UInt64,
+}
+
+/// Recovery returns the committed model even when a proposed batch fails.
+/// If a device cannot return its state, the sampler may already reflect
+/// successful updates. Restore a checkpoint and its sampler together.
+@derive(Release)
+pub enum TrainingOutcome[M: Release, E: Owned + Release] {
+    Complete(M),
+    Interrupted(M, E),
+    Unavailable(TrainingError, TrainingProgress),
+}
+
+impl[M: Release, E: Owned + Release + From[TrainingError]] TrainingOutcome[M, E] {
+    /// For callers that abort the application on any failed step.
+    pub fn into_model(sink self: Self) -> Result[M, E] where carries(.Ok: self), carries(.Err: self) {
+        match self {
+            Complete(model) => .Ok(model),
+            Interrupted(model, error) => {
+                model.release()
+                .Err(error)
+            },
+            Unavailable(error, _) => .Err(E.from(error)),
+        }
+    }
+}
+
+impl[M: Module] ModuleTrainer[M] {
+    fn progress(self: Self) -> TrainingProgress {
+        .{ updates = self.session.optimizer.states()[0].steps(), samples = self.session.optimizer.samples_seen() }
+    }
+}
+
+impl[M: Module, let rows: UInt64, Target: FeatureShape] ModuleTrainingSession[M, rows, Target] {
+    fn progress(self: Self) -> TrainingProgress {
+        .{ updates = self.training.completed, samples = self.training.session.optimizer.samples_seen() }
+    }
+}
+
+fn training_outcome[M: Release, E: Owned + Release](sink result: Result[(M, Option[E]), FixedStepError], progress: TrainingProgress, started: Bool) -> Result[TrainingOutcome[M, E], TrainingError] where carries(.Ok: result) {
+    match result {
+        Ok(outcome) => {
+            let (model, refusal) = outcome
+            match refusal {
+                None => .Ok(.Complete(model)),
+                Some(error) => .Ok(.Interrupted(model, error)),
+            }
+        },
+        Err(Training(error)) => if started {
+            .Ok(.Unavailable(error, copy(progress)))
+        } else {
+            .Err(error)
+        },
+    }
+}
+
+impl[M: Module] ModuleTrainer[M] {
+    /// Fill one fixed array per input and target. The row types determine
+    /// the model geometry and the target selects cross-entropy or squared error.
+    pub fn fit_sampled[let rows: UInt64, I: SampleRow[M.Input], T: SampleTarget[M.Output], E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E]](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, updates: UInt64) -> Result[TrainingOutcome[Self, E], TrainingError] where carries(.Ok: self) {
+        var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            mean_squared_error(&graph, prediction, target)
+        }
+        defer let trainer = self
+        let shape = TargetShape[M.Output] { physical = batch_shape[M.Output](rows)? }
+        trainer.fit_sampled_impl(
+            &sampler,
+            &sample,
+            &loss,
+            updates,
+            T.objective(),
+            T.empty(),
+            shape,
+            [] |values: [T; rows]| -> StreamBinding[rows] where borrows(values) {
+                T.binding(values)
+            },
+        )
+    }
+
+    /// Use a named scalar objective with its own continuous target geometry. The identity is part of the checkpoint contract.
+    pub fn fit_sampled_with[let rows: UInt64, Target: FeatureShape + Copyable, I: SampleRow[M.Input], T: SampleTarget[Target], E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, inout loss: F, updates: UInt64, identity: Str, target: Target) -> Result[TrainingOutcome[Self, E], TrainingError] where carries(.Ok: self) {
+        defer let trainer = self
+        let _ = copy(target)
+        let contract = TrainingObjective.custom(identity) else {
+            return .Err(.InvalidState)
+        }
+        if T.objective() != .MeanSquaredError {
+            return .Err(.InvalidState)
+        }
+        let shape = TargetShape[Target] { physical = batch_shape[Target](rows)? }
+        trainer.fit_sampled_impl(
+            &sampler,
+            &sample,
+            &loss,
+            updates,
+            contract,
+            T.empty(),
+            shape,
+            [] |values: [T; rows]| -> StreamBinding[rows] where borrows(values) {
+                T.binding(values)
+            },
+        )
+    }
+
+    /// Commit each proposed batch only after its update succeeds. A rejected
+    /// batch returns the last completed trainer and the refusal.
+    fn fit_sampled_impl[let rows: UInt64, Target: FeatureShape, I: SampleRow[M.Input], T: Copyable, G: fn(values: [T; rows]) -> StreamBinding[rows] where borrows(values), E: Owned + Release + From[TrainingError] + From[num.EpochError], B: inout fn(indices: [UInt64; rows], inout inputs: [I; rows], inout targets: [T; rows]) -> Result[(), E], F: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](sink self: Self, inout sampler: num.EpochSampler, inout sample: B, inout loss: F, updates: UInt64, contract: TrainingObjective, empty: T, shape: TargetShape[Target], bind: G) -> Result[TrainingOutcome[Self, E], TrainingError] where carries(.Ok: self) {
+        defer let trainer = self
+        if updates == 0 {
+            return .Ok(.Complete(trainer))
+        }
+        if !trainer.accepts_objective(contract) || !trainer.session.optimizer.admits_updates(trainer.session.model, rows, updates) {
+            return .Err(.InvalidState)
+        }
+        let inputs: [I; rows] = mem.filled(I.zero())
+        let targets: [T; rows] = mem.filled(empty)
+        let initial: Batch[M.Input, rows] = Batch.from_slice(I.flat(inputs.as_slice()))?
+        var progress = trainer.progress()
+        var started = false
+        var run = inout [inout progress, inout started, inout sampler, inout sample, updates, inputs, targets, bind] |inout session: ModuleTrainingSession[M, rows, Target]| -> Result[Option[E], FixedStepError] {
+            started = true
+            var features = copy(inputs)
+            var expected = copy(targets)
+            var consume = inout [inout progress, inout session, inout sample, inout features, inout expected, bind] |indices: [UInt64; rows]| -> Result[(), E] {
+                &sample(indices, &features, &expected)?
+                let batch: Result[Batch[M.Input, rows], TrainingError] = Batch.from_slice(I.flat(features.as_slice()))
+                let _ = &session.step_bound(batch.map_err(|sink error| E.from(error))?, bind(expected)).map_err(|sink error| E.from(error))?
+                progress = session.progress()
+                .Ok(())
+            }
+            for _ in UInt64(0)..updates {
+                match &sampler.with_next(&consume) {
+                    Err(error) => return .Ok(.Some(error)),
+                    Ok(_) => (),
+                }
+            }
+            .Ok(.None)
+        }
+        let result = match bind(targets) {
+            Classes(labels) => {
+                if contract != .Classification {
+                    return .Err(.InvalidState)
+                }
+                trainer.with_training_batch_typed(initial, labels, &run, shape)
+            },
+            Values(values) => {
+                if contract == .Classification {
+                    return .Err(.InvalidState)
+                }
+                trainer.with_continuous_values(initial, ContinuousTarget[Target] { values, shape = copy(shape.physical) }, &loss, &run, contract)
+            },
+        }
+        training_outcome(result, progress, started)
+    }
+
+    /// Train one prepared segment using an external data callback. A callback
+    /// error returns the committed trainer in Interrupted if recovery succeeds.
+    /// A successful callback followed by invalid data or a failed step can
+    /// return Unavailable with the last committed clock. Preparation errors
+    /// use the outer result. Callback side effects are never rolled back.
+    /// Use fit_sampled for transactional epoch sampler progress.
+    pub fn fit_batches_recoverable[let rows: UInt64, let columns: UInt64, E: Owned + Release, B: inout fn(index: UInt64, inout inputs: [[Float32; columns]; rows], inout labels: [UInt32; rows]) -> Result[(), E]](sink self: Self, inout sample: B, updates: UInt64) -> Result[TrainingOutcome[Self, E], TrainingError] where M.Input == Features[columns], carries(.Ok: self) {
+        if updates == 0 {
+            return .Ok(.Complete(self))
+        }
+        if columns == 0 || !self.accepts_objective(.Classification) || !self.session.optimizer.admits_updates(self.session.model, rows, updates) {
+            self.release()
+            return .Err(.InvalidState)
+        }
+        var inputs: [[Float32; columns]; rows] = mem.filled(mem.filled[Float32, columns](0.0))
+        var labels: [UInt32; rows] = mem.filled(0)
+        match &sample(0, &inputs, &labels) {
+            Err(error) => return .Ok(.Interrupted(self, error)),
+            Ok(_) => (),
+        }
+        var progress = self.progress()
+        var started = false
+        let result = self.with_training(
+            inputs,
+            labels,
+            inout [inout progress, inout started, inout sample, updates, inputs] |inout session| -> Result[Option[E], FixedStepError] {
+                started = true
+                let _ = &session.step()?
+                progress = session.progress()
+                var next_inputs = copy(inputs)
+                for index in UInt64(1)..updates {
+                    var next_labels = copy(session.labels).unwrap()
+                    match &sample(index, &next_inputs, &next_labels) {
+                        Err(error) => return .Ok(.Some(error)),
+                        Ok(_) => (),
+                    }
+                    let _ = &session.step_batch(next_inputs, next_labels)?
+                    progress = session.progress()
+                }
+                .Ok(.None)
+            },
+        )
+        training_outcome(result, progress, started)
+    }
+
+    /// Drive repeated supervised steps in one identity scope. The callback
+    /// cannot return plan-borrowed values; the updated model and optimizer are
+    /// published only when the scoped plan finishes successfully.
+    pub fn with_training[let rows: UInt64, let columns: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, F: inout fn(inout training: ModuleTrainingSession[M, rows, M.Output]) -> Result[R, E]](sink self: Self, inputs: [[Float32; columns]; rows], labels: [UInt32; rows], inout body: F) -> Result[(Self, R), E] where M.Input == Features[columns], carries(.Ok: self) {
+        self.with_training_batch(Batch[M.Input, rows] { values = inputs.as_slice().flatten() }, labels, &body)
+    }
+
+    pub fn with_training_batch[let rows: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, F: inout fn(inout training: ModuleTrainingSession[M, rows, M.Output]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], inout body: F) -> Result[(Self, R), E] where carries(.Ok: self) {
+        defer let trainer = self
+        let shape = TargetShape[M.Output] { physical = batch_shape[M.Output](rows).map_err(|sink error| E.from(error))? }
+        trainer.with_training_batch_typed(inputs, labels, &body, shape)
+    }
+
+    fn with_training_batch_typed[let rows: UInt64, Target: FeatureShape, E: Owned + Release + From[TrainingError], R: Owned + Release, F: inout fn(inout training: ModuleTrainingSession[M, rows, Target]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], labels: [UInt32; rows], inout body: F, _shape: TargetShape[Target]) -> Result[(Self, R), E] where carries(.Ok: self) {
+        let classes = copy(labels)
+        var objective = inout [classes] |inout graph: Graph, prediction: Value, _target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            &graph.cross_entropy(prediction, classes.as_slice())
+        }
+        let initial = copy(self.objective)
+        defer let trainer = self.for_objective(.Classification).map_err(|sink err| E.from(err))?
+        validate_classification_batch(inputs.values, labels.as_slice(), feature_width[M.Output]()).map_err(|sink error| E.from(error))?
+        let no_targets: Option[ContinuousTarget[Target]] = .None
+        let (published, outcome) = trainer.with_objective(inputs, .Some(copy(labels)), no_targets, &objective, &body)?
+        var trained = published
+        if trained.session.optimizer.states()[0].steps() == 0 {
+            trained.objective = initial
+        }
+        .Ok((trained, outcome))
+    }
+
+    pub fn with_regression_batch[let rows: UInt64, E: Owned + Release + From[TrainingError], R: Owned + Release, F: inout fn(inout training: ModuleTrainingSession[M, rows, M.Output]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[M.Output, rows], inout body: F) -> Result[(Self, R), E] where carries(.Ok: self) {
+        var loss = inout [] |inout graph: Graph, prediction: Value, target: Value| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            mean_squared_error(&graph, prediction, target)
+        }
+        self.with_continuous_batch(inputs, targets, &loss, &body, .MeanSquaredError)
+    }
+
+    /// Record a named scalar objective once and rebind logical batches in body.
+    pub fn with_objective_batch[let rows: UInt64, Target: FeatureShape, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows, Target]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[Target, rows], inout loss: O, inout body: F, identity: Str) -> Result[(Self, R), E] where carries(.Ok: self) {
+        defer let trainer = self
+        let contract = TrainingObjective.custom(identity) else {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        trainer.with_continuous_batch(inputs, targets, &loss, &body, contract)
+    }
+
+    fn with_continuous_batch[let rows: UInt64, Target: FeatureShape, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows, Target]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[Target, rows], inout loss: O, inout body: F, contract: TrainingObjective) -> Result[(Self, R), E] where carries(.Ok: self) {
+        defer let trainer = self
+        let shape = batch_shape[Target](rows).map_err(|sink error| E.from(error))?
+        trainer.with_continuous_values(inputs, ContinuousTarget[Target] { values = copy(targets.values), shape }, &loss, &body, contract)
+    }
+
+    fn with_continuous_values[let rows: UInt64, Target: FeatureShape, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows, Target]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], targets: ContinuousTarget[Target], inout loss: O, inout body: F, contract: TrainingObjective) -> Result[(Self, R), E] where carries(.Ok: self) {
+        let initial = copy(self.objective)
+        let session = self.for_objective(contract).map_err(|sink err| E.from(err))?
+        let (published, outcome) = session.with_bound_values(inputs, targets, &loss, &body)?
+        var trained = published
+        if trained.session.optimizer.states()[0].steps() == 0 {
+            trained.objective = initial
+        }
+        .Ok((trained, outcome))
+    }
+
+    fn with_bound_target[let rows: UInt64, Target: FeatureShape, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows, Target]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], targets: Batch[Target, rows], inout loss: O, inout body: F) -> Result[(Self, R), E] where carries(.Ok: self) {
+        defer let trainer = self
+        let shape = batch_shape[Target](rows).map_err(|sink error| E.from(error))?
+        let binding = ContinuousTarget[Target] { values = copy(targets.values), shape }
+        trainer.with_bound_values(inputs, binding, &loss, &body)
+    }
+
+    fn with_bound_values[let rows: UInt64, Target: FeatureShape, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, target: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows, Target]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], targets: ContinuousTarget[Target], inout loss: O, inout body: F) -> Result[(Self, R), E] where carries(.Ok: self) {
+        defer let trainer = self
+        if !state_dict_finite(targets.values) {
+            return .Err(E.from(TrainingError.Nonfinite))
+        }
+        var objective = inout [inout loss] |inout graph: Graph, prediction: Value, target: Option[Value]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            let result = &loss(&graph, prediction, copy(target).unwrap())?
+            .Ok(graph.wrap(graph.node_id(result)?))
+        }
+        trainer.with_objective(inputs, .None, .Some(copy(targets)), &objective, &body)
+    }
+
+    fn with_objective[let rows: UInt64, Target: FeatureShape, E: Owned + Release + From[TrainingError], R: Owned + Release, O: inout fn(inout graph: Graph, prediction: Value, _target: Option[Value]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph), F: inout fn(inout training: ModuleTrainingSession[M, rows, Target]) -> Result[R, E]](sink self: Self, inputs: Batch[M.Input, rows], labels: Option[[UInt32; rows]], continuous: Option[ContinuousTarget[Target]], inout objective: O, inout body: F) -> Result[(Self, R), E] where carries(.Ok: self) {
+        let ModuleTrainer { model, session, device, numerics, workers, clipping, objective: contract } = self
+        defer let network = model
+        defer let execution = device
+        var scope = TrainingScope.new()
+        defer var prepared = ModuleTrainingSession.prepare(session, network, &scope, execution, inputs, labels, continuous, &objective, numerics, workers, clipping).map_err(|sink err| E.from(err))?
+        defer let result = &body(&prepared)?
+        let (published, reopen) = prepared.finish().map_err(|sink err| E.from(err))?
+        defer let committed = published
+        // A successful readback does not establish that the queue can
+        // accept new work. Replace a failed resident plan's device only
+        // after the plan has settled, preserving its execution identity.
+        let selected = if reopen {
+            let previous = match read execution {
+                Some(device) => device.execution_identity(),
+                None => .None,
+            }
+            execution.release()
+            let identity = previous else {
+                return .Err(E.from(TrainingError.InvalidState))
+            }
+            let replacement = gpu.Device.reopen(identity).map_err(|sink err| E.from(TrainingError.Device(err)))?
+            Option.Some(replacement)
+        } else {
+            execution
+        }
+        .Ok((.{ model = network, session = committed, device = selected, numerics, workers, clipping, objective = contract }, result))
+    }
+}
+
+test "failed recovery reports the last committed clock separately from preparation" {
+    let progress = TrainingProgress { updates = 7, samples = 19 }
+    let failure: Result[(UInt64, Option[UInt64]), FixedStepError] = .Err(.Training(.InvalidState))
+    defer let stopped = training_outcome(failure, progress, true)
+    match read stopped {
+        Ok(Unavailable(InvalidState, clock)) => {
+            testing.assert_eq(clock.updates, UInt64(7), "lost the committed update count")?
+            testing.assert_eq(clock.samples, UInt64(19), "lost the sample count")?
+        },
+        _ => return testing.assert(false, "failed recovery returned a trainer"),
+    }
+    let preparation: Result[(UInt64, Option[UInt64]), FixedStepError] = .Err(.Training(.InvalidState))
+    defer let refused = training_outcome(preparation, progress, false)
+    testing.assert(match read refused { Err(InvalidState) => true, _ => false }, "preparation was reported as committed progress")
+}
+
+test "scoped module steps preserve one training plan and canonical optimizer clock" {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    let inputs = [[Float32(0.0), 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    let labels = [UInt32(0), 1, 1, 0]
+    let architecture = seeded_dense[2, 4]("hidden").relu().then(seeded_dense[4, 2]("output"))
+    let model = train_model(architecture, optimizer).unwrap()
+    let (trained, _) = model.with_training(
+        inputs,
+        labels,
+        inout [] |inout session| -> Result[(), FixedStepError] {
+            for _ in UInt64(0)..150 {
+                let _ = &session.step()?
+            }
+            .Ok(())
+        },
+    ).unwrap()
+    defer let held = trained
+    let report = held.evaluate(inputs, labels).unwrap()
+    testing.assert_eq(report.correct, UInt64(4), "scoped steps learn XOR")?
+    let (network, session, device) = held.into_parts()
+    network.release()
+    device.release()
+    let (parameters, state) = session.into_parts()
+    parameters.release()
+    defer let saved = state
+    testing.assert_eq(saved.states()[0].steps(), UInt64(150), "scoped step clock")
+}
+
+@derive(Release, From[TrainingError], From[num.EpochError])
+enum SampledStepError {
+    Training(TrainingError),
+    Sampler(num.EpochError),
+}
+
+fn sample_classification[let rows: UInt64](indices: [UInt64; rows], inout inputs: [[Float32; 1]; rows], inout labels: [UInt32; rows]) -> Result[(), SampledStepError] {
+    for row in UInt64(0)..rows {
+        inputs[row][0] = Float32(indices[row]) - 1.0
+        labels[row] = UInt32(indices[row] % 2)
+    }
+    .Ok(())
+}
+
+fn check_variable_batch_recovery(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let digest: [UInt8; 32] = mem.filled(3)
+    let model = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), group, device: device).unwrap()
+    defer var sampler = num.EpochSampler.new(3, 42).unwrap()
+    var two = inout [] |indices: [UInt64; 2], inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), SampledStepError] {
+        sample_classification(indices, &inputs, &labels)
+    }
+    var three = inout [] |indices: [UInt64; 3], inout inputs: [[Float32; 1]; 3], inout labels: [UInt32; 3]| -> Result[(), SampledStepError] {
+        sample_classification(indices, &inputs, &labels)
+    }
+    var one = inout [] |indices: [UInt64; 1], inout inputs: [[Float32; 1]; 1], inout labels: [UInt32; 1]| -> Result[(), SampledStepError] {
+        sample_classification(indices, &inputs, &labels)
+    }
+    let first = model.fit_sampled(&sampler, &two, updates: 1).unwrap().into_model().unwrap()
+    defer let before = first.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    var reject = inout [] |indices: [UInt64; 3], inout inputs: [[Float32; 1]; 3], inout labels: [UInt32; 3]| -> Result[(), SampledStepError] {
+        sample_classification(indices, &inputs, &labels)?
+        labels[2] = 2
+        .Ok(())
+    }
+    defer let recovered = match first.fit_sampled(&sampler, &reject, updates: 1).unwrap() {
+        Interrupted(value, error) => {
+            defer let trainer = value
+            defer error.release()
+            testing.assert(match read error { Training(InvalidState) => true, _ => false }, "expected a label refusal")?
+            trainer
+        },
+        Complete(value) => {
+            value.release()
+            return testing.assert(false, "invalid target was accepted")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "recovery failed")
+        },
+    }
+    defer let after = recovered.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    testing.assert_eq(after.as_slice(), before.as_slice(), "rejected batch changed committed state")?
+    defer let archive = safetensors.Archive.open(after.as_slice()).unwrap()
+    let (resumed, saved) = restore_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), group, archive, digest, sample_count: 3, batch_size: 2, device: device).unwrap()
+    defer var cursor = saved
+    let second = resumed.fit_sampled(&cursor, &three, updates: 1).unwrap().into_model().unwrap()
+    defer let last = second.fit_sampled(&cursor, &one, updates: 1).unwrap().into_model().unwrap()
+    defer let actual = last.checkpoint(cursor, digest, batch_size: 1).unwrap().into_bytes().unwrap()
+
+    let reference = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), group, device: device).unwrap()
+    defer var uninterrupted = num.EpochSampler.new(3, 42).unwrap()
+    let a = reference.fit_sampled(&uninterrupted, &two, updates: 1).unwrap().into_model().unwrap()
+    let b = a.fit_sampled(&uninterrupted, &three, updates: 1).unwrap().into_model().unwrap()
+    defer let c = b.fit_sampled(&uninterrupted, &one, updates: 1).unwrap().into_model().unwrap()
+    defer let expected = c.checkpoint(uninterrupted, digest, batch_size: 1).unwrap().into_bytes().unwrap()
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "changing batch sizes altered the final checkpoint")
+}
+
+fn check_sampled_training(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let model = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer, device: device).unwrap()
+    defer var sampler = num.EpochSampler.new(3, 42).unwrap()
+    var calls = UInt64(0)
+    var sample = inout [inout calls] |indices: [UInt64; 2], inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), SampledStepError] {
+        calls += 1
+        sample_classification(indices, &inputs, &labels)?
+        if calls == 2 {
+            return .Err(.Sampler(.InvalidState))
+        }
+        if calls == 3 {
+            labels[1] = 2
+        }
+        if calls == 4 {
+            inputs = [[Float32(-1e25)], [1e25]]
+            labels = [UInt32(0), 1]
+        }
+        .Ok(())
+    }
+    let first = match model.fit_sampled(&sampler, &sample, updates: 3).unwrap() {
+        Interrupted(model, error) => {
+            defer let recovered = model
+            defer error.release()
+            testing.assert(match read error { Sampler(InvalidState) => true, _ => false }, "expected failed materialization")?
+            recovered
+        },
+        Complete(model) => {
+            model.release()
+            return testing.assert(false, "materialization did not return a recoverable trainer")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "committed state could not be recovered")
+        },
+    }
+    let pending = match first.fit_sampled(&sampler, &sample, updates: 2).unwrap() {
+        Interrupted(model, error) => {
+            defer let recovered = model
+            defer error.release()
+            testing.assert(match read error { Training(InvalidState) => true, _ => false }, "expected invalid label")?
+            recovered
+        },
+        Complete(model) => {
+            model.release()
+            return testing.assert(false, "invalid labels did not return a recoverable trainer")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "committed state could not be recovered")
+        },
+    }
+    let retry = match pending.fit_sampled(&sampler, &sample, updates: 2).unwrap() {
+        Interrupted(model, error) => {
+            defer let recovered = model
+            defer error.release()
+            testing.assert(match read error { Training(_) => true, _ => false }, "optimizer failure was hidden")?
+            recovered
+        },
+        Complete(model) => {
+            model.release()
+            return testing.assert(false, "optimizer failure did not return the committed trainer")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "committed state could not be recovered")
+        },
+    }
+    defer let trained = retry.fit_sampled(&sampler, &sample, updates: 2).unwrap().into_model().unwrap()
+    let control = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer, device: device).unwrap()
+    defer var uninterrupted = num.EpochSampler.new(3, 42).unwrap()
+    defer let direct = control.fit_sampled(&uninterrupted, &sample, updates: 3).unwrap().into_model().unwrap()
+    let digest: [UInt8; 32] = mem.filled(3)
+    defer let actual = trained.checkpoint(sampler, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    defer let expected = direct.checkpoint(uninterrupted, digest, batch_size: 2).unwrap().into_bytes().unwrap()
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "retry changed the model, moments, clock or sample order")
+}
+
+test "sampled classification retries across an epoch with the same complete checkpoint" {
+    check_sampled_training(.Cpu)?
+    check_variable_batch_recovery(.Cpu)?
+    match gpu.Device.open() {
+        Ok(device) => device.release(),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    check_sampled_training(.Gpu)?
+    check_variable_batch_recovery(.Gpu)
+}
+
+fn scoped_changing_fixture(device: gpu.DeviceRequest, scoped: Bool) -> Result[(Parameters, ModelOptimizer), TrainingError] {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    let architecture = dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0])
+    let model = train_model(architecture, optimizer, device: device)?
+    let fitted = if scoped {
+        let result = model.with_training(
+            [[Float32(-1.0)], [1.0]],
+            [UInt32(0), 1],
+            inout [] |inout session| -> Result[(), FixedStepError] {
+                let _ = &session.step()?
+                defer var sampler = num.EpochSampler.new(3, 42).unwrap()
+                let _ = (&sampler.next[2]()).unwrap()
+                let seed = sampler.random_state()
+                defer var control = num.EpochSampler.new(3, 42).unwrap()
+                let _ = (&control.next[2]()).unwrap()
+                let expected = (&control.next[2]()).unwrap()
+                var invalid = inout [inout session] |_indices: [UInt64; 2]| -> Result[(), SampledStepError] {
+                    let _ = &session.step_batch([[Float32(-2.0)], [2.0]], [UInt32(1), 2])?
+                    .Ok(())
+                }
+                let rejected = &sampler.with_next(&invalid)
+                if !match read rejected { Err(Training(InvalidState)) => true, _ => false } {
+                    return .Err(.Training(.InvalidState))
+                }
+                if sampler.position() != 2 || sampler.random_state() != seed {
+                    return .Err(.Training(.InvalidState))
+                }
+                var retry = inout [inout session, expected] |indices: [UInt64; 2]| -> Result[(), SampledStepError] {
+                    if indices != expected {
+                        return .Err(.Training(.InvalidState))
+                    }
+                    let _ = &session.step_batch([[Float32(-2.0)], [2.0]], [UInt32(1), 0])?
+                    .Ok(())
+                }
+                if (&sampler.with_next(&retry)).is_err() || sampler.position() != control.position() || sampler.random_state() != control.random_state() || sampler.permutation() != control.permutation() {
+                    return .Err(.Training(.InvalidState))
+                }
+                // Finite inputs and legal labels pass admission. The wrong
+                // classes produce gradients whose second moments overflow.
+                // The rejected update must not consume its proposed indices.
+                var overflow = inout [inout session] |_indices: [UInt64; 2]| -> Result[(), SampledStepError] {
+                    let _ = &session.step_batch([[Float32(-1e25)], [1e25]], [UInt32(0), 1])?
+                    .Ok(())
+                }
+                let failure = &sampler.with_next(&overflow)
+                if !match read failure { Err(Training(_)) => true, _ => false } {
+                    return .Err(.Training(.InvalidState))
+                }
+                if sampler.position() != control.position() || sampler.random_state() != control.random_state() || sampler.permutation() != control.permutation() {
+                    return .Err(.Training(.InvalidState))
+                }
+                if (&session.step()).is_ok() {
+                    return .Err(.Training(.InvalidState))
+                }
+                .Ok(())
+            },
+        )
+        match result {
+            Ok((trained, _)) => trained,
+            Err(Training(error)) => return .Err(error),
+        }
+    } else {
+        var sample = inout [] |index: UInt64, inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), FixedStepError] {
+            if index == 0 {
+                inputs = [[Float32(-1.0)], [1.0]]
+                labels = [UInt32(0), 1]
+            } else {
+                inputs = [[Float32(-2.0)], [2.0]]
+                labels = [UInt32(1), 0]
+            }
+            .Ok(())
+        }
+        match model.fit_batches(&sample, updates: 2) {
+            Ok(trained) => trained,
+            Err(Training(error)) => return .Err(error),
+        }
+    }
+    let (network, training, execution) = fitted.into_parts()
+    network.release()
+    execution.release()
+    .Ok(training.into_parts())
+}
+
+fn scoped_changing_matches(device: gpu.DeviceRequest) -> Result[Bool, TrainingError] {
+    let (expected, expected_states) = scoped_changing_fixture(device, scoped: false)?
+    defer let model = expected
+    defer let states = expected_states
+    let (actual, actual_states) = scoped_changing_fixture(device, scoped: true)?
+    defer let observed = actual
+    defer let optimizer = actual_states
+    if optimizer.samples_seen() != states.samples_seen() || optimizer.samples_seen() != 4 {
+        return .Ok(false)
+    }
+    for slot in UInt64(0)..model.length() {
+        let want = borrow states.states()[slot]
+        let got = borrow optimizer.states()[slot]
+        if model.values(slot).unwrap() != observed.values(slot).unwrap() || want.steps() != got.steps() || want.first_moment() != got.first_moment() || want.second_moment() != got.second_moment() {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+test "scoped changing CPU batches agree exactly with direct supervised fit" {
+    testing.assert(scoped_changing_matches(.Cpu).unwrap(), "scoped CPU changed weights or optimizer")
+}
+
+test "scoped changing GPU batches agree exactly with direct supervised fit" {
+    match scoped_changing_matches(.Gpu) {
+        Ok(matches) => testing.assert(matches, "scoped resident changed weights or optimizer"),
+        Err(Device(Unavailable)) => .Err(testing.skip("GPU device unavailable")),
+        Err(_) => testing.assert(false, "scoped GPU execution refused"),
+    }
+}
+
+fn check_callback_refusal(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    for failure in UInt64(0)..4 {
+        let model = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer, device: device).unwrap()
+        var cursor = UInt64(0)
+        var sample = inout [inout cursor, failure] |index: UInt64, inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), UInt64] {
+            cursor += 1
+            inputs = [[Float32(-1.0)], [1.0]]
+            labels = [UInt32(0), 1]
+            if index == 1 {
+                if failure == 0 {
+                    return .Err(index)
+                }
+                if failure == 1 {
+                    labels[1] = 2
+                }
+                if failure == 2 {
+                    inputs[0][0] = Float32.from_bits(2143289344)
+                }
+                if failure == 3 {
+                    inputs = [[Float32(-1e25)], [1e25]]
+                }
+            }
+            .Ok(())
+        }
+        defer let outcome = model.fit_batches_recoverable(&sample, updates: 3).unwrap()
+        testing.assert_eq(cursor, UInt64(2), "external callback effects were lost or sampling continued")?
+        match read outcome {
+            Interrupted(recovered, error) => {
+                testing.assert(failure == 0 && error == 1, "unexpected callback interruption")?
+                testing.assert_eq(recovered.progress().updates, UInt64(1), "callback error lost a committed step")?
+            },
+            Unavailable(error, clock) => {
+                let expected = match read error {
+                    InvalidState => failure == 1,
+                    // The GPU rejects the nonfinite proposed moments during
+                    // resident validation. The CPU reports the optimizer.
+                    Nonfinite => failure == 2 || (failure == 3 && device == .Gpu),
+                    Optimizer(InvalidState) => failure == 3 && device == .Cpu,
+                    _ => false,
+                }
+                testing.assert(expected, "rejected data produced the wrong outcome")?
+                testing.assert_eq(clock.updates, UInt64(1), "rejection advanced the optimizer")?
+                testing.assert_eq(clock.samples, UInt64(2), "rejection advanced the sample clock")?
+            },
+            Complete(_) => return testing.assert(false, "rejected batch completed training"),
+        }
+    }
+    .Ok(())
+}
+
+test "external callback progress is independent of committed training progress" {
+    check_callback_refusal(.Cpu)?
+    match gpu.Device.open() {
+        Ok(device) => device.release(),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    check_callback_refusal(.Gpu)
+}
+
+test "recoverable supervised sampling preserves the last completed update" {
+    let optimizer = tensor.ParameterGroup.adamw(learning_rate: 0.05, beta2: 0.99, weight_decay: 0.0).unwrap()
+    var calls = UInt64(0)
+    var counting = inout [inout calls] |_index: UInt64, inout _inputs: [[Float32; 1]; 2], inout _labels: [UInt32; 2]| -> Result[(), UInt64] {
+        calls += 1
+        .Err(0)
+    }
+    let regression = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer).unwrap()
+    let trained = regression.fit([[Float32(1.0)], [2.0]], [[Float32(0.0), 1.0], [1.0, 0.0]], updates: 1).unwrap()
+    defer let incompatible = trained.fit_batches_recoverable(&counting, updates: 1)
+    testing.assert(match read incompatible { Err(InvalidState) => true, _ => false }, "classification after regression")?
+    let fresh = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer).unwrap()
+    defer let overflow = fresh.fit_batches_recoverable(&counting, updates: UInt64.max)
+    testing.assert(match read overflow { Err(InvalidState) => true, _ => false }, "sample clock overflow")?
+    testing.assert_eq(calls, UInt64(0), "invalid segment advanced the sampler")?
+    let model = train_model(dense_rows("linear", [[Float32(0.1)], [-0.1]], [Float32(0.0), 0.0]), optimizer).unwrap()
+    var sample = inout [] |index: UInt64, inout inputs: [[Float32; 1]; 2], inout labels: [UInt32; 2]| -> Result[(), UInt64] {
+        if index == 0 {
+            inputs = [[Float32(-1.0)], [1.0]]
+            labels = [UInt32(0), 1]
+        } else if index == 1 {
+            inputs = [[Float32(-2.0)], [2.0]]
+            labels = [UInt32(1), 0]
+        } else {
+            inputs = [[Float32(0.0)], [0.0]]
+            return .Err(index)
+        }
+        .Ok(())
+    }
+    let recovered = match model.fit_batches_recoverable(&sample, updates: 5).unwrap() {
+        Interrupted(model, failure) => {
+            defer let recovered = model
+            testing.assert_eq(failure, UInt64(2), "sampler failure index")?
+            recovered
+        },
+        Complete(model) => {
+            model.release()
+            return testing.assert(false, "sampling did not return the last completed trainer")
+        },
+        Unavailable(error, _) => {
+            error.release()
+            return testing.assert(false, "committed state could not be recovered")
+        },
+    }
+    let (network, session, device) = recovered.into_parts()
+    network.release()
+    device.release()
+    let (parameters, state) = session.into_parts()
+    defer let actual = parameters
+    defer let actual_state = state
+    let (expected, expected_state) = scoped_changing_fixture(.Cpu, scoped: true).unwrap()
+    defer let reference = expected
+    defer let reference_state = expected_state
+    for slot in UInt64(0)..reference.length() {
+        let want = borrow reference_state.states()[slot]
+        let got = borrow actual_state.states()[slot]
+        testing.assert_eq(got.steps(), UInt64(2), "published update count")?
+        testing.assert_eq(actual.values(slot).unwrap(), reference.values(slot).unwrap(), "published weights")?
+        testing.assert_eq(got.first_moment(), want.first_moment(), "published first moment")?
+        testing.assert_eq(got.second_moment(), want.second_moment(), "published second moment")?
+    }
+    .Ok(())
+}
+
+fn accumulated_indexed_fixture(device: Option[gpu.Device], physical: UInt64, depth: UInt64, refuse: Bool = false, starting: UInt64 = 0, dropout: Bool = false, inspect: Bool = false) -> Result[IndexedFit, TrainingError] {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05, weight_decay: 0.0)?
+    defer var parameters = Parameters.new()
+    defer let embedding = Embedding.new(&parameters.register_rows("embedding", [[Float32(0.1), -0.1], [0.2, -0.2], [-0.1, 0.1]], group)?)
+    defer var state = group.state_in(mem.system(), [UInt64(3), 2])?
+    let zero: [Float32; 6] = mem.filled(0.0)
+    &state.restore(starting, zero.as_slice(), zero.as_slice())?
+    defer var named: mem.Vec[NamedOptimizerState] = mem.Vec.new()
+    &named.push(NamedOptimizerState.new(parameters.parameter("embedding")?, state)?).settled()?
+    let optimizer = ModelOptimizer.restore(parameters, named)?
+    let held = borrow embedding
+    var recordings = UInt64(0)
+    var forward = inout [held, physical, dropout, inout recordings] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64, microbatch: UInt64| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        recordings += 1
+        let logits = held.forward(&graph, bindings, ids)?
+        if dropout {
+            let key = tensor.RandomBatch.new(23, 7, 4, 2).unwrap().key(update - 1, microbatch * physical, physical).unwrap()
+            let masked = &graph.dropout(logits, tensor.Dropout.new(0.25).unwrap(), key)?
+            return &graph.cross_entropy(masked, targets)
+        }
+        &graph.cross_entropy(logits, targets)
+    }
+    var sampled = UInt64(0)
+    var sample = inout [physical, refuse, inout sampled] |offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), FixedStepError] {
+        sampled += 1
+        if refuse && microbatch == 1 {
+            return .Err(.Training(.Nonfinite))
+        }
+        for row in UInt64(0)..physical {
+            let index = microbatch * physical + row
+            ids[row] = UInt32((offset + index) % 3)
+            targets[row] = UInt32(index % 2)
+        }
+        .Ok(())
+    }
+    var scope = TrainingScope.new()
+    defer var prepared = SupervisedTrainer.restore(parameters, optimizer)?.prepare_indexed_accumulated(&scope, device, index_count: physical, label_count: physical, samples: physical, microbatches: 4 / physical, forward: &forward, clipping: .GlobalNorm(0.1), replay_depth: depth)?
+    if recordings != 1 {
+        return .Err(.InvalidState)
+    }
+    var observer = NoGradientObservation {}
+    for index in UInt64(0)..2 {
+        let observed = &prepared.step_accumulated(&sample, &observer)
+        if refuse {
+            match observed {
+                Err(Training(Nonfinite)) => (),
+                _ => return .Err(.Nonfinite),
+            }
+            let retried = &prepared.step_accumulated(&sample, &observer)
+            match retried {
+                Err(Training(InvalidState)) => (),
+                _ => return .Err(.Nonfinite),
+            }
+            if sampled != 2 {
+                return .Err(.Nonfinite)
+            }
+            if (&prepared.snapshot()).is_ok() {
+                return .Err(.InvalidState)
+            }
+            if (&prepared.snapshot_parameters()).is_ok() {
+                return .Err(.InvalidState)
+            }
+            return prepared.finish()
+        }
+        let _ = observed else |error| {
+            return match error { Training(reason) => .Err(reason) }
+        }
+        if inspect {
+            let weights = (&prepared.snapshot_parameters())?.values(0).unwrap()[0]
+            if device.is_some() && (prepared.training.weights_at != .Some(starting + index + 1) || prepared.training.moments_at == .Some(starting + index + 1)) {
+                return .Err(.InvalidState)
+            }
+            let snapshot = &prepared.snapshot()?
+            if snapshot.parameters().values(0).unwrap()[0] != weights {
+                return .Err(.InvalidState)
+            }
+            let state = borrow snapshot.optimizer_state().states()[0]
+            if state.steps() != starting + index + 1 {
+                return .Err(.InvalidState)
+            }
+            if device.is_some() && prepared.training.moments_at != .Some(starting + index + 1) {
+                return .Err(.InvalidState)
+            }
+            if index == 0 && !dropout && (state.first_moment()[0] == 0.0 || state.second_moment()[0] <= 0.0 || snapshot.parameters().values(0).unwrap()[0] == Float32(0.1)) {
+                return .Err(.InvalidState)
+            }
+        }
+    }
+    if recordings != 1 {
+        return .Err(.InvalidState)
+    }
+    prepared.finish()
+}
+
+fn accumulated_indexed_matches(device: Option[gpu.Device], starting: UInt64 = 0, dropout: Bool = false) -> Result[Bool, TrainingError] {
+    let whole = accumulated_indexed_fixture(device, physical: 4, depth: 1, starting: starting, dropout: dropout)?
+    let (model, moments) = whole.into_parts()
+    defer let expected = model
+    defer let states = moments.unwrap()
+    for depth in UInt64(1)..3 {
+        let (part, part_moments) = accumulated_indexed_fixture(device, physical: 2, depth: depth, starting: starting, dropout: dropout, inspect: true)?.into_parts()
+        defer let actual = part
+        defer let optimizer = part_moments.unwrap()
+        let want = borrow states.states()[0]
+        let got = borrow optimizer.states()[0]
+        if got.steps() != starting + 2 || want.steps() != got.steps() {
+            return .Ok(false)
+        }
+        for index in UInt64(0)..6 {
+            if !((expected.values(0).unwrap()[index] - actual.values(0).unwrap()[index]).abs() <= 0.00001) || !((want.first_moment()[index] - got.first_moment()[index]).abs() <= 0.00001) || !((want.second_moment()[index] - got.second_moment()[index]).abs() <= 0.00001) {
+                return .Ok(false)
+            }
+        }
+    }
+    match accumulated_indexed_fixture(device, physical: 2, depth: 2, refuse: true) {
+        Ok(fit) => {
+            fit.release()
+            .Ok(false)
+        },
+        Err(InvalidState) => .Ok(true),
+        Err(reason) => .Err(reason),
+    }
+}
+
+test "indexed CPU microbatches publish one clipped effective update" {
+    defer let device: Option[gpu.Device] = .None
+    testing.assert(accumulated_indexed_matches(device).unwrap(), "CPU accumulated training changed weights, moments or clock")?
+    testing.assert(accumulated_indexed_matches(device, starting: 7, dropout: true).unwrap(), "CPU restored dropout stream changed")
+}
+
+test "indexed GPU microbatches publish one clipped effective update at either replay depth" {
+    defer let device: Option[gpu.Device] = match gpu.Device.open() {
+        Ok(value) => .Some(value),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
+    }
+    testing.assert(accumulated_indexed_matches(device).unwrap(), "resident accumulated training changed weights, moments or clock")?
+    testing.assert(accumulated_indexed_matches(device, starting: 7, dropout: true).unwrap(), "resident restored dropout stream changed")
+}

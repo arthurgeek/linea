@@ -1,0 +1,32 @@
+import std.env
+import std.fmt
+import std.gpu
+import std.mem
+import std.task
+import std.text
+
+@derive(Display, Release, From[env.ExecutableIdentityError], From[mem.Oom])
+pub enum ExecutionIdentityError {
+    Executable(env.ExecutableIdentityError),
+    Allocation(mem.Oom),
+    Identity,
+}
+
+/// Bind the executable, host and resolved provider or CPU worker limit to a
+/// caller-selected versioned namespace. A request alone cannot identify a
+/// checkpoint's execution environment.
+pub fn execution_identity(namespace: Str, execution: Option[gpu.Device], workers: task.Policy) -> Result[String[mem.SystemAllocator], ExecutionIdentityError] {
+    let digest = env.executable_identity()?
+    let host = env.host_execution_identity() else {
+        return .Err(.Identity)
+    }
+    match read execution {
+        Some(device) => {
+            let hardware = device.execution_identity() else {
+                return .Err(.Identity)
+            }
+            .Ok(fmt.render_owned("{namespace}/executable_sha256={text.hex_encoded(digest.as_slice())}/host={host}/backend={hardware.backend}/provider={hardware.matrix_provider}/resolved_provider={hardware.resolved_matrix_provider}/float32={hardware.float32_mode}/requested_float32={hardware.requested_float32_mode}/physical={hardware.physical[0]}.{hardware.physical[1]}/driver={hardware.driver_version}/interop={hardware.interop_available}")?)
+        },
+        None => .Ok(fmt.render_owned("{namespace}/executable_sha256={text.hex_encoded(digest.as_slice())}/host={host}/backend=CPU/workers={workers.worker_limit()}")?),
+    }
+}

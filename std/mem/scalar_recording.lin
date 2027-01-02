@@ -1,0 +1,33 @@
+// Compiler-generated immutable scalar recording words. Only this typed
+// callable-derived selection is exposed to the standard library.
+extern fn linea_scalar_recording[T](body: fn(value: T) -> T where carries(), word: UInt64) -> UInt64
+
+internal trait ScalarRecordingFloat: Copyable {
+    fn from_recording_bits(bits: UInt64) -> Self
+
+    fn recording_negate(self: Self) -> Self where carries()
+}
+
+impl ScalarRecordingFloat for Float32 {
+    fn from_recording_bits(bits: UInt64) -> Self {
+        Float32.from_bits(UInt32(bits))
+    }
+
+    fn recording_negate(self: Self) -> Self where carries() {
+        -self
+    }
+}
+
+impl ScalarRecordingFloat for Float64 {
+    fn from_recording_bits(bits: UInt64) -> Self {
+        Float64.from_bits(bits)
+    }
+
+    fn recording_negate(self: Self) -> Self where carries() {
+        -self
+    }
+}
+
+internal fn scalar_recording_word[T: ScalarRecordingFloat](body: fn(value: T) -> T where carries(), word: UInt64) -> UInt64 {
+    linea_scalar_recording(body, word)
+}

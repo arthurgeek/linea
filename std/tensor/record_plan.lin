@@ -1,0 +1,179 @@
+import std.mem
+import std.testing
+
+/// A fixed CPU recording and ordered roots with replaceable upstream values.
+@(opaque, linear)
+struct GradientPullback[T: GradientFloat + Owned + Shareable, let rank: UInt64] {
+    tape: borrow GradientTape[T, rank],
+    outputs: mem.Vec[UInt64],
+    schedule: mem.Vec[UInt64],
+    result: Gradients[T, rank],
+}
+
+impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, rank] {
+    /// Run the first pass and retain only its reachable node numbers for replay.
+    pub fn pullback(self: Self, seeds: mem.Slice[GradientSeed[T, rank]]) -> Result[GradientPullback[T, rank], GradientError] where borrows(.Ok: self) {
+        defer var result: Gradients[T, rank] = Gradients.new()
+        self.backward_many_into(seeds, &result)?
+        defer var outputs: mem.Vec[UInt64] = mem.Vec.new()
+        &outputs.reserve(seeds.length()).map_err(gradient_oom)?
+        for i in UInt64(0)..seeds.length() {
+            &outputs.push(seeds[i].output).unwrap()
+        }
+        // Capture the actual path, including empty and detached operations,
+        // so derivative rules alone decide which parent edges are traversed.
+        defer var schedule: mem.Vec[UInt64] = mem.Vec.new()
+        for i in UInt64(0)..result.active.length() {
+            if result.active[i] {
+                &schedule.reserve(1).map_err(gradient_oom)?
+                &schedule.push(i).unwrap()
+            }
+        }
+        .Ok(.{ tape = borrow self, outputs, schedule, result })
+    }
+}
+
+impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientPullback[T, rank] {
+    pub fn node_count(self: Self) -> UInt64 {
+        self.schedule.length()
+    }
+
+    pub fn gradients(self: Self) -> borrow Gradients[T, rank] where borrows(self) {
+        borrow self.result
+    }
+
+    pub fn apply(inout self: Self, seeds: mem.Slice[GradientSeed[T, rank]]) -> Result[(), GradientError] {
+        match &self.replay(seeds) {
+            Ok(_) => .Ok(()),
+            Err(error) => {
+                &self.result.locations.clear()
+                .Err(error)
+            },
+        }
+    }
+
+    fn replay(inout self: Self, seeds: mem.Slice[GradientSeed[T, rank]]) -> Result[(), GradientError] {
+        if seeds.length() != self.outputs.length() {
+            return .Err(.Shape)
+        }
+        for i in UInt64(0)..seeds.length() {
+            if seeds[i].output != self.outputs[i] {
+                return .Err(.Shape)
+            }
+        }
+        // Rebuild the invalidated locations once after a failed application.
+        if self.result.locations.length() == 0 {
+            return self.tape.backward_many_into(seeds, &self.result)
+        }
+        let _ = self.tape.validate_seeds(seeds)?
+        for i in UInt64(0)..self.schedule.length() {
+            let node = self.schedule[i]
+            let location = copy(self.result.locations[node])
+            for j in UInt64(0)..location.count {
+                self.result.values[location.start + j] = T.cpu_zero()
+            }
+        }
+        // First seeds overwrite, repeated seeds accumulate in caller order.
+        for i in UInt64(0)..self.outputs.length() {
+            self.result.active[self.outputs[i]] = false
+        }
+        self.tape.reverse(seeds, &self.result.active, &self.result.values, self.schedule.length(), self.schedule.as_slice())
+    }
+}
+
+impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] Release for GradientPullback[T, rank] {
+    fn release(sink self: Self) {
+        let { tape, outputs, schedule, result } = self
+        let _ = tape
+        outputs.release()
+        schedule.release()
+        result.release()
+    }
+}
+
+test "gradient tape replays the reachable pullback with fresh and repeated seeds" {
+    defer var tape: GradientTape[Float64, 1] = GradientTape.new()
+    let shape = [UInt64(1)]
+    let x = &tape.input_slice([Float64(2.0)].as_slice(), shape).unwrap()
+    let unrelated = &tape.map(x, tape_square).unwrap()
+    let square = &tape.binary(x, x, .Multiply).unwrap()
+    let cube = &tape.binary(x, square, .Multiply).unwrap()
+    let one = [Float64(1.0)]
+    let a: GradientSeed[Float64, 1] = .{ output = square, shape = copy(shape), values = one.as_slice() }
+    let b: GradientSeed[Float64, 1] = .{ output = cube, shape = copy(shape), values = one.as_slice() }
+    let initial = [copy(a), copy(b), copy(a)]
+    defer var plan = tape.pullback(initial.as_slice()).unwrap()
+    testing.assert_eq(plan.node_count(), UInt64(3), "disconnected operation entered schedule")?
+    testing.assert_eq(plan.gradients().value_slice(x, shape).unwrap()[0], Float64(20.0), "initial pullback")?
+    let wrong = [b, copy(a), copy(a)]
+    testing.assert(&plan.apply(wrong.as_slice()).is_err(), "different seed order")?
+    testing.assert(plan.gradients().value_slice(x, shape).is_err(), "stale output after rejection")?
+    testing.assert(&plan.apply(wrong.as_slice().subspan(0, 1).unwrap()).is_err(), "fewer seeds")?
+    let scales = [Float64(-3.0), 0.0, 4.0]
+    for i in UInt64(0)..3 {
+        let scale = scales[i]
+        let weight = [scale]
+        let weighted: GradientSeed[Float64, 1] = .{ output = cube, shape = copy(shape), values = weight.as_slice() }
+        let seeds = [copy(a), weighted, copy(a)]
+        &plan.apply(seeds.as_slice()).unwrap()
+        defer let reference = tape.backward_many(seeds.as_slice()).unwrap()
+        for node in UInt64(0)..4 {
+            testing.assert_eq(plan.gradients().value_slice(node, shape).unwrap(), reference.value_slice(node, shape).unwrap(), "replay disagrees with a new pass")?
+        }
+        testing.assert_eq(plan.gradients().value_slice(x, shape).unwrap()[0], Float64(8.0) + 12.0 * scale, "shared path lost a contribution")?
+        testing.assert_eq(plan.gradients().value_slice(unrelated, shape).unwrap()[0], Float64(0.0), "inactive branch")?
+    }
+}
+
+test "gradient tape replays a vector Jacobian without crossing a detached or constant path" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    let shape = [UInt64(2), 1]
+    let data = [Float32(3.0), -2.0]
+    let x = &tape.input_slice(data.as_slice(), shape).unwrap()
+    let fixed = &tape.detach(x).unwrap()
+    let product = &tape.binary(x, fixed, .Multiply).unwrap()
+    let unruled = &tape.map(x, tape_square_f32).unwrap()
+    let zero = &tape.cumulative_sum(unruled, 1, exclusive: true).unwrap()
+    let y = &tape.binary(product, zero, .Add).unwrap()
+    let first = [GradientSeed[Float32, 2] { output = y, shape = copy(shape), values = data.as_slice() }]
+    defer var plan = tape.pullback(first.as_slice()).unwrap()
+    testing.assert_eq(plan.node_count(), UInt64(5), "constant scan should not reach opaque map")?
+    let upstream = [Float32(2.0), 4.0]
+    let second = [GradientSeed[Float32, 2] { output = y, shape = copy(shape), values = upstream.as_slice() }]
+    &plan.apply(second.as_slice()).unwrap()
+    testing.assert_eq(plan.gradients().value_slice(x, shape).unwrap(), [Float32(6.0), -8.0].as_slice(), "detached operand received a gradient")?
+    let bad_shape = [GradientSeed[Float32, 2] { output = y, shape = [UInt64(1), 2], values = data.as_slice() }]
+    testing.assert(&plan.apply(bad_shape.as_slice()).is_err(), "transposed seed accepted")?
+    &plan.apply(first.as_slice()).unwrap()
+    let short = [GradientSeed[Float32, 2] { output = y, shape = copy(shape), values = data.as_slice().subspan(0, 1).unwrap() }]
+    testing.assert(&plan.apply(short.as_slice()).is_err(), "short seed accepted")?
+    &plan.apply(first.as_slice()).unwrap()
+    testing.assert_eq(plan.gradients().value_slice(x, shape).unwrap(), [Float32(9.0), 4.0].as_slice(), "seed recovery")?
+}
+
+fn tape_square_f32(value: Float32) -> Float32 {
+    value * value
+}
+
+test "gradient tape pullback diagnoses reachable opaque maps and accepts empty seeds for empty nodes" {
+    defer var tape: GradientTape[Float64, 1] = GradientTape.new()
+    let data = [Float64(1.0)]
+    let x = &tape.input_slice(data.as_slice(), []).unwrap()
+    let y = &tape.map(x, tape_square).unwrap()
+    let values = data.as_slice().subspan(0, 0).unwrap()
+    let empty = &tape.input_slice(values, [UInt64(0)]).unwrap()
+    let invalid = [GradientSeed[Float64, 1] { output = y, shape = [UInt64(1)], values = data.as_slice() }]
+    match tape.pullback(invalid.as_slice()) {
+        Err(UnsupportedDerivative) => (),
+        Err(_) => return testing.assert(false, "wrong derivative error"),
+        Ok(plan) => {
+            plan.release()
+            return testing.assert(false, "unsupported operation entered a plan")
+        },
+    }
+    let roots = [GradientSeed[Float64, 1] { output = empty, shape = [UInt64(0)], values }]
+    defer var plan = tape.pullback(roots.as_slice()).unwrap()
+    &plan.apply(roots.as_slice()).unwrap()
+    testing.assert_eq(plan.gradients().value_slice(empty, [UInt64(0)]).unwrap().length(), UInt64(0), "empty node acquired elements")?
+    testing.assert_eq(plan.gradients().value_slice(x, []).unwrap()[0], Float64(0.0), "empty node reached unrelated input")?
+}

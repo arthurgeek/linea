@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,11 +21,17 @@
 
 unsigned long linea_alloc(unsigned long size, unsigned long align);
 void linea_free(unsigned long at, unsigned long size, unsigned long align);
+unsigned long linea_lease_slots_new(uint64_t count);
+void linea_lease_slots_drop(unsigned long handle);
+uint64_t linea_lease_slots_available(unsigned long handle);
+uint64_t linea_lease_slots_claim(unsigned long handle, uint64_t *generation);
+void linea_lease_slots_retire(unsigned long handle, uint64_t index, uint64_t generation);
 void linea_set_args(int argc, char **argv);
 unsigned long linea_arg_count(void);
 unsigned long linea_claim_identity(void);
 unsigned long linea_arg_span(unsigned long i, unsigned long *length);
 unsigned long linea_env_count(void);
+unsigned long linea_host_fields(unsigned long at, unsigned long extent);
 unsigned long linea_env_span(unsigned long i, unsigned long *length);
 void linea_trap(int kind, const char *file, int line, int col);
 void linea_panic(unsigned long at, unsigned long len, const char *file, int line, int col);
@@ -259,13 +266,18 @@ static void unrepaired_faults_on_many_threads(void) {
 }
 #endif
 
-/* A host handler that leaves the repair to another thread: it yields and
- * returns, and the access faults again until the repair lands. */
+/* Only the faulting thread touches host_faults. The repairer needs a
+ * separate, signal-safe notification to start its delay at the first fault. */
+static int repair_requested;
+typedef char repair_request_is_lock_free[__atomic_always_lock_free(sizeof repair_requested, 0) ? 1 : -1];
+
+/* Leave repair to the other thread. The access faults again until it lands. */
 static void host_on_fault_yielding(int signal, siginfo_t *info, void *context) {
     (void)signal;
     (void)info;
     (void)context;
     host_faults += 1;
+    __atomic_store_n(&repair_requested, 1, __ATOMIC_RELEASE);
     sched_yield();
 }
 
@@ -274,6 +286,7 @@ static long repair_after_ns = 0;
 
 static void *repair_later(void *unused) {
     (void)unused;
+    while (!__atomic_load_n(&repair_requested, __ATOMIC_ACQUIRE)) sched_yield();
     struct timespec pause_for = {repair_after_ns / 1000000000L, repair_after_ns % 1000000000L};
     nanosleep(&pause_for, 0);
     if (mprotect(host_page, host_page_bytes, PROT_READ) != 0) _exit(4);
@@ -581,6 +594,24 @@ static void environment(void) {
     unsigned long count = 0;
     while (environ[count] != NULL) count += 1;
     assert(linea_env_count() == count);
+    unsigned long host = linea_alloc(2048, 1);
+    assert(host != 0);
+    const unsigned long host_length = linea_host_fields(host, 2048);
+    assert(host_length > 0 && host_length <= 2048);
+    char *bytes = (char *)(uintptr_t)host;
+    assert(bytes[host_length - 1] == 0);
+    unsigned fields = 0;
+    for (unsigned long i = 0; i < host_length; ++i) fields += bytes[i] == 0;
+#if defined(__APPLE__)
+    assert(fields == 6);
+#else
+    assert(fields == 4);
+#endif
+    memset(bytes, 0x5a, host_length);
+    assert(linea_host_fields(host, host_length - 1) == 0);
+    for (unsigned long i = 0; i < host_length; ++i) assert(bytes[i] == 0x5a);
+    assert(linea_host_fields(host, host_length) == host_length);
+    linea_free(host, 2048, 1);
     int found = 0;
     for (unsigned long i = 0; i < count; i += 1) {
         unsigned long length = 0;
@@ -860,6 +891,51 @@ static void relocate_live_rows(void) {
     linea_free(destination, 48, 8);
 }
 
+
+struct lease_stress {
+    unsigned long slots;
+    unsigned busy[2];
+};
+
+static void *lease_worker(void *raw) {
+    struct lease_stress *state = raw;
+    for (unsigned iteration = 0; iteration < 2000; ++iteration) {
+        uint64_t generation, slot;
+        while (!(slot = linea_lease_slots_claim(state->slots, &generation))) sched_yield();
+        assert(slot <= 2 && (generation & 1));
+        assert(__atomic_fetch_add(&state->busy[slot - 1], 1, __ATOMIC_ACQ_REL) == 0);
+        assert(__atomic_fetch_sub(&state->busy[slot - 1], 1, __ATOMIC_ACQ_REL) == 1);
+        linea_lease_slots_retire(state->slots, slot - 1, generation);
+    }
+    return NULL;
+}
+
+static void lease_slots(void) {
+    assert(!linea_lease_slots_new(0));
+    assert(!linea_lease_slots_new(UINT64_MAX));
+    struct lease_stress state = {.slots = linea_lease_slots_new(2)};
+    assert(state.slots);
+    uint64_t first_generation, second_generation, refused = 0;
+    assert(linea_lease_slots_claim(state.slots, &first_generation) == 1);
+    assert(linea_lease_slots_claim(state.slots, &second_generation) == 2);
+    assert(!linea_lease_slots_claim(state.slots, &refused));
+    assert(!refused && !linea_lease_slots_available(state.slots));
+    linea_lease_slots_retire(state.slots, 0, first_generation);
+    uint64_t next_generation;
+    assert(linea_lease_slots_claim(state.slots, &next_generation) == 1);
+    assert(next_generation == first_generation + 2);
+    linea_lease_slots_retire(state.slots, 0, next_generation);
+    linea_lease_slots_retire(state.slots, 1, second_generation);
+    pthread_t threads[8];
+    for (unsigned i = 0; i < 8; ++i) assert(pthread_create(&threads[i], NULL, lease_worker, &state) == 0);
+    for (unsigned i = 0; i < 8; ++i) assert(pthread_join(threads[i], NULL) == 0);
+    assert(linea_lease_slots_available(state.slots) == 2);
+    const uint64_t slot = linea_lease_slots_claim(state.slots, &next_generation);
+    assert(slot);
+    linea_lease_slots_drop(state.slots);
+    linea_lease_slots_retire(state.slots, slot - 1, next_generation);
+}
+
 int main(void) {
     identities();
     /* First, so the host's handlers are in place before the runtime installs
@@ -889,6 +965,8 @@ int main(void) {
 #endif
     allocation();
     relocate_live_rows();
+
+    lease_slots();
     arguments();
     environment();
 #if defined(LINEA_CHECK_STORAGE) && LINEA_CHECK_STORAGE

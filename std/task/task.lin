@@ -5,6 +5,7 @@ import std.mem.address
 import std.release
 import std.session
 import std.testing
+import std.text
 import std.time
 
 use session.Chan
@@ -201,6 +202,30 @@ test "a task started in one call runs its body" {
     testing.assert_eq(answer, 40, "the body did not run")?
 }
 
+/// Run an owned computation on the selected executor and join it before
+/// returning its result. Nested tasks inherit that executor. A preparation
+/// failure is reported before the computation runs.
+pub fn run_on[T: Owned, F: Owned + Discardable + sink fn() -> T](on: core.Io, sink action: F) -> Result[T, PrepareError] {
+    let body = sink [sink action] |sink me: Chan[Send[T, End]]| {
+        me.send(action()).close()
+    }
+    let handle = start(body, on: on)?
+    .Ok(handle.join_result())
+}
+
+test "run_on joins the result and inherits the requested loop" {
+    let execution = core.Loop.open(carriers: 2).unwrap()
+    let result = run_on(
+        execution,
+        sink [] || {
+            let (first, second) = join(sink [] || core.current(), sink [] || core.current(), policy: .Threads(2))
+            (first, second)
+        },
+    ).unwrap()
+    testing.assert_eq(result, (copy(execution), execution), "nested work escaped the selected loop")?
+    testing.assert_eq(core.current(), core.system(), "the caller changed executor")?
+}
+
 // Prepare and start a task in one call, with a stack of `stack` bytes and the
 // bytes its body is kept in from `allocator`. A failure drops the body and
 // answers the reason, which is why the body must be Discardable: it owns
@@ -294,11 +319,27 @@ impl[P: Protocol, F: sink fn(sink me: Chan[P]), A: Allocator] Slot[P, F, A] {
 // change carriers when eligible under a loop, so no more jobs run
 // simultaneously than the loop has carriers, and a fiber scheduled from the
 // seed inside a simulation. `.Threads(1)` runs the jobs on the caller.
-@(copyable, derive(Equatable, Equivalent, Display, Debug))
+@(copyable, derive(Equatable, Equivalent, Display, Debug, Release))
 pub enum Policy {
     Automatic,
     Sequential,
     Threads(UInt64),
+}
+
+impl text.Parse for Policy {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        if text == "auto" {
+            return .Ok(.Automatic)
+        }
+        if text == "sequential" {
+            return .Ok(.Sequential)
+        }
+        let workers = text.parse[UInt64]()?
+        if workers == 0 {
+            return .Err(.OutOfRange)
+        }
+        .Ok(.Threads(workers))
+    }
 }
 
 impl Policy {
@@ -451,6 +492,136 @@ fn reduce_view_parts[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout vie
         Some(result) => result,
         None => panic("task.reduce_view: a range did not answer"),
     }
+}
+
+// Traverse two independently lent outputs with identical logical
+// units. Each unit spans unit_width values in the first view and
+// second_width values in the second view, defaulting to unit_width.
+// Each worker owns both of its disjoint views.
+// The caller runs its right subtree and joins every prepared left worker
+// before either output is returned. A refused preparation runs the same
+// ranges on the caller. Empty views perform no work.
+pub fn for_each_view_pair[T: Owned + Shareable, U: Owned + Shareable, F: Shareable + fn(inout first: mem.View[T], inout second: mem.View[U], first_unit: UInt64)](inout first: mem.View[T], inout second: mem.View[U], unit_width: UInt64, work: F, minimum_units_per_worker: UInt64 = 1, policy: Policy = .Automatic, on: core.Io = core.inherited, second_width: Option[UInt64] = .None) {
+    let (units, workers) = view_reduction_size(first.length(), unit_width, minimum_units_per_worker, policy, on)
+    let width = copy(second_width).unwrap_or(unit_width)
+    if width == 0 || second.length() % width != 0 || second.length() / width != units {
+        panic("task.for_each_view_pair: unequal logical unit counts")
+    }
+    if units != 0 {
+        let plan = ViewReduction { unit_width, stack = default_stack_bytes, on = copy(on) }
+        for_each_view_pair_parts(mem.system(), &first, &second, work, plan, width, 0, units, workers, true)
+    }
+}
+
+fn for_each_view_pair_parts[T: Owned + Shareable, U: Owned + Shareable, F: Shareable + fn(inout first: mem.View[T], inout second: mem.View[U], first_unit: UInt64), A: Allocator + Shareable](allocator: A, inout first: mem.View[T], inout second: mem.View[U], work: F, plan: ViewReduction, second_width: UInt64, first_unit: UInt64, units: UInt64, workers: UInt64, prepare_workers: Bool) {
+    if workers == 1 {
+        work(&first, &second, first_unit)
+        return
+    }
+    let left_workers = workers / 2
+    let right_workers = workers - left_workers
+    let cuts = EvenViewCuts {}
+    let left_units = cuts.left_length(first_unit, units, workers, left_workers)
+    let right_units = units - left_units
+    let right_start = first_unit + left_units
+    let cut = left_units * plan.unit_width
+    var split_first = inout [inout second, read allocator, read work, plan, second_width, first_unit, left_units, left_workers, right_start, right_units, right_workers, prepare_workers] |inout left_values: mem.View[T], inout right_values: mem.View[T]| {
+        var split_second = inout [inout left_values, inout right_values, read allocator, read work, plan, second_width, first_unit, left_units, left_workers, right_start, right_units, right_workers, prepare_workers] |inout left_slopes: mem.View[U], inout right_slopes: mem.View[U]| {
+            if prepare_workers {
+                let worker = start_in(
+                    allocator,
+                    sink [inout left_values, inout left_slopes, read allocator, read work, plan, second_width, first_unit, left_units, left_workers] |sink me: Chan[Send[(), End]]| {
+                        for_each_view_pair_parts[T, U, F, A](allocator, &left_values, &left_slopes, work, plan, second_width, first_unit, left_units, left_workers, true)
+                        me.send(()).close()
+                    },
+                    stack: plan.stack,
+                    on: plan.on,
+                )
+                match worker {
+                    Ok(handle) => {
+                        for_each_view_pair_parts[T, U, F, A](allocator, &right_values, &right_slopes, work, plan, second_width, right_start, right_units, right_workers, true)
+                        handle.join_result()
+                        return
+                    },
+                    Err(_) => {},
+                }
+            }
+            for_each_view_pair_parts[T, U, F, A](allocator, &left_values, &left_slopes, work, plan, second_width, first_unit, left_units, left_workers, false)
+            for_each_view_pair_parts[T, U, F, A](allocator, &right_values, &right_slopes, work, plan, second_width, right_start, right_units, right_workers, false)
+        }
+        &second.split(left_units * second_width, &split_second)
+    }
+    &first.split(cut, &split_first)
+}
+
+test "paired view workers preserve both disjoint outputs after preparation refusal" {
+    defer var values = mem.Vec.filled(14, UInt32(0)).unwrap()
+    defer var slopes = mem.Vec.filled(14, Int32(0)).unwrap()
+    let plan = ViewReduction { unit_width = 2, stack = 4611686018427387904, on = core.inherited }
+    for refuse in [false, true] {
+        var split_values = inout [inout slopes, plan, refuse] |inout output: mem.View[UInt32], inout _: mem.View[UInt32]| {
+            var split_slopes = inout [inout output, plan, refuse] |inout derivative: mem.View[Int32], inout _: mem.View[Int32]| {
+                let work = |inout left: mem.View[UInt32], inout right: mem.View[Int32], first: UInt64| {
+                    for index in UInt64(0)..left.length() {
+                        let value = UInt32(first * 2 + index + 1)
+                        left[index] = value
+                        right[index] = -Int32(value)
+                    }
+                }
+                if refuse {
+                    for_each_view_pair_parts(mem.system(), &output, &derivative, work, plan, 2, 0, 7, 3, true)
+                } else {
+                    for_each_view_pair(&output, &derivative, 2, work, policy: .Threads(3))
+                }
+            }
+            &slopes.split(14, &split_slopes)
+        }
+        &values.split(14, &split_values)
+        for index in UInt64(0)..14 {
+            testing.assert_eq(values[index], UInt32(index + 1), "paired forward range")?
+            testing.assert_eq(slopes[index], -Int32(index + 1), "paired derivative range")?
+        }
+        for index in UInt64(0)..14 {
+            values[index] = 0
+            slopes[index] = 0
+        }
+    }
+}
+
+test "paired view workers split unequal units and preserve fallback order" {
+    defer var rows = mem.Vec.filled(35, UInt32(0)).unwrap()
+    defer var totals = mem.Vec.filled(7, UInt64(0)).unwrap()
+    let plan = ViewReduction { unit_width = 5, stack = 4611686018427387904, on = core.inherited }
+    for refuse in [false, true] {
+        var outputs = inout [inout totals, refuse, plan] |inout values: mem.View[UInt32], inout _: mem.View[UInt32]| {
+            var sums = inout [inout values, refuse, plan] |inout stats: mem.View[UInt64], inout _: mem.View[UInt64]| {
+                let work = |inout matrix: mem.View[UInt32], inout summary: mem.View[UInt64], first: UInt64| {
+                    for row in UInt64(0)..summary.length() {
+                        summary[row] = first + row + 1
+                        for col in UInt64(0)..5 {
+                            matrix[row * 5 + col] = UInt32((first + row) * 5 + col + 1)
+                        }
+                    }
+                }
+                if refuse {
+                    for_each_view_pair_parts(mem.system(), &values, &stats, work, plan, 1, 0, 7, 3, true)
+                } else {
+                    for_each_view_pair(&values, &stats, 5, work, policy: .Threads(3), second_width: .Some(1))
+                }
+            }
+            &totals.split(7, &sums)
+        }
+        &rows.split(35, &outputs)
+        for index in UInt64(0)..35 {
+            testing.assert_eq(rows[index], UInt32(index + 1), "row offset")?
+            rows[index] = 0
+        }
+        for index in UInt64(0)..7 {
+            testing.assert_eq(totals[index], index + 1, "summary offset")?
+            totals[index] = 0
+        }
+    }
+    .Ok(())
 }
 
 test "a refused view worker preserves every planned range and its reduction order" {

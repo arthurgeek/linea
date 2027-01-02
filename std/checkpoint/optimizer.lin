@@ -1,0 +1,165 @@
+import std.mem
+import std.safetensors
+import std.tensor
+import std.testing
+
+// The surrounding checkpoint owns the schedule, rule and completed count.
+// Reserve both names even if this rule uses one or neither of them.
+fn slots(first: Str, second: Str, rule: tensor.Optimizer) -> Result[(Bool, Bool), safetensors.ArchiveError] {
+    if first == second {
+        return .Err(.Duplicate)
+    }
+    if first == "__metadata__" || second == "__metadata__" {
+        return .Err(.Header)
+    }
+    // Presence depends on the rule even for an empty shape.
+    let (m, v) = tensor.moment_counts(rule, 1) else {
+        return .Err(.Header)
+    }
+    .Ok((m != 0, v != 0))
+}
+
+pub fn write_moments[let rank: UInt64, A: mem.Allocator](inout writer: safetensors.Builder, first: Str, second: Str, state: tensor.OptimizerState[rank, A]) -> Result[(), safetensors.ArchiveError] {
+    let (m, v) = slots(first, second, state.settings())?
+    let _ = state.check_moments() else |_| {
+        return .Err(.Element)
+    }
+    let shape = state.dimensions()
+    if m {
+        &writer.add(first, shape, state.first_moment())?
+    }
+    if v {
+        &writer.add(second, shape, state.second_moment())?
+    }
+    .Ok(())
+}
+
+fn layout(archive: safetensors.Archive, first: Str, second: Str, rule: tensor.Optimizer) -> Result[(Bool, Bool), safetensors.ArchiveError] {
+    let (m, v) = slots(first, second, rule)?
+    if (!m && archive.has_tensor(first)) || (!v && archive.has_tensor(second)) {
+        return .Err(.Header)
+    }
+    .Ok((m, v))
+}
+
+fn check_slot[let rank: UInt64](archive: safetensors.Archive, name: Str, shape: [UInt64; rank], square: Bool) -> Result[(), safetensors.ArchiveError] {
+    let values = archive.elements[Float32, rank](name, shape)?
+    for value in values {
+        if !tensor.valid_moment(value, square) {
+            return .Err(.Element)
+        }
+    }
+    .Ok(())
+}
+
+/// Validate borrowed little-endian elements without allocating training state.
+pub fn check_moments[let rank: UInt64](archive: safetensors.Archive, first: Str, second: Str, shape: [UInt64; rank], rule: tensor.Optimizer) -> Result[(), safetensors.ArchiveError] {
+    let (m, v) = layout(archive, first, second, rule)?
+    if m {
+        check_slot(archive, first, shape, false)?
+    }
+    if v {
+        check_slot(archive, second, shape, true)?
+    }
+    .Ok(())
+}
+
+/// Transfer decoded storage directly into a new CPU optimizer state.
+pub fn read_moments[let rank: UInt64](archive: safetensors.Archive, first: Str, second: Str, shape: [UInt64; rank], group: tensor.ParameterGroup, updates: UInt64) -> Result[tensor.OptimizerState[rank, mem.SystemAllocator], safetensors.ArchiveError] where carries() {
+    let (m, v) = layout(archive, first, second, group.rule)?
+    defer let mean: mem.Vec[Float32, mem.SystemAllocator] = if m {
+        archive.values[Float32, rank](first, shape)?
+    } else {
+        mem.Vec.new()
+    }
+    let square: mem.Vec[Float32, mem.SystemAllocator] = if v {
+        archive.values[Float32, rank](second, shape)?
+    } else {
+        mem.Vec.new()
+    }
+    match tensor.OptimizerState.adopt(shape, group.rule, .Some(copy(group.schedule)), updates, mean, square) {
+        Ok(state) => .Ok(state),
+        Err(InvalidState) => .Err(.Element),
+        Err(_) => .Err(.Shape),
+    }
+}
+
+test "optimizer archive round trips all six group layouts without changing the clock" {
+    let adam: tensor.Adam = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }
+    let rules: [tensor.Optimizer; 6] = [.Sgd, .Momentum(0.5), .Nesterov(0.5), .RmsProp(.{ alpha = 0.75, epsilon = 0.5 }), .Adam(copy(adam)), .AdamW(.{ moments = adam, decay = 0.25 })]
+    let shape = [UInt64(1), 2]
+    for i in UInt64(0)..rules.length() {
+        let group: tensor.ParameterGroup = .{ rule = copy(rules[i]), schedule = tensor.LearningRate.constant(0.25, warmup: 2).unwrap() }
+        defer var source = group.state_in(mem.system(), shape).unwrap()
+        defer var w = tensor.matrix([[Float32(2.0), -1.0]]).unwrap()
+        defer let g = tensor.matrix([[Float32(-2.0), 3.0]]).unwrap()
+        &source.step_scheduled(&w, g).unwrap()
+        var writer = safetensors.Builder.new()
+        &writer.add_matrix("weight", [[w.values()[0], w.values()[1]]]).unwrap()
+        write_moments(&writer, "m", "v", source).unwrap()
+        defer let bytes = writer.finish().unwrap()
+        defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+        check_moments(archive, "m", "v", shape, group.rule).unwrap()
+        defer var restored = read_moments(archive, "m", "v", shape, group, source.steps()).unwrap()
+        testing.assert(restored.matches_group(group), "lost group schedule")?
+        testing.assert_eq(restored.steps(), UInt64(1), "clock")?
+        testing.assert_eq(restored.first_moment(), source.first_moment(), "first")?
+        testing.assert_eq(restored.second_moment(), source.second_moment(), "second")?
+        defer var resumed = tensor.matrix(archive.matrix[Float32, 1, 2]("weight").unwrap()).unwrap()
+        &source.step_scheduled(&w, g).unwrap()
+        &restored.step_scheduled(&resumed, g).unwrap()
+        testing.assert_eq(resumed.values(), w.values(), "continued weight")?
+    }
+}
+
+test "optimizer archive rejects missing unexpected aliased and invalid slots" {
+    let group: tensor.ParameterGroup = .{ rule = .Adam(.{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }), schedule = tensor.LearningRate.constant(0.25).unwrap() }
+    var writer = safetensors.Builder.new()
+    &writer.add_matrix("m", [[Float32(1.0)]]).unwrap()
+    &writer.add_matrix("v", [[Float32(-1.0)]]).unwrap()
+    defer let bytes = writer.finish().unwrap()
+    defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+    let shape = [UInt64(1), 1]
+    for second in ["m", "v", "missing"] {
+        defer let result = read_moments(archive, "m", second, shape, group, 7)
+        testing.assert(result.is_err(), "invalid resume")?
+        testing.assert(check_moments(archive, "m", second, shape, group.rule).is_err(), "invalid inference")?
+    }
+    testing.assert(check_moments(archive, "m", "v", shape, .Momentum(0.5)).is_err(), "unexpected square")?
+    testing.assert(check_moments(archive, "m", "missing", [UInt64(2), 1], .Momentum(0.5)).is_err(), "wrong shape")?
+    for invalid in [Float32(-1.0), Float32.from_bits(2139095040), Float32.from_bits(2143289345)] {
+        var bad = safetensors.Builder.new()
+        &bad.add_matrix("m", [[Float32(0.0), 1.0, 2.0]]).unwrap()
+        &bad.add_matrix("v", [[Float32(0.0), 1.0, invalid]]).unwrap()
+        defer let bad_bytes = bad.finish().unwrap()
+        defer let bad_archive = safetensors.Archive.open(bad_bytes.as_slice()).unwrap()
+        let larger = [UInt64(1), 3]
+        testing.assert_eq(check_moments(bad_archive, "m", "v", larger, group.rule), .Err(safetensors.ArchiveError.Element), "invalid last moment was missed")?
+        defer let decoded = read_moments(bad_archive, "m", "v", larger, group, 7)
+        testing.assert(decoded.is_err(), "decoded state accepted invalid last moment")?
+    }
+    .Ok(())
+}
+
+test "optimizer archive preserves empty slots and signed zeros" {
+    let group: tensor.ParameterGroup = .{ rule = .Adam(.{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }), schedule = tensor.LearningRate.constant(0.25).unwrap() }
+    for count in [UInt64(0), 1] {
+        let shape = [count]
+        defer var source = group.state_in(mem.system(), shape).unwrap()
+        defer let zeros = mem.Vec.filled(count, Float32.from_bits(2147483648)).unwrap()
+        &source.restore(9, zeros.as_slice(), zeros.as_slice()).unwrap()
+        var writer = safetensors.Builder.new()
+        &writer.set_metadata("version", "1").unwrap()
+        write_moments(&writer, "m", "v", source).unwrap()
+        defer let bytes = writer.finish().unwrap()
+        defer let archive = safetensors.Archive.open(bytes.as_slice()).unwrap()
+        testing.assert(!archive.has_tensor("__metadata__"), "metadata reported as tensor")?
+        check_moments(archive, "m", "v", shape, group.rule).unwrap()
+        defer let state = read_moments(archive, "m", "v", shape, group, 9).unwrap()
+        testing.assert_eq(state.dimensions(), shape, "empty dimension")?
+        if count == 1 {
+            testing.assert_eq(state.first_moment()[0].to_bits(), UInt32(2147483648), "first zero")?
+            testing.assert_eq(state.second_moment()[0].to_bits(), UInt32(2147483648), "second zero")?
+        }
+    }
+}

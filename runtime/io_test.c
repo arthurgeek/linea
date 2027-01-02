@@ -324,10 +324,21 @@ static void searchable_parent(void) {
     const long created = linea_open_at(parent, ADDRESS("before"), EXTENT("before"), 1, 0600);
     assert(created >= 0 && created <= INT_MAX);
     assert(linea_write_some((int)created, ADDRESS("saved"), 5) == 5);
+    const long held = linea_duplicate_fd((int)created);
+    assert(held >= 0 && held <= INT_MAX);
+    assert((fcntl((int)held, F_GETFD) & FD_CLOEXEC) != 0);
+    assert(linea_same_file_at((int)held, parent, ADDRESS("before"), EXTENT("before")) == 1);
+    assert(linea_sync_fd((int)created) == 0);
     assert(linea_close((int)created) == 0);
     assert(linea_mode_at(parent, ADDRESS("before"), EXTENT("before")) == 0600);
     assert(linea_publish_at(parent, ADDRESS("before"), EXTENT("before"),
                             ADDRESS("after"), EXTENT("after"), 0) == 0);
+    assert(linea_same_file_at((int)held, parent, ADDRESS("before"), EXTENT("before")) == -ENOENT);
+    assert(linea_same_file_at((int)held, parent, ADDRESS("after"), EXTENT("after")) == 1);
+    assert(symlinkat("after", parent, "before") == 0);
+    assert(linea_same_file_at((int)held, parent, ADDRESS("before"), EXTENT("before")) == 0);
+    assert(linea_unlink_at(parent, ADDRESS("before"), EXTENT("before")) == 0);
+    assert(linea_close((int)held) == 0);
     check_contents(parent, "after", "saved");
     assert(linea_unlink_at(parent, ADDRESS("after"), EXTENT("after")) == 0);
     assert(linea_close(parent) == 0);
@@ -639,8 +650,27 @@ static void directory_streams(void) {
     umask(previous_mask);
 }
 
+static void executable_image(void) {
+    const long opened = linea_executable_open();
+    assert(opened >= 0);
+    const int fd = (int)opened;
+    struct stat st;
+    assert(fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    unsigned char magic[4];
+    assert(read(fd, magic, sizeof(magic)) == sizeof(magic));
+#if defined(__APPLE__)
+    assert(magic[0] == 0xcf && magic[1] == 0xfa && magic[2] == 0xed && magic[3] == 0xfe);
+#elif defined(__linux__)
+    assert(magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F');
+#endif
+    assert(linea_executable_validate(fd) == 0);
+    assert(close(fd) == 0);
+    assert(linea_executable_validate(fd) == -EBADF);
+}
+
 int main(void) {
     error_categories();
+    executable_image();
     transfers();
     random_bytes();
     broken_pipe();

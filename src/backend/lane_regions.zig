@@ -125,6 +125,18 @@ pub const FixedRecordField = struct {
     }
 };
 
+/// Fixed array parameter addresses keep their declared passing convention.
+/// A mutable incoming array needs the same disjointness check as a view.
+pub fn fixedArrayOrigin(module: *const mir.Module, f: *const mir.Mir, base: mir.InstId, writes: bool) ?Access.Origin {
+    if (address_bounds.privateValueSlot(f, base) != null) return .fresh_local;
+    if (f.tagOf(base) != .load) return null;
+    const storage = f.localOf(base);
+    if (storage.index() >= f.param_count or f.slotRoleOf(storage) != .managed_address) return null;
+    const parameters = module.types.callableParams(module.types.get(f.signature).callable);
+    if (!writes) return .readonly_parameter;
+    return if (parameters[storage.index()].convention == .inout) .mutable_parameter else null;
+}
+
 pub fn fixedRecordField(module: *const mir.Module, f: *const mir.Mir, address: mir.InstId) ?FixedRecordField {
     if (f.tagOf(address) != .field_addr) return null;
     const outer = f.fieldAddrOf(address);
@@ -1308,12 +1320,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     if (base_tag != .addr_of and base_tag != .load) return refused(&report, .unsupported_access, address);
                     const storage = f.localOf(projection.base);
                     const ty = f.locals[storage.index()];
-                    const origin: Access.Origin = if (address_bounds.privateValueSlot(f, projection.base) != null)
-                        .fresh_local
-                    else if (base_tag == .load and storage.index() < f.param_count and f.slotRoleOf(storage) == .managed_address and !writes)
-                        .readonly_parameter
-                    else
-                        return refused(&report, .unsupported_access, id);
+                    const origin = fixedArrayOrigin(module, f, projection.base, writes) orelse return refused(&report, .unsupported_access, id);
                     if (module.types.get(ty) != .array or module.types.get(ty).array.element != f.typeOf(id) or !lanes.scalarValue(f.typeOf(id))) return refused(&report, .unsupported_access, id);
                     const extent = module.layoutOf(ty).size;
                     const bytes = module.layoutOf(f.typeOf(id)).size;

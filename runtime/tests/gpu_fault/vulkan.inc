@@ -27,6 +27,12 @@ static void VKAPI_CALL fake_GetPhysicalDeviceProperties(VkPhysicalDevice physica
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *properties) {
     REQUIRE(properties->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
     fake_GetPhysicalDeviceProperties(physicalDevice, &properties->properties);
+    VkBaseOutStructure *extension = properties->pNext;
+    if (extension && extension->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
+        VkPhysicalDeviceIDProperties *identity = properties->pNext;
+        memset(identity->deviceUUID, 0x42, sizeof(identity->deviceUUID));
+        return;
+    }
     VkPhysicalDeviceFloatControlsProperties *controls = properties->pNext;
     REQUIRE(controls && controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES);
     ++state.controls_queries;
@@ -46,6 +52,12 @@ static void VKAPI_CALL fake_GetPhysicalDeviceFeatures2(VkPhysicalDevice physical
     features->features.shaderInt64 = state.int64;
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR *controls = features->pNext;
     if (!controls) return;
+    if (controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+        VkPhysicalDeviceTimelineSemaphoreFeatures *timeline = features->pNext;
+        timeline->timelineSemaphore = VK_TRUE;
+        controls = timeline->pNext;
+        if (!controls) return;
+    }
     REQUIRE(controls && controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR);
     VkPhysicalDeviceShaderFmaFeaturesKHR *fma = controls->pNext;
     REQUIRE(fma && fma->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR);
@@ -68,6 +80,10 @@ static VkResult VKAPI_CALL fake_EnumerateDeviceExtensionProperties(VkPhysicalDev
     uint32_t count = 0;
     if (state.float_extension) {
         if (pProperties) strcpy(pProperties[count].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+        ++count;
+    }
+    if (state.metal_extension) {
+        if (pProperties) strcpy(pProperties[count].extensionName, VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
         ++count;
     }
     if (state.subset_extension) {
@@ -93,6 +109,7 @@ static VkResult VKAPI_CALL fake_CreateDevice(VkPhysicalDevice physicalDevice, co
         else if (!strcmp(name, "VK_KHR_portability_subset")) ++state.enabled_subset;
         else if (!strcmp(name, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME)) ++state.enabled_controls2;
         else if (!strcmp(name, VK_KHR_SHADER_FMA_EXTENSION_NAME)) ++state.enabled_fma;
+        else if (!strcmp(name, VK_EXT_METAL_OBJECTS_EXTENSION_NAME)) ++state.enabled_metal;
         else REQUIRE(0);
     }
     if (pCreateInfo->pEnabledFeatures) {
@@ -102,6 +119,11 @@ static VkResult VKAPI_CALL fake_CreateDevice(VkPhysicalDevice physicalDevice, co
         REQUIRE(!state.enabled_int64 || state.int64);
     }
     const VkPhysicalDeviceShaderFloatControls2FeaturesKHR *controls = pCreateInfo->pNext;
+    if (state.enabled_metal) {
+        const VkPhysicalDeviceTimelineSemaphoreFeatures *timeline = pCreateInfo->pNext;
+        REQUIRE(timeline && timeline->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES && timeline->timelineSemaphore);
+        controls = timeline->pNext;
+    }
     REQUIRE((controls != NULL) == (state.enabled_controls2 && state.enabled_fma));
     if (controls) {
         REQUIRE(controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR);
@@ -205,7 +227,7 @@ static void VKAPI_CALL fake_DestroyDescriptorSetLayout(VkDevice device, VkDescri
 }
 static VkResult VKAPI_CALL fake_CreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout) {
     (void)device; (void)pCreateInfo; (void)pAllocator; (void)pPipelineLayout;
-    REQUIRE(pCreateInfo->pushConstantRangeCount == 1 && pCreateInfo->pPushConstantRanges[0].size == 16); VkResult r = tick("CreatePipelineLayout"); *pPipelineLayout = HANDLE(VkPipelineLayout, r == VK_SUCCESS ? acquired(PIPELINE_LAYOUT, 0) : 0xdead); return r;
+    REQUIRE(pCreateInfo->pushConstantRangeCount == 1 && pCreateInfo->pPushConstantRanges[0].size == 32); VkResult r = tick("CreatePipelineLayout"); *pPipelineLayout = HANDLE(VkPipelineLayout, r == VK_SUCCESS ? acquired(PIPELINE_LAYOUT, 0) : 0xdead); return r;
 }
 static void VKAPI_CALL fake_DestroyPipelineLayout(VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks* pAllocator) {
     (void)device; (void)pipelineLayout; (void)pAllocator;
@@ -226,7 +248,11 @@ static VkResult VKAPI_CALL fake_CreateComputePipelines(VkDevice device, VkPipeli
         r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     *pPipelines = (r == VK_SUCCESS || state.partial_pipeline) ? HANDLE(VkPipeline, acquired(PIPELINE, 0)) : VK_NULL_HANDLE;
-    if (*pPipelines) state.objects[ID(*pPipelines)].local_width = width;
+    if (*pPipelines) {
+        struct object *pipeline = &state.objects[ID(*pPipelines)];
+        pipeline->local_width = width;
+        if (!strcmp(entry, "linea_matmul_tiled")) pipeline->matrix_cells_per_lane = 4;
+    }
     return r;
 }
 static void VKAPI_CALL fake_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
@@ -338,7 +364,7 @@ static void VKAPI_CALL fake_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
 }
 static void VKAPI_CALL fake_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void* pValues) {
     (void)commandBuffer; (void)layout; (void)stageFlags; (void)offset; (void)size; (void)pValues;
-    REQUIRE(offset == 0 && (size == 4 || size == 8 || size == 16));
+    REQUIRE(offset == 0 && (size == 4 || size == 8 || size == 16 || size == 32));
     lock_state();
     state.push_bytes = size;
     memcpy(state.push_words, pValues, size);
@@ -360,7 +386,8 @@ static void VKAPI_CALL fake_CmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer buffer
     REQUIRE(target->usage == (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
     REQUIRE(offset == 0 && size == 7 * sizeof(uint32_t) && target->size == size);
     uint32_t words[7]; memcpy(words, data, size);
-    REQUIRE(words[0] > 0 && words[1] == 1 && words[2] == 1 && words[3] == 0 && words[4] == 1 && words[5] == 1 && words[6] == words[0] * 4);
+    REQUIRE(words[0] > 0 && words[1] == 1 && words[2] == 1 && words[3] == 0 && words[4] == 1 && words[5] == 1);
+    REQUIRE(words[6] == words[0] * 4 || words[6] == words[0] * 16 || words[6] == words[0] * 64);
     memcpy(state.objects[target->bound].bytes, data, size);
     command->indirect_buffer = ID(buffer);
 }
@@ -399,8 +426,15 @@ static void VKAPI_CALL fake_CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer bu
     uint32_t direct_groups;
     memcpy(&direct_groups, state.objects[state.objects[ID(buffer)].bound].bytes + 6 * sizeof(uint32_t),
         sizeof(direct_groups));
-    REQUIRE(groups[0] == (alternative ? (state.classifier_reject ? direct_groups : 0u) :
-                                       (state.classifier_reject ? 0u : direct_groups / 4)));
+    const unsigned cells = state.objects[command->pipeline].matrix_cells_per_lane;
+    if (!alternative) {
+        REQUIRE(cells == 4 || cells == 16 || cells == 32);
+        const unsigned groups_per_tile = cells * state.objects[command->pipeline].local_width / 64;
+        REQUIRE(groups[0] == (state.classifier_reject ? 0u : direct_groups / groups_per_tile));
+    } else {
+        REQUIRE(!cells);
+        REQUIRE(groups[0] == (state.classifier_reject ? direct_groups : 0u));
+    }
     REQUIRE(groups[1] == 1 && groups[2] == 1);
     record_dispatch(command);
     ++state.indirect_calls;
@@ -503,7 +537,52 @@ static VkResult VKAPI_CALL fake_WaitForFences(VkDevice device, uint32_t fenceCou
     }
     changed(); unlock_state(); return result;
 }
+static VkResult VKAPI_CALL fake_CreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
+        const VkAllocationCallbacks *allocator, VkSemaphore *semaphore) {
+    (void)device; (void)allocator;
+    REQUIRE(info->sType == VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO && info->pNext && !state.semaphore_live);
+    ++state.semaphore_calls;
+    const VkResult status = tick("CreateSemaphore");
+    if (status == VK_SUCCESS) {
+        state.semaphore_live = 1;
+        *semaphore = HANDLE(VkSemaphore, 1);
+    }
+    return status;
+}
+static void VKAPI_CALL fake_DestroySemaphore(VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks *allocator) {
+    (void)device; (void)allocator;
+    REQUIRE(state.semaphore_live && semaphore == HANDLE(VkSemaphore, 1));
+    state.semaphore_live = 0;
+}
+static void VKAPI_CALL fake_ExportMetalObjects(VkDevice device, VkExportMetalObjectsInfoEXT *info) {
+    (void)device;
+    VkExportMetalDeviceInfoEXT *metal = (VkExportMetalDeviceInfoEXT *)info->pNext;
+    VkExportMetalSharedEventInfoEXT *event = (VkExportMetalSharedEventInfoEXT *)metal->pNext;
+    REQUIRE(state.semaphore_live && event->semaphore == HANDLE(VkSemaphore, 1));
+    metal->mtlDevice = &metal_fixture_device;
+    event->mtlSharedEvent = &metal_fixture_device;
+}
+static PFN_vkVoidFunction VKAPI_CALL fake_GetDeviceProcAddr(VkDevice device, const char *name) {
+    (void)device;
+    if (!strcmp(name, "vkCreateSemaphore")) return (PFN_vkVoidFunction)fake_CreateSemaphore;
+    if (!strcmp(name, "vkDestroySemaphore")) return (PFN_vkVoidFunction)fake_DestroySemaphore;
+    if (!strcmp(name, "vkExportMetalObjectsEXT")) return (PFN_vkVoidFunction)fake_ExportMetalObjects;
+    return NULL;
+}
+static PFN_vkVoidFunction VKAPI_CALL fake_GetInstanceProcAddr(VkInstance instance, const char *name) {
+    (void)instance;
+    return !strcmp(name, "vkGetDeviceProcAddr") ? (PFN_vkVoidFunction)fake_GetDeviceProcAddr : NULL;
+}
 static void *test_dlsym(void *library, const char *name) {
+    /* Optional extension lookup: the mock exposes only portable Vulkan. */
+    if (!strcmp(name, "vkGetInstanceProcAddr")) {
+        if (!state.metal_extension) return NULL;
+        PFN_vkGetInstanceProcAddr function = fake_GetInstanceProcAddr;
+        void *address = NULL;
+        REQUIRE(sizeof(address) == sizeof(function));
+        memcpy(&address, &function, sizeof(address));
+        return address;
+    }
     REQUIRE(library == &state); lock_state(); unsigned call = ++state.dlsym_calls; int missing = state.fail_symbol == call; unlock_state(); if (missing) return NULL;
     if (!strcmp(name, "vkEnumerateInstanceVersion")) { PFN_vkEnumerateInstanceVersion function = fake_EnumerateInstanceVersion; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkEnumerateInstanceExtensionProperties")) { PFN_vkEnumerateInstanceExtensionProperties function = fake_EnumerateInstanceExtensionProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }

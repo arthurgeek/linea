@@ -15,7 +15,7 @@ The binary chain binds its two inputs and final output. Its intermediate is
 a scalar argument to the epilogue.
 
   $ linea build -O3 --keep "$fixture" -o expression
-  $ set -- expression.gpu-*_zip_map_*.spv; test "$#" -eq 2
+  $ set -- expression.gpu-*_zip_map_????????.spv; test "$#" -eq 2
   $ for image in "$@"; do
   >   spirv-dis "$image" > "$image.dis" || exit
   >   grep -q 'OpEntryPoint GLCompute .* "linea_zip"' "$image.dis" || exit
@@ -23,6 +23,6 @@ a scalar argument to the epilogue.
   >   grep -q 'OpFunctionCall .*%linea_chain_second ' "$image.dis" || exit
   >   awk '$1 == "OpDecorate" && $3 == "Binding" { bindings[$4]++ } END { exit !(length(bindings) == 3 && bindings[0] == 1 && bindings[1] == 1 && bindings[2] == 1) }' "$image.dis" || exit
   > done
-  $ set -- $(grep -l 'OpCapability Int64' expression.gpu-*_zip_map_*.spv.dis); test "$#" -eq 1
+  $ set -- $(grep -l 'OpCapability Int64' expression.gpu-*_zip_map_????????.spv.dis); test "$#" -eq 1
   $ grep -q 'OpDecorate %_runtimearr_uint ArrayStride 4' "$1"
   $ grep -q 'OpDecorate %_runtimearr_ulong ArrayStride 8' "$1"

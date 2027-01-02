@@ -107,12 +107,48 @@ supplies MoltenVK. These examples propagate errors with `?` and keep intermediat
 device results resident. See the [tensor chapter](../docs/learn/15-gpu-tensors.md).
 
 - [tensor_pipeline.lin](tensor_pipeline.lin): runs one generic matrix, map, zip and reduction algorithm on CPU storage, then on a device when available; explicit uploads, downloads, capability recovery and exact-bit comparison.
+- Normalizes rows with one stable softmax function, selected with `-- --device cpu`, `-- --device metal` or `-- --device vulkan`. Its test compares CPU and device probabilities bit for bit. [tensor_softmax.lin](tensor_softmax.lin)
+- [heat_diffusion.lin](heat_diffusion.lin): simulates a rod with fixed-temperature endpoints using one generic tensor stencil and checks its discrete analytic solution. Run on CPU by default, pass `-- --gpu` for resident execution, or `-- --steps 12` for more timesteps. Select an explicit backend using `-- --device metal` or `-- --device vulkan`; `-- --device auto` selects an available GPU or CPU.
 - [gpu_readings.lin](gpu_readings.lin): calibrates readings with an ordinary function and reduces their resident tensor to a total.
 - [gpu_matrix.lin](gpu_matrix.lin): multiplies matrices, maps over the resident product and downloads the final result.
 
 - [benchmark_execution](benchmark_execution/main.lin): compares ordinary CPU arrays, SIMD, parallel tasks using the available processors, and GPU compute for one function.
-- [Mandelbrot](mandelbrot/README.md): an SDL window with CPU, SIMD, and Vulkan modes, plus benchmarks that measure the effect of `@simd` on the same escape-count computation.
-- [mini-gpt](mini-gpt/main.lin) prepares reproducible next-byte training and validation batches.
+- [Mandelbrot](mandelbrot/README.md): an SDL window with CPU, SIMD, and GPU modes, explicit `--device cpu|gpu|metal|vulkan|auto` selection, plus benchmarks that measure the effect of `@simd` on the same escape-count computation.
+- [nn_classifier.lin](nn_classifier.lin) defines a two-layer XOR classifier with persistent named parameters and shared CPU/GPU training plans. Pass `--gpu` or an explicit `--device metal` or `--device vulkan` for resident execution. It prints initial and final loss and the predicted class and scores for every input. Use `linea run examples/nn_classifier.lin -- 0 1` to query a pair, or `linea run examples/nn_classifier.lin -- --gpu 1 0` to train on a GPU and query it.
+- [xor_basic.lin](xor_basic.lin) trains a seeded classifier with statically compatible dense layers and reports accuracy and initial and final loss. Pass `-- --device metal` or `-- --device vulkan` to select resident execution.
+- [MNIST](mnist/main.lin) trains a handwritten-digit classifier with shared CPU/GPU execution, shuffled batches, held-out evaluation and full training checkpoints. Supply a directory containing the four uncompressed official IDX files. The `--help` option lists training, evaluation, device and checkpoint settings.
+- [MiniGPT](mini-gpt/README.md) trains a configurable Transformer on characters or bytes, evaluates held-out text, resumes checkpoints and generates continuations. Use `--device cpu` or select a GPU backend.
+- [sensor_regression.lin](sensor_regression.lin) predicts two noisy continuous readings from three inputs using changing batches. The held-out stream has 37 readings. The example reuses one prepared predictor for two batches of 16, then scores the final five and combines metrics by target count. Run `linea run examples/sensor_regression.lin -- --device cpu`. The default run reports training-mean MSE 1.0056 and held-out RMSE 0.0133. Run `linea test examples/sensor_regression.lin` to check the uneven batches, custom loss, exact continuation and weights-only transfer.
+- [temporal_classifier.lin](temporal_classifier.lin) learns a shared filter on successive two-channel changes. Each pair ends at the same observation, so a last-step classifier can only get one of the pair right. Run `linea run examples/temporal_classifier.lin -- --device cpu`. The default run reports 50% for the baseline and 100% for the temporal model. Shuffling the three time steps independently in each held-out sequence with seed 2027 reduces accuracy to 53.1%.
+
+The XOR examples accept `--steps` or `-n` with a positive update count. For
+example, run `linea run examples/xor_basic.lin -- --cpu -n 150`. The interactive
+classifier also accepts a pair of literal bits, as in
+`linea run examples/nn_classifier.lin -- --device cpu 1 0`.
+
+For MNIST, decompress the official IDX files into `./data`. Keep the names
+`train-images-idx3-ubyte`, `train-labels-idx1-ubyte`, `t10k-images-idx3-ubyte`
+and `t10k-labels-idx1-ubyte`. The loader checks the headers, image dimensions,
+split sizes, file lengths and label ranges before training.
+
+```fish
+linea run examples/mnist/ -- ./data --device cpu --updates 100 --save first.safetensors
+linea run examples/mnist/ -- ./data --device metal --updates 100 --resume first.safetensors --save next.safetensors
+```
+
+The checkpoint supplies the sampler state, so an explicit `--seed` conflicts
+with `--resume`. Changing the training bytes invalidates the checkpoint.
+The program reports loss and accuracy before and after training on the same
+held-out images. Use `--eval-batches` to select 1 to 100 batches of 100 images.
+
+For a real-data check, use seed 42, 1,800 updates and all 100 evaluation
+batches. Require a lower held-out loss and at least 95% accuracy on the 10,000
+test images. This allows at most 500 errors after three passes over the 60,000
+training images. The small synthetic IDX tests exercise loading and validation.
+
+XOR and MNIST default to CPU. Choose one of `--cpu`, `--gpu` or `--device`.
+Use `--help` for the available options or `--generate-completions fish` to
+generate shell completions.
 
 ## TCP servers
 

@@ -1,0 +1,5 @@
+error[T-Reflection]: supply the three structural recipe operands by position
+ --> tests/construction_derive/a_value_fold_rejects_named_recipe_operands.lin:8:29
+  |
+8 |             reflect.case => reflect.fold(
+  |                             ^^^^^^^^^^^^^ structural recipes are not named callable arguments

@@ -178,6 +178,14 @@ find_greens() {
       name=$(check_name "$lane")
       for suite in $(awk -F'\t' -v n="$name" -v t="$dry_as_of" \
         '$2 == n && $3 == "success" && (t == "" || $5 < t) { print $1 }' "$runs" | sort -u); do
+        # Pull requests run support and the checked corpus on separate
+        # runners. A support pass alone cannot qualify a later revision.
+        if [[ "$EVENT:$lane" == pull_request:check ]] && ! awk -F'\t' \
+          -v s="$suite" -v t="$dry_as_of" '
+          $1 == s && $2 == "check (corpus)" && $3 == "success" && (t == "" || $5 < t) { passed = 1 }
+          END { exit !passed }' "$runs"; then
+          continue
+        fi
         # The corpus anchor, runtime and transcripts must pass in the same
         # suite, along with the second corpus shard.
         if [[ "$lane" == sanitize-* ]] && ! awk -F'\t' \

@@ -56,3 +56,12 @@ test that matches. The rest of what the binary holds is left out here.
       %status32 = arith.trunci %status : i64 to i32
       func.return %status32 : i32
     }
+  $ (cd "$LINEA_ROOT" && linea emit-mlir --tests --filter "two gives" tests/cmd/fixtures/a_module_declares_a_test) > filtered
+  $ grep -o 'deep\.doubling [^"]*' filtered
+  deep.doubling two gives four
+  $ (cd "$LINEA_ROOT" && linea emit-mlir --filter "two gives" tests/cmd/fixtures/a_module_declares_a_test)
+  error: emit-mlir --filter requires --tests
+  [64]
+  $ (cd "$LINEA_ROOT" && linea emit-mlir --filter "" tests/cmd/fixtures/a_module_declares_a_test)
+  error: emit-mlir --filter requires --tests
+  [64]

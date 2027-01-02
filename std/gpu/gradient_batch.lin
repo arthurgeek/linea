@@ -1,0 +1,212 @@
+import std.tensor
+import std.testing
+import std.mem
+
+@(opaque, linear, derive(Release))
+struct GradientBatch[let rank: UInt64] {
+    sum: UpdateChain[rank],
+    count: UInt64,
+    accumulated: Bool,
+}
+
+// Preserve the historical binary32 multiply followed by divide, including
+// the intermediate rounding and overflow. This is one elementwise launch.
+fn single_target_mean(value: Float32, count: Float32) -> Float32 {
+    norm_divide(norm_multiply(value, count), count)
+}
+
+impl[let rank: UInt64] GradientBatch[rank] {
+    pub fn start(sink gradient: Pending[mem.GpuBuffer, Float32, rank], count: UInt64) -> Result[Self, UpdateError] {
+        defer let value = gradient
+        if count == 0 {
+            return .Err(.Configuration)
+        }
+        // Keep the first contribution unweighted until a second arrives.
+        // A singleton then executes both rounded operations in one map.
+        .Ok(.{ sum = value, count, accumulated = false })
+    }
+
+    pub fn targets(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn add(sink self: Self, sink gradient: Pending[mem.GpuBuffer, Float32, rank], count: UInt64) -> Result[Self, UpdateError] {
+        defer let current = self
+        defer let incoming = gradient
+        let next = tensor.target_count(current.count, count) else {
+            return .Err(.Configuration)
+        }
+        if current.sum.dimensions() != incoming.dimensions() {
+            return .Err(.Device(.Shape))
+        }
+        let GradientBatch { sum, count: previous, accumulated } = current
+        let weighted = if accumulated || previous == 1 {
+            sum
+        } else {
+            sum.map(tensor.uniform(norm_multiply, Float32(previous)))?
+        }
+        let result = weighted.zip_uniform(incoming, tensor.target_sum, Float32(count))?
+        .Ok(.{ sum = result, count = next, accumulated = true })
+    }
+
+    pub fn mean(sink self: Self) -> Result[Pending[mem.GpuBuffer, Float32, rank], GpuError] {
+        let GradientBatch { sum, count, accumulated } = self
+        if count == 1 {
+            return .Ok(sum)
+        }
+        if accumulated {
+            sum.map(tensor.uniform(norm_divide, Float32(count)))
+        } else {
+            sum.map(tensor.uniform(single_target_mean, Float32(count)))
+        }
+    }
+}
+
+// Reusable host storage for bounded groups of independent gradient means.
+// Preserve the caller's collection order even when target counts differ.
+@(opaque, linear, derive(Release))
+struct GradientMeanGroup[let rank: UInt64] {
+    maps: mem.Vec[mem.GpuUniformMap],
+    shapes: [[UInt64; rank]; mem.gpu_uniform_map_group_limit],
+}
+
+impl[let rank: UInt64] GradientMeanGroup[rank] {
+    internal fn new() -> Result[Self, mem.Oom] {
+        defer var maps: mem.Vec[mem.GpuUniformMap] = mem.Vec.new()
+        &maps.reserve(mem.gpu_uniform_map_group_limit)?
+        let shape: [UInt64; rank] = mem.filled(0)
+        .Ok(.{ maps, shapes = mem.filled(shape) })
+    }
+
+    internal fn append(inout self: Self, sink batch: GradientBatch[rank], inout outputs: mem.Vec[UpdateChain[rank]]) -> Result[(), GpuError] {
+        let GradientBatch { sum, count, accumulated } = batch
+        defer let value = sum
+        if count == 1 {
+            &self.flush(&outputs)?
+            &outputs.reserve(1).map_err(|sink _| GpuError.Allocation)?
+            &outputs.push(value).unwrap()
+            return .Ok(())
+        }
+        let selected = if accumulated {
+            tensor.uniform(norm_divide, Float32(count)).select_pending_map()
+        } else {
+            tensor.uniform(single_target_mean, Float32(count)).select_pending_map()
+        }
+        let Pending { job, shape, inputs: _ } = value
+        self.shapes[self.maps.length()] = shape
+        let map = mem.GpuUniformMap.new(job, selected.kernel, selected.uniform).map_err(|sink code| runtime_error(code))?
+        &self.maps.push(map).unwrap()
+        if self.maps.length() == mem.gpu_uniform_map_group_limit {
+            &self.flush(&outputs)?
+        }
+        .Ok(())
+    }
+
+    internal fn flush(inout self: Self, inout outputs: mem.Vec[UpdateChain[rank]]) -> Result[(), GpuError] {
+        let count = self.maps.length()
+        if count == 0 {
+            return .Ok(())
+        }
+        &outputs.reserve(count).map_err(|sink _| GpuError.Allocation)?
+        mem.submit_gpu_uniform_maps(&self.maps).map_err(|sink code| runtime_error(code))?
+        for i in UInt64(0)..count {
+            let entry = &self.maps.remove(0).unwrap()
+            let pending: UpdateChain[rank] = .{ job = entry.result(), shape = copy(self.shapes[i]), inputs = .{} }
+            &outputs.push(pending).unwrap()
+        }
+        .Ok(())
+    }
+}
+
+test "single target batch mean preserves the ordered rounded scale and divide" {
+    defer let device = compiled_test_device()?
+    let patterns = [Float32(-0.0), 0.0, 1.0, -1.0, 0.3, Float32.from_bits(1), Float32.from_bits(2147483649), Float32.from_bits(2139095039), Float32.from_bits(4286578687), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2139095041), Float32.from_bits(4290772997)]
+    let length = UInt64(8193)
+    defer let values = mem.Vec.from_fn(length, [patterns] |index| patterns[index % patterns.length()]).unwrap()
+    defer let input = device.upload(values.as_slice(), [UInt64(1), length]).unwrap()
+    for count in [UInt64(3), 128, 768, 16384, UInt64.max] {
+        let scalar = Float32(count)
+        defer let reference = ready(input).unwrap().map(tensor.uniform(norm_multiply, scalar)).unwrap().map(tensor.uniform(norm_divide, scalar)).unwrap().wait().unwrap()
+        defer let candidate = GradientBatch.start(ready(input).unwrap(), count).unwrap().mean().unwrap().wait().unwrap()
+        defer let expected = download(reference).unwrap()
+        defer let actual = download(candidate).unwrap()
+        for i in UInt64(0)..length {
+            testing.assert_eq(actual[i].to_bits(), expected[i].to_bits(), "singleton changed rounded or exceptional result")?
+        }
+    }
+    .Ok(())
+}
+
+test "grouped gradient means preserve order shape and independently rounded values" {
+    defer let device = compiled_test_device()?
+    defer var group: GradientMeanGroup[2] = GradientMeanGroup.new().unwrap()
+    defer var actual: mem.Vec[UpdateChain[2]] = mem.Vec.new()
+    defer var expected: mem.Vec[UpdateChain[2]] = mem.Vec.new()
+    let patterns = [Float32(-0.0), 0.0, 1.0, -1.0, 0.3, Float32.from_bits(1), Float32.from_bits(2147483649), Float32.from_bits(2139095039), Float32.from_bits(4286578687), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2139095041), Float32.from_bits(4290772997)]
+    for index in UInt64(0)..19 {
+        let length = 65 + index
+        defer let values = mem.Vec.from_fn(length, [patterns, index] |i| patterns[(i + index) % patterns.length()]).unwrap()
+        defer let input = device.upload(values.as_slice(), [UInt64(1), length]).unwrap()
+        let targets = if index == 10 {
+            UInt64(1)
+        } else {
+            index + 3
+        }
+        let left = GradientBatch.start(ready(input).unwrap(), targets).unwrap()
+        let right = GradientBatch.start(ready(input).unwrap(), targets).unwrap()
+        if index == 4 {
+            &expected.push(left.add(ready(input).unwrap(), 7).unwrap().mean().unwrap()).unwrap()
+            &group.append(right.add(ready(input).unwrap(), 7).unwrap(), &actual).unwrap()
+        } else {
+            &expected.push(left.mean().unwrap()).unwrap()
+            &group.append(right, &actual).unwrap()
+        }
+    }
+    &group.flush(&actual).unwrap()
+    testing.assert_eq(actual.length(), expected.length(), "group lost a result")?
+    while actual.length() > 0 {
+        let index = actual.length() - 1
+        defer let left = (&actual.pop().unwrap()).wait().unwrap()
+        defer let right = (&expected.pop().unwrap()).wait().unwrap()
+        testing.assert_eq(left.dimensions(), [UInt64(1), 65 + index], "group reordered shapes")?
+        defer let observed = download(left).unwrap()
+        defer let reference = download(right).unwrap()
+        for i in UInt64(0)..observed.length() {
+            testing.assert_eq(observed[i].to_bits(), reference[i].to_bits(), "group changed a mean")?
+        }
+    }
+    .Ok(())
+}
+
+test "target accumulation consumes invalid pending inputs without publishing a mean" {
+    defer let device = compiled_test_device()?
+    defer let a = device.matrix([[Float32(3.0)]]).unwrap()
+    defer let b = device.matrix([[Float32(3.0), -1.0]]).unwrap()
+    defer let empty = GradientBatch.start(ready(a).unwrap(), 0)
+    testing.assert(empty.is_err(), "empty batch")?
+    defer let wrong = GradientBatch.start(ready(a).unwrap(), 1).unwrap().add(ready(b).unwrap(), 1)
+    testing.assert(wrong.is_err(), "mismatched gradient")?
+    defer let overflow = GradientBatch.start(ready(a).unwrap(), 1).unwrap().add(ready(a).unwrap(), UInt64.max)
+    testing.assert(overflow.is_err(), "count wrapped")?
+}
+
+test "target accumulation queues an uneven mean before one resident step" {
+    defer let device = compiled_test_device()?
+    defer let w = device.matrix([[Float32(2.0), 0.0]]).unwrap()
+    defer let a = device.matrix([[Float32(6.0), -2.0]]).unwrap()
+    defer let b = device.matrix([[Float32(-2.0), 2.0]]).unwrap()
+    let first = GradientBatch.start(ready(a).unwrap(), 3).unwrap()
+    defer let batch = first.add(ready(b).unwrap(), 1).unwrap()
+    testing.assert_eq(batch.targets(), UInt64(4), "target count")?
+    defer var state = tensor.OptimizerState.new_in(mem.system(), w.dimensions(), .Momentum(0.5)).unwrap()
+    let resident = OptimizerState.upload_from(device, state).unwrap()
+    let (result, updated) = resident.step(ready(w).unwrap(), batch.mean().unwrap(), 0.25).unwrap()
+    defer let weights = result.wait().unwrap()
+    updated.download_into(&state).unwrap()
+    defer let actual = download(weights).unwrap()
+    let physical = [Float32(4.0), -1.0]
+    testing.assert_eq(state.steps(), UInt64(1), "effective updates")?
+    testing.assert_eq(state.first_moment(), physical.as_slice(), "velocity")?
+    testing.assert_eq(actual[0], Float32(1.0), "first weight")?
+    testing.assert_eq(actual[1], Float32(0.25), "second weight")
+}

@@ -21,6 +21,12 @@ fn main() -> UInt8 {
             return 2
         }
     }
+    defer let shifted = tensor.random_uniform(key.with_offset(1), [UInt64(5)]).unwrap()
+    for i in UInt64(0)..5 {
+        if shifted.values()[i].to_bits() != expected[i + 1] {
+            return 10
+        }
+    }
     defer let scalar = tensor.random_uniform(key, []).unwrap()
     if scalar.values().length() != 1 || scalar.values()[0].to_bits() != expected[0] {
         return 3

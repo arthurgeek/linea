@@ -91,6 +91,23 @@ The unrolled traversal preserves the packet remainder and the scalar tail.
   $ grep -q 'loop_annotation.*unroll.*count = 2' tail.mlir
   $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$tail_source"
 
+Short contiguous multi-input loops delegate unrolling to LLVM. Long loops
+retain the target's bounded packet count. Both preserve separately rounded
+arithmetic, signed zero, canonical NaNs and the odd tail.
+
+  $ affine_source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/contiguous_affine.lin"
+  $ LINEA_TEST_INTERLEAVE=1 PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea build --check-storage -O3 --keep "$affine_source" -o affine-single
+  $ ! grep -Eq 'llvm[.]loop[.]unroll[.](enable|count)' affine-single.ll
+  $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea build --check-storage -O3 --keep "$affine_source" -o affine-short
+  $ grep -Fq '!"llvm.loop.unroll.enable"' affine-short.ll
+  $ ! grep -Fq '!"llvm.loop.unroll.count"' affine-short.ll
+  $ ./affine-short
+  $ sed 's/= 29$/= 2049/' "$affine_source" > affine-long.lin
+  $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea build --check-storage -O3 --keep affine-long.lin -o affine-long
+  $ grep -Fq '!"llvm.loop.unroll.count", i32 2' affine-long.ll
+  $ ! grep -Fq '!"llvm.loop.unroll.enable"' affine-long.ll
+  $ ./affine-long
+
 A checked failure in either layout reports the scalar update's overflow.
 
   $ sed 's/age = 9/age = UInt64.max/' "$source" > overflow-aos.lin

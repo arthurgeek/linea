@@ -1,0 +1,115 @@
+import std.mem
+import std.testing
+
+/// A typed scalar map allocates its result in the input's storage domain.
+pub trait TypedMapStorage[I, O]: Storage[I] {
+    type MappedStore
+
+    fn map_typed(self: Self, body: fn(value: I) -> O where carries()) -> Result[Self.MappedStore, Self.Error] where carries(.Ok: self)
+}
+
+/// A typed zip uses one element from each equally shaped input and allocates
+/// its result in the left input's storage domain.
+pub trait TypedZipStorage[L, R, O, RS: Storage[R]]: Storage[L] {
+    type ZippedStore
+
+    fn zip_typed(self: Self, right: RS, body: fn(left: L, right: R) -> O where carries()) -> Result[Self.ZippedStore, Self.Error] where carries(.Ok: self)
+}
+
+/// Apply an ordinary scalar conversion, preserving shape and storage domain.
+pub fn map_to[I, O, let rank: UInt64, S: TypedMapStorage[I, O]](value: Tensor[I, rank, S], body: fn(value: I) -> O where carries()) -> Result[Tensor[O, rank, S.MappedStore], S.Error] where S.MappedStore: Storage[O], carries(.Ok: value) {
+    let storage = value.data.map_typed(body)?
+    let result = checked_storage[O, rank, S.MappedStore](storage, value.shape) else {
+        return .Err(S.shape_error())
+    }
+    .Ok(result)
+}
+
+/// Combine equal-shaped inputs into the callback's chosen element type.
+pub fn zip_to[L, R, O, let rank: UInt64, RS: Storage[R], LS: TypedZipStorage[L, R, O, RS]](left: Tensor[L, rank, LS], right: Tensor[R, rank, RS], body: fn(left: L, right: R) -> O where carries()) -> Result[Tensor[O, rank, LS.ZippedStore], LS.Error] where LS.ZippedStore: Storage[O], carries(.Ok: left) {
+    if left.shape != right.shape {
+        return .Err(LS.shape_error())
+    }
+    let storage = left.data.zip_typed(right.data, body)?
+    let result = checked_storage[O, rank, LS.ZippedStore](storage, left.shape) else {
+        return .Err(LS.shape_error())
+    }
+    .Ok(result)
+}
+
+fn map_cpu_values[A: Allocator, I: CpuArithmetic + Owned, O: CpuArithmetic + Owned, F: fn(value: I) -> O where carries()](allocator: A, source: mem.Slice[I], body: F) -> Result[Cpu[A, O], CpuError] where carries(.Ok: allocator) {
+    let count = source.length()
+    var converted: mem.Vec[O, A] = allocate_in(allocator, count)?
+    for index in UInt64(0)..count {
+        &converted.push(body(source[index])).unwrap()
+    }
+    .Ok(.{ values = converted })
+}
+
+fn zip_cpu_values[A: Allocator, L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, O: CpuArithmetic + Owned, F: fn(left: L, right: R) -> O where carries()](allocator: A, left: mem.Slice[L], right: mem.Slice[R], body: F) -> Result[Cpu[A, O], CpuError] where carries(.Ok: allocator) {
+    let count = left.length()
+    if right.length() != count {
+        return .Err(.Shape)
+    }
+    var converted: mem.Vec[O, A] = allocate_in(allocator, count)?
+    for index in UInt64(0)..count {
+        &converted.push(body(left[index], right[index])).unwrap()
+    }
+    .Ok(.{ values = converted })
+}
+
+impl[A: Allocator, I: CpuArithmetic + Owned, O: CpuArithmetic + Owned] TypedMapStorage[I, O] for Cpu[A, I] {
+    type MappedStore = Cpu[A, O]
+
+    fn map_typed(self: Self, body: fn(value: I) -> O where carries()) -> Result[Cpu[A, O], CpuError] where carries(.Ok: self) {
+        map_cpu_values(self.values.allocator(), self.values.as_slice(), body)
+    }
+}
+
+impl[A: Allocator, C: Allocator, L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, O: CpuArithmetic + Owned] TypedZipStorage[L, R, O, Cpu[C, R]] for Cpu[A, L] {
+    type ZippedStore = Cpu[A, O]
+
+    fn zip_typed(self: Self, right: Cpu[C, R], body: fn(left: L, right: R) -> O where carries()) -> Result[Cpu[A, O], CpuError] where carries(.Ok: self) {
+        zip_cpu_values(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), body)
+    }
+}
+
+fn encode_float(value: Float32) -> UInt32 where carries() {
+    value.to_bits()
+}
+
+fn combine_bits(left: UInt32, right: UInt64) -> UInt64 where carries() {
+    UInt64(left) ^ right
+}
+
+test "typed tensor map and zip preserve the left allocator and shape" {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let source = from_slice_in(allocator.handle(), [Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(1), 3]).unwrap()
+    defer let bits = map_to(source, encode_float).unwrap()
+    defer let right = from_slice_typed([UInt64(5), 6, 7].as_slice(), [UInt64(1), 3]).unwrap()
+    defer let combined = zip_to(bits, right, combine_bits).unwrap()
+    testing.assert_eq(combined.values(), [UInt64(1065353221), 1073741830, 1077936135].as_slice(), "typed zip changed elements")?
+    testing.assert_eq(combined.dimensions(), [UInt64(1), 3], "mixed elementwise operation changed shape")?
+    testing.assert_eq(allocator.outstanding(), UInt64(3), "typed maps allocated outside the left domain")?
+    defer let wrong = from_slice_typed([UInt64(5), 6, 7].as_slice(), [UInt64(3), 1]).unwrap()
+    let attempts = allocator.attempts()
+    match zip_to(bits, wrong, combine_bits) {
+        Err(Shape) => {},
+        Err(_) => return testing.assert(false, "wrong shape reported the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "mixed zip accepted a different shape")
+        },
+    }
+    testing.assert_eq(allocator.attempts(), attempts, "shape refusal allocated a result")?
+    allocator.fail_at(.Some(attempts + 1))
+    match map_to(source, encode_float) {
+        Err(Allocation(_)) => {},
+        Err(_) => return testing.assert(false, "typed map allocation refusal changed category"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "refused typed map allocation succeeded")
+        },
+    }
+    testing.assert_eq(allocator.outstanding(), UInt64(3), "refused typed map retained storage")
+}

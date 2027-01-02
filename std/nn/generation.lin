@@ -1,0 +1,445 @@
+import std.gpu
+import std.mem
+import std.tensor
+import std.task
+import std.testing
+import std.time
+
+/// Sampling over a bounded set of finite logits. The compile-time capacity
+/// in generate_tokens controls scratch storage; top_k remains a request.
+@(copyable, derive(Release))
+pub struct GenerationSampling[phantom let capacity: UInt64] {
+    top_k: UInt64,
+    temperature: Float32,
+    top_p: Float32,
+}
+
+impl[let capacity: UInt64] GenerationSampling[capacity] {
+    /// Validate the caller’s sampling policy before preparing an inference plan.
+    pub fn valid(self: Self, vocabulary: UInt64) -> Bool {
+        self.top_k > 0 && self.top_k <= capacity && self.top_k <= vocabulary && self.temperature.is_finite() && self.temperature > 0.0 && self.top_p > 0.0 && self.top_p <= 1.0
+    }
+}
+
+// A retained full-prefix plan uses the same learned absolute positions as
+// ordinary prefill. Once history is evicted, every remaining positional
+// embedding changes; the old K/V cache is no longer a valid representation.
+fn generation_logits[D: DecoderRecording](inout prepared: Option[IndexedInference], model: Parameters, definition: D, device: Option[gpu.Device], tokens: mem.Slice[UInt32], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy) -> Result[tensor.HostMatrix, TrainingError] {
+    let no_labels: [UInt32; 0] = []
+    defer var plan = match mem.replace(&prepared, .None) {
+        Some(existing) => existing,
+        None => {
+            let held = borrow definition
+            var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], _labels: mem.Slice[UInt32]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+                defer var projections: mem.Vec[UInt64] = mem.Vec.new()
+                (*held).record_prefill(&graph, bindings, ids, &projections)
+            }
+            IndexedInference.prepare(device, model, tokens, no_labels.as_slice(), &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, shapes_only: true)?
+        },
+    }
+    if plan.output_shape() != [UInt64(1), definition.dimensions().vocabulary] {
+        return .Err(.InvalidState)
+    }
+    let logits = &plan.run(device, tokens, no_labels.as_slice())?
+    mem.replace(&prepared, .Some(plan)).release()
+    .Ok(logits)
+}
+
+/// Receive one sampled token at a time. Returning false stops before
+/// the next prediction. Previously accepted tokens remain visible.
+pub trait GenerationSink {
+    fn accept(inout self: Self, token: UInt32) -> Bool
+}
+
+@derive(Release)
+struct TokenBuffer {
+    tokens: mem.Vec[UInt32, mem.SystemAllocator],
+}
+
+impl GenerationSink for TokenBuffer {
+    fn accept(inout self: Self, token: UInt32) -> Bool {
+        // The collecting entry points reserve the entire continuation.
+        &self.tokens.push(token).unwrap()
+        true
+    }
+}
+
+/// Predict a single token from an owned model. CPU execution adopts its
+/// parameter buffers for the duration of the prediction. Use generate_tokens
+/// when the caller needs to keep the model or a continuation is required.
+pub fn generate_token[let candidate_capacity: UInt64, D: DecoderRecording](sink model: Parameters, definition: D, prompt: mem.Slice[UInt32], context: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[candidate_capacity], device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[UInt32, TrainingError] {
+    defer let model = model
+    let vocabulary = validate_generation(definition, prompt, context, 1, key, sampling)?
+    let live = if prompt.length() < context {
+        prompt.length()
+    } else {
+        context
+    }
+    let tokens = prompt.subspan(prompt.length() - live, live).unwrap()
+    defer let logits = if device.is_none() {
+        defer var plan = CpuIndexedForwardPlan.prepare_owned(model, definition, tokens, numerics, matrix_arithmetic, workers)?
+        let labels: [UInt32; 0] = []
+        &plan.run(tokens, labels.as_slice())?
+    } else {
+        defer let held = model
+        defer var prepared: Option[IndexedInference] = .None
+        generation_logits(&prepared, held, definition, device, tokens, numerics, matrix_arithmetic, workers)?
+    }
+    sample_prediction(logits, vocabulary, key.uniform_block(0)[0], sampling)
+}
+
+fn sample_prediction[let capacity: UInt64](logits: tensor.HostMatrix, vocabulary: UInt64, draw: Float32, sampling: GenerationSampling[capacity]) -> Result[UInt32, TrainingError] {
+    if logits.dimensions() != [UInt64(1), vocabulary] {
+        return .Err(.InvalidState)
+    }
+    let selected = tensor.sample_top_k_bounded[capacity](logits.values(), draw, sampling.temperature, sampling.top_p, k: sampling.top_k) else {
+        return .Err(.Nonfinite)
+    }
+    .Ok(UInt32(selected))
+}
+
+/// Generate count tokens, excluding the prompt. Validate the complete input
+/// and sampling policy before allocating or preparing either backend. Keep
+/// only the most recent context tokens; cache the growing prefix, then reuse
+/// one fixed-context last-logit plan after its first eviction. The returned
+/// vector is owned; no partial sequence escapes a failed generation.
+/// The model's record_prefill contract must accept the requested context
+/// and return exactly [1,vocabulary] logits. Sampling consumes exactly
+/// count draws starting at key's existing offset; unused block words are ignored.
+pub fn generate_tokens[let candidate_capacity: UInt64, D: DecoderRecording](model: Parameters, definition: D, prompt: mem.Slice[UInt32], context: UInt64, count: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[candidate_capacity], device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[mem.Vec[UInt32, mem.SystemAllocator], TrainingError] {
+    var measurement: Option[GenerationInterval] = .None
+    collect_continuation(model, definition, prompt, context, count, key, sampling, device, numerics, matrix_arithmetic, workers, &measurement)
+}
+
+/// Stream the continuation without retaining it. Return the number accepted.
+/// A sink refusal returns a short count. A generation failure returns the
+/// original error and can leave an already delivered prefix in the sink.
+pub fn generate_tokens_into[let candidate_capacity: UInt64, D: DecoderRecording, S: GenerationSink](model: Parameters, definition: D, prompt: mem.Slice[UInt32], context: UInt64, count: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[candidate_capacity], inout output: S, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[UInt64, TrainingError] {
+    let vocabulary = validate_generation(definition, prompt, context, count, key, sampling)?
+    var measurement: Option[GenerationInterval] = .None
+    generate_continuation(model, definition, prompt, context, count, key, sampling, device, numerics, matrix_arithmetic, workers, &measurement, &output, vocabulary)
+}
+
+/// A cached interval includes the first prediction and growing prefix.
+/// A rolling interval starts after the first eviction has rebuilt the
+/// fixed-context plan. Both exclude preparation and writing the output.
+@(copyable, derive(Release))
+pub struct GenerationTiming {
+    rolling: Bool,
+    tokens: UInt64,
+    elapsed_ns: UInt64,
+}
+
+@(copyable, derive(Release))
+struct GenerationInterval {
+    first: UInt64,
+    start: Option[time.Instant],
+    elapsed_ns: UInt64,
+}
+
+impl GenerationInterval {
+    fn new(prompt: UInt64, context: UInt64, count: UInt64) -> Option[Self] {
+        if prompt == 0 || context == 0 || count < 2 {
+            return .None
+        }
+        let live = if prompt < context {
+            prompt
+        } else {
+            context
+        }
+        let fill = context - live + 1
+        if count <= fill {
+            return .Some(.{ first = 0, start = .None, elapsed_ns = 0 })
+        }
+        // The first shifted prediction prepares the rolling plan. Require
+        // at least one later prediction before timing this workload.
+        if count - fill <= 1 {
+            return .None
+        }
+        .Some(.{ first = fill + 1, start = .None, elapsed_ns = 0 })
+    }
+}
+
+/// Generate exactly the same continuation while measuring an eligible
+/// interval of synchronized prediction, sampling and token updates.
+pub fn generate_tokens_timed[let candidate_capacity: UInt64, D: DecoderRecording](model: Parameters, definition: D, prompt: mem.Slice[UInt32], context: UInt64, count: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[candidate_capacity], device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[(mem.Vec[UInt32, mem.SystemAllocator], GenerationTiming), TrainingError] {
+    var measurement = GenerationInterval.new(prompt.length(), context, count)
+    if measurement.is_none() {
+        return .Err(.InvalidState)
+    }
+    defer let output = collect_continuation(model, definition, prompt, context, count, key, sampling, device, numerics, matrix_arithmetic, workers, &measurement)?
+    let interval = measurement.unwrap()
+    if interval.elapsed_ns == 0 {
+        return .Err(.InvalidState)
+    }
+    .Ok((output, .{ rolling = interval.first != 0, tokens = count - interval.first, elapsed_ns = interval.elapsed_ns }))
+}
+
+fn collect_continuation[let candidate_capacity: UInt64, D: DecoderRecording](model: Parameters, definition: D, prompt: mem.Slice[UInt32], context: UInt64, count: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[candidate_capacity], device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, inout measurement: Option[GenerationInterval]) -> Result[mem.Vec[UInt32, mem.SystemAllocator], TrainingError] {
+    let vocabulary = validate_generation(definition, prompt, context, count, key, sampling)?
+    defer var output = TokenBuffer { tokens = mem.Vec.new() }
+    &output.tokens.reserve(count)?
+    let _ = generate_continuation(model, definition, prompt, context, count, key, sampling, device, numerics, matrix_arithmetic, workers, &measurement, &output, vocabulary)?
+    let TokenBuffer { tokens } = output
+    .Ok(tokens)
+}
+
+fn validate_generation[let candidate_capacity: UInt64, D: DecoderRecording](definition: D, prompt: mem.Slice[UInt32], context: UInt64, count: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[candidate_capacity]) -> Result[UInt64, TrainingError] {
+    let dimensions = definition.dimensions()
+    let vocabulary = dimensions.vocabulary
+    if !dimensions.valid() || prompt.length() == 0 || context == 0 || context > dimensions.context || !sampling.valid(vocabulary) {
+        return .Err(.InvalidState)
+    }
+    for token in copy(prompt) {
+        if UInt64(*token) >= vocabulary {
+            return .Err(.InvalidState)
+        }
+    }
+    if count != 0 && key.advanced(count - 1).is_none() {
+        return .Err(.InvalidState)
+    }
+    .Ok(vocabulary)
+}
+
+fn generate_continuation[let candidate_capacity: UInt64, D: DecoderRecording, S: GenerationSink](model: Parameters, definition: D, prompt: mem.Slice[UInt32], context: UInt64, count: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[candidate_capacity], device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, inout measurement: Option[GenerationInterval], inout output: S, vocabulary: UInt64) -> Result[UInt64, TrainingError] {
+    if count == 0 {
+        return .Ok(0)
+    }
+    // Reserve the history before building a device plan. A short
+    // requested continuation needs only the prefix rows it can ever use.
+    let live = if prompt.length() < context {
+        prompt.length()
+    } else {
+        context
+    }
+    let additional = if count - 1 < context - live {
+        count - 1
+    } else {
+        context - live
+    }
+    let capacity = live + additional
+    defer var tokens: mem.Vec[UInt32] = mem.Vec.new()
+    &tokens.reserve(capacity)?
+    &tokens.append_slice(prompt.subspan(prompt.length() - live, live).unwrap())?
+    defer var cache: Option[CachedDecoder] = if live < context && count > 1 {
+        .Some(CachedDecoder.prepare(device, model, definition, tokens.as_slice(), capacity, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers)?)
+    } else {
+        .None
+    }
+    defer var rolling: Option[IndexedInference] = .None
+    var draws: [Float32; 4] = mem.filled(0.0)
+    for index in UInt64(0)..count {
+        if measurement.is_some() {
+            var interval = copy(measurement).unwrap()
+            if index == interval.first {
+                interval.start = .Some(time.Instant.now())
+                measurement = .Some(interval)
+            }
+        }
+        if index % 4 == 0 {
+            draws = key.uniform_block(index / 4)
+        }
+        let active = tokens.as_slice()
+        defer let logits = match mem.replace(&cache, .None) {
+            Some(plan) => {
+                defer var cached = plan
+                if cached.length() < context {
+                    let scores = if cached.length() == 0 {
+                        &cached.prefill(device, active)?
+                    } else {
+                        &cached.append(device, tokens[tokens.length() - 1])?
+                    }
+                    mem.replace(&cache, .Some(cached)).release()
+                    scores
+                } else {
+                    cached.release()
+                    generation_logits(&rolling, model, definition, device, active, numerics, matrix_arithmetic, workers)?
+                }
+            },
+            None => generation_logits(&rolling, model, definition, device, active, numerics, matrix_arithmetic, workers)?,
+        }
+        let token = sample_prediction(logits, vocabulary, draws[index % 4], sampling)?
+        if !&output.accept(token) {
+            return .Ok(index)
+        }
+        if index + 1 < count {
+            if tokens.length() == context {
+                let _ = &tokens.remove(0).unwrap()
+            }
+            &tokens.push(token).unwrap()
+        }
+        if index + 1 == count && measurement.is_some() {
+            var interval = mem.replace(&measurement, .None).unwrap()
+            interval.elapsed_ns = copy(interval.start).unwrap().elapsed().nanoseconds()
+            measurement = .Some(interval)
+        }
+    }
+    .Ok(count)
+}
+
+// Independent full-prefix eager control. The fixed history never invokes
+// the cached or indexed execution plan. The seeded sampler itself is the
+// existing shared scalar reference.
+fn generation_reference(model: Parameters, definition: TestCachedDefinition, prompt: mem.Slice[UInt32], context: UInt64, count: UInt64, key: tensor.RandomKey, sampling: GenerationSampling[3]) -> mem.Vec[UInt32] {
+    var tokens: [UInt32; 3] = mem.filled(0)
+    var live = if prompt.length() < context {
+        prompt.length()
+    } else {
+        context
+    }
+    for i in UInt64(0)..live {
+        tokens[i] = prompt[prompt.length() - live + i]
+    }
+    var output: mem.Vec[UInt32] = mem.Vec.new()
+    &output.reserve(count).unwrap()
+    for i in UInt64(0)..count {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(numerics: .Strict, matrix_arithmetic: .Some(.Strict))
+        defer let bindings = model.bind(&graph).unwrap()
+        defer var projections: mem.Vec[UInt64] = mem.Vec.new()
+        let root = definition.record_prefill(&graph, bindings, tokens.as_slice().subspan(0, live).unwrap(), &projections).unwrap()
+        let logits = graph.values(root, [UInt64(1), 3]).unwrap()
+        let draw = key.advanced(i).unwrap().uniform_block(0)[0]
+        let token = UInt32(tensor.sample_top_k_bounded[3](logits, draw, sampling.temperature, sampling.top_p, k: sampling.top_k).unwrap())
+        &output.push(token).unwrap()
+        live = mem.append_window(&tokens, live, context, token).unwrap()
+    }
+    output
+}
+
+@derive(Release)
+struct TestGenerationSink {
+    tokens: mem.Vec[UInt32, mem.SystemAllocator],
+    limit: UInt64,
+    calls: UInt64,
+}
+
+impl GenerationSink for TestGenerationSink {
+    fn accept(inout self: Self, token: UInt32) -> Bool {
+        self.calls += 1
+        if self.tokens.length() == self.limit {
+            return false
+        }
+        &self.tokens.push(token).unwrap()
+        true
+    }
+}
+
+fn check_autoregressive_generation(device: Option[gpu.Device]) -> Result[(), testing.Failure] {
+    defer var model = Parameters.new()
+    defer let definition = test_cached_definition(&model, packed: true).unwrap()
+    let prefix = [UInt32(1), 0, 2, 1]
+    let key = tensor.RandomKey.from_seed(931).with_stream(17).with_offset(5)
+    let policy: GenerationSampling[3] = .{ top_k = 3, temperature = 0.8, top_p = 0.9 }
+    for length in [UInt64(1), 2, 4] {
+        let prompt = prefix.as_slice().subspan(0, length).unwrap()
+        defer let expected = generate_tokens(model, definition, prompt, 2, 1, key, policy, device: device).unwrap()
+        var owned = Parameters.new()
+        defer let layers = test_cached_definition(&owned, packed: true).unwrap()
+        let token = generate_token(owned, layers, prompt, 2, key, policy, device: device).unwrap()
+        testing.assert_eq(token, expected[0], "owned prediction changed the seeded token")?
+    }
+    for (context, length, count, top_k) in [
+        (UInt64(1), UInt64(1), UInt64(0), UInt64(1)),
+        (1, 1, 6, 3),
+        (2, 1, 1, 1),
+        (2, 1, 6, 3),
+        (2, 4, 6, 1),
+        (3, 1, 2, 3),
+        (3, 1, 8, 1),
+        (3, 2, 8, 3),
+        (3, 3, 6, 3),
+    ] {
+        let prompt = prefix.as_slice().subspan(0, length).unwrap()
+        let sampling: GenerationSampling[3] = .{ top_k, temperature = 0.8, top_p = 0.9 }
+        defer let expected = generation_reference(model, definition, prompt, context, count, key, sampling)
+        defer let actual = generate_tokens(model, definition, prompt, context, count, key, sampling, device: device, numerics: .Strict, matrix_arithmetic: .Some(.Strict)).unwrap()
+        testing.assert_eq(actual.as_slice(), expected.as_slice(), "generation changed seeded prefix or eviction")?
+        for limit in [count, count / 2, 0] {
+            defer var receiver = TestGenerationSink { tokens = mem.Vec.new(), limit, calls = 0 }
+            let accepted = generate_tokens_into(model, definition, prompt, context, count, key, sampling, &receiver, device: device, numerics: .Strict, matrix_arithmetic: .Some(.Strict)).unwrap()
+            testing.assert_eq(accepted, limit, "stream ignored sink refusal")?
+            let attempts = if limit < count {
+                limit + 1
+            } else {
+                count
+            }
+            testing.assert_eq(receiver.calls, attempts, "stream continued after refusal")?
+            testing.assert_eq(receiver.tokens.as_slice(), expected.as_slice().subspan(0, limit).unwrap(), "stream changed the seeded continuation")?
+        }
+        let live = if length < context {
+            length
+        } else {
+            context
+        }
+        let fill = context - live + 1
+        if count >= 2 && count != fill + 1 {
+            let (timed, clock) = generate_tokens_timed(model, definition, prompt, context, count, key, sampling, device: device, numerics: .Strict, matrix_arithmetic: .Some(.Strict)).unwrap()
+            defer timed.release()
+            testing.assert_eq(timed.as_slice(), expected.as_slice(), "timing changed the generated bytes")?
+            testing.assert(clock.elapsed_ns > 0 && clock.rolling == (count > fill), "wrong timed interval")?
+            let tokens = if count > fill {
+                count - fill - 1
+            } else {
+                count
+            }
+            testing.assert_eq(clock.tokens, tokens, "timed exposure included the first eviction")?
+        }
+    }
+    .Ok(())
+}
+
+test "autoregressive CPU generation agrees with repeated full-prefix inference" {
+    defer let cpu: Option[gpu.Device] = .None
+    check_autoregressive_generation(cpu)
+}
+
+test "autoregressive resident generation agrees with repeated full-prefix inference" {
+    let opened = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer let execution: Option[gpu.Device] = .Some(opened)
+    check_autoregressive_generation(execution)
+}
+
+test "autoregressive generation refuses invalid prompt sampling and draw ranges" {
+    testing.assert(GenerationInterval.new(1, 3, 4).is_none(), "first eviction alone is not sustained work")?
+    testing.assert(GenerationInterval.new(1, 3, 3).unwrap().first == 0, "full unshifted prefix not cached")?
+    testing.assert(GenerationInterval.new(1, 3, 5).unwrap().first == 4, "missing first sustained prediction")?
+    defer let cpu: Option[gpu.Device] = .None
+    defer var model = Parameters.new()
+    defer let definition = test_cached_definition(&model).unwrap()
+    let valid: GenerationSampling[3] = .{ top_k = 3, temperature = 1.0, top_p = 1.0 }
+    let key = tensor.RandomKey.from_seed(1)
+    let good = [UInt32(0), 1]
+    let bad = [UInt32(3), 0, 1]
+    var owned = Parameters.new()
+    defer let layers = test_cached_definition(&owned).unwrap()
+    testing.assert(generate_token(owned, layers, bad.as_slice(), 2, key, valid, device: cpu).is_err(), "owned prediction accepted an invalid discarded token")?
+    let empty: [UInt32; 0] = []
+    defer let no_prompt = generate_tokens(model, definition, empty.as_slice(), 2, 0, key, valid, device: cpu)
+    testing.assert(no_prompt.is_err(), "empty prompt accepted for zero output")?
+    defer let bad_prefix = generate_tokens(model, definition, bad.as_slice(), 2, 1, key, valid, device: cpu)
+    testing.assert(bad_prefix.is_err(), "invalid discarded prompt token accepted")?
+    defer let huge = generate_tokens(model, definition, bad.as_slice(), 2, UInt64.max, key, valid, device: cpu)
+    testing.assert(match read huge { Err(InvalidState) => true, _ => false }, "reserved output before validating the prompt")?
+    defer var receiver = TestGenerationSink { tokens = mem.Vec.new(), limit = 1, calls = 0 }
+    let rejected = generate_tokens_into(model, definition, bad.as_slice(), 2, 1, key, valid, &receiver, device: cpu)
+    testing.assert(rejected.is_err() && receiver.calls == 0, "invalid prompt reached the sink")?
+    defer let no_context = generate_tokens(model, definition, good.as_slice(), 0, 1, key, valid, device: cpu)
+    testing.assert(no_context.is_err(), "empty context accepted")?
+    defer let too_long = generate_tokens(model, definition, good.as_slice(), 4, 0, key, valid, device: cpu)
+    testing.assert(too_long.is_err(), "context exceeded the learned position table")?
+    defer let wrap = generate_tokens(model, definition, good.as_slice(), 2, 2, key.with_offset(UInt64.max), valid, device: cpu)
+    testing.assert(wrap.is_err(), "random range wrapped")?
+    let invalid: [GenerationSampling[3]; 4] = [.{ top_k = 0, temperature = 1.0, top_p = 1.0 }, .{ top_k = 4, temperature = 1.0, top_p = 1.0 }, .{ top_k = 1, temperature = Float32.from_bits(2143289344), top_p = 1.0 }, .{ top_k = 1, temperature = 1.0, top_p = 0.0 }]
+    for sampling in invalid {
+        defer let refused = generate_tokens(model, definition, good.as_slice(), 2, 0, key, sampling, device: cpu)
+        testing.assert(refused.is_err(), "invalid sampling accepted")?
+    }
+    let insufficient: GenerationSampling[2] = .{ top_k = 3, temperature = 1.0, top_p = 1.0 }
+    defer let too_small = generate_tokens(model, definition, good.as_slice(), 2, 1, key, insufficient, device: cpu)
+    testing.assert(too_small.is_err(), "top-k exceeded compile-time capacity")
+}

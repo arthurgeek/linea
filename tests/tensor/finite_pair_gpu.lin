@@ -1,0 +1,36 @@
+import std.env
+import std.gpu
+import std.mem
+
+fn finite_pair(device: gpu.Device, count: UInt64) -> Bool {
+    defer let good = mem.Vec.filled(count, Float32.from_bits(1)).unwrap()
+    defer var bad = mem.Vec.filled(count, Float32(-0.0)).unwrap()
+    bad[count - 1] = Float32.from_bits(4290772993)
+    defer let a = device.upload(good.as_slice(), [UInt64(1), count]).unwrap()
+    defer let b = device.upload(bad.as_slice(), [UInt64(1), count]).unwrap()
+    defer let first = gpu.ready(a).unwrap()
+    defer let other = gpu.ready(b).unwrap()
+    let valid = gpu.FiniteCheck.new().including_pair(first.retain_output().unwrap(), first.retain_output().unwrap()).unwrap().wait().unwrap()
+    let bad_left = gpu.FiniteCheck.new().including_pair(other.retain_output().unwrap(), first.retain_output().unwrap()).unwrap().wait().unwrap()
+    let bad_right = gpu.FiniteCheck.new().including_pair(first.retain_output().unwrap(), other.retain_output().unwrap()).unwrap().wait().unwrap()
+    defer let values = gpu.download(a).unwrap()
+    valid && !bad_left && !bad_right && values[count - 1].to_bits() == 1
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    if finite_pair(device, 128) && finite_pair(device, 4097) {
+        0
+    } else {
+        1
+    }
+}

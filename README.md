@@ -205,7 +205,7 @@ The Nix development shell supplies Zig 0.16.0, MLIR, and a C toolchain:
 
 ```sh
 nix develop
-zig build
+linea-update
 
 linea init hello
 linea run hello
@@ -214,6 +214,31 @@ linea test hello
 linea test examples/numerical_gpu.lin
 linea bench examples/benchmark_suite
 ```
+
+The shell puts the checkout's `build/bin/linea` launcher first on `PATH`.
+It checks the checkout and device configuration before executing the release
+compiler in `zig-out/release/bin`. Run `nix develop -c linea-update` from the checkout to refresh it
+after changing the compiler, runtime or bundled standard library. Zig reuses
+unchanged build steps. Editing a Linea application only requires rebuilding
+that application. Shell startup never triggers a compiler build.
+`linea --build-info --json` reports the embedded revision, checkout and
+source identities, optimization level, GPU support, tracing, target, runtime
+ABI, arithmetic default and executable digest. The launcher checks the
+compiler, runtime, bundled library and build inputs, including untracked
+sources. It rejects changed inputs and symlinks, verifies both runtime archives
+and checks that the target planner on PATH matches the installed copy.
+An unrelated documentation commit can move HEAD without invalidating a
+development launch. Ordinary launches compare the source list and file
+identities, sizes and change times with the build receipt. A difference
+triggers a full content check. Qualification always hashes the source inputs,
+requires the exact revision and records the verified compiler and runtime.
+If this checkout has no release compiler, `linea` tells you to run
+`linea-update` and exits. This also applies to noninteractive commands
+with another installation later on `PATH`.
+
+Plain `zig build` writes the Debug compiler to `zig-out/bin/linea`. Use that
+path explicitly when debugging the compiler. For the CPU-only toolchain,
+`nix develop .#cpu -c linea-update` installs to `zig-out/release-cpu/bin`.
 
 ## Inspect generated code
 
@@ -225,6 +250,31 @@ show. `--function=module.function` selects every concrete instance of a source
 declaration; `--scope=all --detail=full` prints the exact native artifact.
 A missing standalone native body is reported without guessing why it vanished.
 The lower-level `emit-mlir` command retains its exact complete output contract.
+
+## Profile an optimized program
+
+`linea profile -O3 PATH --trace trace.json` builds and executes the program,
+recording authored call sites and the host monotonic clock. Add `--gpu` to
+collect Vulkan dispatch records and available timestamp query results. Pass
+application arguments after `--`. A trace is written once and refuses to
+replace an existing file. Ordinary builds and runs omit compiler-generated
+profiling calls.
+
+For example, the link checker requires a file containing one URL per line:
+
+```sh
+printf '%s\n' https://example.com > links.txt
+linea profile -O3 examples/link-checker/ --trace links-trace.json -- links.txt
+```
+
+The trace uses Chrome Trace Event JSON with schema-versioned metadata. GPU
+records carry device, submission, reusable command-buffer and pipeline IDs,
+shader hashes, dispatch geometry, source sites and raw device ticks. Host
+completion instants and device tick intervals have different clock domains;
+until calibrated, they cannot establish an aligned GPU timeline. Query
+availability, equal timestamps, dropped records and profiling overhead must
+be assessed before interpreting individual kernel durations. See
+[profiling](docs/profiling.md) for the format and calibration commands.
 
 ## Showcase: Interactive Mandelbrot
 

@@ -1,0 +1,269 @@
+import std.mem
+import std.io
+import std.tensor
+import std.testing
+
+impl[B: mem.GpuResidentBuffer, I: Element, O: Element] tensor.TypedMapStorage[I, O] for Resident[B, I] {
+    type MappedStore = Resident[B, O]
+
+    fn map_typed(self: Self, body: fn(value: I) -> O where carries()) -> Result[Resident[B, O], GpuError] where carries(.Ok: self) {
+        let kernel = mem.gpu_unary_typed(body)
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        match mem.GpuJob.start_typed(self.buffer, kernel, mem.gpu_size[I](), mem.gpu_size[O]()) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, L: Element, R: Element, O: Element] tensor.TypedZipStorage[L, R, O, Resident[B, R]] for Resident[B, L] {
+    type ZippedStore = Resident[B, O]
+
+    fn zip_typed(self: Self, right: Resident[B, R], body: fn(left: L, right: R) -> O where carries()) -> Result[Resident[B, O], GpuError] where carries(.Ok: self) {
+        let kernel = mem.gpu_binary_typed(body)
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        match mem.GpuJob.zip_typed(self.buffer, right.buffer, kernel, mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[O]()) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+fn mark_u32(value: UInt32) -> UInt32 where carries() {
+    value ^ UInt32(3)
+}
+
+fn zip_u32(left: UInt32, right: UInt32) -> UInt32 where carries() {
+    left ^ right
+}
+
+fn mark_i32(value: Int32) -> Int32 where carries() {
+    if value < 0 {
+        Int32(0)
+    } else {
+        value
+    }
+}
+
+fn zip_i32(left: Int32, right: Int32) -> Int32 where carries() {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn mark_u64(value: UInt64) -> UInt64 where carries() {
+    if value < 3 {
+        UInt64(3)
+    } else {
+        value
+    }
+}
+
+fn zip_u64(left: UInt64, right: UInt64) -> UInt64 where carries() {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn unsupported_wide_bits(value: UInt64) -> UInt64 where carries() {
+    value ^ UInt64(3)
+}
+
+fn mark_i64(value: Int64) -> Int64 where carries() {
+    if value < 0 {
+        Int64(0)
+    } else {
+        value
+    }
+}
+
+fn zip_i64(left: Int64, right: Int64) -> Int64 where carries() {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn mark_bool(value: Bool) -> Bool where carries() {
+    !value
+}
+
+fn zip_bool(left: Bool, right: Bool) -> Bool where carries() {
+    left != right
+}
+
+fn same_type_parity[T: Element + tensor.CpuArithmetic + Owned + Equatable + Debug, F: tensor.MapBody, C: tensor.BinaryBody](device: Device, values: mem.Slice[T], map: F, zip: C) -> Result[(), testing.Failure] where F.Element == T, C.Element == T, carries() {
+    defer let host = tensor.from_slice_typed(values, [values.length()]).unwrap()
+    defer let resident = device.upload(values, [values.length()]).unwrap()
+    defer let host_mapped = host.map(map).unwrap()
+    defer let gpu_mapped = resident.map(map).unwrap()
+    defer let gpu_zip = gpu_mapped.zip_with(resident, zip).unwrap()
+    defer let host_zip = host_mapped.zip_with(host, zip).unwrap()
+    defer let actual = download(gpu_zip).unwrap()
+    testing.assert_eq(actual.as_slice(), host_zip.values(), "same-type device map or zip changed the scalar computation")
+}
+
+test "GPU generic tensor maps and zips admit integer and Boolean callbacks" {
+    defer let device = compiled_test_device()?
+    same_type_parity(device, [UInt32(0), 7, UInt32.max].as_slice(), mark_u32, zip_u32)?
+    same_type_parity(device, [Int32.min, -2, Int32.max].as_slice(), mark_i32, zip_i32)?
+    same_type_parity(device, [true, false, true].as_slice(), mark_bool, zip_bool)?
+    let unavailable = native_wide_unavailable(device)
+    let unsigned_values = [UInt64(0), 7, UInt64.max]
+    let signed_values = [Int64.min, -2, Int64.max]
+    defer let wide = device.upload(unsigned_values.as_slice(), [unsigned_values.length()]).unwrap()
+    defer let signed = device.upload(signed_values.as_slice(), [signed_values.length()]).unwrap()
+    compare_wide_result(map(wide, mark_u64), wide.map(mark_u64), [UInt64(3), 7, UInt64.max].as_slice(), unavailable)?
+    compare_wide_result(zip_with(wide, wide, zip_u64), wide.zip_with(wide, zip_u64), unsigned_values.as_slice(), unavailable)?
+    compare_wide_result(map(signed, mark_i64), signed.map(mark_i64), [Int64(0), 0, Int64.max].as_slice(), unavailable)?
+    compare_wide_result(zip_with(signed, signed, zip_i64), signed.zip_with(signed, zip_i64), signed_values.as_slice(), unavailable)?
+    match wide.map(unsupported_wide_bits) {
+        Err(UnsupportedFunction) => .Ok(()),
+        Err(_) => testing.assert(false, "unsupported wide bitwise callback reported the wrong error"),
+        Ok(value) => {
+            value.release()
+            testing.assert(false, "unsupported wide bitwise callback was admitted")
+        },
+    }
+}
+
+fn native_wide_unavailable(device: Device) -> Bool {
+    match device.execution_identity() {
+        Some(identity) => identity.backend == .Metal,
+        None => false,
+    }
+}
+
+fn compare_wide_result[T: Element + Equatable + Debug](sink direct: Result[tensor.Vector[T, Storage[T]], GpuError], sink generic: Result[tensor.Vector[T, Storage[T]], GpuError], expected: mem.Slice[T], require_unavailable: Bool) -> Result[(), testing.Failure] where carries() {
+    match (direct, generic) {
+        (Ok(reference), Ok(result)) => {
+            defer let low = reference
+            defer let high = result
+            testing.assert(!require_unavailable, "wide callback unexpectedly acquired a native image")?
+            defer let low_values = download(low).unwrap()
+            defer let high_values = download(high).unwrap()
+            testing.assert_eq(low_values.as_slice(), expected, "direct wide callback changed scalar values")?
+            testing.assert_eq(high_values.as_slice(), expected, "generic wide callback changed scalar values")
+        },
+        (Err(Unavailable), Err(Unavailable)) => .Ok(()),
+        (left, right) => {
+            left.release()
+            right.release()
+            testing.assert(false, "wide generic and direct callbacks did not agree on admission")
+        },
+    }
+}
+
+fn gpu_encode_float(value: Float32) -> UInt32 where carries() {
+    value.to_bits()
+}
+
+fn gpu_combine_bits(left: UInt32, right: Float32) -> UInt32 where carries() {
+    left ^ right.to_bits()
+}
+
+fn gpu_combine_wide(left: UInt32, right: UInt64) -> UInt64 where carries() {
+    if left > 0 {
+        right
+    } else {
+        UInt64(0)
+    }
+}
+
+fn host_only_map(value: Float32) -> UInt32 where carries() {
+    io.eprintln("host-only callback: {value}")
+    value.to_bits()
+}
+
+fn unsafe_pair(left: Float32, right: UInt32) -> UInt32 where carries() {
+    UInt32(left) * 10 + right
+}
+
+fn typed_grid[S: tensor.TypedMapStorage[Float32, UInt32]](input: tensor.Vector[Float32, S]) -> Result[tensor.Vector[UInt32, S.MappedStore], S.Error] where S.MappedStore: tensor.Storage[UInt32], carries(.Ok: input) {
+    tensor.map_to(input, gpu_encode_float)
+}
+
+test "GPU typed tensor map and zip share an algorithm and preserve mixed resident output" {
+    defer let device = compiled_test_device()?
+    let source = [Float32(1.0), 2.0, 3.0]
+    let mask = [Float32(5.0), 6.0, 7.0]
+    defer let host = tensor.from_slice(source.as_slice(), [source.length()]).unwrap()
+    defer let resident = device.upload(source.as_slice(), [source.length()]).unwrap()
+    defer let host_bits = typed_grid(host).unwrap()
+    defer let device_bits = typed_grid(resident).unwrap()
+    defer let host_mask = tensor.from_slice(mask.as_slice(), [mask.length()]).unwrap()
+    defer let device_mask = device.upload(mask.as_slice(), [mask.length()]).unwrap()
+    defer let reference = tensor.zip_to(host_bits, host_mask, gpu_combine_bits).unwrap()
+    defer let actual = tensor.zip_to(device_bits, device_mask, gpu_combine_bits).unwrap()
+    defer let downloaded = download(actual).unwrap()
+    testing.assert_eq(actual.dimensions(), reference.dimensions(), "mixed map or zip changed the result shape")?
+    testing.assert_eq(downloaded.as_slice(), reference.values(), "mixed CPU/GPU typed values differ")?
+    match tensor.map_to(resident, host_only_map) {
+        Err(UnsupportedFunction) => {},
+        Err(_) => return testing.assert(false, "unsupported typed map returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "host-only typed callback was admitted")
+        },
+    }
+    match tensor.zip_to(resident, device_bits, unsafe_pair) {
+        Err(UnsupportedFunction) => {},
+        Err(_) => return testing.assert(false, "unsupported typed zip returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "unsafe typed zip was admitted")
+        },
+    }
+    defer let foreign = Device.open().unwrap()
+    defer let foreign_mask = foreign.upload(mask.as_slice(), [mask.length()]).unwrap()
+    match tensor.zip_to(device_bits, foreign_mask, gpu_combine_bits) {
+        Err(_) => {},
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "typed zip accepted a foreign device")
+        },
+    }
+    defer let short_mask = device.upload([Float32(5.0), 6.0].as_slice(), [UInt64(2)]).unwrap()
+    match tensor.zip_to(device_bits, short_mask, gpu_combine_bits) {
+        Err(Shape) => {},
+        Err(_) => return testing.assert(false, "wrong typed zip extent reported the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "typed zip accepted mismatched dimensions")
+        },
+    }
+    let wide_values = [UInt64(5), 6, 7]
+    defer let host_wide = tensor.from_slice_typed(wide_values.as_slice(), [wide_values.length()]).unwrap()
+    defer let device_wide = device.upload(wide_values.as_slice(), [wide_values.length()]).unwrap()
+    defer let expected_wide = tensor.zip_to(host_bits, host_wide, gpu_combine_wide).unwrap()
+    compare_wide_result(
+        zip_with(device_bits, device_wide, gpu_combine_wide),
+        tensor.zip_to(device_bits, device_wide, gpu_combine_wide),
+        expected_wide.values(),
+        native_wide_unavailable(device),
+    )
+}
+
+fn finite_float_element(value: Float32) -> Bool where carries() {
+    value.is_finite()
+}
+
+test "GPU finite scalar predicate retains resident Boolean results across IEEE boundaries" {
+    defer let device = compiled_test_device()?
+    let values = [Float32.from_bits(0), Float32.from_bits(2147483648), Float32.from_bits(1), Float32.from_bits(2147483649), Float32.from_bits(8388608), Float32.from_bits(2139095039), Float32.from_bits(4286578687), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2139095041), Float32.from_bits(4286578689), Float32.from_bits(2143289349), Float32.from_bits(4290772997)]
+    let expected = [true, true, true, true, true, true, true, false, false, false, false, false, false]
+    defer let resident = device.upload(values.as_slice(), [values.length()]).unwrap()
+    defer let result = tensor.map_to(resident, finite_float_element).unwrap()
+    testing.assert_eq(result.dimensions(), [values.length()], "finite predicate changed shape")?
+    defer let observed = download(result).unwrap()
+    testing.assert_eq(observed.as_slice(), expected.as_slice(), "device finiteness differs from IEEE representation")
+}

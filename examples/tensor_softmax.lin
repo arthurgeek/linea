@@ -1,0 +1,66 @@
+// Normalize rows of logits into distributions with a shared CPU and GPU algorithm.
+import std.cli
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.tensor
+import std.tensor.execution
+import std.testing
+
+@derive(Display, Release, From[execution.ExecutionError], From[io.IoError])
+enum SoftmaxError {
+    Execution(execution.ExecutionError),
+    Output(io.IoError),
+}
+
+fn class_probabilities[D: tensor.AllocationDomain](domain: D) -> Result[tensor.Matrix[Float32, D.Store], D.Store.Error] where D.Store: tensor.SoftmaxStorage[Float32], carries(.Ok: domain) {
+    defer let logits = tensor.matrix_in(domain, [[Float32(1000.0), 1001.0, 999.0], [20.0, 20.0, 20.0]])?
+    logits.softmax(axis: 1)
+}
+
+fn main() -> Result[UInt8, SoftmaxError] {
+    defer var command = cli.Command.new("tensor_softmax", "Normalize class logits on the selected execution device.")
+    &command.option("device", "--device", "Execution device (cpu, gpu, metal, vulkan, auto)", default: .Some("cpu"))
+    let args = env.args()
+    defer let matches = command.parse_args(args) else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if matches.is_help() {
+        return .Ok(command.print_help(borrow matches))
+    }
+    let request = matches.get[execution.DeviceRequest]("device") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    defer let context = execution.Context.open(request)?
+    defer let logits = context.matrix([[Float32(1000.0), 1001.0, 999.0], [20.0, 20.0, 20.0]])?
+    defer let probabilities = logits.softmax(axis: 1)?
+    let values = probabilities.to_array()?
+    io.println("Class probabilities: [{values[0][0]}, {values[0][1]}, {values[0][2]}]")?
+    io.println("Equal logits: [{values[1][0]}, {values[1][1]}, {values[1][2]}]")?
+    .Ok(0)
+}
+
+test "example ranks the strongest class first and leaves a tied row tied" {
+    defer let probabilities = class_probabilities(mem.system()).unwrap()
+    let values = probabilities.values()
+    testing.assert(values[1] > values[0] && values[1] > values[2], "class 1 should rank first")?
+    testing.assert(values[3] == values[4] && values[4] == values[5], "the equal-logit row should tie")?
+}
+
+test "GPU softmax reproduces host class probabilities" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer let cpu = class_probabilities(mem.system()).unwrap()
+    defer let resident = class_probabilities(device).unwrap()
+    defer let actual = gpu.download(resident).unwrap()
+    let expected = cpu.values()
+    testing.assert_eq(resident.dimensions(), cpu.dimensions(), "the resident shape differs")?
+    for index in UInt64(0)..expected.length() {
+        testing.assert_eq(actual[index].to_bits(), expected[index].to_bits(), "the resident class probability differs")?
+    }
+    .Ok(())
+}

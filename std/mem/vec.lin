@@ -792,7 +792,7 @@ impl[T, A: Allocator] Vec[T, A] {
     }
 
     // Allocate exactly the requested capacity without exposing uninitialized slots.
-    fn allocate(allocator: A, count: UInt64) -> Result[Self, Oom] where carries(.Ok: allocator) {
+    internal fn allocate(allocator: A, count: UInt64) -> Result[Self, Oom] where carries(.Ok: allocator) {
         if count == 0 {
             return .Ok(Vec.new_in(allocator))
         }
@@ -1660,6 +1660,65 @@ impl[T, A: Allocator] Index[UInt64] for Vec[T, A] {
 fn push_element(inout values: Vec[VecTestElement], number: UInt64, log: Buffer[SystemAllocator]) where retains(values: borrow log) {
     let element = VecTestElement { value = number, log = borrow log }
     &values.push(element).unwrap()
+}
+
+// Float32 has a valid scalar representation for every stored word. The
+// allocator initializes every backing byte, and a truncated tail can contain
+// earlier valid float words. Only trusted numerical producers may lend this
+// region before publication; they initialize every offered element on success.
+impl[A: Allocator] Vec[Float32, A] {
+    internal fn initialize_reserved_tail[F: inout fn(prefix: Slice[Float32], inout tail: View[Float32]) -> Result[(), Oom]](inout self: Self, count: UInt64, inout body: F) -> Result[(), Oom] where carries() {
+        if count > self.spare_capacity() {
+            return .Err(.Exhausted)
+        }
+        let live = self.len
+        let shape: SlotType[Float32] = .Type
+        let start = self.storage.address_at(live * slot_stride(shape))
+        let prefix = self.as_slice()
+        var tail: View[Float32] = .{ at = start, len = count, carried = .{} }
+        &body(prefix, &tail)?
+        self.len = live + count
+        .Ok(())
+    }
+}
+
+test "reserved float tail publishes only after a successful fill" {
+    defer let allocator = TestAllocator.open(system()).unwrap()
+    defer var values: Vec[Float32, TestHandle[SystemAllocator]] = Vec.new_in(allocator.handle())
+    var empty = inout [] |prefix: Slice[Float32], inout tail: View[Float32]| -> Result[(), Oom] {
+        if prefix.length() != 0 || tail.length() != 0 {
+            return .Err(.Exhausted)
+        }
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(0, &empty).unwrap()
+    testing.assert_eq(allocator.attempts(), UInt64(0), "empty initialization allocated storage")?
+    &values.reserve(6).unwrap()
+    &values.push(2.0).unwrap()
+    &values.push(9.0).unwrap()
+    &values.push(11.0).unwrap()
+    &values.truncate(1)
+    let attempts = allocator.attempts()
+    var refuse = inout [] |prefix: Slice[Float32], inout tail: View[Float32]| -> Result[(), Oom] {
+        tail[0] = prefix[0] * 5.0
+        .Err(.Exhausted)
+    }
+    testing.assert(&values.initialize_reserved_tail(2, &refuse).is_err(), "a rejected fill published its tail")?
+    testing.assert_eq(values.as_slice(), [Float32(2.0)].as_slice(), "failed fill changed the live prefix")?
+    var fill = inout [] |prefix: Slice[Float32], inout tail: View[Float32]| -> Result[(), Oom] {
+        for index in UInt64(0)..tail.length() {
+            tail[index] = prefix[0] + Float32(index)
+        }
+        .Ok(())
+    }
+    &values.initialize_reserved_tail(2, &fill).unwrap()
+    testing.assert_eq(values.as_slice(), [Float32(2.0), 2.0, 3.0].as_slice(), "retry used stale tail words")?
+    let beyond = values.spare_capacity() + 1
+    testing.assert(&values.initialize_reserved_tail(beyond, &fill).is_err(), "fill exceeded reserved capacity")?
+    testing.assert_eq(values.length(), UInt64(3), "capacity refusal changed the live length")?
+    &values.initialize_reserved_tail(0, &fill).unwrap()
+    testing.assert_eq(allocator.attempts(), attempts, "reserved tail allocated storage")?
+    testing.assert_eq(allocator.outstanding(), UInt64(1), "reserved tail lost its allocation")
 }
 
 impl[T: Release, A: Allocator] Vec[T, A] {

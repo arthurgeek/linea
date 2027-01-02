@@ -97,10 +97,14 @@ receiver and the arguments have settled what they settle, a side that still
 holds a type parameter of the callee is matched structurally against the other
 side's settled type, and the parameters it holds are settled from it. So
 `fn unzip[L, R](sink self) where Self.Iter.Item == (L, R)` settles `L` and `R`
-from the receiver's items, and `pairs.map(f).unzip()` needs no annotation. A
-settling the call's expected type also makes must agree, as any two settlings
-of one parameter must. A parameter neither side can settle is `[T-Infer]`, as
-today.
+from the receiver's items, and `pairs.map(f).unzip()` needs no annotation.
+An operation on a generic implementation reads its equality through the
+receiver's settled implementation arguments as well as its own; an applied
+trait operation reads it at its selected trait arguments. This includes
+length parameters inside a constructed type. A known projection's type does
+not identify its receiver. The call's expected type must agree with any
+other settling of the same parameter. A parameter neither side can settle is
+`[T-Infer]`, as today.
 
 **Implementation selection.** An implementation's equality restricts the
 instantiations it serves, as its bounds do (ADR 0107): a key whose sides differ

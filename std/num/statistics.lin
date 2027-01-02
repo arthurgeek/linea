@@ -1,0 +1,242 @@
+import std.mem
+import std.testing
+
+test "online moments distinguish sample and population variance" {
+    var m = Moments.new()
+    testing.assert(m.sample_variance().is_none(), "empty")?
+    testing.assert(m.population_variance().is_none(), "empty population")?
+    &m.add(1000000001.0)
+    testing.assert(m.sample_variance().is_none(), "singleton")?
+    testing.assert_eq(m.population_variance().unwrap(), 0.0, "singleton population")?
+    &m.add(1000000002.0)
+    &m.add(1000000003.0)
+    testing.assert_eq(m.mean(), 1000000002.0, "mean")?
+    testing.assert_eq(m.population_variance().unwrap(), 2.0 / 3.0, "population variance")?
+    testing.assert_eq(m.sample_variance().unwrap(), 1.0, "sample variance")?
+    var nonfinite = Moments.new()
+    &nonfinite.add(1.0 / 0.0)
+    testing.assert(nonfinite.population_variance().unwrap().is_nan(), "nonfinite observation propagated")
+}
+
+// Welford's recurrence avoids subtracting two large raw moments.
+@(opaque, copyable)
+struct Moments {
+    n: UInt64,
+    average: Float64,
+    squares: Float64,
+}
+
+impl Moments {
+    pub fn new() -> Self {
+        .{ n = 0, average = 0.0, squares = 0.0 }
+    }
+
+    pub fn add(inout self: Self, value: Float64) {
+        self.n += 1
+        let (average, delta) = centered_mean_step(value, self.average, self.n)
+        self.average = average
+        self.squares += delta * (value - average)
+    }
+
+    pub fn count(self: Self) -> UInt64 {
+        self.n
+    }
+
+    pub fn mean(self: Self) -> Float64 {
+        self.average
+    }
+
+    /// Divide by the number of observations. The empty population has
+    /// no variance, while one finite observation has zero variance.
+    pub fn population_variance(self: Self) -> Option[Float64] {
+        if self.n == 0 {
+            return .None
+        }
+        .Some(self.squares / Float64(self.n))
+    }
+
+    pub fn sample_variance(self: Self) -> Option[Float64] {
+        if self.n < 2 {
+            return .None
+        }
+        .Some(self.squares / Float64(self.n - 1))
+    }
+}
+
+// Shared Welford mean update. Return the old deviation so paired and
+// ordinary moments can use the same ordered centered recurrence.
+fn centered_mean_step(value: Float64, prior: Float64, count: UInt64) -> (Float64, Float64) {
+    let delta = value - prior
+    (prior + delta / Float64(count), delta)
+}
+
+@(copyable, derive(Display, Debug, Release, Equatable))
+pub enum StatisticsError {
+    Shape,
+    Range,
+    Nonfinite,
+    Distribution,
+}
+
+/// Pool paired observations, centering each row independently for the
+/// population variances and signed covariance. Uncentered energy and dot
+/// product describe the RMS ratio and cosine. Float32 inputs are promoted
+/// before multiplication, as in the scientific residual-branch oracle.
+@(opaque, copyable)
+struct PairedRows {
+    count: UInt64,
+    left_energy: Float64,
+    right_energy: Float64,
+    dot: Float64,
+    left_centered: Float64,
+    right_centered: Float64,
+    cross: Float64,
+}
+
+@(copyable, derive(Debug))
+pub struct PairedRowSummary {
+    left_rms: Float64,
+    right_rms: Float64,
+    left_variance: Float64,
+    right_variance: Float64,
+    covariance: Float64,
+    rms_ratio: Option[Float64],
+    cosine: Option[Float64],
+}
+
+impl PairedRows {
+    /// Combine device-reduced rows using the same final normalization as
+    /// include. Centered products are sums within rows, never across rows.
+    internal fn from_totals(count: UInt64, energies: [Float64; 3], centered: [Float64; 3]) -> Self {
+        .{
+            count,
+            left_energy = energies[0],
+            right_energy = energies[1],
+            dot = energies[2],
+            left_centered = centered[0],
+            right_centered = centered[1],
+            cross = centered[2],
+        }
+    }
+
+    pub fn new() -> Self {
+        .{ count = 0, left_energy = 0.0, right_energy = 0.0, dot = 0.0, left_centered = 0.0, right_centered = 0.0, cross = 0.0 }
+    }
+
+    /// Reject empty/mismatched rows, overflowing element counts, and any
+    /// nonfinite observation without publishing a partial row. The row
+    /// width can vary; aggregate results are weighted by element count.
+    pub fn include(inout self: Self, left: mem.Slice[Float32], right: mem.Slice[Float32]) -> Result[(), StatisticsError] {
+        let width = left.length()
+        if width == 0 || right.length() != width {
+            return .Err(.Shape)
+        }
+        if width > UInt64.max - self.count {
+            return .Err(.Range)
+        }
+        // Snapshot scalar fields individually. The original row accumulator
+        // remains live and unchanged if a later observation is refused.
+        var next: Self = .{
+            count = self.count,
+            left_energy = self.left_energy,
+            right_energy = self.right_energy,
+            dot = self.dot,
+            left_centered = self.left_centered,
+            right_centered = self.right_centered,
+            cross = self.cross,
+        }
+        var mean_x = Float64(0.0)
+        var mean_y = Float64(0.0)
+        for i in UInt64(0)..width {
+            let x = Float64(left[i])
+            let y = Float64(right[i])
+            if !x.is_finite() || !y.is_finite() {
+                return .Err(.Nonfinite)
+            }
+            next.left_energy += x * x
+            next.right_energy += y * y
+            next.dot += x * y
+            let (average_x, dx) = centered_mean_step(x, mean_x, i + 1)
+            let (average_y, dy) = centered_mean_step(y, mean_y, i + 1)
+            mean_x = average_x
+            mean_y = average_y
+            next.left_centered += dx * (x - mean_x)
+            next.right_centered += dy * (y - mean_y)
+            next.cross += dx * (y - mean_y)
+        }
+        next.count += width
+        self = next
+        .Ok(())
+    }
+
+    pub fn count(self: Self) -> UInt64 {
+        self.count
+    }
+
+    /// Unnormalized sums for combining exact and device-reduced rows.
+    internal fn totals(self: Self) -> ([Float64; 3], [Float64; 3]) {
+        ([self.left_energy, self.right_energy, self.dot], [self.left_centered, self.right_centered, self.cross])
+    }
+
+    /// No population answer before observations. A zero right energy has
+    /// no RMS ratio; either zero energy makes an uncentered cosine undefined.
+    pub fn summary(self: Self) -> Option[PairedRowSummary] {
+        if self.count == 0 {
+            return .None
+        }
+        let n = Float64(self.count)
+        .Some(
+            .{
+                left_rms = (self.left_energy / n).sqrt(),
+                right_rms = (self.right_energy / n).sqrt(),
+                left_variance = self.left_centered / n,
+                right_variance = self.right_centered / n,
+                covariance = self.cross / n,
+                rms_ratio = if self.right_energy > 0.0 {
+                    .Some((self.left_energy / self.right_energy).sqrt())
+                } else {
+                    .None
+                },
+                cosine = if self.left_energy > 0.0 && self.right_energy > 0.0 {
+                    .Some(self.dot / (self.left_energy * self.right_energy).sqrt())
+                } else {
+                    .None
+                },
+            },
+        )
+    }
+}
+
+test "paired rows preserve residual energy and signed independently centered covariance" {
+    var stats = PairedRows.new()
+    testing.assert(stats.summary().is_none(), "empty population")?
+    &stats.include([Float32(1.0), 3.0].as_slice(), [Float32(2.0), 6.0].as_slice()).unwrap()
+    let first = stats.summary().unwrap()
+    testing.assert_eq(first.left_rms, Float64(5.0).sqrt(), "uncentered residual RMS")?
+    testing.assert_eq(first.right_rms, Float64(20.0).sqrt(), "uncentered branch RMS")?
+    testing.assert_eq(first.left_variance, Float64(1.0), "residual variance")?
+    testing.assert_eq(first.right_variance, Float64(4.0), "branch variance")?
+    testing.assert_eq(first.covariance, Float64(2.0), "reinforcement")?
+    testing.assert_eq(first.rms_ratio, .Some(Float64(0.5)), "residual over branch")?
+    testing.assert_eq(first.cosine, .Some(Float64(1.0)), "parallel")?
+    &stats.include([Float32(3.0), 5.0].as_slice(), [Float32(-6.0), -10.0].as_slice()).unwrap()
+    testing.assert_eq(stats.summary().unwrap().covariance, Float64(0.0), "center each row independently")?
+    var cancel = PairedRows.new()
+    &cancel.include([Float32(-1.0), 1.0].as_slice(), [Float32(1.0), -1.0].as_slice()).unwrap()
+    testing.assert_eq(cancel.summary().unwrap().cosine, .Some(Float64(-1.0)), "opposed")?
+    testing.assert_eq(cancel.summary().unwrap().covariance, Float64(-1.0), "signed cancellation")
+}
+
+test "paired rows refuse nonfinite and mismatched observations without partial publication" {
+    var stats = PairedRows.new()
+    &stats.include([Float32(100000000.0), 100000008.0].as_slice(), [Float32(0.0), 0.0].as_slice()).unwrap()
+    let prior = stats.summary().unwrap()
+    testing.assert_eq(prior.left_variance, Float64(16.0), "large offset preserved")?
+    testing.assert(prior.rms_ratio.is_none() && prior.cosine.is_none(), "undefined zero-energy ratios")?
+    testing.assert_eq(&stats.include([Float32(1.0), Float32(0.0) / 0.0].as_slice(), [Float32(1.0), 2.0].as_slice()), .Err(StatisticsError.Nonfinite), "nonfinite refusal")?
+    testing.assert_eq(&stats.include([Float32(1.0)].as_slice(), [Float32(1.0), 2.0].as_slice()), .Err(StatisticsError.Shape), "shape refusal")?
+    testing.assert_eq(stats.count(), UInt64(2), "refusal changed count")?
+    testing.assert_eq(stats.summary().unwrap().left_rms, prior.left_rms, "refusal changed energy")?
+    stats.count = UInt64.max
+    testing.assert_eq(&stats.include([Float32(1.0)].as_slice(), [Float32(1.0)].as_slice()), .Err(StatisticsError.Range), "count overflow")
+}

@@ -1,0 +1,406 @@
+import std.gpu
+import std.json
+import std.mem
+import std.tensor
+import std.task
+import std.testing
+
+/// Number of samples in a physical batch and in one optimizer update.
+/// Both are positive, and every contributing batch has the same size.
+@(opaque, copyable, derive(Release, Equatable, json.Encode))
+struct BatchGeometry {
+    physical: UInt64,
+    effective: UInt64,
+}
+
+impl BatchGeometry {
+    pub fn new(physical: UInt64, effective: UInt64) -> Option[Self] {
+        if physical == 0 || effective == 0 || effective % physical != 0 {
+            return .None
+        }
+        .Some(.{ physical, effective })
+    }
+
+    pub fn from_microbatches(physical: UInt64, microbatches: UInt64) -> Option[Self] {
+        if physical == 0 || microbatches == 0 || microbatches > UInt64.max / physical {
+            return .None
+        }
+        .Some(.{ physical, effective = physical * microbatches })
+    }
+
+    pub fn physical(self: Self) -> UInt64 {
+        self.physical
+    }
+
+    pub fn effective(self: Self) -> UInt64 {
+        self.effective
+    }
+
+    pub fn microbatches(self: Self) -> UInt64 {
+        self.effective / self.physical
+    }
+}
+
+// The ordinary constructor validates the wire values before a batch
+// can enter either the training or the weights-only metadata.
+impl[A: Allocator] json.Decode[A] for BatchGeometry {
+    fn decode[B: Allocator](value: json.Value[B], allocator: A) -> Result[Self, json.DecodeError[A]] {
+        defer var fields = json.ObjectDecoder.open_in(allocator, value)?
+        let physical: UInt64 = &fields.field(value, "physical")?
+        let effective: UInt64 = &fields.field(value, "effective")?
+        fields.finish(value)?
+        let batch = BatchGeometry.new(physical, effective) else {
+            return .Err(json.DecodeError.failure_in(allocator, .InvalidValue))
+        }
+        .Ok(batch)
+    }
+
+    fn missing(allocator: A) -> Result[Self, json.DecodeError[A]] {
+        .Err(json.DecodeError.failure_in(allocator, .MissingField))
+    }
+}
+
+test "archived batch geometry preserves accumulation and refuses invalid counts" {
+    let batch = BatchGeometry.new(8, 64).unwrap()
+    defer var encoded = String.new()
+    json.encode(&encoded, batch).unwrap()
+    testing.assert(json.decode[BatchGeometry](encoded.view()).unwrap() == batch, "batch changed after round trip")?
+    for invalid in [r#"{"physical":0,"effective":64}"#, r#"{"physical":8,"effective":0}"#, r#"{"physical":12,"effective":64}"#, r#"{"physical":8}"#] {
+        defer let outcome = json.decode[BatchGeometry](invalid)
+        testing.assert(outcome.is_err(), "invalid batch geometry was accepted")?
+    }
+    .Ok(())
+}
+
+test "indexed geometry requires whole batches and a representable effective count" {
+    testing.assert(BatchGeometry.new(0, 64).is_none(), "zero physical samples")?
+    testing.assert(BatchGeometry.new(8, 0).is_none(), "zero effective samples")?
+    testing.assert(BatchGeometry.new(8, 33).is_none(), "fractional accumulation")?
+    testing.assert(BatchGeometry.from_microbatches(UInt64.max, 2).is_none(), "overflowed effective count")?
+    let batch = BatchGeometry.from_microbatches(8, 8).unwrap()
+    testing.assert_eq(batch.effective(), UInt64(64), "effective size")?
+    testing.assert_eq(batch.microbatches(), UInt64(8), "accumulation count")
+}
+
+/// An indexed training segment publishes weights and, when requested,
+/// synchronized optimizer state. Weights-only execution settles the optimizer
+/// without downloading device moments.
+@(opaque, derive(Release))
+struct IndexedFit {
+    parameters: Parameters,
+    optimizer: Option[ModelOptimizer],
+}
+
+impl IndexedFit {
+    pub fn into_parts(sink self: Self) -> (Parameters, Option[ModelOptimizer]) {
+        let IndexedFit { parameters, optimizer } = self
+        (parameters, optimizer)
+    }
+
+    /// Continue training from a segment that exported its optimizer moments.
+    pub fn into_trainer(sink self: Self) -> Result[SupervisedTrainer, TrainingError] {
+        let (parameters, saved) = self.into_parts()
+        defer let model = parameters
+        let optimizer = saved else {
+            return .Err(.InvalidState)
+        }
+        SupervisedTrainer.restore(model, optimizer)
+    }
+}
+
+impl SupervisedTrainer {
+    /// Train a fixed-geometry indexed model, such as an embedding classifier.
+    /// The sampler fills reusable index and label buffers. The recording must
+    /// have invariant geometry and operations across updates; only the sample,
+    /// labels and recorded dropout addresses may vary. Its update argument is
+    /// the one-based global optimizer clock; a resident plan records at the
+    /// first update and derives relative dropout offsets from the fixed
+    /// number of independent samples per update.
+    ///
+    /// The progress callback observes completed updates on either backend.
+    /// Refusal settles the owned segment on either backend.
+    pub fn fit_indexed[
+        E: Owned + Release + From[TrainingError],
+        S: inout fn(offset: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
+        F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: graph),
+        O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
+    ](sink self: Self, index_count: UInt64, label_count: UInt64, samples: UInt64, inout sample: S, inout forward: F, inout progress: O, updates: UInt64, device: Option[gpu.Device], export_moments: Bool = true, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled) -> Result[IndexedFit, E] {
+        self.fit_indexed_accumulated(
+            index_count,
+            label_count,
+            samples,
+            microbatches: 1,
+            sample: inout [inout sample] |offset, _microbatch, inout ids, inout targets| -> Result[(), E] {
+                &sample(offset, &ids, &targets)
+            },
+            forward: inout [inout forward] |inout graph, bindings, ids, targets, update, _microbatch| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+                let recorded = &forward(&graph, bindings, ids, targets, update)?
+                .Ok(graph.wrap(graph.node_id(recorded)?))
+            },
+            progress: &progress,
+            updates: updates,
+            device: device,
+            export_moments: export_moments,
+            numerics: numerics,
+            matrix_arithmetic: matrix_arithmetic,
+            workers: workers,
+            clipping: clipping,
+            replay_depth: 1,
+        )
+    }
+
+    /// Validate independently supplied counts before entering the shared
+    /// checked-batch training path.
+    pub fn fit_decoder[
+        E: Owned + Release + From[TrainingError],
+        S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
+        O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
+    ](sink self: Self, decoder: CausalDecoder, physical: UInt64, effective: UInt64, dropout: tensor.Dropout, seed: UInt64, inout sample: S, inout progress: O, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[Self, E] {
+        defer let session = self
+        let batch = BatchGeometry.new(physical, effective) else {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        session.fit_decoder_batch(decoder, batch, dropout, seed, &sample, &progress, updates, device, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)
+    }
+
+    /// Train the same causal decoder used for inference. The sampler fills
+    /// one physical window batch per call. The optimizer clock determines
+    /// dropout addresses, including after a checkpoint restore.
+    pub fn fit_decoder_batch[
+        E: Owned + Release + From[TrainingError],
+        S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
+        O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
+    ](sink self: Self, decoder: CausalDecoder, batch: BatchGeometry, dropout: tensor.Dropout, seed: UInt64, inout sample: S, inout progress: O, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[Self, E] {
+        var observer = NoGradientObservation {}
+        self.fit_decoder_observed(decoder, batch, dropout, seed, &sample, &progress, &observer, updates, device, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)
+    }
+
+    /// Supply an observer for pre-clip gradient norms after successful updates.
+    pub fn fit_decoder_observed[
+        E: Owned + Release + From[TrainingError],
+        S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
+        O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
+        T: GradientObservation,
+    ](sink self: Self, decoder: CausalDecoder, batch: BatchGeometry, dropout: tensor.Dropout, seed: UInt64, inout sample: S, inout progress: O, inout observer: T, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[Self, E] {
+        if updates == 0 {
+            return .Ok(self)
+        }
+        var scope = TrainingScope.new()
+        defer var active = self.prepare_decoder(&scope, decoder, batch, dropout, seed, updates, device, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth).map_err(|sink error| E.from(error))?
+        for offset in UInt64(0)..updates {
+            let loss = &active.step_accumulated(&sample, &observer)?
+            &progress(offset, loss, active.clip_multiplier())?
+        }
+        let fitted = active.finish().map_err(|sink error| E.from(error))?
+        fitted.into_trainer().map_err(|sink error| E.from(error))
+    }
+
+    /// Prepare a decoder once for a segment with explicit update boundaries.
+    /// The update limit checks the dropout stream before the first step.
+    pub fn prepare_decoder(sink self: Self, inout scope: TrainingScope, decoder: CausalDecoder, batch: BatchGeometry, dropout: tensor.Dropout, seed: UInt64, updates: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[IndexedTrainingSession, TrainingError] where borrows(scope, device), carries(.Ok: scope) {
+        defer let session = self
+        let physical = batch.physical()
+        let effective = batch.effective()
+        let dimensions = decoder.dimensions()
+        let rows = tensor.element_count([physical, dimensions.context]) else {
+            return .Err(.InvalidState)
+        }
+        let states = session.optimizer_state().states()
+        if states.length() == 0 || updates > UInt64.max - states[0].steps() {
+            return .Err(.InvalidState)
+        }
+        // Check the last requested window before admitting the first update.
+        // A stream that would overflow partway through cannot publish a prefix.
+        let last = states[0].steps() + updates
+        if updates != 0 && DecoderDropout.new(dimensions, dropout, seed, effective, last, effective - physical, physical).is_none() {
+            return .Err(.InvalidState)
+        }
+        let held = borrow decoder
+        var forward = inout [held, physical, effective, seed, dropout] |inout graph: Graph, bindings: ParameterBindings, ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64, microbatch: UInt64| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            let keys = DecoderDropout.new(held.dimensions(), dropout, seed, effective, update, microbatch * physical, physical) else {
+                return .Err(.Shape)
+            }
+            held.loss(&graph, bindings, ids, targets, physical, keys)
+        }
+        var prepared = session.prepare_indexed_accumulated(&scope, device, rows, rows, physical, batch.microbatches(), &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)?
+        prepared.last = last
+        .Ok(prepared)
+    }
+
+    /// Fit an indexed model using one prepared recording and one update per
+    /// effective batch. Every physical batch is sampled in logical order;
+    /// progress observes only complete optimizer updates on either backend.
+    pub fn fit_indexed_accumulated[
+        E: Owned + Release + From[TrainingError],
+        S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
+        F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64, microbatch: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: graph),
+        O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
+    ](sink self: Self, index_count: UInt64, label_count: UInt64, samples: UInt64, microbatches: UInt64, inout sample: S, inout forward: F, inout progress: O, updates: UInt64, device: Option[gpu.Device], export_moments: Bool = true, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[IndexedFit, E] {
+        var observer = NoGradientObservation {}
+        self.fit_indexed_observed(index_count, label_count, samples, microbatches, &sample, &forward, &progress, &observer, updates, device, export_moments: export_moments, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth)
+    }
+
+    fn fit_indexed_observed[
+        E: Owned + Release + From[TrainingError],
+        S: inout fn(offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[(), E],
+        F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], update: UInt64, microbatch: UInt64) -> Result[Value, tensor.GradientError] where carries(.Ok: graph),
+        O: inout fn(offset: UInt64, loss: Float32, multiplier: Float64) -> Result[(), E],
+        T: GradientObservation,
+    ](sink self: Self, index_count: UInt64, label_count: UInt64, samples: UInt64, microbatches: UInt64, inout sample: S, inout forward: F, inout progress: O, inout observer: T, updates: UInt64, device: Option[gpu.Device], export_moments: Bool = true, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, clipping: GradientClipping = .Disabled, replay_depth: UInt64 = 2) -> Result[IndexedFit, E] {
+        let SupervisedTrainer { model, optimizer } = self
+        defer var parameters = model
+        defer var states = optimizer
+        let batch = BatchGeometry.from_microbatches(samples, microbatches) else {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        if index_count == 0 || label_count == 0 || microbatches > UInt64.max / label_count || replay_depth == 0 || replay_depth > 2 || parameters.length() == 0 || !states.matches_model(parameters) {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        let previous = states.states()[0].steps()
+        let effective = batch.effective()
+        if updates > UInt64.max - previous || (updates != 0 && updates - 1 > (UInt64.max - (effective - samples)) / effective) {
+            return .Err(E.from(TrainingError.InvalidState))
+        }
+        if updates != 0 {
+            let session = SupervisedTrainer { model = parameters, optimizer = states }
+            var scope = TrainingScope.new()
+            defer var prepared = session.prepare_indexed_accumulated(&scope, device, index_count, label_count, samples, microbatches, &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, clipping: clipping, replay_depth: replay_depth).map_err(|sink error| E.from(error))?
+            for offset in UInt64(0)..updates {
+                let value = &prepared.step_accumulated(&sample, &observer)?
+                &progress(offset, value, prepared.clip_multiplier())?
+            }
+            return prepared.finish(export_moments).map_err(|sink error| E.from(error))
+        }
+        let moments: Option[ModelOptimizer] = if export_moments {
+            .Some(states)
+        } else {
+            states.release()
+            .None
+        }
+        .Ok(.{ parameters, optimizer = moments })
+    }
+}
+
+fn indexed_fit_fixture(device: Option[gpu.Device], export_moments: Bool = true, invalid_second_batch: Bool = false) -> Result[IndexedFit, TrainingError] {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05, weight_decay: 0.0)?
+    defer var parameters = Parameters.new()
+    defer let layer = Embedding.new(&parameters.register_rows("embedding", [[Float32(0.1), -0.1], [0.2, -0.2], [-0.1, 0.1]], group)?)
+    let held = borrow layer
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], _update: UInt64| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let logits = held.forward(&graph, bindings, ids)?
+        &graph.cross_entropy(logits, targets)
+    }
+    var sample = inout [invalid_second_batch] |offset: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), FixedStepError] {
+        ids[0] = if offset == 0 {
+            0
+        } else {
+            2
+        }
+        ids[1] = 1
+        targets[0] = if offset == 0 {
+            1
+        } else {
+            0
+        }
+        targets[1] = 1
+        if invalid_second_batch && offset == 1 {
+            &targets.clear()
+        }
+        .Ok(())
+    }
+    var observed = UInt64(0)
+    var progress = inout [inout observed] |offset: UInt64, loss: Float32, multiplier: Float64| -> Result[(), FixedStepError] {
+        if offset != observed || !loss.is_finite() || multiplier != 1.0 {
+            return .Err(.Training(.InvalidState))
+        }
+        observed += 1
+        .Ok(())
+    }
+    let session = SupervisedTrainer.new(parameters)?
+    let fitted = session.fit_indexed(2, 2, 2, &sample, &forward, &progress, updates: 2, device: device, export_moments: export_moments) else |error| {
+        return match error { Training(reason) => .Err(reason) }
+    }
+    defer let result = fitted
+    if observed != 2 {
+        return .Err(.InvalidState)
+    }
+    .Ok(result)
+}
+
+test "indexed supervised fit shares sampled updates and complete state on CPU and GPU" {
+    defer let cpu_device: Option[gpu.Device] = .None
+    defer let cpu = indexed_fit_fixture(cpu_device).unwrap()
+    defer let weights_only = indexed_fit_fixture(cpu_device, export_moments: false).unwrap()
+    defer let refused_cpu = indexed_fit_fixture(cpu_device, invalid_second_batch: true)
+    testing.assert(refused_cpu.is_err(), "CPU accepted a changed label geometry")?
+    testing.assert(weights_only.optimizer.is_none(), "weight-only publication retained optimizer")?
+    testing.assert_eq(cpu.parameters.values(0).unwrap(), weights_only.parameters.values(0).unwrap(), "weight-only CPU training changed weights")?
+    defer let missing_moments = weights_only.into_trainer()
+    testing.assert(missing_moments.is_err(), "weight-only state resumed training")?
+    defer let device: Option[gpu.Device] = match gpu.Device.open() {
+        Ok(value) => .Some(value),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
+    }
+    defer let resident = indexed_fit_fixture(device).unwrap()
+    defer let resident_weights = indexed_fit_fixture(device, export_moments: false).unwrap()
+    defer let refused_gpu = indexed_fit_fixture(device, invalid_second_batch: true)
+    testing.assert(refused_gpu.is_err(), "device accepted a changed label geometry")?
+    testing.assert(resident_weights.optimizer.is_none(), "device weight-only publication retained optimizer")?
+    testing.assert_eq(resident.parameters.values(0).unwrap(), resident_weights.parameters.values(0).unwrap(), "device weight-only training changed weights")?
+    let (cpu_model, cpu_optimizer) = cpu.into_parts()
+    defer let expected = cpu_model
+    defer let expected_saved = cpu_optimizer.unwrap()
+    let (gpu_model, gpu_optimizer) = resident.into_parts()
+    defer let actual = gpu_model
+    defer let actual_saved = gpu_optimizer.unwrap()
+    let expected_state = borrow expected_saved.states()[0]
+    let actual_state = borrow actual_saved.states()[0]
+    testing.assert_eq(actual_state.steps(), UInt64(2), "indexed update clock")?
+    for index in UInt64(0)..6 {
+        testing.assert((expected.values(0).unwrap()[index] - actual.values(0).unwrap()[index]).abs() <= 0.00001, "indexed weights")?
+        testing.assert((expected_state.first_moment()[index] - actual_state.first_moment()[index]).abs() <= 0.00001, "indexed first moment")?
+        testing.assert((expected_state.second_moment()[index] - actual_state.second_moment()[index]).abs() <= 0.00001, "indexed second moment")?
+    }
+    .Ok(())
+}
+
+test "accumulated indexed fit publishes one progress event per effective update" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05, weight_decay: 0.0).unwrap()
+    var parameters = Parameters.new()
+    defer let layer = Embedding.new(&parameters.register_rows("embedding", [[Float32(0.1), -0.1], [0.2, -0.2], [-0.1, 0.1]], group).unwrap())
+    let held = borrow layer
+    var recordings = UInt64(0)
+    var forward = inout [held, inout recordings] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], targets: mem.Slice[UInt32], _update: UInt64, _microbatch: UInt64| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        recordings += 1
+        let logits = held.forward(&graph, bindings, ids)?
+        &graph.cross_entropy(logits, targets)
+    }
+    var sampled = UInt64(0)
+    var sample = inout [inout sampled] |offset: UInt64, microbatch: UInt64, inout ids: mem.Vec[UInt32], inout targets: mem.Vec[UInt32]| -> Result[(), FixedStepError] {
+        if offset * 2 + microbatch != sampled {
+            return .Err(.Training(.InvalidState))
+        }
+        ids[0] = UInt32(sampled % 3)
+        targets[0] = UInt32((sampled + 1) % 2)
+        sampled += 1
+        .Ok(())
+    }
+    var reported = UInt64(0)
+    var progress = inout [inout reported] |offset: UInt64, loss: Float32, _multiplier: Float64| -> Result[(), FixedStepError] {
+        if offset != reported || !loss.is_finite() {
+            return .Err(.Training(.InvalidState))
+        }
+        reported += 1
+        .Ok(())
+    }
+    let trainer = SupervisedTrainer.new(parameters).unwrap()
+    defer let device: Option[gpu.Device] = .None
+    defer let fitted = trainer.fit_indexed_accumulated(1, 1, 1, microbatches: 2, sample: &sample, forward: &forward, progress: &progress, updates: 2, device: device).unwrap()
+    testing.assert_eq(recordings, UInt64(1), "recorded once")?
+    testing.assert_eq(sampled, UInt64(4), "sampled every physical window")?
+    testing.assert_eq(reported, UInt64(2), "reported effective updates")?
+    defer let restored = fitted.into_trainer().unwrap()
+    let optimizer = restored.optimizer_state()
+    testing.assert_eq(optimizer.states()[0].steps(), UInt64(2), "optimizer advanced once per effective update")
+}

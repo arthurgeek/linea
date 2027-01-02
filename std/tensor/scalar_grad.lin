@@ -1,0 +1,271 @@
+import std.mem
+import std.testing
+
+use mem.ScalarRecordingFloat
+
+/// Evaluate and differentiate an ordinary unary Float32 or Float64 function
+/// made of constants, scalar locals, negation, addition, subtraction,
+/// multiplication and division, plus Float64 exp, ln and sqrt. The compiler
+/// selects a forward recording of the verified
+/// callable; the ordinary gradient tape supplies its value and pullback.
+/// Unsupported functions are refused before their body can execute.
+pub fn scalar_value_and_grad[T: GradientFloat + ScalarRecordingFloat + Owned + Shareable](body: fn(value: T) -> T where carries(), value: T, numerics: Numerics = .Accelerated) -> Result[(T, T), GradientError] {
+    let count = mem.scalar_recording_word(body, 0)
+    if count == 0 || count > (UInt64.max - 2) / 3 {
+        return .Err(.UnsupportedDerivative)
+    }
+    let root = mem.scalar_recording_word(body, 1)
+    if root >= count {
+        return .Err(.UnsupportedDerivative)
+    }
+
+    defer var tape: GradientTape[T, 0] = GradientTape.new(numerics: numerics)
+    let input = &tape.input_slice([copy(value)].as_slice(), [])?
+    for node in UInt64(1)..count {
+        let at = 2 + (node - 1) * 3
+        let opcode = mem.scalar_recording_word(body, at)
+        let first = mem.scalar_recording_word(body, at + 1)
+        let second = mem.scalar_recording_word(body, at + 2)
+        let recorded = if opcode == 1 {
+            &tape.input_slice([T.from_recording_bits(first)].as_slice(), [])?
+        } else if opcode >= 6 && opcode <= 9 {
+            if first >= node || second != 0 {
+                return .Err(.UnsupportedDerivative)
+            }
+            match opcode {
+                6 => &tape.map_with_derivative(first, recorded_negate[T])?,
+                7 => &tape.exp(first)?,
+                8 => &tape.ln(first)?,
+                9 => &tape.sqrt(first)?,
+                _ => return .Err(.UnsupportedDerivative),
+            }
+        } else {
+            if first >= node || second >= node {
+                return .Err(.UnsupportedDerivative)
+            }
+            let operation: GradientBinary = match opcode {
+                2 => .Add,
+                3 => .Subtract,
+                4 => .Multiply,
+                5 => .Divide,
+                _ => return .Err(.UnsupportedDerivative),
+            }
+            &tape.binary(first, second, operation)?
+        }
+        if recorded != node {
+            return .Err(.UnsupportedDerivative)
+        }
+    }
+    let result = copy(tape.value_slice(root, [])?[0])
+    defer let gradients = tape.backward(root)?
+    .Ok((result, copy(gradients.value_slice(input, [])?[0])))
+}
+
+/// Evaluate only the derivative of an admitted ordinary scalar function.
+pub fn scalar_grad[T: GradientFloat + ScalarRecordingFloat + Owned + Shareable](body: fn(value: T) -> T where carries(), value: T, numerics: Numerics = .Accelerated) -> Result[T, GradientError] {
+    let (primal, derivative) = scalar_value_and_grad(body, value, numerics)?
+    primal.release()
+    .Ok(derivative)
+}
+
+fn recorded_negate[T: GradientFloat + ScalarRecordingFloat](value: T) -> (T, T) where carries() {
+    (value.recording_negate(), T.gradient_one().recording_negate())
+}
+
+fn scalar_negate32(value: Float32) -> Float32 {
+    -value
+}
+
+fn scalar_negate64(value: Float64) -> Float64 {
+    -value
+}
+
+fn scalar_exp64(value: Float64) -> Float64 {
+    value.exp()
+}
+
+fn scalar_ln64(value: Float64) -> Float64 {
+    value.ln()
+}
+
+fn scalar_sqrt64(value: Float64) -> Float64 {
+    value.sqrt()
+}
+
+fn scalar_sin64(value: Float64) -> Float64 {
+    value.sin()
+}
+
+fn scalar_elementary_chain64(value: Float64) -> Float64 {
+    value.ln().exp().sqrt()
+}
+
+fn scalar_modified_exp64(value: Float64) -> Float64 {
+    (value + 1.0).exp()
+}
+
+// An arbitrary helper, even when pure, is outside the exact intrinsic
+// wrapper contract.
+fn scalar_calls_modified64(value: Float64) -> Float64 {
+    scalar_modified_exp64(value)
+}
+
+fn scalar_effect64(value: Float64) -> Float64 {
+    let _ = value
+    panic("unsupported scalar math wrapper called the original function")
+}
+
+fn scalar_calls_effect64(value: Float64) -> Float64 {
+    scalar_effect64(value)
+}
+
+fn scalar_square32(value: Float32) -> Float32 {
+    value * value
+}
+
+fn scalar_square64(value: Float64) -> Float64 {
+    value * value
+}
+
+fn scalar_zero_divide32(value: Float32) -> Float32 {
+    value / 0.0
+}
+
+fn scalar_zero_divide64(value: Float64) -> Float64 {
+    value / 0.0
+}
+
+fn scalar_chain64(value: Float64) -> Float64 {
+    let first = value + 2.0
+    var result = first * first
+    result = result / 4.0
+    result - value
+}
+
+fn scalar_constant(value: Float32) -> Float32 {
+    let _ = value
+    return -0.0
+}
+
+fn scalar_identity(value: Float32) -> Float32 {
+    value
+}
+
+fn scalar_branch(value: Float32) -> Float32 {
+    if value > 0.0 {
+        value * value
+    } else {
+        value
+    }
+}
+
+fn scalar_effect(value: Float32) -> Float32 {
+    let _ = value
+    panic("unsupported scalar recording called the original function")
+}
+
+test "ordinary scalar arithmetic records exact primal and repeated adjoints" {
+    for bits in [UInt32(0), 2147483648, 1, 2139095040, 4286578688, 2143289344] {
+        let input = Float32.from_bits(bits)
+        let (primal, _gradient) = scalar_value_and_grad(scalar_square32, input).unwrap()
+        testing.assert_eq(primal.to_bits(), scalar_square32(input).to_bits(), "Float32 square primal bits")?
+        let (negative, derivative) = scalar_value_and_grad(scalar_negate32, input).unwrap()
+        testing.assert_eq(negative.to_bits(), scalar_negate32(input).to_bits(), "Float32 negation primal bits")?
+        testing.assert_eq(derivative, Float32(-1.0), "Float32 negation derivative")?
+        let (quotient, _slope) = scalar_value_and_grad(scalar_zero_divide32, input).unwrap()
+        testing.assert_eq(quotient.to_bits(), scalar_zero_divide32(input).to_bits(), "Float32 division primal bits")?
+    }
+    for bits in [UInt64(0), 9223372036854775808, 1, 9218868437227405312, 18442240474082181120, 9221120237041090560] {
+        let input = Float64.from_bits(bits)
+        let (primal, _gradient) = scalar_value_and_grad(scalar_square64, input).unwrap()
+        testing.assert_eq(primal.to_bits(), scalar_square64(input).to_bits(), "Float64 square primal bits")?
+        let (negative, derivative) = scalar_value_and_grad(scalar_negate64, input).unwrap()
+        testing.assert_eq(negative.to_bits(), scalar_negate64(input).to_bits(), "Float64 negation primal bits")?
+        testing.assert_eq(derivative, Float64(-1.0), "Float64 negation derivative")?
+        let (quotient, _slope) = scalar_value_and_grad(scalar_zero_divide64, input).unwrap()
+        testing.assert_eq(quotient.to_bits(), scalar_zero_divide64(input).to_bits(), "Float64 division primal bits")?
+    }
+    let (square, slope) = scalar_value_and_grad(scalar_square32, Float32(3.0)).unwrap()
+    testing.assert_eq(square, Float32(9.0), "square primal")?
+    testing.assert_eq(slope, Float32(6.0), "repeated use contributes twice")?
+    let (chain, chain_slope) = scalar_value_and_grad(scalar_chain64, Float64(2.0)).unwrap()
+    testing.assert_eq(chain.to_bits(), scalar_chain64(2.0).to_bits(), "local versions and rounding")?
+    testing.assert_eq(chain_slope, Float64(1.0), "chain derivative")?
+    let (constant, zero) = scalar_value_and_grad(scalar_constant, Float32(7.0)).unwrap()
+    testing.assert_eq(constant.to_bits(), UInt32(2147483648), "negative zero literal preserved")?
+    testing.assert_eq(zero.to_bits(), UInt32(0), "disconnected input derivative")?
+    let selected: fn(value: Float32) -> Float32 where carries() = if slope > 0.0 {
+        scalar_identity
+    } else {
+        scalar_square32
+    }
+    testing.assert_eq(scalar_grad(selected, Float32(7.0)).unwrap(), Float32(1.0), "selected callable identity")
+}
+
+test "ordinary scalar math records native primal and existing tape derivatives" {
+    let (exponential, exp_slope) = scalar_value_and_grad(scalar_exp64, Float64(0.0)).unwrap()
+    testing.assert_eq(exponential.to_bits(), scalar_exp64(0.0).to_bits(), "exponential primal")?
+    testing.assert_eq(exp_slope, Float64(1.0), "exponential derivative")?
+    let (logarithm, ln_slope) = scalar_value_and_grad(scalar_ln64, Float64(1.0)).unwrap()
+    testing.assert_eq(logarithm.to_bits(), scalar_ln64(1.0).to_bits(), "logarithm primal")?
+    testing.assert_eq(ln_slope, Float64(1.0), "logarithm derivative")?
+    let (root, root_slope) = scalar_value_and_grad(scalar_sqrt64, Float64(4.0)).unwrap()
+    testing.assert_eq(root.to_bits(), scalar_sqrt64(4.0).to_bits(), "square root primal")?
+    testing.assert_eq(root_slope, Float64(0.25), "square root derivative")?
+    testing.assert_eq(scalar_grad(scalar_ln64, Float64(0.0)), .Err(GradientError.UnsupportedDerivative), "undefined logarithm derivative")?
+    testing.assert_eq(scalar_grad(scalar_sqrt64, Float64(0.0)), .Err(GradientError.UnsupportedDerivative), "undefined root derivative")?
+    testing.assert_eq(scalar_grad(scalar_sin64, Float64(1.0)), .Err(GradientError.UnsupportedDerivative), "unsupported derivative rule")
+}
+
+test "ordinary scalar negation preserves noncanonical NaNs and subnormal sign bits" {
+    for bits in [UInt32(2143289345), 4290772993, 1, 2147483649] {
+        let input = Float32.from_bits(bits)
+        let (primal, derivative) = scalar_value_and_grad(scalar_negate32, input).unwrap()
+        testing.assert_eq(primal.to_bits(), scalar_negate32(input).to_bits(), "Float32 negation bits")?
+        testing.assert_eq(derivative, Float32(-1.0), "Float32 negation slope")?
+    }
+    for bits in [UInt64(9221120237041090561), 18444492273895866369, 1, 9223372036854775809] {
+        let input = Float64.from_bits(bits)
+        let (primal, derivative) = scalar_value_and_grad(scalar_negate64, input).unwrap()
+        testing.assert_eq(primal.to_bits(), scalar_negate64(input).to_bits(), "Float64 negation bits")?
+        testing.assert_eq(derivative, Float64(-1.0), "Float64 negation slope")?
+    }
+    .Ok(())
+}
+
+test "ordinary scalar math preserves native exceptional values and explicit derivative domains" {
+    for bits in [UInt64(0), 9223372036854775808, 1, 9223372036854775809, 9218868437227405312, 18442240474082181120, 9221120237041090561] {
+        let input = Float64.from_bits(bits)
+        let expected = scalar_exp64(input)
+        let (primal, slope) = scalar_value_and_grad(scalar_exp64, input).unwrap()
+        testing.assert_eq(primal.to_bits(), expected.to_bits(), "native exp primal bits")?
+        testing.assert_eq(slope.to_bits(), expected.to_bits(), "exp slope follows native value")?
+    }
+    for input in [Float64.from_bits(1), Float64(0.25), 9.0] {
+        let (logarithm, log_slope) = scalar_value_and_grad(scalar_ln64, input).unwrap()
+        testing.assert_eq(logarithm.to_bits(), scalar_ln64(input).to_bits(), "native positive ln bits")?
+        testing.assert_eq(log_slope.to_bits(), (1.0 / input).to_bits(), "wide logarithm derivative")?
+        let expected_root = scalar_sqrt64(input)
+        let (root, root_slope) = scalar_value_and_grad(scalar_sqrt64, input).unwrap()
+        testing.assert_eq(root.to_bits(), expected_root.to_bits(), "native positive sqrt bits")?
+        testing.assert_eq(root_slope.to_bits(), (1.0 / (2.0 * expected_root)).to_bits(), "wide square root derivative")?
+    }
+    for bits in [UInt64(0), 9223372036854775808, 13830554455654793216, 9218868437227405312, 18442240474082181120, 9221120237041090561] {
+        let input = Float64.from_bits(bits)
+        testing.assert_eq(scalar_grad(scalar_ln64, input), .Err(GradientError.UnsupportedDerivative), "ln requires finite positive input")?
+        testing.assert_eq(scalar_grad(scalar_sqrt64, input), .Err(GradientError.UnsupportedDerivative), "sqrt requires finite positive input")?
+    }
+    let (chain, chain_slope) = scalar_value_and_grad(scalar_elementary_chain64, Float64(1.0)).unwrap()
+    testing.assert_eq(chain.to_bits(), scalar_elementary_chain64(1.0).to_bits(), "elementary chain native primal")?
+    testing.assert_eq(chain_slope, Float64(0.5), "existing chain pullback")?
+    let (modified, modified_slope) = scalar_value_and_grad(scalar_modified_exp64, Float64(-1.0)).unwrap()
+    testing.assert_eq(modified, Float64(1.0), "composed arithmetic argument")?
+    testing.assert_eq(modified_slope, Float64(1.0), "composed arithmetic slope")?
+    testing.assert_eq(scalar_grad(scalar_calls_modified64, Float64(0.0)), .Err(GradientError.UnsupportedDerivative), "nontrivial callable wrapper refused")?
+    testing.assert_eq(scalar_grad(scalar_calls_effect64, Float64(0.0)), .Err(GradientError.UnsupportedDerivative), "effectful callable wrapper refused")
+}
+
+test "ordinary scalar recording refuses unsupported bodies without evaluating them" {
+    testing.assert_eq(scalar_grad(scalar_branch, Float32(3.0)), .Err(GradientError.UnsupportedDerivative), "branch refused")?
+    testing.assert_eq(scalar_grad(scalar_effect, Float32(3.0)), .Err(GradientError.UnsupportedDerivative), "effect refused")
+}

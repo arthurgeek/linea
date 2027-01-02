@@ -1,0 +1,5 @@
+error[T-Template]: this structural template is not supported
+ --> tests/construction_derive/a_template_still_requires_abstract_functions.lin:9:1
+  |
+9 | template impl Required {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^ the template supplies each required function and associated type exactly once and leaves provided operations to the trait

@@ -257,8 +257,9 @@ check the same property: a fixed window on a pull request, and a window that
 moves with the run number on the weekly and manual runs.
 
 On pull requests, `check` runs `test-support` with Debug unit tests and a
-ReleaseSafe conformance runner, then `test-corpus` with a ReleaseSafe compiler
-and runner. The two suites retain the checks selected by `test`, subject to
+ReleaseSafe conformance runner. On a separate runner, `check (corpus)` runs
+`test-corpus` with a ReleaseSafe compiler and runner. Both must pass in the
+same suite for the lane to qualify. The two suites retain the checks selected by `test`, subject to
 the guide and slow-test policy below. Other events run `test` with a
 ReleaseSafe conformance runner and Debug compiler and unit tests.
 
@@ -349,8 +350,9 @@ does not block.
 
 Outside a push to `main`, `check` passes `-Dguide=false` and leaves the guide
 and the library's own tests to `optimised-unit`. It checks the guide with a
-ReleaseSafe compiler and two walkers, and runs the library's own tests with
-the Debug compiler. A push to `main` runs them in `check`. The examples' own
+ReleaseSafe compiler and two walkers, and runs the library's own tests in
+96 shards with the ReleaseSafe compiler. A push to `main` runs them in `check`
+with the Debug compiler for the library tests. The examples' own
 tests run in `check` on every event that selects the lane. Outside a push
 to `main`, `check` also passes `-Dslow-tests=false` and leaves the `slow:` unit
 tests to `optimised-unit`, which runs every unit test under ReleaseSafe, so
@@ -696,6 +698,16 @@ depends on it, remove it, within the change's scope.
 
 ## Implementation languages
 
+- Follow ADR 0482. Linea must be capable of implementing its own standard
+  library. Before proposing native code, identify the specific capability
+  missing from safe, idiomatic Linea and address it in the language, library,
+  compiler or general lowering first. Keep one semantic implementation in
+  Linea. Target-specific instruction selection belongs in the backend.
+- Keep native code to the smallest necessary platform interface. Document
+  its safety contract, reason, replacement and verification in the native
+  inventory. Performance never justifies duplicating an algorithm in C,
+  assembly, Metal, SPIR-V, MLIR or a compiler special case. Never grant raw
+  access by the name of a library algorithm.
 - Prefer Linea for reusable project tools and test orchestration outside the compiler,
   where practical.
 - Keep C callers and callees, ABI fixtures, and independent native references in

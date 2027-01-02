@@ -1,0 +1,233 @@
+import std.mem
+import std.tensor
+import std.testing
+
+/// Scaled causal attention on independent row-major (window, head) planes.
+/// The dropout key addresses the first plane, then all time-by-time cells.
+/// Recording uses the existing differentiable matrix operations and replay.
+pub fn scaled_dot_product_attention(inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, planes: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    .Ok((scaled_attention_nodes(&graph, query, key, value, scale, planes, dropout: dropout, softmax: softmax)?).output)
+}
+
+fn scaled_attention_nodes(inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, planes: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[tensor.AttentionNodes, tensor.GradientError] {
+    let q_shape = graph.node_shape(query)?
+    let k_shape = graph.node_shape(key)?
+    let v_shape = graph.node_shape(value)?
+    if planes == 0 || q_shape[0] == 0 || q_shape[1] == 0 || q_shape[0] % planes != 0 || q_shape != k_shape || v_shape[0] != q_shape[0] || v_shape[1] == 0 || graph.node_shape(scale)? != [UInt64(1), 1] {
+        return .Err(.Shape)
+    }
+    let selected = copy(softmax).unwrap_or(graph.numerics().softmax())
+    if planes == 1 && selected == .Strict {
+        return &graph.causal_attention(query, key, value, scale, dropout: dropout, softmax: .Some(selected))
+    }
+    let columns = &graph.stacked_transpose(key, planes)?
+    let scores = &graph.stacked_matmul(query, columns, planes)?
+    let scaled = &graph.binary_broadcast(scores, scale, .Multiply)?
+    let probabilities = &graph.stacked_causal_softmax(scaled, .Some(selected))?
+    let effective = match copy(dropout) {
+        Some(pair) => &graph.dropout(probabilities, pair.0, pair.1)?,
+        None => probabilities,
+    }
+    let output = &graph.stacked_matmul(effective, value, planes)?
+    .Ok(.{ scores = scaled, probabilities, output })
+}
+
+fn attention_shape(heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64) -> Result[[UInt64; 2], tensor.GradientError] {
+    if heads == 0 || time == 0 || windows == 0 || head_width == 0 || head_width > UInt64.max / heads || windows > UInt64.max / time || windows > UInt64.max / heads {
+        return .Err(.Shape)
+    }
+    let rows = windows * time
+    let width = heads * head_width
+    let planes = windows * heads
+    if rows > UInt64.max / width || planes > UInt64.max / time / time {
+        return .Err(.Shape)
+    }
+    .Ok([rows, width])
+}
+
+fn head_planes(inout graph: tensor.GradientTape[Float32, 2], rows: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64) -> Result[UInt64, tensor.GradientError] {
+    let expanded = &graph.reshape(rows, [windows * time * heads, head_width])?
+    &graph.swap_row_groups(expanded, time, heads)
+}
+
+/// Record causal self-attention from three token-major projected tensors.
+/// Head arrangement and all derivatives share the packed projection path.
+pub fn causal_projected_attention[let heads: UInt64](inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    causal_projected_attention_dynamic(&graph, query, key, value, scale, heads, time, windows, head_width, dropout: dropout, softmax: softmax)
+}
+
+/// Runtime head count with the same checked recording and adjoints.
+pub fn causal_projected_attention_dynamic(inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    .Ok((projected_attention_nodes(&graph, query, key, value, scale, heads, time, windows, head_width, dropout: dropout, softmax: softmax)?).output)
+}
+
+fn projected_attention_nodes(inout graph: tensor.GradientTape[Float32, 2], query: UInt64, key: UInt64, value: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[tensor.AttentionNodes, tensor.GradientError] {
+    let shape = attention_shape(heads, time, windows, head_width)?
+    if graph.node_shape(query)? != shape || graph.node_shape(key)? != shape || graph.node_shape(value)? != shape || graph.node_shape(scale)? != [UInt64(1), 1] {
+        return .Err(.Shape)
+    }
+    let q = head_planes(&graph, query, heads, time, windows, head_width)?
+    let k = head_planes(&graph, key, heads, time, windows, head_width)?
+    let v = head_planes(&graph, value, heads, time, windows, head_width)?
+    attend_head_planes(&graph, q, k, v, scale, heads, time, windows, shape, dropout, softmax)
+}
+
+fn attend_head_planes(inout graph: tensor.GradientTape[Float32, 2], q: UInt64, k: UInt64, v: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, shape: [UInt64; 2], dropout: Option[(tensor.Dropout, tensor.RandomKey)], softmax: Option[tensor.SoftmaxArithmetic]) -> Result[tensor.AttentionNodes, tensor.GradientError] {
+    let nodes = scaled_attention_nodes(&graph, q, k, v, scale, windows * heads, dropout: dropout, softmax: softmax)?
+    let ordered = &graph.swap_row_groups(nodes.output, heads, time)?
+    let output = &graph.reshape(ordered, shape)?
+    .Ok(.{ scores = nodes.scores, probabilities = nodes.probabilities, output })
+}
+
+// Extract one of the three token-major Q/K/V column ranges. The packed
+// forward and cache observations share this exact layout.
+fn packed_attention_projection(inout graph: tensor.GradientTape[Float32, 2], joined: UInt64, shape: [UInt64; 2], index: UInt64) -> Result[UInt64, tensor.GradientError] {
+    // Callers establish a positive token-major shape and a three-way width.
+    &graph.slice(joined, [UInt64(0), index * shape[1]], shape)
+}
+
+/// Record causal self-attention from token-major packed Q, K, V projections.
+/// Return token-major rows with independent batched head planes and the same random addresses.
+pub fn causal_self_attention[let heads: UInt64](inout graph: tensor.GradientTape[Float32, 2], joined: UInt64, scale: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    causal_self_attention_dynamic(&graph, joined, scale, heads, time, windows, head_width, dropout: dropout, softmax: softmax)
+}
+
+/// Runtime head count with the same checked recording and adjoints.
+pub fn causal_self_attention_dynamic(inout graph: tensor.GradientTape[Float32, 2], joined: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[UInt64, tensor.GradientError] {
+    .Ok((packed_attention_nodes(&graph, joined, scale, heads, time, windows, head_width, dropout: dropout, softmax: softmax)?).output)
+}
+
+fn packed_attention_nodes(inout graph: tensor.GradientTape[Float32, 2], joined: UInt64, scale: UInt64, heads: UInt64, time: UInt64, windows: UInt64, head_width: UInt64, dropout: Option[(tensor.Dropout, tensor.RandomKey)] = .None, softmax: Option[tensor.SoftmaxArithmetic] = .None) -> Result[tensor.AttentionNodes, tensor.GradientError] {
+    let shape = attention_shape(heads, time, windows, head_width)?
+    let width = shape[1]
+    if width > UInt64.max / 3 || shape[0] > UInt64.max / (width * 3) || graph.node_shape(joined)? != [shape[0], width * 3] {
+        return .Err(.Shape)
+    }
+    if graph.node_shape(scale)? != [UInt64(1), 1] {
+        return .Err(.Shape)
+    }
+    let q_rows = packed_attention_projection(&graph, joined, shape, 0)?
+    let q = head_planes(&graph, q_rows, heads, time, windows, head_width)?
+    let k_rows = packed_attention_projection(&graph, joined, shape, 1)?
+    let k = head_planes(&graph, k_rows, heads, time, windows, head_width)?
+    let v_rows = packed_attention_projection(&graph, joined, shape, 2)?
+    let v = head_planes(&graph, v_rows, heads, time, windows, head_width)?
+    attend_head_planes(&graph, q, k, v, scale, heads, time, windows, shape, dropout, softmax)
+}
+
+test "packed causal attention preserves independent windows and head order" {
+    defer var graph: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new(.Some(.Accelerated), numerics: .Strict)
+    let values = [Float32(0.0), 0.0, 0.0, 0.0, 2.0, 4.0, 0.0, 0.0, 0.0, 0.0, 6.0, 8.0, 0.0, 0.0, 0.0, 0.0, 10.0, 12.0, 0.0, 0.0, 0.0, 0.0, 14.0, 16.0]
+    let joined = &graph.input_slice(values.as_slice(), [UInt64(4), 6]).unwrap()
+    let scale = &graph.input_slice([Float32(1.0)].as_slice(), []).unwrap()
+    let output = causal_self_attention[2](&graph, joined, scale, 2, 2, 1).unwrap()
+    let expected = [Float32(2.0), 4.0, 4.0, 6.0, 10.0, 12.0, 12.0, 14.0]
+    testing.assert_eq(graph.value_slice(output, [UInt64(4), 2]).unwrap(), expected.as_slice(), "packed attention")?
+    defer let seed = tensor.matrix([[Float32(1.0), 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]).unwrap()
+    defer let gradients = graph.backward_seeded(output, seed).unwrap()
+    let expected_gradient = [Float32(0.0), 0.0, 0.0, 0.0, 1.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 1.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5]
+    testing.assert_eq(gradients.value_slice(joined, [UInt64(4), 6]).unwrap(), expected_gradient.as_slice(), "packed attention adjoints")?
+    testing.assert(causal_self_attention[2](&graph, joined, scale, 2, 1, 1).is_err(), "mismatched physical windows")
+}
+
+test "one-window attention packs three heads without changing dropout or adjoints" {
+    defer var graph: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new(.Some(.Accelerated), numerics: .Strict)
+    defer let values = mem.Vec.from_fn(54, |i| Float32(Int64(i % 17) - 8) * 0.125).unwrap()
+    let joined = &graph.input_slice(values.as_slice(), [UInt64(3), 18]).unwrap()
+    let scale = &graph.input_slice([Float32(0.5)].as_slice(), []).unwrap()
+    let rule = tensor.Dropout.new(0.25).unwrap()
+    let key = tensor.RandomKey.from_seed(79).with_stream(3).with_offset(117)
+    let packed = causal_self_attention[3](&graph, joined, scale, 3, 1, 2, dropout: .Some((copy(rule), copy(key)))).unwrap()
+    defer let program = graph.matrix_program_for_inputs(packed, [joined].as_slice()).unwrap()
+    var products = UInt64(0)
+    for step in program.steps() {
+        match copy(step.operation) {
+            Product(_) => products += 1,
+            StackedProduct(_) => products += 1,
+            _ => (),
+        }
+    }
+    testing.assert_eq(products, UInt64(6), "one-window attention must use six batched forward and reverse products")?
+    var heads: [UInt64; 3] = mem.filled(0)
+    for head in UInt64(0)..3 {
+        let q = &graph.slice(joined, [UInt64(0), head * 2], [UInt64(3), 2]).unwrap()
+        let k = &graph.slice(joined, [UInt64(0), 6 + head * 2], [UInt64(3), 2]).unwrap()
+        let v = &graph.slice(joined, [UInt64(0), 12 + head * 2], [UInt64(3), 2]).unwrap()
+        heads[head] = (&graph.causal_attention(q, k, v, scale, dropout: .Some((copy(rule), key.advanced(head * 9).unwrap()))).unwrap()).output
+    }
+    let first = &graph.concat(heads[0], heads[1], 1).unwrap()
+    let expected = &graph.concat(first, heads[2], 1).unwrap()
+    testing.assert_eq(graph.value_slice(packed, [UInt64(3), 6]).unwrap(), graph.value_slice(expected, [UInt64(3), 6]).unwrap(), "packed dropout values")?
+    defer let seed = tensor.matrix([[Float32(0.5), -0.25, 1.0, 0.75, -0.5, 1.25], [Float32(-1.0), 0.25, 0.5, 1.0, -0.25, 0.75], [Float32(1.0), 0.5, -0.75, 0.25, 0.5, -1.0]]).unwrap()
+    defer let actual_gradients = graph.backward_seeded(packed, seed).unwrap()
+    defer let expected_gradients = graph.backward_seeded(expected, seed).unwrap()
+    let actual = actual_gradients.value_slice(joined, [UInt64(3), 18]).unwrap()
+    let reference = expected_gradients.value_slice(joined, [UInt64(3), 18]).unwrap()
+    for i in UInt64(0)..actual.length() {
+        testing.assert((actual[i] - reference[i]).abs() <= 1e-6, "packed dropout adjoint")?
+    }
+}
+
+test "separate attention projections preserve packed values and adjoints" {
+    defer var graph: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new(.Some(.Accelerated), numerics: .Strict)
+    defer let values = mem.Vec.from_fn(72, |index| Float32(Int64(index % 19) - 8) * 0.125).unwrap()
+    let combined = &graph.input_slice(values.as_slice(), [UInt64(6), 12]).unwrap()
+    let scale = &graph.input_slice([Float32(0.5)].as_slice(), []).unwrap()
+    let q = &graph.slice(combined, [UInt64(0), 0], [UInt64(6), 4]).unwrap()
+    let k = &graph.slice(combined, [UInt64(0), 4], [UInt64(6), 4]).unwrap()
+    let v = &graph.slice(combined, [UInt64(0), 8], [UInt64(6), 4]).unwrap()
+    let rule = tensor.Dropout.new(0.2).unwrap()
+    let key = tensor.RandomKey.from_seed(17).with_offset(91)
+    let actual = causal_projected_attention[2](&graph, q, k, v, scale, 3, 2, 2, dropout: .Some((copy(rule), copy(key)))).unwrap()
+    let reference = causal_self_attention[2](&graph, combined, scale, 3, 2, 2, dropout: .Some((rule, key))).unwrap()
+    testing.assert_eq(graph.value_slice(actual, [UInt64(6), 4]).unwrap(), graph.value_slice(reference, [UInt64(6), 4]).unwrap(), "separate attention forward")?
+    let row: [Float32; 4] = mem.filled(1.0)
+    let seed_values: [[Float32; 4]; 6] = mem.filled(row)
+    defer let seed = tensor.matrix(seed_values).unwrap()
+    defer let actual_gradient = graph.backward_seeded(actual, seed).unwrap()
+    defer let expected_gradient = graph.backward_seeded(reference, seed).unwrap()
+    testing.assert_eq(actual_gradient.value_slice(combined, [UInt64(6), 12]).unwrap(), expected_gradient.value_slice(combined, [UInt64(6), 12]).unwrap(), "separate attention adjoints")?
+    testing.assert(causal_projected_attention[2](&graph, q, k, combined, scale, 3, 2, 2).is_err(), "incompatible value projection")
+}
+
+test "runtime causal head geometry matches static forward and seeded adjoints" {
+    for numerics in [tensor.Numerics.Strict, .Accelerated] {
+        defer var graph: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new(numerics: numerics)
+        defer let values = mem.Vec.from_fn(24, |i| Float32(Int64(i % 13) - 6) * 0.125).unwrap()
+        let joined = &graph.input_slice(values.as_slice(), [UInt64(4), 6]).unwrap()
+        let scale = &graph.input_slice([Float32(0.5)].as_slice(), []).unwrap()
+        let rule = tensor.Dropout.new(0.25).unwrap()
+        let masks = (rule, tensor.RandomKey.from_seed(42))
+        let shape = [UInt64(4), 2]
+        let heads = shape[1]
+        let packed_static = causal_self_attention[2](&graph, joined, scale, 2, 2, 1, dropout: .Some(copy(masks))).unwrap()
+        let packed_dynamic = causal_self_attention_dynamic(&graph, joined, scale, heads, 2, 2, 1, dropout: .Some(copy(masks))).unwrap()
+        let q = packed_attention_projection(&graph, joined, shape, 0).unwrap()
+        let k = packed_attention_projection(&graph, joined, shape, 1).unwrap()
+        let v = packed_attention_projection(&graph, joined, shape, 2).unwrap()
+        let separate_static = causal_projected_attention[2](&graph, q, k, v, scale, 2, 2, 1, dropout: .Some(copy(masks))).unwrap()
+        let separate_dynamic = causal_projected_attention_dynamic(&graph, q, k, v, scale, heads, 2, 2, 1, dropout: .Some(masks)).unwrap()
+        defer let seed = tensor.matrix([[Float32(1.0), -0.5], [0.25, 1.0], [-1.0, 0.25], [0.5, 0.75]]).unwrap()
+        defer let expected = graph.backward_seeded(packed_static, seed).unwrap()
+        let expected_values = graph.value_slice(packed_static, shape).unwrap()
+        let expected_gradient = expected.value_slice(joined, [UInt64(4), 6]).unwrap()
+        for candidate in [packed_dynamic, separate_static, separate_dynamic] {
+            let actual_values = graph.value_slice(candidate, shape).unwrap()
+            defer let actual = graph.backward_seeded(candidate, seed).unwrap()
+            let actual_gradient = actual.value_slice(joined, [UInt64(4), 6]).unwrap()
+            for i in UInt64(0)..actual_values.length() {
+                testing.assert_eq(actual_values[i].to_bits(), expected_values[i].to_bits(), "dynamic attention forward")?
+            }
+            for i in UInt64(0)..actual_gradient.length() {
+                testing.assert_eq(actual_gradient[i].to_bits(), expected_gradient[i].to_bits(), "dynamic attention adjoint")?
+            }
+        }
+        testing.assert(causal_self_attention_dynamic(&graph, joined, scale, 0, 2, 2, 1).is_err(), "zero head count accepted")?
+        testing.assert(causal_self_attention_dynamic(&graph, joined, scale, 2, 2, 2, 0).is_err(), "zero head width accepted")?
+        testing.assert(causal_self_attention_dynamic(&graph, joined, scale, 3, 2, 2, 1).is_err(), "wrong feature width accepted")?
+    }
+    testing.assert(attention_shape(UInt64.max, 2, 1, 2).is_err(), "feature overflow accepted")?
+    testing.assert(attention_shape(1, UInt64.max, 2, 1).is_err(), "row overflow accepted")?
+    testing.assert(attention_shape(2, 2, UInt64.max / 4, 1).is_err(), "score element overflow accepted")?
+    testing.assert(attention_shape(2, 1, UInt64.max / 2, 2).is_err(), "feature element overflow accepted")
+}

@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/tensor/pullback_blocks_tape_reset.lin:9:5
+   |
+9  |     &tape.reset()
+   |     ^^^^^^^^^^^^^ keep this place available until the last use of its observation
+10 |     let _ = plan.node_count()
+   |             ---- the observation is still used here

@@ -25,7 +25,7 @@ fn qualify(device: gpu.Device, source: mem.Slice[Float32], seed: Float32) -> Res
     // Reuse the same plan shape long enough to exercise calibration as well
     // as the first-use path. The map after the reduction sees one element.
     for _ in UInt64(0)..16 {
-        let plan = gpu.prepare_map(input, shift)?.then_reduce_map(seed, weight, subtract)?.then_map(bits)?
+        let plan = gpu.prepare_map(input, shift)?.then_reduce_map(seed, weight, subtract)?.map(bits)?
         defer let actual = plan.submit()?.wait()?
         defer let found = gpu.download(actual)?
         if found.length() != 1 || wanted.length() != 1 || found[0] != wanted[0].to_bits() {
@@ -39,7 +39,7 @@ fn qualify_first_stage(device: gpu.Device, source: mem.Slice[Float32], seed: Flo
     defer let input = device.upload(source, [source.length()])?
     defer let reference = gpu.reduce_map(input, seed, weight, subtract)?
     defer let wanted = gpu.download(reference)?
-    let plan = gpu.prepare_pipeline(input).then_reduce_map(seed, weight, subtract)?.then_map(bits)?
+    let plan = gpu.prepare_pipeline(input).then_reduce_map(seed, weight, subtract)?.map(bits)?
     defer let actual = plan.submit()?.wait()?
     defer let found = gpu.download(actual)?
     .Ok(found.length() == 1 && wanted.length() == 1 && found[0] == wanted[0].to_bits())

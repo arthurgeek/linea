@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/tensor/nn_device_features_reject_overwrite.lin:12:5
+   |
+12 |     gpu.overwrite_rows(&matrix, replacement, 0).unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep this place available until the last use of its observation
+13 |     defer let classes = checked.predict(&predictor).unwrap()
+   |                         ------- the observation is still used here

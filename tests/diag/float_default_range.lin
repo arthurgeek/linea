@@ -1,0 +1,11 @@
+fn _wide(_x: Float32 = 1e39) {}
+
+fn _narrow(_x: Float32 = 1e-100) {}
+
+fn _wide64(_x: Float64 = 1e400) {}
+
+fn _narrow64(_x: Float64 = 1e-400) {}
+
+fn main() -> UInt8 {
+    0
+}

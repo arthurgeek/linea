@@ -1,0 +1,42 @@
+trait Stage {
+    type Input
+    type Output
+}
+
+trait Specification {
+    type Built: Stage
+}
+
+struct Repeated[phantom M: Stage] {}
+
+impl[M: Stage] Stage for Repeated[M] where M.Input == M.Output {
+    type Input = M.Input
+    type Output = M.Output
+}
+
+struct RepeatSpec[phantom S: Specification] {}
+
+impl[S: Specification] Specification for RepeatSpec[S] where S.Built.Input == S.Built.Output {
+    type Built = Repeated[S.Built]
+}
+
+struct Identity {}
+
+impl Stage for Identity {
+    type Input = UInt64
+    type Output = UInt64
+}
+
+struct IdentitySpec {}
+
+impl Specification for IdentitySpec {
+    type Built = Identity
+}
+
+fn check[S: Specification](_specification: S) -> UInt8 {
+    0
+}
+
+fn main() -> UInt8 {
+    check(RepeatSpec[IdentitySpec] {})
+}

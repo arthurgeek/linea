@@ -864,7 +864,22 @@ pub fn resumableLibraryOf(gpa: std.mem.Allocator, io: std.Io, entry: []const u8,
     return resumableLibraryIn(gpa, &program);
 }
 
-/// `resumableLibraryOf` for a program held in memory.
+/// The conformance walk keeps snapshots for different sets of imports.
+/// Bound that set independently of whether a single command can resume.
+pub fn shareLibraryInWalk(program: *const Program) bool {
+    for (program.modules) |module| {
+        if (module.library) continue;
+        for (module.files) |file| {
+            const part = program.ast.partOfFile(file) orelse continue;
+            for (part.expr_start..part.expr_end) |i| {
+                if (program.ast.exprTag(node.ExprId.at(@intCast(i))) == .lambda) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// `resumableLibraryOf` for the conformance walk's in-memory cases.
 pub fn resumableLibraryOfMemory(gpa: std.mem.Allocator, entry: []const u8, files: []const InMemoryFile, purpose: Purpose) !?[]const []const u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -873,12 +888,17 @@ pub fn resumableLibraryOfMemory(gpa: std.mem.Allocator, entry: []const u8, files
     var sink = Sink.init(scratch);
     var interner: Interner = .empty;
     const program = loadFromMemory(scratch, &table, &sink, &interner, entry, files, purpose, false, .borrow) catch return null;
+    if (!shareLibraryInWalk(&program)) return null;
     return resumableLibraryIn(gpa, &program);
 }
 
 /// The library modules `program`, loaded without the checked library, holds,
 /// sorted, or null where its own files keep it from resuming.
 fn resumableLibraryIn(gpa: std.mem.Allocator, program: *const Program) !?[]const []const u8 {
+    // The standard library compiled as itself has no application to
+    // continue. Its primary belongs to the library, so canResume cannot
+    // use a prefix even if all of the requested modules are present.
+    if (program.root().library) return null;
     if (!@import("../sema/resolve.zig").applicationMayResume(program)) return null;
     var dirs: std.ArrayList([]const u8) = .empty;
     for (program.modules) |module| {
@@ -890,6 +910,28 @@ fn resumableLibraryIn(gpa: std.mem.Allocator, program: *const Program) !?[]const
         }
     }.lessThan);
     return try dirs.toOwnedSlice(gpa);
+}
+
+test "the standard library as its own root never requests a checked prefix" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const files = [_]InMemoryFile{
+        .{ .path = "unit/linea.json", .text = "{\"kind\":\"library\",\"name\":\"std\"}" },
+        .{ .path = "unit/root.lin", .text = "pub fn answer() -> UInt8 { 42 }" },
+        .{ .path = "unit/cli/check.lin", .text = "test \"example\" { .Ok(()) }" },
+    };
+    for ([_]Purpose{ .program, .tests }) |purpose| {
+        try testing.expect((try resumableLibraryOfMemory(gpa, "unit", &files, purpose)) == null);
+    }
+
+    // The manifest decides this property, not the directory's spelling or
+    // the fact that the primary is a library.
+    const ordinary = [_]InMemoryFile{
+        .{ .path = "std/linea.json", .text = "{\"kind\":\"library\",\"name\":\"local\"}" },
+        .{ .path = "std/root.lin", .text = "pub fn answer() -> UInt8 { 42 }" },
+    };
+    try testing.expect((try resumableLibraryOfMemory(gpa, "std", &ordinary, .program)) != null);
 }
 
 /// Whether the embedded library holds a module in `dir`.
@@ -3685,7 +3727,7 @@ fn checkProgramInternal(
     } else null;
     var type_arena: ?std.heap.ArenaAllocator = null;
     var typing = if (retained) |prefix| blk: {
-        const continued = try @import("../sema/typecheck.zig").typecheckWithPrefix(gpa, &expanded, &res, passes_sink, &prefix.checked, relocation.?, prepare_completions);
+        const continued = try @import("../sema/typecheck.zig").typecheckWithPrefix(gpa, scratch, &expanded, &res, passes_sink, &prefix.checked, relocation.?, prepare_completions);
         type_arena = continued.arena;
         break :blk continued.typing;
     } else if (prepare_completions)
@@ -3753,8 +3795,90 @@ fn checkWholeInternal(
 ) !Semantics {
     var semantics = try checkProgramInternal(gpa, scratch, program, source_interner, sink, purpose, resumed_from, false);
     errdefer semantics.deinit(gpa);
-    try checkInstantiations(gpa, &semantics, sink);
+    // Discovery publishes diagnostics only. Its tables and reopened pool
+    // are deinitialized before returning, while the semantic tables and
+    // diagnostic text belong to the caller's retained arena.
+    try checkInstantiations(scratch, &semantics, sink);
     return semantics;
+}
+
+test "whole checks release instance scratch without losing semantic results" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    var sink = Sink.init(gpa);
+    const text =
+        \\fn relay(values: [Float32; 4]) -> [Float32; 4] { values + values }
+        \\fn forward(values: [Float32; 4]) -> [Float32; 4] { relay(values) }
+        \\fn main() -> UInt8 {
+        \\    let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let result = forward(values)
+        \\    UInt8(result[0])
+        \\}
+    ;
+    const files = [_]InMemoryFile{.{ .path = "main.lin", .text = text }};
+    const program = try loadFromMemory(gpa, &table, &sink, &names, "main.lin", &files, .program, false, .borrow);
+    var counted = testing.FailingAllocator.init(testing.allocator, .{});
+    var semantics = try checkWhole(gpa, counted.allocator(), &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(semantics.res.entry != .none);
+    try testing.expectEqual(@import("../sema/types.zig").TypeId.u8, semantics.typing.declReturn(semantics.res.entry));
+
+    const Probe = struct {
+        fn run(scratch: std.mem.Allocator, retained: std.mem.Allocator, checked: *const Semantics) !void {
+            var diagnostics = Sink.init(retained);
+            try checkInstantiations(scratch, checked, &diagnostics);
+            try testing.expect(!diagnostics.hasErrors());
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{ gpa, &semantics });
+}
+
+test "whole checks retain layout diagnostics after discovery scratch is released" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    var sink = Sink.init(gpa);
+    const text =
+        \\import std.mem
+        \\@(copyable)
+        \\struct Particle { id: UInt8 }
+        \\fn read_id[let n: UInt64](particles: [Particle; n]) -> UInt8 {
+        \\    particles.as_slice()[0].id
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let first = read_id([Particle { id = 7 }])
+        \\    let particles = mem.to_soa([Particle { id = 7 }])
+        \\    if read_id(particles) == first { 0 } else { 1 }
+        \\}
+    ;
+    const files = [_]InMemoryFile{.{ .path = "main.lin", .text = text }};
+    const program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &files, .program, .borrow);
+    var semantics = checked: {
+        var temporary = std.heap.ArenaAllocator.init(testing.allocator);
+        defer temporary.deinit();
+        var counted = testing.FailingAllocator.init(temporary.allocator(), .{});
+        var result = try checkWhole(gpa, counted.allocator(), &program, &names, &sink, .program);
+        errdefer result.deinit(gpa);
+        try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+        break :checked result;
+    };
+    defer semantics.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    const diagnostic = sink.items()[0];
+    try testing.expectEqual(.t_soa_layout, diagnostic.code);
+    const label = diagnostic.primaryLabel() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("particles.as_slice()", label.span.slice(text));
+    try testing.expectEqualStrings(@import("../sema/typecheck.zig").columnar_row_slice_message, diagnostic.message);
+    try testing.expectEqualStrings(@import("../sema/typecheck.zig").columnar_row_slice_help, label.message);
 }
 
 /// The rules only instance discovery can settle, reported.
@@ -8691,6 +8815,8 @@ test "slow: checked library resumes a program that derives, with the diagnostics
     const with_json = try CheckedLibrary.initFor(testing.allocator, &.{"std/json"});
     defer with_json.deinit();
     const texts = [_][]const u8{
+        "fn main() -> UInt8 { let held: UInt8 = 4; let f = [held] || held; f() }",
+        "import std.json\nfn main() -> UInt8 { let held: UInt8 = 4; let f = [held] || held; f() }",
         "@derive(Equatable, Debug)\nstruct Point { x: UInt8, y: UInt8 }\nfn main() -> UInt8 { let a: Point = .{ x = 1, y = 2 }; let b: Point = .{ x = 1, y = 2 }; if a == b { 0 } else { 1 } }",
         "@derive(Equatable)\nenum Shade { Light, Dark }\nfn main() -> UInt8 { if Shade.Light == Shade.Dark { 1 } else { 0 } }",
         "@derive(Equatable)\nstruct Holder { inner: Missing }\nfn main() -> UInt8 { 0 }",
@@ -8756,7 +8882,7 @@ test "slow: checked library resumes a program that derives, with the diagnostics
     }
 }
 
-test "an application resumes unless its own files hold a closure or a generated name" {
+test "an application resumes with closures unless its own files hold a generated name" {
     const prelude = try CheckedLibrary.init(testing.allocator);
     defer prelude.deinit();
     const with_io = try CheckedLibrary.initFor(testing.allocator, &.{"std/io"});
@@ -8765,7 +8891,7 @@ test "an application resumes unless its own files hold a closure or a generated 
         .{ .path = "main.lin", .text = "fn main() -> UInt8 { 0 }", .resumes = true },
         // `std.io` holds closures of its own, which are the library's.
         .{ .path = "main.lin", .text = "import std.io\nfn main() -> UInt8 { io.print(\"hi\\n\"); 0 }", .resumes = true },
-        .{ .path = "main.lin", .text = "fn main() -> UInt8 { let held: UInt8 = 0; let f = [held] || held; f() }", .resumes = false },
+        .{ .path = "main.lin", .text = "fn main() -> UInt8 { let held: UInt8 = 0; let f = [held] || held; f() }", .resumes = true },
         .{ .path = "main.lin", .text = "fn main() -> UInt8 { let _linea_trait_0: UInt8 = 0; _linea_trait_0 }", .resumes = false },
         .{ .path = "linea-derive-3.lin", .text = "fn main() -> UInt8 { 0 }", .resumes = false },
         .{ .path = "linea-derive-x.lin", .text = "fn main() -> UInt8 { 0 }", .resumes = true },
@@ -8780,6 +8906,7 @@ test "an application resumes unless its own files hold a closure or a generated 
         var names: Interner = .empty;
         const alone = try loadFromMemory(gpa, &table, &sink, &names, case.path, files, .program, true, .borrow);
         try testing.expectEqual(case.resumes, @import("../sema/resolve.zig").applicationMayResume(&alone));
+        try testing.expectEqual(std.mem.indexOf(u8, case.text, "||") == null, shareLibraryInWalk(&alone));
         var joined_table: FileTable = .empty;
         var joined_names: Interner = .empty;
         const prefix = if (std.mem.indexOf(u8, case.text, "import std.io") != null) with_io else prelude;
@@ -8977,7 +9104,8 @@ test "slow: checked library reuse and fallback preserve emitted MLIR" {
     const cases = [_]Case{
         .{ .text = "fn main() -> UInt8 { var total: UInt8 = 0; while total < 3 { total += 1 }; total }", .reused = true },
         .{ .text = "fn main() -> UInt8 { let n = \"42\".parse[UInt8]().unwrap_or(0); n - 42 }", .reused = true },
-        .{ .text = "fn main() -> UInt8 { let held: UInt8 = 7; let apply = [held] || held; apply() }", .reused = false },
+        .{ .text = "fn main() -> UInt8 { let held: UInt8 = 7; let apply = [held] || held; apply() }", .reused = true },
+        .{ .text = "fn main() -> UInt8 { let _linea_trait_0: UInt8 = 0; _linea_trait_0 }", .reused = false },
         .{ .text = "@derive(Equatable)\nstruct Value {}\nfn main() -> UInt8 { let _value: Value = .{}; 0 }", .reused = true },
         .{ .text = "export fn square(num: Int32) -> Int32 { num * num }", .reused = true, .library = true },
         .{ .reused = true, .text =
@@ -9970,6 +10098,14 @@ test "slow: checked construction derives survive library reuse and fallback" {
             \\    let local: Local = ConstructSeed.seed(3)
             \\    if pair.first + pair.second == 14 && local.first == 3 && local.second == 3 { 0 } else { 1 }
             \\}
+        }), .reused = true },
+        .{ .text = try std.mem.concat(gpa, u8, &.{
+            files[library.files.len].text,
+            \\
+            \\fn main() -> UInt8 {
+            \\    let _linea_trait_0: Constructed[UInt8] = ConstructSeed.seed(3)
+            \\    _linea_trait_0.first + _linea_trait_0.second - 6
+            \\}
         }), .reused = false },
     };
     for (cases) |case| {
@@ -9989,6 +10125,9 @@ test "slow: checked construction derives survive library reuse and fallback" {
                 try prefix.checkProgram(gpa, measured.allocator(), &program, &names, &sink, .program);
             defer semantics.deinit(gpa);
             try testing.expectEqual(mode == 1 and case.reused, semantics.reused_library);
+            if (sink.hasErrors()) {
+                for (sink.items()) |diagnostic| std.debug.print("construction fixture ({d}): {s}\n", .{ mode, diagnostic.message });
+            }
             try testing.expect(!sink.hasErrors());
             try testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
             try testing.expect(scratch.reset(.free_all));
@@ -10159,6 +10298,7 @@ test "slow: GPU selector declarations have their certified signatures" {
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(sink body: fn(value: Float32) -> Float32)" },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(inout value: Float32) -> Float32)" },
         .{ .before = "linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32)", .after = "linea_gpu_reduce_function(body: fn(left: Float32, sink right: Float32) -> Float32)" },
+        .{ .before = "linea_gpu_zip_uniform_function(body: fn(left: Float32, right: Float32, scalar: Float32) -> Float32)", .after = "linea_gpu_zip_uniform_function(body: fn(left: Float32, right: Float32, scalar: UInt32) -> Float32)" },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: inout fn(value: Float32) -> Float32)" },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(value: Float32) -> Float32 where carries(value))", .refusal = null },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32) -> UInt64", .after = "linea_gpu_function(body: fn(value: Float32) -> Float32) -> UInt64 where carries(body)", .refusal = null },
@@ -10198,7 +10338,13 @@ test "slow: GPU selector declarations have their certified signatures" {
             const raw = held.typing.raw_accesses;
             for ([_]struct { decl: DeclId, kind: @import("../sema/types.zig").GpuSelectorKind }{
                 .{ .decl = raw.gpu_function, .kind = .map },
+                .{ .decl = raw.gpu_scan_words, .kind = .scan_words },
+                .{ .decl = raw.gpu_generate_words, .kind = .generate_words },
+                .{ .decl = raw.gpu_map_indexed_words, .kind = .map_indexed_words },
                 .{ .decl = raw.gpu_reduce_function, .kind = .reduce },
+                .{ .decl = raw.gpu_zip_uniform_function, .kind = .zip_uniform },
+                .{ .decl = raw.gpu_zip_uniform_pair_function, .kind = .zip_uniform_pair },
+                .{ .decl = raw.gpu_zip_uniform_triple_function, .kind = .zip_uniform_triple },
                 .{ .decl = raw.gpu_matmul_function, .kind = .matmul },
             }) |selector| {
                 try testing.expect(selector.decl != .none);

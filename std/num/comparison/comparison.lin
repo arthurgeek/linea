@@ -1,0 +1,350 @@
+import std.mem
+
+use mem.Slice
+
+/// Bitwise and numeric diagnostics for one finite-precision floating pair.
+/// ULP ordering treats the two zero signs as the same numerical position;
+/// exact_bits retains their distinct representations, including NaN payloads.
+@(copyable, derive(Debug))
+pub struct FloatComparison[W: Copyable + Owned + Equatable + Debug] {
+    reference_bits: W,
+    candidate_bits: W,
+    absolute_error: Float64,
+    relative_error: Float64,
+    ulp_distance: UInt64,
+    ulp_valid: Bool,
+}
+
+impl[W: Copyable + Owned + Equatable + Debug] FloatComparison[W] {
+    pub fn exact_bits(self: Self) -> Bool {
+        self.reference_bits == self.candidate_bits
+    }
+
+    /// Nonfinite operands have no numerical ULP comparison. Their raw
+    /// ordering distance remains in the diagnostic record.
+    pub fn within_ulps(self: Self, maximum: UInt64) -> Bool {
+        self.ulp_valid && self.ulp_distance <= maximum
+    }
+}
+
+fn comparison_infinity() -> Float64 {
+    Float64.from_bits(9218868437227405312)
+}
+
+fn ordered_float_word(word: UInt64, sign: UInt64) -> UInt64 {
+    if word >= sign {
+        sign - (word - sign)
+    } else {
+        sign + word
+    }
+}
+
+fn compare_float_words[W: Copyable + Owned + Equatable + Debug](reference: Float64, candidate: Float64, reference_bits: W, candidate_bits: W, reference_order: UInt64, candidate_order: UInt64) -> FloatComparison[W] {
+    let finite = reference.is_finite() && candidate.is_finite()
+    let absolute = if finite {
+        (candidate - reference).abs()
+    } else {
+        comparison_infinity()
+    }
+    let relative = if !finite || (reference == 0.0 && candidate != 0.0) {
+        comparison_infinity()
+    } else if reference == 0.0 {
+        0.0
+    } else {
+        absolute / reference.abs()
+    }
+    let distance = if reference_order >= candidate_order {
+        reference_order - candidate_order
+    } else {
+        candidate_order - reference_order
+    }
+    .{ reference_bits = copy(reference_bits), candidate_bits = copy(candidate_bits), absolute_error = absolute, relative_error = relative, ulp_distance = distance, ulp_valid = finite }
+}
+
+pub fn compare_f32(reference: Float32, candidate: Float32) -> FloatComparison[UInt32] {
+    let expected = reference.to_bits()
+    let actual = candidate.to_bits()
+    let sign = UInt64(2147483648)
+    compare_float_words(Float64(reference), Float64(candidate), expected, actual, ordered_float_word(UInt64(expected), sign), ordered_float_word(UInt64(actual), sign))
+}
+
+pub fn compare_f64(reference: Float64, candidate: Float64) -> FloatComparison[UInt64] {
+    let expected = reference.to_bits()
+    let actual = candidate.to_bits()
+    let sign: UInt64 = 9223372036854775808
+    compare_float_words(reference, candidate, expected, actual, ordered_float_word(expected, sign), ordered_float_word(actual, sign))
+}
+
+/// Absolute comparison in the operands' native arithmetic precision.
+/// A nonfinite operand or an invalid tolerance never matches.
+pub fn absolute_close_f32(reference: Float32, candidate: Float32, tolerance: Float32) -> Bool {
+    tolerance.is_finite() && tolerance >= 0.0 && (reference - candidate).abs() <= tolerance
+}
+
+pub fn absolute_close_f64(reference: Float64, candidate: Float64, tolerance: Float64) -> Bool {
+    tolerance.is_finite() && tolerance >= 0.0 && (candidate - reference).abs() <= tolerance
+}
+
+/// Compare each pair in order, refusing different lengths before reading.
+pub fn absolute_equal_f32(reference: mem.Slice[Float32], candidate: mem.Slice[Float32], tolerance: Float32) -> Bool {
+    if reference.length() != candidate.length() || !tolerance.is_finite() || tolerance < 0.0 {
+        return false
+    }
+    for index in UInt64(0)..reference.length() {
+        if !absolute_close_f32(reference[index], candidate[index], tolerance) {
+            return false
+        }
+    }
+    true
+}
+
+/// Snapshot of an ordered comparison. The two squared sums use unscaled
+/// Float64 arithmetic and contain finite operand pairs only. Nonfinite pairs
+/// are always failures, count towards the length and dominate the worst index.
+@(copyable, derive(Debug))
+pub struct DifferenceStats {
+    maximum: Float64,
+    squared_error: Float64,
+    squared_reference: Float64,
+    count: UInt64,
+    worst: UInt64,
+    nonfinite: UInt64,
+    failures: UInt64,
+}
+
+impl DifferenceStats {
+    pub fn relative_l2(self: Self) -> Float64 {
+        if self.nonfinite > 0 || !self.squared_error.is_finite() || !self.squared_reference.is_finite() {
+            return comparison_infinity()
+        }
+        if self.squared_reference == 0.0 {
+            if self.squared_error == 0.0 {
+                return 0.0
+            }
+            return comparison_infinity()
+        }
+        (self.squared_error / self.squared_reference).sqrt()
+    }
+
+    /// Compare the accumulated finite squared sums without an extra square
+    /// root or squaring the caller's limit. Overflowed sums cannot certify
+    /// the comparison. Check nonfinite pairs separately when deciding whether
+    /// a complete comparison succeeds.
+    pub fn finite_sums_within_relative_l2_squared(self: Self, squared_tolerance: Float64) -> Bool {
+        squared_tolerance.is_finite() && squared_tolerance >= 0.0 && self.squared_error.is_finite() && self.squared_reference.is_finite() && self.squared_error <= squared_tolerance * self.squared_reference
+    }
+}
+
+/// Allocation-free, ordered numerical comparison with a checked absolute
+/// tolerance. This preserves the original observation order and first worst
+/// index, including signed zeros and nonfinite cases.
+@(opaque, copyable)
+struct Difference {
+    statistics: DifferenceStats,
+    absolute_tolerance: Float64,
+}
+
+impl Difference {
+    pub fn new(absolute_tolerance: Float64) -> Option[Self] {
+        if !absolute_tolerance.is_finite() || absolute_tolerance < 0.0 {
+            return .None
+        }
+        .Some(.{ statistics = .{ maximum = 0.0, squared_error = 0.0, squared_reference = 0.0, count = 0, worst = 0, nonfinite = 0, failures = 0 }, absolute_tolerance })
+    }
+
+    pub fn include(inout self: Self, reference: Float64, candidate: Float64) {
+        let index = self.statistics.count
+        self.statistics.count += 1
+        if !(reference.is_finite() && candidate.is_finite()) {
+            if self.statistics.nonfinite == 0 {
+                self.statistics.worst = index
+            }
+            self.statistics.nonfinite += 1
+            self.statistics.failures += 1
+            self.statistics.maximum = comparison_infinity()
+            return
+        }
+        let difference = candidate - reference
+        let magnitude = difference.abs()
+        if magnitude > self.statistics.maximum {
+            self.statistics.maximum = magnitude
+            self.statistics.worst = index
+        }
+        if magnitude > self.absolute_tolerance {
+            self.statistics.failures += 1
+        }
+        self.statistics.squared_error += difference * difference
+        self.statistics.squared_reference += reference * reference
+    }
+
+    pub fn stats(self: Self) -> DifferenceStats {
+        copy(self.statistics)
+    }
+}
+
+/// Compare Float32 samples promoted to Float64, with ordered accumulation.
+/// A mismatched length or invalid absolute tolerance is refused.
+pub fn compare_f32_slices(reference: mem.Slice[Float32], candidate: mem.Slice[Float32], absolute_tolerance: Float64) -> Option[DifferenceStats] {
+    if reference.length() != candidate.length() {
+        return .None
+    }
+    var difference = Difference.new(absolute_tolerance)?
+    for index in UInt64(0)..reference.length() {
+        &difference.include(Float64(reference[index]), Float64(candidate[index]))
+    }
+    .Some(difference.stats())
+}
+
+/// Select whether the absolute threshold uses promoted Float64 subtraction
+/// or the original Float32 operation. Relative L2 uses the ordered squared
+/// sums of Difference; Both requires both promoted criteria.
+@copyable
+pub enum CloseTolerance {
+    Absolute(Float64),
+    NativeF32(Float32),
+    RelativeL2(Float64),
+    Both(Float64, Float64),
+}
+
+@copyable
+pub struct ClosePair {
+    reference: Float64,
+    candidate: Float64,
+    reference_bits: UInt64,
+    candidate_bits: UInt64,
+    ulp_distance: UInt64,
+    ulp_valid: Bool,
+}
+
+@copyable
+pub enum CloseOutcome {
+    Matched,
+    InvalidTolerance,
+    Length(UInt64, UInt64),
+    Shape(UInt64, UInt64, UInt64),
+    Different(DifferenceStats, ClosePair),
+}
+
+/// Numeric comparison is a pure, allocation-free operation. The testing
+/// facade consumes its typed report; host tensor implementations can depend
+/// on this trait without importing a testing API for production behaviour.
+pub trait CloseComparable {
+    fn compare_close(self: Self, candidate: Self, tolerance: CloseTolerance) -> CloseOutcome
+}
+
+pub trait CloseNumber: Copyable {
+    fn promoted(self: Self) -> Float64
+
+    fn pair(self: Self, candidate: Self) -> ClosePair
+
+    fn supports_native_f32() -> Bool
+
+    fn native_f32_close(self: Self, candidate: Self, tolerance: Float32) -> Bool
+}
+
+impl CloseNumber for Float32 {
+    fn promoted(self: Self) -> Float64 {
+        Float64(self)
+    }
+
+    fn pair(self: Self, candidate: Self) -> ClosePair {
+        let compared = compare_f32(self, candidate)
+        .{ reference = Float64(self), candidate = Float64(candidate), reference_bits = UInt64(compared.reference_bits), candidate_bits = UInt64(compared.candidate_bits), ulp_distance = compared.ulp_distance, ulp_valid = compared.ulp_valid }
+    }
+
+    fn supports_native_f32() -> Bool {
+        true
+    }
+
+    fn native_f32_close(self: Self, candidate: Self, tolerance: Float32) -> Bool {
+        absolute_close_f32(self, candidate, tolerance)
+    }
+}
+
+impl CloseNumber for Float64 {
+    fn promoted(self: Self) -> Float64 {
+        self
+    }
+
+    fn pair(self: Self, candidate: Self) -> ClosePair {
+        let compared = compare_f64(self, candidate)
+        .{ reference = self, candidate, reference_bits = compared.reference_bits, candidate_bits = compared.candidate_bits, ulp_distance = compared.ulp_distance, ulp_valid = compared.ulp_valid }
+    }
+
+    fn supports_native_f32() -> Bool {
+        false
+    }
+
+    fn native_f32_close(_self: Self, _candidate: Self, _tolerance: Float32) -> Bool {
+        false
+    }
+}
+
+fn compare_close_slices[T: CloseNumber + Owned](reference: mem.Slice[T], candidate: mem.Slice[T], tolerance: CloseTolerance) -> CloseOutcome {
+    if reference.length() != candidate.length() {
+        return .Length(reference.length(), candidate.length())
+    }
+    let policy: (Option[Float64], Option[Float64], Option[Float32]) = match read tolerance {
+        Absolute(limit) => (.Some(limit), .None, .None),
+        RelativeL2(limit) => (.None, .Some(limit), .None),
+        Both(maximum, l2) => (.Some(maximum), .Some(l2), .None),
+        NativeF32(limit) => (.None, .None, .Some(limit)),
+    }
+    let (absolute, relative, native) = policy
+    let checks_absolute = absolute.is_some()
+    let checks_relative = relative.is_some()
+    let absolute_limit = absolute.unwrap_or(0.0)
+    let relative_limit = relative.unwrap_or(0.0)
+    var difference = Difference.new(absolute_limit) else {
+        return .InvalidTolerance
+    }
+    if !relative_limit.is_finite() || relative_limit < 0.0 {
+        return .InvalidTolerance
+    }
+    match read native {
+        Some(limit) => if !T.supports_native_f32() || !limit.is_finite() || limit < 0.0 {
+            return .InvalidTolerance
+        },
+        None => (),
+    }
+    var native_failed = false
+    for index in UInt64(0)..reference.length() {
+        &difference.include(reference[index].promoted(), candidate[index].promoted())
+        match read native {
+            Some(limit) => if !reference[index].native_f32_close(candidate[index], limit) {
+                native_failed = true
+            },
+            None => (),
+        }
+    }
+    let statistics = difference.stats()
+    if statistics.nonfinite == 0 && !native_failed && (!checks_absolute || statistics.failures == 0) && (!checks_relative || statistics.relative_l2() <= relative_limit) {
+        return .Matched
+    }
+    let worst = statistics.worst
+    .Different(statistics, reference[worst].pair(candidate[worst]))
+}
+
+impl CloseComparable for Float32 {
+    fn compare_close(self: Self, candidate: Self, tolerance: CloseTolerance) -> CloseOutcome {
+        compare_close_slices([self].as_slice(), [candidate].as_slice(), tolerance)
+    }
+}
+
+impl CloseComparable for Float64 {
+    fn compare_close(self: Self, candidate: Self, tolerance: CloseTolerance) -> CloseOutcome {
+        compare_close_slices([self].as_slice(), [candidate].as_slice(), tolerance)
+    }
+}
+
+impl[T: CloseNumber + Owned, let count: UInt64] CloseComparable for [T; count] {
+    fn compare_close(self: Self, candidate: Self, tolerance: CloseTolerance) -> CloseOutcome {
+        compare_close_slices(self.as_slice(), candidate.as_slice(), tolerance)
+    }
+}
+
+impl[T: CloseNumber + Owned] CloseComparable for Slice[T] {
+    fn compare_close(self: Self, candidate: Self, tolerance: CloseTolerance) -> CloseOutcome {
+        compare_close_slices(self, candidate, tolerance)
+    }
+}

@@ -1,0 +1,66 @@
+import std.testing
+
+test "keyed random batches reproduce dropout across uneven splits and resume" {
+    let plan = RandomBatch.new(71, 9, 7, 5).unwrap()
+    let rule = Dropout.new(0.2).unwrap()
+    let reference = RandomKey.from_seed(71).with_stream(9).with_offset(105)
+    defer let full = rule.mask(reference, [UInt64(7), 5]).unwrap().unwrap()
+    var first = UInt64(0)
+    for rows in [UInt64(1), 2, 3, 1] {
+        let key = plan.key(3, first, rows).unwrap()
+        defer let part = rule.mask(key, [rows, UInt64(5)]).unwrap().unwrap()
+        testing.assert_eq(part.values(), full.values().subspan(first * 5, rows * 5).unwrap(), "microbatch")?
+        first += rows
+    }
+    let restored = RandomBatch.new(71, 9, 7, 5).unwrap()
+    let replay = restored.key(3, 0, 7).unwrap()
+    testing.assert_eq(replay.uniform_block(0), reference.uniform_block(0), "resume")?
+    let next = plan.key(4, 0, 7).unwrap()
+    testing.assert_eq(next.uniform_block(0), reference.with_offset(140).uniform_block(0), "next update")?
+}
+
+test "keyed random batches validate the entire reservation before splitting" {
+    testing.assert(RandomBatch.new(0, 0, 0, 5).is_none(), "empty batch")?
+    testing.assert(RandomBatch.new(0, 0, 1, 0).is_none(), "empty item")?
+    testing.assert(RandomBatch.new(0, 0, UInt64.max, 2).is_none(), "size overflow")?
+    let plan = RandomBatch.new(0, 0, 3, 1).unwrap()
+    testing.assert(plan.key(0, 0, 0).is_none(), "empty split")?
+    testing.assert(plan.key(0, 1, UInt64.max).is_none(), "split overflow")?
+    testing.assert(plan.key(0, UInt64.max, 1).is_none(), "offset overflow")?
+    testing.assert(plan.key(UInt64.max / 3, 0, 1).is_none(), "partial last update")?
+    let singles = RandomBatch.new(0, 0, 1, 1).unwrap()
+    testing.assert(singles.key(UInt64.max, 0, 1).is_some(), "last reachable sample")?
+}
+
+// Reserve a fixed number of contiguous Philox samples per effective
+// update. Give each independent stochastic operation its own stream.
+@(opaque, copyable)
+struct RandomBatch {
+    base: RandomKey,
+    items: UInt64,
+    width: UInt64,
+}
+
+impl RandomBatch {
+    pub fn new(seed: UInt64, stream: UInt32, items: UInt64, width: UInt64) -> Option[Self] {
+        if items == 0 || width == 0 || items > UInt64.max / width {
+            return .None
+        }
+        .Some(.{ base = RandomKey.from_seed(seed).with_stream(stream), items, width })
+    }
+
+    /// Select count items starting at first in a zero-based update.
+    /// Consume exactly count * width samples from the returned key.
+    pub fn key(self: Self, update: UInt64, first: UInt64, count: UInt64) -> Option[RandomKey] {
+        if count == 0 || first >= self.items || count > self.items - first {
+            return .None
+        }
+        let stride = self.items * self.width
+        // Even the last sample in this update must have a representable
+        // offset, regardless of which partition the caller asks for.
+        if update > (UInt64.max - (stride - 1)) / stride {
+            return .None
+        }
+        .Some(self.base.with_offset(update * stride + first * self.width))
+    }
+}

@@ -12,14 +12,14 @@ fn planned(sink plan: gpu.Deferred[mem.GpuBuffer, Float32, 1], remaining: UInt64
     if remaining == 0 {
         return plan
     }
-    planned(plan.then_map(increment).unwrap(), remaining - 1)
+    planned(plan.map(increment).unwrap(), remaining - 1)
 }
 
 fn chained(sink pending: gpu.Pending[mem.GpuBuffer, Float32, 1], remaining: UInt64) -> gpu.Pending[mem.GpuBuffer, Float32, 1] where carries(pending) {
     if remaining == 0 {
         return pending
     }
-    chained(pending.then_map(increment).unwrap(), remaining - 1)
+    chained(pending.map(increment).unwrap(), remaining - 1)
 }
 
 fn compare(device: gpu.Device, length: UInt64, depth: UInt64) -> Bool {

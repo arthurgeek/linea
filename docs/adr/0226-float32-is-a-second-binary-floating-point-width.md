@@ -5,6 +5,7 @@ Status: Accepted — 2026-10-15. Extends [0018](0018-the-integer-model.md) and
 second width the float design declined until a program needed it. Extended by
 [0249](0249-a-float-has-a-total-order-and-a-computed-nan-is-canonical.md),
 which canonicalises the NaN an operation produces.
+Extended by [0420](0420-floating-literal-constants-retain-checked-bits.md).
 
 ## Context
 

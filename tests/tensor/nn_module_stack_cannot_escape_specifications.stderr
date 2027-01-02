@@ -1,0 +1,7 @@
+error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
+ --> tests/tensor/nn_module_stack_cannot_escape_specifications.lin:5:5
+  |
+5 |     nn.module_stack(layers.as_slice())
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ escape observations only from the signature's declared sources
+  |
+  = help: `layers` belongs to `escaped` and ends when it returns, so nothing returned may observe it

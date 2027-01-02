@@ -1,0 +1,12 @@
+import std.tensor
+
+fn main() -> UInt8 {
+    let owner = tensor.matrix([[Float32(1.0), 2.0]]).unwrap()
+    let view = owner.view()
+    owner.release()
+    if *view.get([UInt64(0), 1]).unwrap() == 2.0 {
+        0
+    } else {
+        1
+    }
+}

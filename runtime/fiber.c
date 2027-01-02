@@ -125,6 +125,8 @@ struct linea_fiber_waiter {
 
 struct linea_fiber {
     struct linea_context context;
+    struct profile_context *profile;
+    unsigned long profile_origin, profile_lane;
     struct carrier *home;
     struct fiber_loop *loop;
     struct carrier *bound;
@@ -324,6 +326,30 @@ static struct carrier *current_carrier(void) {
 static struct linea_fiber *current_fiber(void) {
     struct carrier *c = current_carrier();
     return c == NULL ? NULL : c->executing;
+}
+
+struct profile_context **fiber_profile_slot(void) {
+    const int error = errno;
+    struct linea_fiber *f = current_fiber();
+    struct profile_context **slot = f ? &f->profile : NULL;
+    errno = error;
+    return slot;
+}
+
+unsigned long *fiber_profile_origin_slot(void) {
+    const int error = errno;
+    struct linea_fiber *f = current_fiber();
+    unsigned long *slot = f ? &f->profile_origin : NULL;
+    errno = error;
+    return slot;
+}
+
+unsigned long *fiber_profile_lane_slot(void) {
+    const int error = errno;
+    struct linea_fiber *f = current_fiber();
+    unsigned long *slot = f ? &f->profile_lane : NULL;
+    errno = error;
+    return slot;
 }
 
 #if defined(LINEA_FIBER_PLATFORM_STATE_TEST)
@@ -2410,6 +2436,7 @@ void linea_fiber_destroy(struct linea_fiber *f) {
         unlock_metadata(loop);
     }
     if (mapping != NULL && munmap(mapping, f->mapping_bytes) != 0) fail("linea: a fiber's stack could not be unmapped\n");
+    free(f->profile);
     free(f);
 #if (defined(LINEA_FIBER_BUSY_SOURCE_TEST) || defined(LINEA_FIBER_NEW_WORK_TEST))
     if (report_busy) {

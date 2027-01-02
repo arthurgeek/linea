@@ -3,7 +3,13 @@ import std.testing
 
 extern fn linea_gpu_open() -> Int64
 
+extern fn linea_gpu_open_backend(request: UInt64) -> Int64
+
 extern fn linea_gpu_close(device: UInt64)
+
+extern fn linea_gpu_execution_identity(device: UInt64, field: UInt64) -> UInt64
+
+extern fn linea_gpu_storage_observation(device: UInt64, words_at: UInt64, count: UInt64) -> Int64
 
 extern fn linea_gpu_arena_new(device: UInt64, byte_limit: UInt64) -> Int64
 
@@ -12,6 +18,10 @@ extern fn linea_gpu_arena_buffer_new(arena: UInt64, bytes: UInt64) -> Int64
 extern fn linea_gpu_arena_reset(arena: UInt64) -> Int64
 
 extern fn linea_gpu_arena_drop(arena: UInt64)
+
+extern fn linea_gpu_buffers_share_device(first: UInt64, second: UInt64) -> UInt64
+
+extern fn linea_gpu_buffer_matches_device(buffer: UInt64, device: UInt64) -> UInt64
 
 extern fn linea_gpu_buffer_new(device: UInt64, bytes: UInt64) -> Int64
 
@@ -35,6 +45,8 @@ extern fn linea_gpu_map(input: UInt64, output: UInt64, kernel: UInt64, count: UI
 
 extern fn linea_gpu_unary_typed[I, T](body: fn(value: I) -> T where carries()) -> UInt64
 
+extern fn linea_gpu_map_split_typed[I, T](body: fn(value: I) -> [T; 2] where carries()) -> UInt64
+
 extern fn linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: M) -> T where carries()) -> UInt64
 
 extern fn linea_gpu_zip_map_typed[L, R, M, T](zip: fn(left: L, right: R) -> M where carries(), map: fn(value: M) -> T where carries()) -> UInt64
@@ -45,7 +57,15 @@ extern fn linea_gpu_matmul_map_typed[I, T](body: fn(value: I) -> T where carries
 
 extern fn linea_gpu_binary_typed[L, R, T](body: fn(left: L, right: R) -> T where carries()) -> UInt64
 
-extern fn linea_gpu_map_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, use_uniform: UInt64, uniform_bits: UInt64) -> Int64
+extern fn linea_gpu_map_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, uniform_count: UInt64, uniform_bits: UInt64) -> Int64
+
+extern fn linea_gpu_uniform_map_group(descriptors_at: UInt64, count: UInt64) -> Int64
+
+extern fn linea_gpu_uniform_zip_program(inputs_at: UInt64, input_count: UInt64, destinations_at: UInt64, destination_count: UInt64, stages_at: UInt64, stage_count: UInt64) -> Int64
+
+extern fn linea_gpu_map_split_retained(predecessor: UInt64, input: UInt64, output: UInt64, second: UInt64, kernel: UInt64, count: UInt64) -> Int64
+
+extern fn linea_gpu_map_retained(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, uniform_count: UInt64, uniform_bits: UInt64) -> Int64
 
 extern fn linea_gpu_map_uniform(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, uniform_bits: UInt64) -> Int64
 
@@ -53,13 +73,37 @@ extern fn linea_gpu_zip(left: UInt64, right: UInt64, output: UInt64, kernel: UIn
 
 extern fn linea_gpu_gather_rows(input: UInt64, output: UInt64, indices_at: UInt64, index_count: UInt64, rows: UInt64, columns: UInt64, element_bytes: UInt64) -> Int64
 
+extern fn linea_gpu_gather_rows_after(predecessor: UInt64, input: UInt64, output: UInt64, indices_at: UInt64, index_count: UInt64, rows: UInt64, columns: UInt64, element_bytes: UInt64) -> Int64
+
+extern fn linea_gpu_gather_rows_retained(predecessor: UInt64, input: UInt64, output: UInt64, indices_at: UInt64, index_count: UInt64, rows: UInt64, columns: UInt64, element_bytes: UInt64) -> Int64
+
+extern fn linea_gpu_indexed_columns(predecessor: UInt64, input: UInt64, output: UInt64, indices: UInt64, columns: UInt64, mode: UInt64) -> Int64
+
 extern fn linea_gpu_scatter_add_rows(predecessor: UInt64, input: UInt64, output: UInt64, indices_at: UInt64, index_count: UInt64, rows: UInt64, columns: UInt64) -> Int64
+
+extern fn linea_gpu_scatter_add_rows_retained(predecessor: UInt64, input: UInt64, output: UInt64, indices_at: UInt64, index_count: UInt64, rows: UInt64, columns: UInt64) -> Int64
 
 extern fn linea_gpu_copy_strided(input: UInt64, output: UInt64, shape_at: UInt64, strides_at: UInt64, rank: UInt64, element_bytes: UInt64, first: UInt64) -> Int64
 
-extern fn linea_gpu_reduce_axes(input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64) -> Int64
+extern fn linea_gpu_broadcast_after(predecessor: UInt64, input: UInt64, output: UInt64, shape_at: UInt64, strides_at: UInt64, rank: UInt64, element_bytes: UInt64) -> Int64
+
+extern fn linea_gpu_store_words(predecessor: UInt64, input: UInt64, output: UInt64, first: UInt64) -> Int64
+
+extern fn linea_gpu_store_scalar_after(predecessor: UInt64, input: UInt64, output: UInt64, index: UInt64) -> Int64
+
+extern fn linea_gpu_broadcast_retained(predecessor: UInt64, input: UInt64, output: UInt64, shape_at: UInt64, strides_at: UInt64, rank: UInt64, element_bytes: UInt64) -> Int64
+
+extern fn linea_gpu_reduce_axes(input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64, flags: UInt64) -> Int64
+
+extern fn linea_gpu_reduce_axes_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64, flags: UInt64) -> Int64
+
+extern fn linea_gpu_reduce_axes_retained(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64, flags: UInt64) -> Int64
 
 extern fn linea_gpu_scan_axis(input: UInt64, output: UInt64, kernel: UInt64, width: UInt64, stride: UInt64, initial_bits: UInt64, exclusive: UInt64) -> Int64
+
+extern fn linea_gpu_compact_pending(input: UInt64, mask: UInt64, output: UInt64, count: UInt64, map: UInt64, scan: UInt64) -> Int64
+
+extern fn linea_gpu_scan_words(input: UInt64, output: UInt64, kernel: UInt64, initial: UInt64, exclusive: UInt64) -> Int64
 
 extern fn linea_gpu_argmax(input: UInt64, output: UInt64, width: UInt64, stride: UInt64, order: UInt64) -> Int64
 
@@ -67,17 +111,47 @@ extern fn linea_gpu_axis_sort(input: UInt64, output: UInt64, width: UInt64, stri
 
 extern fn linea_gpu_top_k(input: UInt64, output: UInt64, coordinates: UInt64, width: UInt64, stride: UInt64, selected: UInt64) -> Int64
 
-extern fn linea_gpu_random_uniform(output: UInt64, seed: UInt64, stream: UInt64) -> Int64
+extern fn linea_gpu_generate_words(output: UInt64, kernel: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64) -> Int64
+
+extern fn linea_gpu_map_indexed_words(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, retained: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64) -> Int64
 
 extern fn linea_gpu_window(input: UInt64, output: UInt64, shape_at: UInt64, window_at: UInt64, strides_at: UInt64, rank: UInt64, operation: UInt64) -> Int64
+
+extern fn linea_gpu_copy_strided_retained(predecessor: UInt64, input: UInt64, output: UInt64, shape_at: UInt64, strides_at: UInt64, rank: UInt64, element_bytes: UInt64, first: UInt64) -> Int64
+
+extern fn linea_gpu_concat_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, left_words: UInt64, right_words: UInt64) -> Int64
+
+extern fn linea_gpu_concat_retained_pair(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, left_words: UInt64, right_words: UInt64) -> Int64
+
+extern fn linea_gpu_pad_retained(predecessor: UInt64, input: UInt64, output: UInt64, input_at: UInt64, output_at: UInt64, low_at: UInt64, rank: UInt64, element_bytes: UInt64, fill_bits: UInt64) -> Int64
 
 extern fn linea_gpu_concat(left: UInt64, right: UInt64, output: UInt64, left_words: UInt64, right_words: UInt64) -> Int64
 
 extern fn linea_gpu_pad(input: UInt64, output: UInt64, input_at: UInt64, output_at: UInt64, low_at: UInt64, rank: UInt64, element_bytes: UInt64, fill_bits: UInt64) -> Int64
 
+extern fn linea_gpu_ready(buffer: UInt64) -> Int64
+
+extern fn linea_gpu_submission_retain_output(submission: UInt64, buffer: UInt64) -> Int64
+
 extern fn linea_gpu_zip_after(predecessor: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
 
 extern fn linea_gpu_zip_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
+
+extern fn linea_gpu_zip_retained_pair(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
+
+extern fn linea_gpu_zip_rows_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64, width: UInt64) -> Int64
+
+extern fn linea_gpu_zip_rows_retained_pair(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64, width: UInt64) -> Int64
+
+extern fn linea_gpu_zip_columns_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64, width: UInt64, retained: UInt64) -> Int64
+
+extern fn linea_gpu_zip_uniform_shared(common_pending: UInt64, first_pending: UInt64, second_pending: UInt64, common: UInt64, first: UInt64, second: UInt64, first_output: UInt64, second_output: UInt64, first_kernel: UInt64, second_kernel: UInt64, count: UInt64, first_scalar: UInt64, second_scalar: UInt64) -> Int64
+
+extern fn linea_gpu_zip_uniform_chain(first_pending: UInt64, second_pending: UInt64, late_pending: UInt64, first: UInt64, second: UInt64, late: UInt64, scratch: UInt64, output: UInt64, first_kernel: UInt64, second_kernel: UInt64, count: UInt64, first_scalar: UInt64, first_remaining: UInt64, second_scalars: UInt64) -> Int64
+
+extern fn linea_gpu_zip_uniform_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64, scalar_bits: UInt64) -> Int64
+
+extern fn linea_gpu_zip_uniforms_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64, uniform_count: UInt64, first_bits: UInt64, remaining_bits: UInt64, retained: UInt64) -> Int64
 
 extern fn linea_gpu_outer_join(column_pending: UInt64, row_pending: UInt64, columns: UInt64, rows: UInt64, output: UInt64, kernel: UInt64, width: UInt64, height: UInt64) -> Int64
 
@@ -87,13 +161,23 @@ extern fn linea_gpu_matmul_after(predecessor: UInt64, left: UInt64, right: UInt6
 
 extern fn linea_gpu_matmul_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
 
+extern fn linea_gpu_matmul_retained_pair(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
+
 extern fn linea_gpu_reduce(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, initial_bits: UInt64) -> Int64
 
 extern fn linea_gpu_matmul(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
 
 extern fn linea_gpu_batched_matmul(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
 
+extern fn linea_gpu_matrix_padding(buffer: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
+
+extern fn linea_gpu_batched_matmul_policy(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, flags: UInt64) -> Int64
+
 extern fn linea_gpu_batched_matmul_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
+
+extern fn linea_gpu_batched_matmul_retained_pair(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
+
+extern fn linea_gpu_batched_matmul_rhs_transposed_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, retained_pair: UInt64) -> Int64
 
 extern fn linea_gpu_reduce_function_f64(body: fn(left: Float64, right: Float64) -> Float64) -> UInt64
 
@@ -101,15 +185,25 @@ extern fn linea_gpu_matmul_function_f64() -> UInt64
 
 extern fn linea_gpu_function_f64(body: fn(value: Float64) -> Float64) -> UInt64
 
+extern fn linea_gpu_scan_function(body: fn(left: UInt32, right: UInt32) -> UInt32 where carries()) -> UInt64
+
+extern fn linea_gpu_generate_function(body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> UInt64
+
+extern fn linea_gpu_map_indexed_function(body: fn(index: UInt32, value: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> UInt64
+
 extern fn linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32) -> UInt64
+
+extern fn linea_gpu_zip_uniform_function(body: fn(left: Float32, right: Float32, scalar: Float32) -> Float32) -> UInt64
+
+extern fn linea_gpu_zip_uniform_pair_function(body: fn(left: Float32, right: Float32, first: Float32, second: Float32) -> Float32) -> UInt64
+
+extern fn linea_gpu_zip_uniform_triple_function(body: fn(left: Float32, right: Float32, first: Float32, second: Float32, third: Float32) -> Float32) -> UInt64
 
 extern fn linea_gpu_outer_words(columns: UInt64, rows: UInt64, output: UInt64, kernel: UInt64, width: UInt64, height: UInt64) -> Int64
 
 extern fn linea_gpu_matmul_function() -> UInt64
 
-extern fn linea_gpu_wait(submission: UInt64) -> Int64
-
-extern fn linea_gpu_submission_drop(submission: UInt64)
+extern fn linea_gpu_submission_drop(submission: UInt64) -> Int64
 
 // Select the compiled device image of an ordinary numerical function. Zero
 // means the function has no implementation for the device execution profile.
@@ -148,12 +242,38 @@ struct GpuDevice {
 
 impl GpuDevice {
     internal fn open() -> Result[Self, Int64] {
-        let handle = linea_gpu_open()
+        GpuDevice.opened(linea_gpu_open())
+    }
+
+    internal fn open_backend(request: UInt64) -> Result[Self, Int64] {
+        GpuDevice.opened(linea_gpu_open_backend(request))
+    }
+
+    fn opened(handle: Int64) -> Result[Self, Int64] {
         if handle < 0 {
             .Err(handle)
         } else {
             .Ok(.{ handle = UInt64(handle) })
         }
+    }
+
+    internal fn take_storage_observation(self: Self) -> Result[[UInt64; 13], Int64] {
+        defer var output: Vec[UInt64] = Vec.new()
+        &output.gpu_storage_observation(self.handle)
+    }
+
+    // A resident buffer retains its originating device, so this identity
+    // remains live for as long as a compiled binding refers to it.
+    internal fn instance(self: Self) -> UInt64 {
+        self.handle
+    }
+
+    internal fn execution_identity(self: Self) -> [UInt64; 9] {
+        var identity: [UInt64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for index in UInt64(0)..9 {
+            identity[index] = linea_gpu_execution_identity(self.handle, index)
+        }
+        identity
     }
 
     internal fn upload_rows[T: GpuElement, let rows: UInt64, let columns: UInt64](self: Self, values: [[T; columns]; rows]) -> Result[GpuBuffer, Int64] {
@@ -169,6 +289,33 @@ impl GpuDevice {
         } else {
             .Ok(.{ handle = UInt64(handle), bytes })
         }
+    }
+}
+
+impl Storage[UInt64, SystemAllocator] {
+    fn observe_gpu_storage(inout self: Self, device: UInt64) -> Int64 {
+        if self.capacity() < 13 * 8 {
+            return -22
+        }
+        linea_gpu_storage_observation(device, address.raw(self.address()), 13)
+    }
+}
+
+impl Vec[UInt64, SystemAllocator] {
+    fn gpu_storage_observation(inout self: Self, device: UInt64) -> Result[[UInt64; 13], Int64] {
+        let _ = &self.reserve(13) else |_| {
+            return .Err(-12)
+        }
+        let result = &self.storage.observe_gpu_storage(device)
+        if result < 0 {
+            return .Err(result)
+        }
+        self.len = 13
+        var words: [UInt64; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for index in UInt64(0)..13 {
+            words[index] = self[index]
+        }
+        .Ok(words)
     }
 }
 
@@ -257,7 +404,7 @@ impl GpuArenaHandle {
         }
         let bytes = values.length() * size
         let buffer = self.allocate(bytes)?
-        gpu_copy_slice(buffer, values)
+        gpu_upload_slice(buffer, values)
     }
 }
 
@@ -411,13 +558,18 @@ internal fn gpu_upload[T: GpuElement](device: GpuDevice, values: Slice[T]) -> Re
     }
     let bytes = values.length() * size
     let buffer = device.allocate(bytes)?
-    gpu_copy_slice(buffer, values)
+    gpu_upload_slice(buffer, values)
 }
 
-fn gpu_copy_slice[B: GpuResidentBuffer, T: GpuElement](sink buffer: B, values: Slice[T]) -> Result[B, Int64] where carries(.Ok: buffer) {
+// Write a complete host slice into an exclusively lent resident allocation.
+// The caller owns settlement if a backend refuses the overwrite.
+internal fn gpu_share_device[B: GpuResidentBuffer](first: B, second: B) -> Bool {
+    linea_gpu_buffers_share_device(gpu_identity(first), gpu_identity(second)) != 0
+}
+
+internal fn gpu_copy_slice[B: GpuResidentBuffer, T: GpuElement](inout buffer: B, values: Slice[T]) -> Result[(), Int64] {
     let size = gpu_size[T]()
     if values.length() > UInt64.max / size || values.length() * size != buffer.resident_bytes() {
-        buffer.release()
         return .Err(-75)
     }
     let bytes = values.length() * size
@@ -432,11 +584,16 @@ fn gpu_copy_slice[B: GpuResidentBuffer, T: GpuElement](sink buffer: B, values: S
         }
     }
     if answer < 0 {
-        buffer.release()
         .Err(answer)
     } else {
-        .Ok(buffer)
+        .Ok(())
     }
+}
+
+fn gpu_upload_slice[B: GpuResidentBuffer, T: GpuElement](sink buffer: B, values: Slice[T]) -> Result[B, Int64] where carries(.Ok: buffer) {
+    defer var owned = buffer
+    gpu_copy_slice(&owned, values)?
+    .Ok(owned)
 }
 
 impl Buffer[SystemAllocator] {
@@ -471,7 +628,9 @@ impl[T: GpuElement] Vec[T, SystemAllocator] {
     internal fn gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] {
         Vec.gpu_snapshot(buffer, buffer.resident_bytes() / gpu_size[T](), gpu_boolean_words[T]())
     }
+}
 
+impl[T: GpuElement, A: Allocator] Vec[T, A] {
     internal fn gpu_download_into[B: GpuResidentBuffer](inout self: Self, buffer: B) -> Result[(), Int64] {
         &self.replace_gpu_snapshot(buffer, buffer.resident_bytes() / gpu_size[T](), gpu_boolean_words[T]())
     }
@@ -481,10 +640,10 @@ internal fn gpu_download_bytes[B: GpuResidentBuffer](buffer: B) -> Result[Vec[UI
     Vec.gpu_snapshot(buffer, buffer.resident_bytes(), false)
 }
 
-impl[T] Storage[T, SystemAllocator] {
-    fn read_gpu_bytes[B: GpuResidentBuffer](inout self: Self, buffer: B, bytes: UInt64, boolean_words: Bool) -> Result[Bool, Int64] {
+impl[T, A: Allocator] Storage[T, A] {
+    fn read_gpu_bytes[B: GpuResidentBuffer](inout self: Self, buffer: B, bytes: UInt64, boolean_words: Bool) -> Result[(), Int64] {
         if bytes > self.capacity() {
-            return .Ok(false)
+            return .Err(-22)
         }
         if bytes != 0 {
             let at = self.address()
@@ -497,7 +656,7 @@ impl[T] Storage[T, SystemAllocator] {
                 return .Err(answer)
             }
         }
-        .Ok(true)
+        .Ok(())
     }
 }
 
@@ -513,23 +672,70 @@ impl[T: Release] Vec[T, SystemAllocator] {
         let host = Buffer.download_gpu(buffer, bytes, boolean_words)?
         .Ok(.{ storage = Storage.from_buffer(host), len = count })
     }
+}
 
+impl[T: Copyable + Release, A: Allocator] Vec[T, A] {
     fn replace_gpu_snapshot[B: GpuResidentBuffer](inout self: Self, buffer: B, count: UInt64, boolean_words: Bool) -> Result[(), Int64] {
         let bytes = if boolean_words {
             count
         } else {
             buffer.resident_bytes()
         }
-        if &self.storage.read_gpu_bytes(buffer, bytes, boolean_words)? {
+        let source = borrow buffer
+        var transfer = [source, bytes, boolean_words] |inout target: Vec[T, A]| -> Result[(), Int64] {
+            &target.storage.read_gpu_bytes(*source, bytes, boolean_words)
+        }
+        &self.replace_snapshot(count, &transfer)
+    }
+
+    // The reader initializes exactly count elements. A larger snapshot owns
+    // its replacement until the transfer succeeds, so refusal keeps the old one.
+    fn replace_snapshot[F: inout fn(inout target: Vec[T, A]) -> Result[(), Int64] where carries()](inout self: Self, count: UInt64, inout transfer: F) -> Result[(), Int64] {
+        let shape: SlotType[T] = .Type
+        if count <= self.capacity_for_stride(slot_stride(shape)) {
+            &transfer(&self)?
             self.len = count
         } else {
-            let replacement: Self = Vec.gpu_snapshot(buffer, count, boolean_words)?
+            defer var replacement: Self = Vec.allocate(self.allocator(), count) else |_| {
+                return .Err(-12)
+            }
+            &transfer(&replacement)?
+            replacement.len = count
             let previous = self
             self = replacement
             previous.release()
         }
         .Ok(())
     }
+}
+
+test "resident snapshots reuse their caller's allocator and settle failed growth" {
+    defer let log = testing.TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+    defer var values: Vec[Float32, testing.TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+    var fill = |inout target: Vec[Float32, testing.TestHandle[SystemAllocator]]| -> Result[(), Int64] {
+        &target.clear()
+        &target.push(Float32.from_bits(2147483648)).unwrap()
+        &target.push(Float32.from_bits(2143289345)).unwrap()
+        .Ok(())
+    }
+    &values.replace_snapshot(2, &fill).unwrap()
+    for _ in UInt64(0)..32 {
+        &values.replace_snapshot(2, &fill).unwrap()
+        testing.assert_eq(values[0].to_bits(), UInt32(2147483648), "signed zero changed")?
+        testing.assert_eq(values[1].to_bits(), UInt32(2143289345), "NaN payload changed")?
+    }
+    testing.assert_eq(log.attempts(), UInt64(1), "repeated snapshots allocated")?
+    var refuse = |inout _: Vec[Float32, testing.TestHandle[SystemAllocator]]| -> Result[(), Int64] {
+        .Err(-19)
+    }
+    testing.assert_eq(&values.replace_snapshot(3, &refuse), .Err(Int64(-12)), "growth did not reach the allocator")?
+    testing.assert_eq(log.attempts(), UInt64(2), "wrong growth count")?
+    testing.assert_eq(&values.replace_snapshot(3, &refuse), .Err(Int64(-19)), "read refusal changed")?
+    testing.assert_eq(log.outstanding(), UInt64(1), "failed growth leaked the replacement")?
+    testing.assert_eq(values.length(), UInt64(2), "failed growth changed the old extent")?
+    testing.assert_eq(values[1].to_bits(), UInt32(2143289345), "failed growth changed the old snapshot")?
+    &values.replace_snapshot(2, &fill).unwrap()
+    testing.assert_eq(log.attempts(), UInt64(3), "retry allocated a replacement")
 }
 
 impl Vec[UInt8, SystemAllocator] {
@@ -555,6 +761,34 @@ struct GpuJob[B: GpuResidentBuffer] {
     output: B,
 }
 
+// A submission's completion state remains independently owned even when
+// the caller no longer needs its buffer. Native execution holds its own
+// references to any storage it can still access.
+@(opaque, linear)
+struct GpuCompletion[B: GpuResidentBuffer] {
+    handle: UInt64,
+    storage: Carried[B],
+}
+
+impl[B: GpuResidentBuffer] GpuCompletion[B] {
+    internal fn wait(sink self: Self) -> Result[(), Int64] {
+        let GpuCompletion { handle, storage: _ } = self
+        let status = linea_gpu_submission_drop(handle)
+        if status < 0 {
+            .Err(status)
+        } else {
+            .Ok(())
+        }
+    }
+}
+
+impl[B: GpuResidentBuffer] Release for GpuCompletion[B] {
+    fn release(sink self: Self) {
+        let GpuCompletion { handle, storage: _ } = self
+        let _ = linea_gpu_submission_drop(handle)
+    }
+}
+
 fn gather_gpu_rows[B: GpuResidentBuffer](input: B, output: B, indices: Slice[UInt32], rows: UInt64, columns: UInt64, element_bytes: UInt64) -> Int64 {
     linea_gpu_gather_rows(
         gpu_identity(input),
@@ -567,7 +801,43 @@ fn gather_gpu_rows[B: GpuResidentBuffer](input: B, output: B, indices: Slice[UIn
     )
 }
 
-fn scatter_gpu_rows[B: GpuResidentBuffer](predecessor: UInt64, input: B, output: B, indices: Slice[UInt32], rows: UInt64, columns: UInt64) -> Int64 {
+fn gather_gpu_rows_after[B: GpuResidentBuffer](predecessor: UInt64, input: B, output: B, indices: Slice[UInt32], rows: UInt64, columns: UInt64, element_bytes: UInt64, retained: Bool) -> Int64 {
+    if retained {
+        return linea_gpu_gather_rows_retained(
+            predecessor,
+            gpu_identity(input),
+            gpu_identity(output),
+            address.raw(slice_address(indices)),
+            indices.length(),
+            rows,
+            columns,
+            element_bytes,
+        )
+    }
+    linea_gpu_gather_rows_after(
+        predecessor,
+        gpu_identity(input),
+        gpu_identity(output),
+        address.raw(slice_address(indices)),
+        indices.length(),
+        rows,
+        columns,
+        element_bytes,
+    )
+}
+
+fn scatter_gpu_rows[B: GpuResidentBuffer](predecessor: UInt64, input: B, output: B, indices: Slice[UInt32], rows: UInt64, columns: UInt64, retained: Bool) -> Int64 {
+    if retained {
+        return linea_gpu_scatter_add_rows_retained(
+            predecessor,
+            gpu_identity(input),
+            gpu_identity(output),
+            address.raw(slice_address(indices)),
+            indices.length(),
+            rows,
+            columns,
+        )
+    }
     linea_gpu_scatter_add_rows(
         predecessor,
         gpu_identity(input),
@@ -579,7 +849,19 @@ fn scatter_gpu_rows[B: GpuResidentBuffer](predecessor: UInt64, input: B, output:
     )
 }
 
-fn submit_gpu_copy_strided[B: GpuResidentBuffer, let rank: UInt64](input: B, output: B, shape: [UInt64; rank], strides: [UInt64; rank], element_bytes: UInt64, first: UInt64) -> Int64 {
+fn submit_gpu_copy_strided[B: GpuResidentBuffer, let rank: UInt64](input: B, output: B, shape: [UInt64; rank], strides: [UInt64; rank], element_bytes: UInt64, first: UInt64, saved: UInt64 = 0) -> Int64 {
+    if saved != 0 {
+        return linea_gpu_copy_strided_retained(
+            saved,
+            gpu_identity(input),
+            gpu_identity(output),
+            address.raw(slice_address(shape.as_slice())),
+            address.raw(slice_address(strides.as_slice())),
+            rank,
+            element_bytes,
+            first,
+        )
+    }
     linea_gpu_copy_strided(
         gpu_identity(input),
         gpu_identity(output),
@@ -591,8 +873,86 @@ fn submit_gpu_copy_strided[B: GpuResidentBuffer, let rank: UInt64](input: B, out
     )
 }
 
-fn submit_gpu_axis_reduce[B: GpuResidentBuffer, let rank: UInt64](input: B, output: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], initial_bits: UInt64) -> Int64 {
-    linea_gpu_reduce_axes(
+fn submit_gpu_broadcast_after[B: GpuResidentBuffer, let rank: UInt64](predecessor: UInt64, input: B, output: B, shape: [UInt64; rank], strides: [UInt64; rank], element_bytes: UInt64, retained: Bool) -> Int64 {
+    if retained {
+        return linea_gpu_broadcast_retained(
+            predecessor,
+            gpu_identity(input),
+            gpu_identity(output),
+            address.raw(slice_address(shape.as_slice())),
+            address.raw(slice_address(strides.as_slice())),
+            rank,
+            element_bytes,
+        )
+    }
+    linea_gpu_broadcast_after(
+        predecessor,
+        gpu_identity(input),
+        gpu_identity(output),
+        address.raw(slice_address(shape.as_slice())),
+        address.raw(slice_address(strides.as_slice())),
+        rank,
+        element_bytes,
+    )
+}
+
+fn submit_gpu_axis_reduce[B: GpuResidentBuffer, let rank: UInt64](input: B, output: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], initial_bits: UInt64, compensated: Bool) -> Int64 {
+    let input_at = slice_address(input_shape.as_slice())
+    let kept_at = slice_address(kept_shape.as_slice())
+    let flags = axis_flags(
+        if compensated {
+            .Compensated
+        } else {
+            .Advance
+        },
+    )
+    linea_gpu_reduce_axes(gpu_identity(input), gpu_identity(output), kernel.handle, address.raw(input_at), address.raw(kept_at), rank, initial_bits, flags)
+}
+
+internal enum IndexedColumns {
+    PickSaved,
+    Exclude,
+    Place,
+}
+
+// The low thirty bits carry the extent. Only the device fold interprets
+// its high bits. Filtering negative zero leaves positive zero in the sum.
+fn axis_flags(mode: AxisSubmission) -> UInt64 {
+    match read mode {
+        Advance => 0,
+        Retained => 0,
+        Compensated => 2147483648,
+        CompensatedRetained => 2147483648,
+        CompensatedExceptNegativeZero => 3221225472,
+    }
+}
+
+@derive(Equatable)
+internal enum AxisSubmission {
+    Advance,
+    Compensated,
+    CompensatedExceptNegativeZero,
+    CompensatedRetained,
+    Retained,
+}
+
+fn submit_gpu_axis_reduce_after[B: GpuResidentBuffer, let rank: UInt64](predecessor: UInt64, input: B, output: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], initial_bits: UInt64, mode: AxisSubmission) -> Int64 {
+    let flags = axis_flags(mode)
+    if mode == .Retained || mode == .CompensatedRetained {
+        return linea_gpu_reduce_axes_retained(
+            predecessor,
+            gpu_identity(input),
+            gpu_identity(output),
+            kernel.handle,
+            address.raw(slice_address(input_shape.as_slice())),
+            address.raw(slice_address(kept_shape.as_slice())),
+            rank,
+            initial_bits,
+            flags,
+        )
+    }
+    linea_gpu_reduce_axes_after(
+        predecessor,
         gpu_identity(input),
         gpu_identity(output),
         kernel.handle,
@@ -600,10 +960,24 @@ fn submit_gpu_axis_reduce[B: GpuResidentBuffer, let rank: UInt64](input: B, outp
         address.raw(slice_address(kept_shape.as_slice())),
         rank,
         initial_bits,
+        flags,
     )
 }
 
-fn submit_gpu_pad[B: GpuResidentBuffer, let rank: UInt64](input: B, output: B, input_shape: [UInt64; rank], output_shape: [UInt64; rank], low: [UInt64; rank], element_bytes: UInt64, fill_bits: UInt64) -> Int64 {
+fn submit_gpu_pad[B: GpuResidentBuffer, let rank: UInt64](input: B, output: B, input_shape: [UInt64; rank], output_shape: [UInt64; rank], low: [UInt64; rank], element_bytes: UInt64, fill_bits: UInt64, saved: UInt64 = 0) -> Int64 {
+    if saved != 0 {
+        return linea_gpu_pad_retained(
+            saved,
+            gpu_identity(input),
+            gpu_identity(output),
+            address.raw(slice_address(input_shape.as_slice())),
+            address.raw(slice_address(output_shape.as_slice())),
+            address.raw(slice_address(low.as_slice())),
+            rank,
+            element_bytes,
+            fill_bits,
+        )
+    }
     linea_gpu_pad(
         gpu_identity(input),
         gpu_identity(output),
@@ -635,10 +1009,26 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         gpu_job(output, handle)
     }
 
-    internal fn reduce_axes[let rank: UInt64](input: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], bytes: UInt64, initial_bits: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
+    internal fn then_broadcast[let rank: UInt64](sink self: Self, shape: [UInt64; rank], strides: [UInt64; rank], bytes: UInt64, element_bytes: UInt64, retained: Bool) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let current = self
+        let next = current.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = current
+        let submitted = submit_gpu_broadcast_after(handle, previous, next, shape, strides, element_bytes, retained)
+        finish_after(previous, next, handle, submitted)
+    }
+
+    internal fn reduce_axes[let rank: UInt64](input: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], bytes: UInt64, initial_bits: UInt64, compensated: Bool) -> Result[Self, Int64] where carries(.Ok: input) {
         let output = input.sized_like(bytes)?
-        let handle = submit_gpu_axis_reduce(input, output, kernel, input_shape, kept_shape, initial_bits)
+        let handle = submit_gpu_axis_reduce(input, output, kernel, input_shape, kept_shape, initial_bits, compensated)
         gpu_job(output, handle)
+    }
+
+    internal fn then_reduce_axes[let rank: UInt64](sink self: Self, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], bytes: UInt64, initial_bits: UInt64, mode: AxisSubmission) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let current = self
+        let next = current.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = current
+        let submitted = submit_gpu_axis_reduce_after(handle, previous, next, kernel, input_shape, kept_shape, initial_bits, mode)
+        finish_after(previous, next, handle, submitted)
     }
 
     internal fn gather_rows(input: B, indices: Slice[UInt32], rows: UInt64, columns: UInt64, bytes: UInt64, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
@@ -647,18 +1037,69 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         gpu_job(output, handle)
     }
 
-    internal fn scatter_add_rows(input: B, indices: Slice[UInt32], rows: UInt64, columns: UInt64, bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
-        let output = input.sized_like(bytes)?
-        let handle = scatter_gpu_rows(0, input, output, indices, rows, columns)
-        gpu_job(output, handle)
-    }
-
-    internal fn then_scatter_add_rows(sink self: Self, indices: Slice[UInt32], rows: UInt64, columns: UInt64, bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+    internal fn then_gather_rows(sink self: Self, indices: Slice[UInt32], rows: UInt64, columns: UInt64, bytes: UInt64, element_bytes: UInt64, retained: Bool) -> Result[Self, Int64] where carries(.Ok: self) {
         defer let current = self
         let output = current.output.sized_like(bytes)?
         let GpuJob { handle, output: previous } = current
-        let submitted = scatter_gpu_rows(handle, previous, output, indices, rows, columns)
+        let submitted = gather_gpu_rows_after(handle, previous, output, indices, rows, columns, element_bytes, retained)
         finish_after(previous, output, handle, submitted)
+    }
+
+    internal fn scatter_add_rows(input: B, indices: Slice[UInt32], rows: UInt64, columns: UInt64, bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
+        let output = input.sized_like(bytes)?
+        let handle = scatter_gpu_rows(0, input, output, indices, rows, columns, false)
+        gpu_job(output, handle)
+    }
+
+    internal fn indexed_columns(sink self: Self, indices: B, columns: UInt64, bytes: UInt64, operation: IndexedColumns) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let current = self
+        let output = current.output.sized_like(bytes)?
+        let mode = match read operation {
+            PickSaved => UInt64(0),
+            Exclude => UInt64(1),
+            Place => UInt64(2),
+        }
+        let GpuJob { handle, output: previous } = current
+        let submitted = linea_gpu_indexed_columns(handle, gpu_identity(previous), gpu_identity(output), gpu_identity(indices), columns, mode)
+        finish_after(previous, output, handle, submitted)
+    }
+
+    internal fn then_scatter_add_rows(sink self: Self, indices: Slice[UInt32], rows: UInt64, columns: UInt64, bytes: UInt64, retained: Bool) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let current = self
+        let output = current.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = current
+        let submitted = scatter_gpu_rows(handle, previous, output, indices, rows, columns, retained)
+        finish_after(previous, output, handle, submitted)
+    }
+
+    internal fn compact_pending(input: B, selected: B, map: GpuKernel, scan: GpuKernel) -> Result[(B, Self), Int64] where carries(.Ok: input) {
+        defer let buffer = input.sized_like(input.resident_bytes())?
+        if input.resident_bytes() == 0 {
+            defer var zero = input.sized_like(4)?
+            gpu_copy_slice(&zero, [UInt32(0)].as_slice())?
+            let ready = GpuJob.ready(zero)?
+            return .Ok((buffer, ready))
+        }
+        let count = input.sized_like(4)?
+        let handle = linea_gpu_compact_pending(gpu_identity(input), gpu_identity(selected), gpu_identity(buffer), gpu_identity(count), map.handle, scan.handle)
+        let job = gpu_job(count, handle)?
+        .Ok((buffer, job))
+    }
+
+    internal fn scan_words(input: B, kernel: GpuKernel, initial: UInt32, exclusive: Bool) -> Result[Self, Int64] where carries(.Ok: input) {
+        let output = input.sized_like(input.resident_bytes())?
+        let handle = linea_gpu_scan_words(
+            gpu_identity(input),
+            gpu_identity(output),
+            kernel.handle,
+            UInt64(initial),
+            if exclusive {
+                1
+            } else {
+                0
+            },
+        )
+        gpu_job(output, handle)
     }
 
     internal fn scan_axis(input: B, kernel: GpuKernel, width: UInt64, stride: UInt64, initial_bits: UInt64, exclusive: Bool) -> Result[Self, Int64] where carries(.Ok: input) {
@@ -736,6 +1177,36 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         gpu_job(output, handle)
     }
 
+    internal fn slice_retained[let rank: UInt64](sink self: Self, shape: [UInt64; rank], strides: [UInt64; rank], bytes: UInt64, element_bytes: UInt64, first: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let current = self
+        let next = current.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = current
+        let submitted = submit_gpu_copy_strided(previous, next, shape, strides, element_bytes, first, saved: handle)
+        finish_after(previous, next, handle, submitted)
+    }
+
+    internal fn pad_retained[let rank: UInt64](sink self: Self, shape: [UInt64; rank], output_shape: [UInt64; rank], low: [UInt64; rank], bytes: UInt64, element_bytes: UInt64, fill_bits: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let current = self
+        let next = current.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = current
+        let submitted = submit_gpu_pad(previous, next, shape, output_shape, low, element_bytes, fill_bits, saved: handle)
+        finish_after(previous, next, handle, submitted)
+    }
+
+    internal fn concat_join(sink self: Self, sink right: Self, bytes: UInt64, left_words: UInt64, right_words: UInt64, retained_pair: Bool) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let left_job = self
+        defer let right_job = right
+        let next = left_job.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = left_job
+        let GpuJob { handle: right_handle, output: other } = right_job
+        let submitted = if retained_pair {
+            linea_gpu_concat_retained_pair(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), left_words, right_words)
+        } else {
+            linea_gpu_concat_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), left_words, right_words)
+        }
+        finish_join(previous, other, next, handle, right_handle, submitted)
+    }
+
     internal fn concat(left: B, right: B, bytes: UInt64, left_words: UInt64, right_words: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
         let output = left.sized_like(bytes)?
         let handle = linea_gpu_concat(gpu_identity(left), gpu_identity(right), gpu_identity(output), left_words, right_words)
@@ -808,14 +1279,99 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         gpu_job(output, handle)
     }
 
-    internal fn batched_matmul(left: B, right: B, kernel: GpuKernel, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
+    internal fn batched_matmul(left: B, right: B, kernel: GpuKernel, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64, accelerated: Bool = false) -> Result[Self, Int64] where carries(.Ok: left) {
+        if accelerated && output_bytes == 4 {
+            let padding = linea_gpu_matrix_padding(gpu_identity(left), kernel.handle, batches, rows, inner, columns)
+            if padding < 0 {
+                return .Err(padding)
+            }
+            if padding != 0 {
+                defer let first = GpuJob.ready(left)?
+                let second = GpuJob.ready(right)?
+                return first.padded_product(second, kernel, batches, rows, inner, columns, UInt64(padding), transpose_right: false)
+            }
+        }
+        GpuJob.batched_matmul_direct(left, right, kernel, batches, rows, inner, columns, output_bytes: output_bytes, accelerated: accelerated)
+    }
+
+    // Logical geometry may occupy a prefix of the right allocation.
+    // The native ABI validates the requested byte ranges. Do not apply
+    // implicit padding, which assumes the complete physical operand.
+    internal fn batched_matmul_direct(left: B, right: B, kernel: GpuKernel, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64, transpose_right: Bool = false, accelerated: Bool = false) -> Result[Self, Int64] where carries(.Ok: left) {
         let bytes = gpu_batched_bytes(batches, rows, columns, output_bytes)?
         let output = left.sized_like(bytes)?
-        let handle = linea_gpu_batched_matmul(gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, batches, rows, inner, columns)
+        let layout = if transpose_right {
+            UInt64(2)
+        } else {
+            0
+        }
+        let arithmetic = if accelerated {
+            UInt64(4)
+        } else {
+            0
+        }
+        let handle = if transpose_right || accelerated {
+            linea_gpu_batched_matmul_policy(0, 0, gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, batches, rows, inner, columns, layout | arithmetic)
+        } else {
+            linea_gpu_batched_matmul(gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, batches, rows, inner, columns)
+        }
         gpu_job(output, handle)
     }
 
-    internal fn then_map(sink self: Self, kernel: GpuKernel, uses_uniform: Bool, uniform: Float32, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+    // Both result jobs refer to one submitted command, with independent
+    // owned output buffers and distinct native write generations.
+    internal fn map_split_retained(sink self: Self, kernel: GpuKernel) -> Result[(Self, Self), Int64] where carries(.Ok: self) {
+        defer let source = self
+        let bytes = source.output.resident_bytes()
+        defer let first = source.output.sized_like(bytes)?
+        defer let second = source.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = source
+        let submitted = linea_gpu_map_split_retained(handle, gpu_identity(previous), gpu_identity(first), gpu_identity(second), kernel.handle, bytes / 4)
+        defer let first_job = finish_after(previous, first, handle, submitted)?
+        let permit: GpuPermit = .{ seal = 0 }
+        let identity = second.resident_identity(permit)
+        let retained = linea_gpu_submission_retain_output(first_job.handle, identity.handle)
+        if retained < 0 {
+            return .Err(retained)
+        }
+        let second_job: Self = .{ handle = first_job.handle, output = second.batch_result(.{ seal = 0 }, identity, bytes) }
+        .Ok((first_job, second_job))
+    }
+
+    internal fn map_indexed_words(sink self: Self, kernel: GpuKernel, words: [UInt32; 7], retained: Bool) -> Result[Self, Int64] where carries(.Ok: self) {
+        let bytes = self.output.resident_bytes()
+        let GpuJob { handle, output: previous } = self
+        let next = match previous.sized_like(bytes) {
+            Ok(buffer) => buffer,
+            Err(code) => {
+                let _ = linea_gpu_submission_drop(handle)
+                previous.release()
+                return .Err(code)
+            },
+        }
+        let mode = if retained {
+            UInt64(1)
+        } else {
+            UInt64(0)
+        }
+        let submitted = linea_gpu_map_indexed_words(
+            handle,
+            gpu_identity(previous),
+            gpu_identity(next),
+            kernel.handle,
+            mode,
+            UInt64(words[0]),
+            UInt64(words[1]),
+            UInt64(words[2]),
+            UInt64(words[3]),
+            UInt64(words[4]),
+            UInt64(words[5]),
+            UInt64(words[6]),
+        )
+        finish_after(previous, next, handle, submitted)
+    }
+
+    internal fn map(sink self: Self, retained: Bool, kernel: GpuKernel, uniform_count: UInt64, uniform_bits: UInt64, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
         let count = self.output.resident_bytes() / source_bytes
         if count > UInt64.max / result_bytes {
             self.release()
@@ -825,17 +1381,16 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let next = match previous.sized_like(count * result_bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
-                linea_gpu_submission_drop(handle)
+                let _ = linea_gpu_submission_drop(handle)
                 previous.release()
                 return .Err(code)
             },
         }
-        let uniform_flag = if uses_uniform {
-            UInt64(1)
+        let submitted = if retained {
+            linea_gpu_map_retained(handle, gpu_identity(previous), gpu_identity(next), kernel.handle, count, uniform_count, uniform_bits)
         } else {
-            0
+            linea_gpu_map_after(handle, gpu_identity(previous), gpu_identity(next), kernel.handle, count, uniform_count, uniform_bits)
         }
-        let submitted = linea_gpu_map_after(handle, gpu_identity(previous), gpu_identity(next), kernel.handle, count, uniform_flag, UInt64(uniform.to_bits()))
         finish_after(previous, next, handle, submitted)
     }
 
@@ -851,7 +1406,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let next = match previous.sized_like(count * result_bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
-                linea_gpu_submission_drop(handle)
+                let _ = linea_gpu_submission_drop(handle)
                 previous.release()
                 return .Err(code)
             },
@@ -860,7 +1415,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         finish_after(previous, next, handle, submitted)
     }
 
-    internal fn zip_join(sink self: Self, sink right: Self, kernel: GpuKernel, left_bytes: UInt64, right_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+    internal fn zip_join(sink self: Self, sink right: Self, kernel: GpuKernel, left_bytes: UInt64, right_bytes: UInt64, result_bytes: UInt64, uniforms: Option[Slice[Float32]] = .None, retained_pair: Bool = false) -> Result[Self, Int64] where carries(.Ok: self) {
         defer let left_job = self
         defer let right_job = right
         let count = match gpu_zip_count(left_job.output.resident_bytes(), right_job.output.resident_bytes(), left_bytes, right_bytes, result_bytes) {
@@ -873,7 +1428,210 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         }
         let GpuJob { handle, output: previous } = left_job
         let GpuJob { handle: right_handle, output: other } = right_job
-        let submitted = linea_gpu_zip_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, count)
+        let submitted = match copy(uniforms) {
+            None => if retained_pair {
+                linea_gpu_zip_retained_pair(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, count)
+            } else {
+                linea_gpu_zip_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, count)
+            },
+            Some(values) => gpu_zip_uniform_submit(handle, right_handle, previous, other, next, kernel, count, values, retained_pair),
+        }
+        finish_join(previous, other, next, handle, right_handle, submitted)
+    }
+
+    // Each output keeps its own allocation domain. The portable path uses
+    // the same preallocated destinations and the same scalar kernels.
+    internal fn zip_uniform_shared(sink self: Self, sink second: Self, sink common: Self, first_kernel: GpuKernel, second_kernel: GpuKernel, first_scalar: Float32, second_scalar: Float32) -> Result[(Self, Self), Int64] where carries(.Ok: self, second, common) {
+        defer let left = self
+        defer let right = second
+        defer let shared = common
+        let bytes = left.output.resident_bytes()
+        if right.output.resident_bytes() != bytes || shared.output.resident_bytes() != bytes || bytes % 4 != 0 {
+            return .Err(-22)
+        }
+        defer let first_output = left.output.sized_like(bytes)?
+        defer let second_output = right.output.sized_like(bytes)?
+        let submitted = linea_gpu_zip_uniform_shared(shared.handle, left.handle, right.handle, gpu_identity(shared.output), gpu_identity(left.output), gpu_identity(right.output), gpu_identity(first_output), gpu_identity(second_output), first_kernel.handle, second_kernel.handle, bytes / 4, UInt64(first_scalar.to_bits()), UInt64(second_scalar.to_bits()))
+        if submitted == -19 {
+            let saved = shared.retain_output()?
+            defer let first_job = left.zip_uniform_to(saved, first_output, first_kernel, [first_scalar].as_slice(), false)?
+            let second_job = right.zip_uniform_to(shared, second_output, second_kernel, [second_scalar].as_slice(), false)?
+            return .Ok((first_job, second_job))
+        }
+        if submitted < 0 {
+            return .Err(submitted)
+        }
+        // Accepted native work owns the producer references and the buffer
+        // pins. Drop just the caller's buffer owners, leaving the results.
+        let GpuJob { handle: _, output: a } = left
+        let GpuJob { handle: _, output: b } = right
+        let GpuJob { handle: _, output: c } = shared
+        a.release()
+        b.release()
+        c.release()
+        defer let first_job = gpu_job(first_output, submitted)?
+        let identity = second_output.resident_identity(.{ seal = 0 })
+        let retained = linea_gpu_submission_retain_output(first_job.handle, identity.handle)
+        if retained < 0 {
+            return .Err(retained)
+        }
+        let second_job: Self = .{ handle = first_job.handle, output = second_output.batch_result(.{ seal = 0 }, identity, bytes) }
+        .Ok((first_job, second_job))
+    }
+
+    // Two shared-input zips feed a third zip, then an independent late
+    // operand. Retain both first-stage results and the final destination.
+    internal fn zip_uniform_fanout_chain(sink self: Self, sink second: Self, sink common: Self, sink late: Self, kernels: [GpuKernel; 4], scalars: [Float32; 7], retained_late: Bool) -> Result[(Self, Self, Self), Int64] where carries(.Ok: self, second, common, late) {
+        defer let left = self
+        defer let right = second
+        defer let shared = common
+        defer let last = late
+        let bytes = left.output.resident_bytes()
+        if right.output.resident_bytes() != bytes || shared.output.resident_bytes() != bytes || last.output.resident_bytes() != bytes || bytes % 4 != 0 {
+            return .Err(-22)
+        }
+        defer let first_output = left.output.sized_like(bytes)?
+        defer let second_output = right.output.sized_like(bytes)?
+        defer let scratch = left.output.sized_like(bytes)?
+        defer let final_output = last.output.sized_like(bytes)?
+        let inputs = [left.handle, gpu_identity(left.output), right.handle, gpu_identity(right.output), shared.handle, gpu_identity(shared.output), last.handle, gpu_identity(last.output)]
+        let destinations = [gpu_identity(first_output), UInt64(1), gpu_identity(second_output), 1, gpu_identity(scratch), 0, gpu_identity(final_output), 1]
+        let stages: [UInt64; 28] = [
+            0,
+            2,
+            4,
+            kernels[0].handle,
+            1,
+            UInt64(scalars[0].to_bits()),
+            0,
+            1,
+            2,
+            5,
+            kernels[1].handle,
+            1,
+            UInt64(scalars[1].to_bits()),
+            0,
+            4,
+            5,
+            6,
+            kernels[2].handle,
+            3,
+            UInt64(scalars[2].to_bits()),
+            UInt64(scalars[3].to_bits()) | (UInt64(scalars[4].to_bits()) << 32),
+            3,
+            6,
+            7,
+            kernels[3].handle,
+            2,
+            UInt64(scalars[5].to_bits()),
+            UInt64(scalars[6].to_bits()),
+        ]
+        let submitted = submit_gpu_uniform_zip_program(inputs.as_slice(), destinations.as_slice(), stages.as_slice())
+        if submitted == -19 {
+            let saved = shared.retain_output()?
+            defer let a = left.zip_uniform_to(saved, first_output, kernels[0], [scalars[0]].as_slice(), false)?
+            defer let b = right.zip_uniform_to(shared, second_output, kernels[1], [scalars[1]].as_slice(), false)?
+            defer let saved_a = a.retain_output()?
+            let saved_b = b.retain_output()?
+            let intermediate = saved_a.zip_uniform_to(saved_b, scratch, kernels[2], [scalars[2], scalars[3], scalars[4]].as_slice(), true)?
+            let updated = last.zip_uniform_to(intermediate, final_output, kernels[3], [scalars[5], scalars[6]].as_slice(), retained_late)?
+            return .Ok((a, b, updated))
+        }
+        if submitted < 0 {
+            return .Err(submitted)
+        }
+        let GpuJob { handle: _, output: a } = left
+        let GpuJob { handle: _, output: b } = right
+        let GpuJob { handle: _, output: c } = shared
+        let GpuJob { handle: _, output: d } = last
+        a.release()
+        b.release()
+        c.release()
+        d.release()
+        scratch.release()
+        // The program pre-reserves one completion reference per publication.
+        .Ok((.{ handle = UInt64(submitted), output = first_output }, .{ handle = UInt64(submitted), output = second_output }, .{ handle = UInt64(submitted), output = final_output }))
+    }
+
+    // A dependent zip pair keeps its intermediate private. On the portable
+    // path the two ordinary submissions use the same destinations.
+    internal fn zip_uniform_chain(sink self: Self, sink right: Self, sink late: Self, first_kernel: GpuKernel, second_kernel: GpuKernel, first_scalars: [Float32; 3], second_scalars: [Float32; 2], retained_late: Bool) -> Result[Self, Int64] where carries(.Ok: self, right, late) {
+        defer let first = self
+        defer let second = right
+        defer let last = late
+        let bytes = first.output.resident_bytes()
+        if second.output.resident_bytes() != bytes || last.output.resident_bytes() != bytes || bytes % 4 != 0 {
+            return .Err(-22)
+        }
+        defer let intermediate = first.output.sized_like(bytes)?
+        defer let output = last.output.sized_like(bytes)?
+        let first_remaining = UInt64(first_scalars[1].to_bits()) | (UInt64(first_scalars[2].to_bits()) << 32)
+        let final_scalars = UInt64(second_scalars[0].to_bits()) | (UInt64(second_scalars[1].to_bits()) << 32)
+        let submitted = linea_gpu_zip_uniform_chain(first.handle, second.handle, last.handle, gpu_identity(first.output), gpu_identity(second.output), gpu_identity(last.output), gpu_identity(intermediate), gpu_identity(output), first_kernel.handle, second_kernel.handle, bytes / 4, UInt64(first_scalars[0].to_bits()), first_remaining, final_scalars)
+        if submitted == -19 {
+            let direction = first.zip_uniform_to(second, intermediate, first_kernel, first_scalars.as_slice(), true)?
+            return last.zip_uniform_to(direction, output, second_kernel, second_scalars.as_slice(), retained_late)
+        }
+        if submitted < 0 {
+            return .Err(submitted)
+        }
+        let GpuJob { handle: _, output: a } = first
+        let GpuJob { handle: _, output: b } = second
+        let GpuJob { handle: _, output: c } = last
+        a.release()
+        b.release()
+        c.release()
+        gpu_job(output, submitted)
+    }
+
+    fn zip_uniform_to(sink self: Self, sink right: Self, sink output: B, kernel: GpuKernel, scalars: Slice[Float32], retained_pair: Bool) -> Result[Self, Int64] where carries(.Ok: output) {
+        let GpuJob { handle, output: previous } = self
+        let GpuJob { handle: right_handle, output: other } = right
+        let submitted = gpu_zip_uniform_submit(handle, right_handle, previous, other, output, kernel, output.resident_bytes() / 4, scalars, retained_pair)
+        finish_join(previous, other, output, handle, right_handle, submitted)
+    }
+
+    internal fn zip_broadcast_join(sink self: Self, sink right: Self, kernel: GpuKernel, count: UInt64, width: UInt64, result_bytes: UInt64, repeat_right: Bool = false, retained_pair: Bool = false, columns: Bool = false) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let first = self
+        defer let second = right
+        let bytes = gpu_row_bytes(1, count, result_bytes)?
+        let next = first.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = first
+        let GpuJob { handle: right_handle, output: other } = second
+        // The kernel reads the repeated operand first. The receiver
+        // always determines where the result lives.
+        let first_handle = if repeat_right {
+            right_handle
+        } else {
+            handle
+        }
+        let second_handle = if repeat_right {
+            handle
+        } else {
+            right_handle
+        }
+        let first_buffer = if repeat_right {
+            gpu_identity(other)
+        } else {
+            gpu_identity(previous)
+        }
+        let second_buffer = if repeat_right {
+            gpu_identity(previous)
+        } else {
+            gpu_identity(other)
+        }
+        let submitted = if columns {
+            let retained = if retained_pair {
+                UInt64(1)
+            } else {
+                UInt64(0)
+            }
+            linea_gpu_zip_columns_join(first_handle, second_handle, first_buffer, second_buffer, gpu_identity(next), kernel.handle, count, width, retained)
+        } else if retained_pair {
+            linea_gpu_zip_rows_retained_pair(first_handle, second_handle, first_buffer, second_buffer, gpu_identity(next), kernel.handle, count, width)
+        } else {
+            linea_gpu_zip_rows_join(first_handle, second_handle, first_buffer, second_buffer, gpu_identity(next), kernel.handle, count, width)
+        }
         finish_join(previous, other, next, handle, right_handle, submitted)
     }
 
@@ -893,7 +1651,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let next = match previous.sized_like(output_bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
-                linea_gpu_submission_drop(handle)
+                let _ = linea_gpu_submission_drop(handle)
                 previous.release()
                 return .Err(code)
             },
@@ -915,7 +1673,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let next = match previous.sized_like(bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
-                linea_gpu_submission_drop(handle)
+                let _ = linea_gpu_submission_drop(handle)
                 previous.release()
                 return .Err(code)
             },
@@ -924,32 +1682,184 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         finish_after(previous, next, handle, submitted)
     }
 
-    internal fn matmul_join(sink self: Self, sink right: Self, kernel: GpuKernel, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+    internal fn matmul_join(sink self: Self, sink right: Self, kernel: GpuKernel, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64, retained_pair: Bool = false) -> Result[Self, Int64] where carries(.Ok: self) {
         defer let left_job = self
         defer let right_job = right
         let bytes = gpu_row_bytes(rows, columns, output_bytes)?
         let next = left_job.output.sized_like(bytes)?
         let GpuJob { handle, output: previous } = left_job
         let GpuJob { handle: right_handle, output: other } = right_job
-        let submitted = linea_gpu_matmul_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, rows, inner, columns)
+        let submitted = if retained_pair {
+            linea_gpu_matmul_retained_pair(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, rows, inner, columns)
+        } else {
+            linea_gpu_matmul_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, rows, inner, columns)
+        }
         finish_join(previous, other, next, handle, right_handle, submitted)
     }
 
-    internal fn batched_matmul_join(sink self: Self, sink right: Self, kernel: GpuKernel, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+    internal fn ready(input: B) -> Result[Self, Int64] where carries(.Ok: input) {
+        let identity = input.resident_identity(.{ seal = 0 })
+        let handle = linea_gpu_ready(identity.handle)
+        if handle < 0 {
+            return .Err(handle)
+        }
+        let output = input.batch_result(.{ seal = 0 }, identity, input.resident_bytes())
+        .Ok(.{ handle = UInt64(handle), output })
+    }
+
+    internal fn belongs_to(self: Self, device: GpuDevice) -> Bool {
+        linea_gpu_buffer_matches_device(gpu_identity(self.output), device.instance()) != 0
+    }
+
+    // A successful store advances the source's retained read and owns the
+    // private destination. Refusal settles both owners; no caller can
+    // accidentally publish a partially updated storage allocation.
+    internal fn store_words_into(sink self: Self, sink destination: B, first: UInt64) -> Result[Self, Int64] where carries(.Ok: destination) {
+        let GpuJob { handle, output } = self
+        let submitted = linea_gpu_store_words(handle, gpu_identity(output), gpu_identity(destination), first)
+        finish_after(output, destination, handle, submitted)
+    }
+
+    internal fn retain_output(self: Self) -> Result[Self, Int64] where carries(.Ok: self) {
+        let permit: GpuPermit = .{ seal = 0 }
+        let identity = self.output.resident_identity(permit)
+        let status = linea_gpu_submission_retain_output(self.handle, identity.handle)
+        if status < 0 {
+            return .Err(status)
+        }
+        .Ok(.{
+            handle = self.handle,
+            output = self.output.batch_result(.{ seal = 0 }, identity, self.output.resident_bytes()),
+        })
+    }
+
+    // A live result reference pins its buffer identity even when another
+    // submission wraps the same resident storage.
+    internal fn shares_output_storage(self: Self, other: Self) -> Bool {
+        gpu_identity(self.output) == gpu_identity(other.output)
+    }
+
+    internal fn batched_matmul_join(sink self: Self, sink right: Self, kernel: GpuKernel, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64, retained_pair: Bool, transpose_right: Bool = false, accelerated: Bool = false, transpose_left: Bool = false) -> Result[Self, Int64] where carries(.Ok: self) {
+        let left_job = self
+        let right_job = right
+        if accelerated && output_bytes == 4 {
+            let padding = linea_gpu_matrix_padding(gpu_identity(left_job.output), kernel.handle, batches, rows, inner, columns)
+            if padding < 0 {
+                left_job.release()
+                right_job.release()
+                return .Err(padding)
+            }
+            if padding != 0 {
+                return left_job.padded_product(right_job, kernel, batches, rows, inner, columns, UInt64(padding), transpose_right: transpose_right, transpose_left: transpose_left)
+            }
+        }
+        left_job.matrix_join(right_job, kernel, batches, rows, inner, columns, output_bytes: output_bytes, retained_pair: retained_pair, transpose_right: transpose_right, accelerated: accelerated, transpose_left: transpose_left)
+    }
+
+    // The device has checked the padded dimensions and byte bounds. The
+    // appended contraction terms are zeros, and the crop preserves the
+    // logical dimensions even when classification rejects an input.
+    fn padded_product(sink self: Self, sink right: Self, kernel: GpuKernel, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, padding: UInt64, transpose_right: Bool, transpose_left: Bool = false) -> Result[Self, Int64] where carries(.Ok: self) {
+        let left_job = self
+        defer let right_job = right
+        let m = rows + (padding >> 16)
+        let k = inner + ((padding >> 8) & 255)
+        let n = columns + (padding & 255)
+        let zero = [UInt64(0), 0, 0]
+        defer let first = if m != rows || k != inner {
+            if transpose_left {
+                left_job.pad_retained([batches, inner, rows], [batches, k, m], zero, batches * m * k * 4, 4, 0)?
+            } else {
+                left_job.pad_retained([batches, rows, inner], [batches, m, k], zero, batches * m * k * 4, 4, 0)?
+            }
+        } else {
+            left_job
+        }
+        let second = if k != inner || n != columns {
+            if transpose_right {
+                right_job.pad_retained([batches, columns, inner], [batches, n, k], zero, batches * n * k * 4, 4, 0)?
+            } else {
+                right_job.pad_retained([batches, inner, columns], [batches, k, n], zero, batches * k * n * 4, 4, 0)?
+            }
+        } else {
+            right_job
+        }
+        let result = first.matrix_join(second, kernel, batches, m, k, n, output_bytes: 4, retained_pair: true, transpose_right: transpose_right, accelerated: true, transpose_left: transpose_left)?
+        if m == rows && n == columns {
+            return .Ok(result)
+        }
+        result.slice_retained([batches, rows, columns], [m * n, n, 1], batches * rows * columns * 4, 4, 0)
+    }
+
+    internal fn matrix_join(sink self: Self, sink right: Self, kernel: GpuKernel, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64, retained_pair: Bool, transpose_right: Bool, accelerated: Bool, transpose_left: Bool = false, seeded: Bool = false) -> Result[Self, Int64] where carries(.Ok: self) {
         defer let left_job = self
         defer let right_job = right
         let bytes = gpu_batched_bytes(batches, rows, columns, output_bytes)?
         let next = left_job.output.sized_like(bytes)?
         let GpuJob { handle, output: previous } = left_job
         let GpuJob { handle: right_handle, output: other } = right_job
-        let submitted = linea_gpu_batched_matmul_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, batches, rows, inner, columns)
+        let submitted = if accelerated || transpose_left || seeded {
+            let retained = if retained_pair {
+                UInt64(1)
+            } else {
+                0
+            }
+            let transposed = if transpose_right {
+                UInt64(2)
+            } else {
+                0
+            }
+            let left_transposed = if transpose_left {
+                UInt64(8)
+            } else {
+                0
+            }
+            let arithmetic = if accelerated {
+                UInt64(4)
+            } else {
+                0
+            }
+            let initial = if seeded {
+                UInt64(16)
+            } else {
+                0
+            }
+            linea_gpu_batched_matmul_policy(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, batches, rows, inner, columns, arithmetic | retained | transposed | left_transposed | initial)
+        } else if transpose_right {
+            linea_gpu_batched_matmul_rhs_transposed_join(
+                handle,
+                right_handle,
+                gpu_identity(previous),
+                gpu_identity(other),
+                gpu_identity(next),
+                kernel.handle,
+                batches,
+                rows,
+                inner,
+                columns,
+                if retained_pair {
+                    UInt64(1)
+                } else {
+                    UInt64(0)
+                },
+            )
+        } else if retained_pair {
+            linea_gpu_batched_matmul_retained_pair(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, batches, rows, inner, columns)
+        } else {
+            linea_gpu_batched_matmul_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, batches, rows, inner, columns)
+        }
         finish_join(previous, other, next, handle, right_handle, submitted)
+    }
+
+    internal fn into_completion(sink self: Self) -> GpuCompletion[B] where carries(.storage: self.output) {
+        let GpuJob { handle, output } = self
+        output.release()
+        .{ handle, storage = .{} }
     }
 
     internal fn wait(sink self: Self) -> Result[B, Int64] where carries(.Ok: self) {
         let GpuJob { handle, output } = self
-        let answer = linea_gpu_wait(handle)
-        linea_gpu_submission_drop(handle)
+        let answer = linea_gpu_submission_drop(handle)
         if answer < 0 {
             output.release()
             .Err(answer)
@@ -959,10 +1869,88 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
     }
 }
 
+fn submit_gpu_uniform_zip_program(inputs: Slice[UInt64], destinations: Slice[UInt64], stages: Slice[UInt64]) -> Int64 {
+    linea_gpu_uniform_zip_program(address.raw(slice_address(inputs)), inputs.length() / 2, address.raw(slice_address(destinations)), destinations.length() / 2, address.raw(slice_address(stages)), stages.length() / 7)
+}
+
+// A bounded group of independently owned uniform maps. Each destination is
+// allocated once, before submission; portable execution uses those same buffers.
+internal let gpu_uniform_map_group_limit: UInt64 = gpu_pipeline_batch_limit / 2
+
+@(opaque, linear, derive(Release))
+struct GpuUniformMap {
+    job: Option[GpuJob[GpuBuffer]],
+    destination: Option[GpuBuffer],
+    kernel: GpuKernel,
+    scalar: Float32,
+}
+
+impl GpuUniformMap {
+    internal fn new(sink job: GpuJob[GpuBuffer], kernel: GpuKernel, scalar: Float32) -> Result[Self, Int64] {
+        defer let source = job
+        if source.output.resident_bytes() % 4 != 0 || !kernel.is_available() {
+            return .Err(-22)
+        }
+        let destination = source.output.sized_like(source.output.resident_bytes())?
+        .Ok(.{ job = .Some(source), destination = .Some(destination), kernel = copy(kernel), scalar })
+    }
+
+    internal fn result(sink self: Self) -> GpuJob[GpuBuffer] {
+        let GpuUniformMap { job, destination, kernel: _, scalar: _ } = self
+        destination.release()
+        job.unwrap()
+    }
+}
+
+internal fn submit_gpu_uniform_maps(inout maps: Vec[GpuUniformMap]) -> Result[(), Int64] {
+    if maps.length() == 0 || maps.length() > gpu_uniform_map_group_limit {
+        return .Err(-22)
+    }
+    var words: [UInt64; gpu_uniform_map_group_limit * 6] = filled(0)
+    for i in UInt64(0)..maps.length() {
+        let entry = borrow maps[i]
+        let at = i * 6
+        match read entry.job {
+            Some(source) => {
+                words[at] = source.handle
+                words[at + 1] = gpu_identity(source.output)
+                words[at + 4] = source.output.resident_bytes() / 4
+            },
+            None => return .Err(-22),
+        }
+        words[at + 2] = match read entry.destination {
+            Some(destination) => gpu_identity(destination),
+            None => return .Err(-22),
+        }
+        words[at + 3] = entry.kernel.handle
+        words[at + 5] = UInt64(entry.scalar.to_bits())
+    }
+    let submitted = linea_gpu_uniform_map_group(address.raw(slice_address(words.as_slice())), maps.length())
+    if submitted < 0 && submitted != -19 {
+        return .Err(submitted)
+    }
+    for i in UInt64(0)..maps.length() {
+        let source = replace(&maps[i].job, .None).unwrap()
+        let destination = replace(&maps[i].destination, .None).unwrap()
+        let GpuJob { handle, output } = source
+        let next = if submitted == -19 {
+            let queued = linea_gpu_map_after(handle, gpu_identity(output), gpu_identity(destination), maps[i].kernel.handle, output.resident_bytes() / 4, 1, UInt64(maps[i].scalar.to_bits()))
+            finish_after(output, destination, handle, queued)?
+        } else {
+            // The accepted group consumed every source reference and has
+            // already reserved one caller reference for each result.
+            output.release()
+            GpuJob[GpuBuffer] { handle = UInt64(submitted), output = destination }
+        }
+        replace(&maps[i].job, .Some(next)).release()
+    }
+    .Ok(())
+}
+
 impl[B: GpuResidentBuffer] Release for GpuJob[B] {
     fn release(sink self: Self) {
         let GpuJob { handle, output } = self
-        linea_gpu_submission_drop(handle)
+        let _ = linea_gpu_submission_drop(handle)
         output.release()
     }
 }
@@ -971,9 +1959,52 @@ internal fn gpu_kernel(body: fn(value: Float32) -> Float32) -> GpuKernel {
     .{ handle = linea_gpu_function(body) }
 }
 
-internal fn gpu_random_uniform[B: GpuResidentBuffer](sink output: B, seed: UInt64, stream: UInt32) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
-    let handle = linea_gpu_random_uniform(gpu_identity(output), seed, UInt64(stream))
+internal fn gpu_generate_words[B: GpuResidentBuffer](sink output: B, kernel: GpuKernel, words: [UInt32; 7]) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
+    let handle = linea_gpu_generate_words(
+        gpu_identity(output),
+        kernel.handle,
+        UInt64(words[0]),
+        UInt64(words[1]),
+        UInt64(words[2]),
+        UInt64(words[3]),
+        UInt64(words[4]),
+        UInt64(words[5]),
+        UInt64(words[6]),
+    )
     gpu_job(output, handle)
+}
+
+// All uniform zip entry points share the scalar argument layout, including
+// the fallback for native grouped commands.
+fn gpu_zip_uniform_submit[B: GpuResidentBuffer](handle: UInt64, right_handle: UInt64, left: B, right: B, output: B, kernel: GpuKernel, count: UInt64, values: Slice[Float32], retained_pair: Bool) -> Int64 {
+    if values.length() == 1 {
+        return linea_gpu_zip_uniform_join(handle, right_handle, gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, count, UInt64(values[0].to_bits()))
+    }
+    if values.length() != 2 && values.length() != 3 {
+        return -22
+    }
+    let remaining = UInt64(values[1].to_bits()) | (if values.length() == 3 {
+        UInt64(values[2].to_bits()) << 32
+    } else {
+        UInt64(0)
+    })
+    linea_gpu_zip_uniforms_join(
+        handle,
+        right_handle,
+        gpu_identity(left),
+        gpu_identity(right),
+        gpu_identity(output),
+        kernel.handle,
+        count,
+        values.length(),
+        UInt64(values[0].to_bits()),
+        remaining,
+        if retained_pair {
+            UInt64(1)
+        } else {
+            UInt64(0)
+        },
+    )
 }
 
 fn gpu_job[B: GpuResidentBuffer](sink output: B, handle: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
@@ -987,7 +2018,7 @@ fn gpu_job[B: GpuResidentBuffer](sink output: B, handle: Int64) -> Result[GpuJob
 
 fn finish_join[B: GpuResidentBuffer](sink previous: B, sink other: B, sink next: B, handle: UInt64, right_handle: UInt64, submitted: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: next) {
     if submitted < 0 {
-        linea_gpu_submission_drop(right_handle)
+        let _ = linea_gpu_submission_drop(right_handle)
     }
     other.release()
     finish_after(previous, next, handle, submitted)
@@ -995,10 +2026,52 @@ fn finish_join[B: GpuResidentBuffer](sink previous: B, sink other: B, sink next:
 
 fn finish_after[B: GpuResidentBuffer](sink previous: B, sink output: B, predecessor: UInt64, submitted: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
     if submitted < 0 {
-        linea_gpu_submission_drop(predecessor)
+        let _ = linea_gpu_submission_drop(predecessor)
     }
     previous.release()
     gpu_job(output, submitted)
+}
+
+// Both values remain borrowed until the queued store has retired. This
+// makes the destination mutation exclusive without an escaping GPU loan.
+internal fn gpu_store_words[S: GpuResidentBuffer, D: GpuResidentBuffer](source: S, inout destination: D, first: UInt64) -> Result[(), Int64] where carries() {
+    let submitted = linea_gpu_store_words(0, gpu_identity(source), gpu_identity(destination), first)
+    if submitted < 0 {
+        return .Err(submitted)
+    }
+    let handle = UInt64(submitted)
+    let status = linea_gpu_submission_drop(handle)
+    if status < 0 {
+        .Err(status)
+    } else {
+        .Ok(())
+    }
+}
+
+// Only the private scalar collection supplies the destination. Its owner
+// remains live while the runtime pins both buffers for each distinct slot.
+internal fn gpu_store_scalar(sink source: GpuJob[GpuBuffer], destination: GpuBuffer, index: UInt64) -> Result[GpuCompletion[GpuBuffer], Int64] {
+    let GpuJob { handle, output } = source
+    let submitted = linea_gpu_store_scalar_after(handle, gpu_identity(output), gpu_identity(destination), index)
+    if submitted < 0 {
+        let _ = linea_gpu_submission_drop(handle)
+        output.release()
+        return .Err(submitted)
+    }
+    output.release()
+    .Ok(.{ handle = UInt64(submitted), storage = .{} })
+}
+
+internal fn gpu_zip_uniform(body: fn(left: Float32, right: Float32, scalar: Float32) -> Float32) -> GpuKernel {
+    .{ handle = linea_gpu_zip_uniform_function(body) }
+}
+
+internal fn gpu_zip_uniform_pair(body: fn(left: Float32, right: Float32, first: Float32, second: Float32) -> Float32) -> GpuKernel {
+    .{ handle = linea_gpu_zip_uniform_pair_function(body) }
+}
+
+internal fn gpu_zip_uniform_triple(body: fn(left: Float32, right: Float32, first: Float32, second: Float32, third: Float32) -> Float32) -> GpuKernel {
+    .{ handle = linea_gpu_zip_uniform_triple_function(body) }
 }
 
 internal fn gpu_reducer(body: fn(left: Float32, right: Float32) -> Float32) -> GpuKernel {
@@ -1212,8 +2285,24 @@ internal fn gpu_matmul_map_typed[I: GpuElement, T: GpuElement](body: fn(value: I
     .{ handle = linea_gpu_matmul_map_typed(body) }
 }
 
+internal fn gpu_map_split_typed[I: GpuElement, T: GpuElement](body: fn(value: I) -> [T; 2] where carries()) -> GpuKernel {
+    .{ handle = linea_gpu_map_split_typed(body) }
+}
+
 internal fn gpu_unary_typed[I: GpuElement, T: GpuElement](body: fn(value: I) -> T where carries()) -> GpuKernel {
     .{ handle = linea_gpu_unary_typed(body) }
+}
+
+internal fn gpu_map_indexed_function(body: fn(index: UInt32, value: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> GpuKernel {
+    .{ handle = linea_gpu_map_indexed_function(body) }
+}
+
+internal fn gpu_generate_function(body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> GpuKernel {
+    .{ handle = linea_gpu_generate_function(body) }
+}
+
+internal fn gpu_scan_function(body: fn(left: UInt32, right: UInt32) -> UInt32 where carries()) -> GpuKernel {
+    .{ handle = linea_gpu_scan_function(body) }
 }
 
 internal fn gpu_binary_typed[L: GpuElement, R: GpuElement, T: GpuElement](body: fn(left: L, right: R) -> T where carries()) -> GpuKernel {

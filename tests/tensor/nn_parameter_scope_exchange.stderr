@@ -1,0 +1,14 @@
+error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
+ --> tests/tensor/nn_parameter_scope_exchange.lin:5:12
+  |
+5 |     left = right
+  |            ^^^^^ escape observations only from the signature's declared sources
+  |
+  = help: `left` keeps a value that comes from `right`; write `where retains(right: left), retains(left: right)` to say so, which also names what `exchange`'s other escapes need
+error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
+ --> tests/tensor/nn_parameter_scope_exchange.lin:6:13
+  |
+6 |     right = previous
+  |             ^^^^^^^^ escape observations only from the signature's declared sources
+  |
+  = help: `right` keeps a value that comes from `left`; write `where retains(right: left), retains(left: right)` to say so, which also names what `exchange`'s other escapes need

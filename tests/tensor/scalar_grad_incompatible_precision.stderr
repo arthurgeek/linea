@@ -1,0 +1,8 @@
+error[T-Mismatch]: expected `fn(read Float64) -> Float64`, found `fn(read Float32) -> Float32`
+ --> tests/tensor/scalar_grad_incompatible_precision.lin:8:41
+  |
+8 |     let derivative = tensor.scalar_grad(square, Float64(3.0)).unwrap()
+  |                                         ^^^^^^ expected `fn(read Float64) -> Float64`, found `fn(read Float32) -> Float32`
+ ::: std/tensor/scalar_grad.lin
+L | pub fn scalar_grad[T: GradientFloat + ScalarRecordingFloat + Owned + Shareable](body: fn(value: T) -> T where carries(), ...
+  |                                                                                 ---- expected because of this parameter

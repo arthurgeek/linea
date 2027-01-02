@@ -6,7 +6,8 @@ Status: Accepted. Extends [0309](0309-tensors-separate-storage-from-numerical-op
 Extended by [0332](0332-deferred-device-pipelines-have-one-submission-boundary.md),
 [0333](0333-device-tensors-admit-64-bit-integers.md),
 [0344](0344-row-gathers-stage-checked-host-indices.md) and
-[0354](0354-resident-boolean-tensors-use-device-words.md).
+[0354](0354-resident-boolean-tensors-use-device-words.md)
+Extended by [0473](0473-typed-elementwise-operations-share-storage-polymorphic-entry-points.md).
 
 ## Context
 

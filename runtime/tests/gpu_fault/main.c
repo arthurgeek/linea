@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define VK_NO_PROTOTYPES
+#define VK_USE_PLATFORM_METAL_EXT
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -13,6 +14,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "../../fiber.h"
 #include "../../loop.h"
@@ -52,7 +54,49 @@ static void test_abort(void) __attribute__((noreturn));
 #define clock_gettime test_clock_gettime
 #define linea_park(park, timeout) test_gpu_park((park), (timeout))
 #define abort test_abort
+#define linea_metal_mps_commit_timeline test_metal_mps_commit_timeline
+#define linea_metal_open test_metal_open
+#define linea_metal_open_default test_metal_open_default
+#define linea_metal_guarded_float32_supported test_metal_guarded_float32_supported
+#define linea_metal_max_buffer_length test_metal_max_buffer_length
+#define linea_metal_device_identity test_metal_device_identity
+#define linea_metal_buffer_new test_metal_buffer_new
+#define linea_metal_buffer_contents test_metal_buffer_contents
+#define linea_metal_native_object_drop test_metal_native_object_drop
+#define linea_metal_pipeline_new test_metal_pipeline_new
+#define linea_metal_dispatch_prepare test_metal_dispatch_prepare
+#define linea_metal_batch_prepare test_metal_batch_prepare
+#define linea_metal_command_commit test_metal_command_commit
+#define linea_metal_command_wait test_metal_command_wait
+#define linea_metal_command_drop test_metal_command_drop
+#define linea_metal_close test_metal_close
+#define linea_metal_enable_mps test_metal_enable_mps
+#define linea_metal_mps_plan_new test_metal_mps_plan_new
+#define linea_metal_mps_plan_drop test_metal_mps_plan_drop
+#define linea_metal_mps_prepare_timeline test_metal_mps_prepare_timeline
+#define linea_metal_mps_classified_prepare test_metal_mps_classified_prepare
 #include "../../gpu.c"
+#undef linea_metal_mps_commit_timeline
+#undef linea_metal_open
+#undef linea_metal_open_default
+#undef linea_metal_guarded_float32_supported
+#undef linea_metal_max_buffer_length
+#undef linea_metal_device_identity
+#undef linea_metal_buffer_new
+#undef linea_metal_buffer_contents
+#undef linea_metal_native_object_drop
+#undef linea_metal_pipeline_new
+#undef linea_metal_dispatch_prepare
+#undef linea_metal_batch_prepare
+#undef linea_metal_command_commit
+#undef linea_metal_command_wait
+#undef linea_metal_command_drop
+#undef linea_metal_close
+#undef linea_metal_enable_mps
+#undef linea_metal_mps_plan_new
+#undef linea_metal_mps_plan_drop
+#undef linea_metal_mps_prepare_timeline
+#undef linea_metal_mps_classified_prepare
 #undef abort
 #undef linea_park
 #undef dlopen
@@ -73,7 +117,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define HANDLE(type, id) ((type)(uintptr_t)(id))
 enum object_kind { INSTANCE=1, DEVICE, BUFFER, MEMORY, SHADER, SET_LAYOUT, PIPELINE_LAYOUT, PIPELINE, DESCRIPTOR_POOL, DESCRIPTOR_SET, COMMAND_POOL, COMMAND_BUFFER, FENCE };
 struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped, signaled; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending;
-    unsigned dispatch_count, dispatch_sets[LINEA_GPU_PIPELINE_BATCH_LIMIT], dispatch_pipelines[LINEA_GPU_PIPELINE_BATCH_LIMIT], indirect_buffer, local_width;
+    unsigned dispatch_count, dispatch_sets[LINEA_GPU_PIPELINE_BATCH_LIMIT], dispatch_pipelines[LINEA_GPU_PIPELINE_BATCH_LIMIT], indirect_buffer, local_width, matrix_cells_per_lane;
     unsigned dispatch_elements[LINEA_GPU_PIPELINE_BATCH_LIMIT], dispatch_groups[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     unsigned dispatch_rows[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     unsigned classifier_pass, classifier_barrier;
@@ -94,12 +138,14 @@ struct fake_state {
     VkMappedMemoryRange last_flush, last_invalidate;
     uint32_t loader_version, device_version, application_version;
     int float_extension, subset_extension, enabled_float_extension, enabled_subset;
+    int metal_extension, enabled_metal, semaphore_live;
+    unsigned semaphore_calls;
     int controls2_extension, fma_extension, enabled_controls2, enabled_fma;
     VkBool32 rte, preserve_special, preserve_denorm, controls2, fma32;
     VkBool32 float64, int64, rte64, preserve_special64, preserve_denorm64;
     VkShaderFloatControlsIndependence denorm_independence, rounding_independence;
     VkBool32 enabled_float64, enabled_int64;
-    uint32_t push_words[4], push_bytes;
+    uint32_t push_words[8], push_bytes;
     unsigned features_queries;
     unsigned controls_queries;
     uint32_t shader_bound;
@@ -110,6 +156,17 @@ struct fake_state {
     unsigned pipeline_dispatches;
     int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
+    unsigned metal_prepared, metal_committed, metal_waited, metal_dropped;
+    unsigned mps_plans, mps_plan_drops, mps_committed, mps_layout;
+    int mps_enable_failure, mps_plan_failure, mps_prepare_failure, interop_failure, native_open_failure;
+    unsigned metal_classifier, metal_final;
+    int metal_prepare_failure, metal_completion_failure;
+    int native_batch_failure, native_pipeline_failure, native_buffer_failure, matrix_alloc_failure;
+    int native_float32_capability, native_guarded_pipeline_failure, native_zero_capacity;
+    unsigned native_float32_probes;
+    unsigned native_live, native_batch_prepared, native_batch_commands;
+    uint32_t native_last_group_x, native_last_group_y, native_last_width;
+    uint32_t native_last_push_bytes, native_last_push_words[4];
     uint32_t storage_limit;
     uint64_t plan_clock, regular_ns, classified_ns, combined_ns, matrix_observation_ns, matrix_pipeline_ns;
     uint64_t local_ns[3], materialized_local_ns[3];
@@ -148,6 +205,238 @@ static const uint32_t image_words[5] = {0x07230203, 0x00010300, 0, 1, 0};
 static void lock_state(void) { REQUIRE(pthread_mutex_lock(&state_lock) == 0); }
 static void unlock_state(void) { REQUIRE(pthread_mutex_unlock(&state_lock) == 0); }
 static void changed(void) { REQUIRE(pthread_cond_broadcast(&state_changed) == 0); }
+/* A prepared native command may be discarded without executing it. */
+struct native_object { size_t bytes; unsigned pending; unsigned char data[]; };
+struct linea_metal_command {
+    unsigned classifier, final;
+    int committed, waited, mps, native;
+    unsigned resource_count;
+    struct native_object *resources[320];
+};
+struct linea_metal_mps_plan { int valid; };
+static int metal_fixture_device;
+static struct timespec deadline(void);
+static void wait_changed(const struct timespec *end);
+static struct native_object *native_object_new(size_t bytes) {
+    struct native_object *object = calloc(1, sizeof(*object) + bytes);
+    REQUIRE(object);
+    object->bytes = bytes;
+    lock_state(); ++state.native_live; unlock_state();
+    return object;
+}
+struct linea_metal_device *test_metal_open_default(int *failure) {
+    *failure = state.native_open_failure;
+    return *failure ? NULL : (void *)&metal_fixture_device;
+}
+struct linea_metal_device *test_metal_open(void *device, void *event, int *failure) {
+    REQUIRE(device && event);
+    *failure = state.interop_failure;
+    return state.interop_failure ? NULL : (void *)&metal_fixture_device;
+}
+int test_metal_guarded_float32_supported(struct linea_metal_device *device) {
+    REQUIRE(device == (void *)&metal_fixture_device);
+    ++state.native_float32_probes;
+    return state.native_float32_capability;
+}
+uint64_t test_metal_max_buffer_length(struct linea_metal_device *device) {
+    REQUIRE(device == (void *)&metal_fixture_device);
+    return state.native_zero_capacity ? 0 : UINT32_MAX;
+}
+uint64_t test_metal_device_identity(struct linea_metal_device *device, char *name, size_t capacity) {
+    REQUIRE(device == (void *)&metal_fixture_device && capacity >= sizeof("mock Metal"));
+    memcpy(name, "mock Metal", sizeof("mock Metal"));
+    return UINT64_C(0x123456789abcdef0);
+}
+void *test_metal_buffer_new(struct linea_metal_device *device, uint64_t bytes) {
+    REQUIRE(device == (void *)&metal_fixture_device && bytes <= SIZE_MAX);
+    if (state.native_buffer_failure) return NULL;
+    return native_object_new((size_t)bytes);
+}
+void *test_metal_buffer_contents(struct linea_metal_device *device, void *buffer) {
+    REQUIRE(device == (void *)&metal_fixture_device && buffer);
+    return ((struct native_object *)buffer)->data;
+}
+void test_metal_native_object_drop(struct linea_metal_device *device, void *value) {
+    if (!value) return;
+    REQUIRE(device == (void *)&metal_fixture_device);
+    struct native_object *object = value;
+    lock_state();
+    REQUIRE(state.native_live && !object->pending);
+    --state.native_live;
+    changed();
+    unlock_state();
+    free(object);
+}
+void *test_metal_pipeline_new(struct linea_metal_device *device, const char *source, uint64_t bytes, const char *entry, int *failure) {
+    REQUIRE(device == (void *)&metal_fixture_device && source && bytes && entry);
+    *failure = state.native_pipeline_failure == 2 ? -EIO : -ENODEV;
+    if (state.native_pipeline_failure || (state.native_guarded_pipeline_failure && bytes >= 7 && !memcmp(source, "guarded", 7)))
+        return NULL;
+    return native_object_new(0);
+}
+struct linea_metal_command *test_metal_batch_prepare(struct linea_metal_device *device,
+        const struct linea_metal_dispatch *dispatches, uint32_t count, const char *label) {
+    (void)label;
+    REQUIRE(device == (void *)&metal_fixture_device && dispatches && count && count <= 64);
+    if (state.metal_prepare_failure || (count > 1 && state.native_batch_failure)) return NULL;
+    struct linea_metal_command *command = calloc(1, sizeof(*command));
+    REQUIRE(command);
+    command->native = 1;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct linea_metal_dispatch *dispatch = &dispatches[i];
+        REQUIRE(dispatch->pipeline && dispatch->groups[0] && dispatch->groups[1] && dispatch->width);
+        command->resources[command->resource_count++] = dispatch->pipeline;
+        for (unsigned j = 0; j < dispatch->binding_count; ++j) {
+            const struct linea_metal_binding *binding = &dispatch->bindings[j];
+            struct native_object *object = binding->buffer;
+            REQUIRE(object && binding->offset <= object->bytes && binding->bytes <= object->bytes - binding->offset);
+            command->resources[command->resource_count++] = object;
+        }
+        if (dispatch->indirect_buffer) {
+            struct native_object *object = dispatch->indirect_buffer;
+            REQUIRE(dispatch->indirect_offset <= object->bytes && 12 <= object->bytes - dispatch->indirect_offset);
+            command->resources[command->resource_count++] = object;
+        }
+        REQUIRE(command->resource_count <= sizeof(command->resources) / sizeof(*command->resources));
+    }
+    lock_state();
+    ++state.metal_prepared;
+    if (count > 1) ++state.native_batch_prepared;
+    state.native_batch_commands += count;
+    if (count == 1) {
+        state.native_last_group_x = dispatches[0].groups[0];
+        state.native_last_group_y = dispatches[0].groups[1];
+        state.native_last_width = dispatches[0].width;
+        state.native_last_push_bytes = dispatches[0].push_bytes;
+        if (dispatches[0].push_bytes && dispatches[0].push_bytes <= sizeof(state.native_last_push_words)) {
+            REQUIRE(dispatches[0].push);
+            memcpy(state.native_last_push_words, dispatches[0].push, dispatches[0].push_bytes);
+        }
+    }
+    unlock_state();
+    return command;
+}
+struct linea_metal_command *test_metal_dispatch_prepare(struct linea_metal_device *device,
+        void *pipeline, const struct linea_metal_binding *bindings, uint32_t binding_count,
+        const void *push, uint32_t push_bytes, uint32_t push_index,
+        const uint32_t groups[3], uint32_t width, const char *label) {
+    const struct linea_metal_dispatch dispatch = {
+        .pipeline = pipeline, .bindings = bindings, .binding_count = binding_count,
+        .push = push, .push_bytes = push_bytes, .push_index = push_index,
+        .groups = {groups[0], groups[1], groups[2]}, .width = width,
+    };
+    return test_metal_batch_prepare(device, &dispatch, 1, label);
+}
+void test_metal_command_commit(struct linea_metal_command *command) {
+    lock_state();
+    REQUIRE(command && !command->committed);
+    if (command->native) {
+        for (unsigned i = 0; i < command->resource_count; ++i) ++command->resources[i]->pending;
+    } else REQUIRE(state.objects[command->classifier].signaled &&
+        !state.objects[command->classifier].pending && state.objects[command->final].pending);
+    command->committed = 1;
+    ++state.metal_committed;
+    if (command->mps) ++state.mps_committed;
+    changed();
+    unlock_state();
+}
+int test_metal_command_wait(struct linea_metal_command *command) {
+    lock_state();
+    REQUIRE(command && command->committed && !command->waited);
+    if (command->native) {
+        state.wait_entered = 1;
+        changed();
+        struct timespec end = deadline();
+        while (!state.allow_completion) wait_changed(&end);
+        for (unsigned i = 0; i < command->resource_count; ++i) {
+            REQUIRE(command->resources[i]->pending);
+            --command->resources[i]->pending;
+        }
+    }
+    command->waited = 1;
+    ++state.metal_waited;
+    const int success = !state.metal_completion_failure;
+    unlock_state();
+    return success;
+}
+void test_metal_command_drop(struct linea_metal_command *command) {
+    if (!command) return;
+    lock_state();
+    REQUIRE(!command->committed || command->waited);
+    if (!command->native) REQUIRE(!state.objects[command->classifier].pending && !state.objects[command->final].pending);
+    ++state.metal_dropped;
+    changed();
+    unlock_state();
+    free(command);
+}
+int test_metal_enable_mps(struct linea_metal_device *device) { return device == (void *)&metal_fixture_device && !state.mps_enable_failure; }
+struct linea_metal_mps_plan *test_metal_mps_plan_new(struct linea_metal_device *device,
+        uint32_t batches, uint32_t rows, uint32_t inner, uint32_t columns,
+        uint32_t transpose_left, uint32_t transpose_right, int *failure) {
+    REQUIRE(device == (void *)&metal_fixture_device && batches && rows && inner && columns && transpose_left <= 1 && transpose_right <= 1);
+    if (state.matrix_alloc_failure) { *failure = -ENOMEM; return NULL; }
+    *failure = state.mps_plan_failure;
+    if (*failure) return NULL;
+    struct linea_metal_mps_plan *plan = calloc(1, sizeof(*plan));
+    REQUIRE(plan); plan->valid = 1;
+    lock_state(); ++state.mps_plans; state.mps_layout = (transpose_left << 1) | transpose_right; unlock_state();
+    return plan;
+}
+void test_metal_mps_plan_drop(struct linea_metal_mps_plan *plan) {
+    if (!plan) return;
+    REQUIRE(plan->valid);
+    lock_state(); ++state.mps_plan_drops; unlock_state();
+    free(plan);
+}
+void test_metal_mps_commit_timeline(struct linea_metal_command *command, int admitted) {
+    REQUIRE(command && !command->native && !command->committed);
+    command->mps = admitted;
+    test_metal_command_commit(command);
+}
+struct linea_metal_command *test_metal_mps_prepare_timeline(struct linea_metal_mps_plan *plan,
+        void *left, uint64_t left_offset, void *right, uint64_t right_offset,
+        void *output, uint64_t output_offset, uint64_t wait_value, uint64_t signal_value,
+        const char *label, int *named, int *failure) {
+    REQUIRE(plan && plan->valid && signal_value == wait_value + 1);
+    (void)label;
+    (void)left; (void)right; (void)output;
+    (void)left_offset; (void)right_offset; (void)output_offset;
+    if (named) *named = 0;
+    lock_state();
+    *failure = state.metal_prepare_failure ? -ENOMEM : state.mps_prepare_failure ? -EIO : 0;
+    if (*failure) { unlock_state(); return NULL; }
+    struct linea_metal_command *command = calloc(1, sizeof(*command));
+    REQUIRE(command);
+    command->classifier = state.metal_classifier;
+    command->final = state.metal_final;
+    ++state.metal_prepared;
+    unlock_state();
+    return command;
+}
+struct linea_metal_command *test_metal_mps_classified_prepare(struct linea_metal_mps_plan *plan,
+        void *left, uint64_t left_offset, void *right, uint64_t right_offset,
+        void *output, uint64_t output_offset, const struct linea_metal_dispatch *classifier,
+        const struct linea_metal_dispatch *fallback, const char *label) {
+    REQUIRE(plan && plan->valid && left && right && output && !left_offset && !right_offset && !output_offset);
+    if (state.mps_prepare_failure) return NULL;
+    const struct linea_metal_dispatch dispatches[] = {*classifier, *fallback};
+    struct linea_metal_command *command = test_metal_batch_prepare((void *)&metal_fixture_device, dispatches, 2, label);
+    if (!command) return NULL;
+    command->mps = 1;
+    command->resources[command->resource_count++] = left;
+    command->resources[command->resource_count++] = right;
+    command->resources[command->resource_count++] = output;
+    lock_state(); ++state.native_batch_commands; unlock_state();
+    return command;
+}
+void test_metal_close(struct linea_metal_device *device) {
+    if (device) {
+        REQUIRE(device == (void *)&metal_fixture_device);
+        lock_state();
+        REQUIRE(state.metal_prepared == state.metal_dropped && !state.native_live);
+        unlock_state();
+    }
+}
 static struct timespec deadline(void) {
     struct timespec end; REQUIRE(clock_gettime(CLOCK_REALTIME, &end) == 0); end.tv_sec += 10; return end;
 }
@@ -186,7 +475,7 @@ static int test_gpu_park(struct linea_park *park, unsigned long timeout) {
 }
 static void reset(void) {
     lock_state();
-    REQUIRE(!state.live && !state.cpu_live && !state.mutex_live && !state.attr_live && !state.library_live);
+    REQUIRE(!state.live && !state.cpu_live && !state.mutex_live && !state.attr_live && !state.library_live && !state.native_live);
     memset(&state, 0, sizeof(state)); state.next = 1; state.fail_nth = 1;
     state.fail_result = VK_ERROR_OUT_OF_HOST_MEMORY; state.wait_result = VK_SUCCESS; state.allow_completion = 1; state.requirement_round = 256; state.descriptor_align = 16; state.atom = 64;
     state.loader_version = VK_API_VERSION_1_2;
@@ -196,7 +485,7 @@ static void reset(void) {
 }
 static void clean(void) {
     struct timespec end = deadline(); lock_state();
-    while (state.live || state.cpu_live || state.mutex_live || state.attr_live || state.library_live) wait_changed(&end);
+    while (state.live || state.cpu_live || state.mutex_live || state.attr_live || state.library_live || state.native_live) wait_changed(&end);
     REQUIRE(!state.gpu_pending); unlock_state();
 }
 static unsigned acquired(unsigned kind, unsigned owner) {
@@ -361,6 +650,869 @@ static void accessible(long handle) {
     uint32_t word = 0; REQUIRE(linea_gpu_buffer_read((unsigned long)handle, &word, 4) == 0);
 }
 static void inject(const char *name, unsigned nth) { state.fail_name = name; state.fail_nth = nth; state.named_calls = 0; }
+static void release_completion(void);
+
+/* Construct two independent recording handles to exercise the production
+ * attachment, queue handoff and retirement state machine. Shader recording
+ * and numerical execution have separate classifier/provider fixtures. */
+static void VKAPI_CALL fixture_destroy_metal_semaphore(VkDevice device, VkSemaphore semaphore,
+        const VkAllocationCallbacks *allocator) {
+    (void)device; (void)allocator;
+    REQUIRE(semaphore == HANDLE(VkSemaphore, 1));
+}
+
+static struct gpu_submission *metal_fixture(long handle, long left, long output, long right,
+        struct gpu_submission *predecessor) {
+    struct gpu_device *d = (struct gpu_device *)(uintptr_t)handle;
+    struct profile_credit_observation observation = {0};
+    long reserved = submission_reserve((struct gpu_buffer *)(uintptr_t)left,
+        (struct gpu_buffer *)(uintptr_t)output, (struct gpu_buffer *)(uintptr_t)right,
+        predecessor, NULL, 0, 0, &observation);
+    REQUIRE(reserved > 0);
+    struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
+    d->metal = (void *)&metal_fixture_device;
+    d->metal_mps = 1;
+    d->metal_semaphore = HANDLE(VkSemaphore, 1);
+    d->metal_destroy_semaphore = fixture_destroy_metal_semaphore;
+    const unsigned pool = acquired(COMMAND_POOL, 0);
+    s->recording.commands = HANDLE(VkCommandPool, pool);
+    s->metal_classify = HANDLE(VkCommandBuffer, acquired(COMMAND_BUFFER, pool));
+    s->recording.command = HANDLE(VkCommandBuffer, acquired(COMMAND_BUFFER, pool));
+    s->metal_classify_fence = HANDLE(VkFence, acquired(FENCE, 0));
+    s->recording.fence = HANDLE(VkFence, acquired(FENCE, 0));
+    state.metal_classifier = ID(s->metal_classify_fence);
+    state.metal_final = ID(s->recording.fence);
+    long args = buffer(handle);
+    s->dispatch_arguments = (struct gpu_buffer *)(uintptr_t)args;
+    s->metal_dimensions[0] = 1;
+    s->metal_dimensions[1] = 1;
+    s->metal_dimensions[2] = 1;
+    s->metal_dimensions[3] = 1;
+    return s;
+}
+
+struct mixed_enqueue_work {
+    struct gpu_submission *submission;
+    struct gpu_completion_worker *worker;
+    int follows_pending;
+    long result;
+};
+static void *mixed_enqueue_thread(void *opaque) {
+    struct mixed_enqueue_work *work = opaque;
+    if (work->follows_pending) REQUIRE(submission_follow_pending(work->submission) == 1);
+    work->result = submission_enqueue(work->submission, work->worker, work->follows_pending, 1);
+    return NULL;
+}
+
+static size_t native_test_record(unsigned char *at, const char *name, uint32_t bindings) {
+    const char *source = !strncmp(name, "guarded:", 8) ? "guarded test shader" : "native test shader";
+    const uint32_t header[] = {(uint32_t)strlen(name), (uint32_t)strlen(source), bindings};
+    memcpy(at, header, sizeof(header));
+    memcpy(at + sizeof(header), name, header[0]);
+    memcpy(at + sizeof(header) + header[0], source, header[1]);
+    return sizeof(header) + header[0] + header[1];
+}
+
+static void native_float32_selection(void) {
+    const struct { const char *mode; int probe, supported, admitted, error; } variants[] = {
+        {NULL, 1, 1, 1, 0}, {NULL, 1, 0, 0, 0},
+        {NULL, 1, -ENOMEM, 0, -ENOMEM}, {"guarded", 1, -EIO, 0, -EIO},
+        {"software", 0, 1, 0, 0}, {"guarded", 1, 1, 1, 0},
+        {"guarded", 1, 0, 0, -ENODEV}, {"invalid", 0, 1, 0, -EINVAL},
+    };
+    for (unsigned i = 0; i < sizeof variants / sizeof *variants; ++i) {
+        reset();
+        state.native_float32_capability = variants[i].supported;
+        REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+        if (variants[i].mode) REQUIRE(setenv("LINEA_GPU_NATIVE_FLOAT_MODE", variants[i].mode, 1) == 0);
+        else REQUIRE(unsetenv("LINEA_GPU_NATIVE_FLOAT_MODE") == 0);
+        long d = linea_gpu_open();
+        REQUIRE(state.native_float32_probes == (unsigned)variants[i].probe && !state.loader_calls);
+        if (variants[i].error) REQUIRE(d == variants[i].error);
+        else {
+            REQUIRE(d > 0);
+            struct gpu_device *gpu = (struct gpu_device *)(uintptr_t)d;
+            REQUIRE(gpu->native_guarded == variants[i].admitted);
+            unsigned char blob[128];
+            size_t bytes = native_test_record(blob, "linea_map", 0x04000201);
+            bytes += native_test_record(blob + bytes, "guarded:linea_map", 0x04000201);
+            struct linea_gpu_image image = {blob, bytes};
+            struct gpu_native_entry selected, expected;
+            REQUIRE(native_arithmetic_entry(gpu, image, "linea_map", &selected));
+            REQUIRE(native_entry(image, variants[i].admitted ? "guarded:linea_map" : "linea_map", &expected));
+            REQUIRE(selected.source == expected.source);
+            if (variants[i].admitted) {
+                state.native_guarded_pipeline_failure = 1;
+                struct gpu_pipeline *pipeline = NULL;
+                REQUIRE(acquire_native_arithmetic_pipeline(gpu, image, "linea_map", &selected, &pipeline) == VK_SUCCESS);
+                REQUIRE(native_entry(image, "linea_map", &expected));
+                REQUIRE(selected.source == expected.source && pipeline);
+                pipeline_release(gpu, pipeline);
+            }
+            linea_gpu_close((unsigned long)d);
+        }
+        REQUIRE(unsetenv("LINEA_GPU_NATIVE_FLOAT_MODE") == 0);
+        REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+        clean();
+    }
+}
+
+static void native_shared_zip_retirement(void) {
+    for (int fail = 0; fail < 3; ++fail) {
+        reset();
+        REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+        const long d = device();
+        REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+        unsigned char blob[128];
+        const size_t bytes = native_test_record(blob, "linea_zip", 0x04030201);
+        const struct linea_gpu_kernel_metal_entries kernel = {
+            .spirv = {.variants = {.base = {image_words, sizeof image_words,
+                LINEA_GPU_KERNEL_ZIP_UNIFORM | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_METAL_ENTRIES}}},
+            .metal = {blob, bytes},
+        };
+        long input[3], job[3], output[2];
+        for (unsigned i = 0; i < 3; ++i) {
+            input[i] = buffer(d);
+            job[i] = linea_gpu_ready((uintptr_t)input[i]);
+            REQUIRE(job[i] > 0);
+        }
+        for (unsigned i = 0; i < 2; ++i) output[i] = buffer(d);
+#define SHARED(last, dest) linea_gpu_zip_uniform_shared((uintptr_t)job[0], (uintptr_t)job[1], (uintptr_t)(last), \
+    (uintptr_t)input[0], (uintptr_t)input[1], (uintptr_t)input[2], (uintptr_t)output[0], (uintptr_t)(dest), \
+    (uintptr_t)&kernel, (uintptr_t)&kernel, 16, UINT32_C(0x3f000000), UINT32_C(0x3f400000))
+        REQUIRE(SHARED(job[1], output[1]) == -EINVAL);
+        REQUIRE(SHARED(job[2], output[0]) == -EINVAL);
+        state.native_batch_failure = 1;
+        REQUIRE(SHARED(job[2], output[1]) < 0);
+        state.native_batch_failure = 0;
+        if (fail == 2) ((struct gpu_submission *)(uintptr_t)job[2])->status = -EINVAL;
+        state.allow_completion = 0;
+        const long group = SHARED(job[2], output[1]);
+#undef SHARED
+        REQUIRE(group > 0 && state.native_batch_prepared == 1 && state.native_batch_commands == 2);
+        for (unsigned i = 0; i < 3; ++i) {
+            REQUIRE(((struct gpu_buffer *)(uintptr_t)input[i])->in_flight == 1);
+            linea_gpu_buffer_drop((uintptr_t)input[i]);
+            linea_gpu_buffer_drop((uintptr_t)input[i]);
+        }
+        REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, (uintptr_t)output[0]) == 0);
+        REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, (uintptr_t)output[1]) == 0);
+        lock_state(); state.metal_completion_failure = fail == 1; unlock_state();
+        release_completion();
+        REQUIRE(linea_gpu_wait((uintptr_t)group) == (fail == 1 ? -EIO : fail == 2 ? -EINVAL : 0));
+        for (unsigned i = 0; i < 2; ++i) {
+            linea_gpu_submission_drop((uintptr_t)group);
+            linea_gpu_buffer_drop((uintptr_t)output[i]);
+            linea_gpu_buffer_drop((uintptr_t)output[i]);
+        }
+        linea_gpu_submission_drop((uintptr_t)group);
+        linea_gpu_close((uintptr_t)d);
+        clean();
+    }
+}
+
+static void native_uniform_map_group_retirement(void) {
+    for (int fail = 0; fail < 3; ++fail) {
+        reset();
+        REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+        const long d = device();
+        REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+        unsigned char blob[128];
+        const size_t bytes = native_test_record(blob, "linea_uniform", 0x04000201);
+        const struct linea_gpu_kernel_metal_entries kernel = {
+            .spirv = {.variants = {.base = {image_words, sizeof image_words,
+                1 | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_METAL_ENTRIES}}},
+            .metal = {blob, bytes},
+        };
+        enum { members = 8 };
+        uint64_t descriptors[members][6];
+        long inputs[members], outputs[members], jobs[members];
+        for (unsigned i = 0; i < members; ++i) {
+            const unsigned elements = 16 + i;
+            inputs[i] = linea_gpu_buffer_new((uintptr_t)d, elements * 4);
+            outputs[i] = linea_gpu_buffer_new((uintptr_t)d, elements * 4);
+            REQUIRE(inputs[i] > 0 && outputs[i] > 0);
+            jobs[i] = linea_gpu_ready((uintptr_t)inputs[i]);
+            REQUIRE(jobs[i] > 0);
+            descriptors[i][0] = (uint64_t)jobs[i];
+            descriptors[i][1] = (uint64_t)inputs[i];
+            descriptors[i][2] = (uint64_t)outputs[i];
+            descriptors[i][3] = (uintptr_t)&kernel;
+            descriptors[i][4] = elements;
+            descriptors[i][5] = UINT32_C(0x3f000000);
+        }
+        descriptors[members - 1][0] = (uint64_t)jobs[0];
+        REQUIRE(linea_gpu_uniform_map_group((uintptr_t)descriptors, members) == -EINVAL);
+        descriptors[members - 1][0] = (uint64_t)jobs[members - 1];
+        descriptors[members - 1][2] = (uint64_t)outputs[0];
+        REQUIRE(linea_gpu_uniform_map_group((uintptr_t)descriptors, members) == -EINVAL);
+        descriptors[members - 1][2] = (uint64_t)outputs[members - 1];
+        struct gpu_device *gpu = (struct gpu_device *)(uintptr_t)d;
+        const unsigned long previous_identity = gpu->next_content_identity;
+        gpu->next_content_identity = ULONG_MAX - members + 1;
+        REQUIRE(linea_gpu_uniform_map_group((uintptr_t)descriptors, members) == -EOVERFLOW);
+        gpu->next_content_identity = previous_identity;
+        state.native_batch_failure = 1;
+        REQUIRE(linea_gpu_uniform_map_group((uintptr_t)descriptors, members) < 0);
+        state.native_batch_failure = 0;
+        if (fail == 2) ((struct gpu_submission *)(uintptr_t)jobs[members - 1])->status = -EINVAL;
+        state.allow_completion = 0;
+        const long group = linea_gpu_uniform_map_group((uintptr_t)descriptors, members);
+        REQUIRE(group > 0 && state.native_batch_prepared == 1 && state.native_batch_commands == members);
+        for (unsigned i = 0; i < members; ++i) {
+            REQUIRE(((struct gpu_buffer *)(uintptr_t)inputs[i])->in_flight == 1);
+            REQUIRE(((struct gpu_buffer *)(uintptr_t)outputs[i])->in_flight == 1);
+            REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, (uintptr_t)inputs[i]) == -EINVAL);
+            REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, (uintptr_t)outputs[i]) == 0);
+            linea_gpu_buffer_drop((uintptr_t)inputs[i]);
+            linea_gpu_buffer_drop((uintptr_t)inputs[i]);
+        }
+        lock_state(); state.metal_completion_failure = fail == 1; unlock_state();
+        release_completion();
+        REQUIRE(linea_gpu_wait((uintptr_t)group) == (fail == 1 ? -EIO : fail == 2 ? -EINVAL : 0));
+        if (!fail) {
+            /* Result generations outlive the detached batch. A write to
+             * just one destination invalidates only its own old identity. */
+            const uint32_t replacement = 42;
+            REQUIRE(linea_gpu_buffer_write((uintptr_t)outputs[members - 1], &replacement, sizeof replacement) == 0);
+            REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, (uintptr_t)outputs[members - 1]) == -EINVAL);
+            REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, (uintptr_t)outputs[members - 2]) == 0);
+            linea_gpu_submission_drop((uintptr_t)group);
+            linea_gpu_buffer_drop((uintptr_t)outputs[members - 2]);
+        }
+        for (unsigned i = 0; i < members; ++i) {
+            linea_gpu_submission_drop((uintptr_t)group);
+            linea_gpu_submission_drop((uintptr_t)group);
+            linea_gpu_buffer_drop((uintptr_t)outputs[i]);
+            linea_gpu_buffer_drop((uintptr_t)outputs[i]);
+        }
+        linea_gpu_close((uintptr_t)d);
+        clean();
+    }
+}
+
+static void native_uniform_zip_program_retirement(void) {
+    for (int fail = 0; fail < 3; ++fail) {
+        reset();
+        REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+        const long d = device();
+        REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+        unsigned char blob[128];
+        const size_t bytes = native_test_record(blob, "linea_zip", 0x04030201);
+        const struct linea_gpu_kernel_metal_entries triple = {
+            .spirv = {.variants = {.base = {image_words, sizeof image_words,
+                LINEA_GPU_KERNEL_ZIP_UNIFORM_TRIPLE | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_METAL_ENTRIES}}},
+            .metal = {blob, bytes},
+        };
+        enum { members = 4 };
+        uint64_t inputs[members][2], destinations[members][2], stages[members][7];
+        for (unsigned i = 0; i < members; ++i) {
+            const long input = buffer(d);
+            const long job = linea_gpu_ready((uintptr_t)input);
+            const long output = buffer(d);
+            REQUIRE(job > 0 && output > 0);
+            inputs[i][0] = (uint64_t)job;
+            inputs[i][1] = (uint64_t)input;
+            destinations[i][0] = (uint64_t)output;
+            destinations[i][1] = i != 2;
+            const uint64_t row[] = {i < 2 ? i : members + i - 2,
+                i < 2 ? 2 : members + i - 1, members + i, (uintptr_t)&triple,
+                3, UINT32_C(0x3f000000), UINT64_C(0x3f0000003f400000)};
+            memcpy(stages[i], row, sizeof row);
+        }
+#define PROGRAM() linea_gpu_uniform_zip_program((uintptr_t)inputs, members, (uintptr_t)destinations, members, (uintptr_t)stages, members)
+        stages[0][0] = members;
+        REQUIRE(PROGRAM() == -EINVAL);
+        stages[0][0] = 0;
+        stages[3][2] = members + 1;
+        REQUIRE(PROGRAM() == -EINVAL);
+        stages[3][2] = members + 3;
+        const uint64_t last = inputs[3][0];
+        inputs[3][0] = inputs[0][0];
+        REQUIRE(PROGRAM() == -EINVAL);
+        inputs[3][0] = last;
+        const uint64_t temporary = destinations[2][0];
+        destinations[2][0] = inputs[0][1];
+        REQUIRE(PROGRAM() == -EINVAL);
+        destinations[2][0] = temporary;
+        state.native_batch_failure = 1;
+        REQUIRE(PROGRAM() < 0);
+        state.native_batch_failure = 0;
+        if (fail == 2) ((struct gpu_submission *)(uintptr_t)last)->status = -EINVAL;
+        state.allow_completion = 0;
+        const long group = PROGRAM();
+#undef PROGRAM
+        REQUIRE(group > 0 && state.native_batch_commands == members);
+        for (unsigned i = 0; i < members; ++i) {
+            REQUIRE(((struct gpu_buffer *)(uintptr_t)inputs[i][1])->in_flight == 1);
+            REQUIRE(((struct gpu_buffer *)(uintptr_t)destinations[i][0])->in_flight == 1);
+            REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, destinations[i][0]) == (i == 2 ? -EINVAL : 0));
+            linea_gpu_buffer_drop(inputs[i][1]);
+            linea_gpu_buffer_drop(inputs[i][1]);
+        }
+        lock_state(); state.metal_completion_failure = fail == 1; unlock_state();
+        release_completion();
+        REQUIRE(linea_gpu_wait((uintptr_t)group) == (fail == 1 ? -EIO : fail == 2 ? -EINVAL : 0));
+        for (unsigned i = 0; i < members; ++i) {
+            if (i != 2) {
+                linea_gpu_submission_drop((uintptr_t)group);
+                linea_gpu_submission_drop((uintptr_t)group);
+                linea_gpu_buffer_drop(destinations[i][0]);
+            }
+            linea_gpu_buffer_drop(destinations[i][0]);
+        }
+        linea_gpu_close((uintptr_t)d);
+        clean();
+    }
+}
+
+static void native_dependent_zip_retirement(void) {
+    for (int fail = 0; fail < 3; ++fail) {
+        reset();
+        REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+        const long d = device();
+        REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+        unsigned char blob[128];
+        const size_t bytes = native_test_record(blob, "linea_zip", 0x04030201);
+        const struct linea_gpu_kernel_metal_entries triple = {
+            .spirv = {.variants = {.base = {image_words, sizeof image_words,
+                LINEA_GPU_KERNEL_ZIP_UNIFORM_TRIPLE | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_METAL_ENTRIES}}},
+            .metal = {blob, bytes},
+        };
+        struct linea_gpu_kernel_metal_entries pair = triple;
+        pair.spirv.variants.base.kind = LINEA_GPU_KERNEL_ZIP_UNIFORM_PAIR | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_METAL_ENTRIES;
+        long input[3], job[3], scratch = buffer(d), output = buffer(d);
+        for (unsigned i = 0; i < 3; ++i) {
+            input[i] = buffer(d);
+            job[i] = linea_gpu_ready((uintptr_t)input[i]);
+            REQUIRE(job[i] > 0);
+        }
+#define CHAIN(last, temporary) linea_gpu_zip_uniform_chain((uintptr_t)job[0], (uintptr_t)job[1], (uintptr_t)(last), \
+    (uintptr_t)input[0], (uintptr_t)input[1], (uintptr_t)input[2], (uintptr_t)(temporary), (uintptr_t)output, \
+    (uintptr_t)&triple, (uintptr_t)&pair, 16, UINT32_C(0x3f000000), UINT64_C(0x3f0000003f400000), UINT64_C(0x3f8000003f000000))
+        REQUIRE(CHAIN(job[1], scratch) == -EINVAL);
+        REQUIRE(CHAIN(job[2], input[2]) == -EINVAL);
+        REQUIRE(CHAIN(job[2], output) == -EINVAL);
+        state.native_batch_failure = 1;
+        REQUIRE(CHAIN(job[2], scratch) < 0);
+        state.native_batch_failure = 0;
+        if (fail == 2) ((struct gpu_submission *)(uintptr_t)job[2])->status = -EINVAL;
+        state.allow_completion = 0;
+        const long group = CHAIN(job[2], scratch);
+#undef CHAIN
+        REQUIRE(group > 0 && state.native_batch_prepared == 1 && state.native_batch_commands == 2);
+        for (unsigned i = 0; i < 3; ++i) {
+            REQUIRE(((struct gpu_buffer *)(uintptr_t)input[i])->in_flight == 1);
+            linea_gpu_buffer_drop((uintptr_t)input[i]);
+            linea_gpu_buffer_drop((uintptr_t)input[i]);
+        }
+        REQUIRE(((struct gpu_buffer *)(uintptr_t)scratch)->in_flight == 1);
+        REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, (uintptr_t)scratch) == -EINVAL);
+        REQUIRE(linea_gpu_submission_retain_output((uintptr_t)group, (uintptr_t)output) == 0);
+        linea_gpu_buffer_drop((uintptr_t)scratch);
+        lock_state(); state.metal_completion_failure = fail == 1; unlock_state();
+        release_completion();
+        REQUIRE(linea_gpu_wait((uintptr_t)group) == (fail == 1 ? -EIO : fail == 2 ? -EINVAL : 0));
+        linea_gpu_submission_drop((uintptr_t)group);
+        linea_gpu_submission_drop((uintptr_t)group);
+        linea_gpu_buffer_drop((uintptr_t)output);
+        linea_gpu_buffer_drop((uintptr_t)output);
+        linea_gpu_close((uintptr_t)d);
+        clean();
+    }
+}
+
+static void native_axis_reduction_selection(void) {
+    for (unsigned scenario = 0; scenario < 6; ++scenario) {
+        reset();
+        state.native_float32_capability = scenario % 3 != 1;
+        state.allow_completion = 0;
+        REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+        long d = device();
+        REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+        unsigned char blob[256];
+        size_t bytes = native_test_record(blob, "linea_axis_reduce_regular", 0x03000201);
+        const struct linea_gpu_kernel_metal_entries kernel = {
+            .spirv = {.variants = {.base = {image_words, sizeof image_words,
+                1 | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_METAL_ENTRIES}}},
+            .metal = {blob, bytes},
+        };
+        const uint64_t shape[] = {4, 4}, kept[] = {4, 1};
+        const long input = linea_gpu_buffer_new((uintptr_t)d, 64), output = linea_gpu_buffer_new((uintptr_t)d, 16);
+        REQUIRE(input > 0 && output > 0);
+        long job = scenario >= 3
+            ? linea_gpu_reduce_axes((uintptr_t)input, (uintptr_t)output, (uintptr_t)&kernel, (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0)
+            : linea_gpu_reduce_axes((uintptr_t)input, (uintptr_t)output, (uintptr_t)&kernel, (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0x80000000u);
+        REQUIRE(job > 0);
+        const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
+        REQUIRE(submission->kernel && !strcmp(submission->kernel->entry,
+            "linea_axis_reduce_regular"));
+        release_completion();
+        REQUIRE(linea_gpu_wait((uintptr_t)job) == 0);
+        linea_gpu_submission_drop((uintptr_t)job);
+        linea_gpu_buffer_drop((uintptr_t)input);
+        linea_gpu_buffer_drop((uintptr_t)output);
+        linea_gpu_close((uintptr_t)d);
+        clean();
+    }
+}
+
+static void native_medium_matrix_padding(void) {
+    reset();
+    REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "generated", 1) == 0);
+    long d = device();
+    REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+    REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
+    long source = linea_gpu_buffer_new((unsigned long)d, 2048 * 384 * 4);
+    REQUIRE(source > 0);
+    unsigned char blob[256];
+    size_t length = native_test_record(blob, "linea_batched_matmul", 0x04030201);
+    length += native_test_record(blob + length, "linea_matmul_classify_accelerated", 0x04030201);
+    REQUIRE(length <= sizeof(blob));
+    const struct linea_gpu_kernel_metal_entries kernel = {
+        .spirv = { .variants = { .base = {
+            image_words, sizeof(image_words), 2 | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_METAL_ENTRIES
+        }}},
+        .metal = {blob, length},
+    };
+    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 384, 65) == 0);
+    // The generated path uses the original geometry. Only MPS may pad.
+    ((struct gpu_device *)(uintptr_t)d)->metal_mps = 1;
+    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 384, 65) == 63);
+    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 65, 384) == (31u << 8));
+    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 384, 2048, 65) == 63);
+    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 64, 64, 65) == 0);
+    REQUIRE(linea_gpu_matrix_padding((unsigned long)source, (uintptr_t)&kernel, 1, 2048, 384, 1) == 0);
+    REQUIRE(!state.queue_submits && !state.loader_calls);
+    linea_gpu_buffer_drop((unsigned long)source);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static void VKAPI_CALL unexpected_export(VkDevice device, VkExportMetalObjectsInfoEXT *exports) {
+    (void)device;
+    (void)exports;
+    abort();
+}
+
+static void native_automatic_matrix_provider(void) {
+    reset();
+    struct gpu_device bridge = { .metal_export = unexpected_export, .metal_mps = 1,
+        .metal_device_object = &metal_fixture_device, .metal_event_object = &metal_fixture_device };
+    REQUIRE(pthread_mutex_init(&bridge.pipeline_lock, NULL) == 0);
+    state.interop_failure = -ENOMEM;
+    REQUIRE(metal_matrix_available(&bridge) == -ENOMEM && !bridge.metal_attempted);
+    state.interop_failure = -EIO;
+    REQUIRE(metal_matrix_available(&bridge) == -EIO && !bridge.metal_attempted);
+    state.interop_failure = 0;
+    state.mps_enable_failure = 1;
+    REQUIRE(metal_matrix_available(&bridge) == 0 && bridge.metal_attempted && !bridge.metal);
+    REQUIRE(pthread_mutex_destroy(&bridge.pipeline_lock) == 0);
+    clean();
+    for (int unavailable = 0; unavailable <= 1; ++unavailable) {
+        reset();
+        REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+        REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "auto", 1) == 0);
+        state.mps_enable_failure = unavailable;
+        long d = device();
+        REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 1) == 0);
+        REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 8) == (unavailable ? 3u : 1u));
+        linea_gpu_close((uintptr_t)d);
+        REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+        REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
+        clean();
+    }
+    reset();
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "vulkan", 1) == 0);
+    REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL) == -EINVAL);
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "generated", 1) == 0);
+    REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN) == -EINVAL);
+    REQUIRE(!state.loader_calls && !state.metal_committed);
+    long d = linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL);
+    REQUIRE(d > 0);
+    REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 1) == 3);
+    REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 8) == 3);
+    linea_gpu_close((uintptr_t)d);
+    REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
+    clean();
+}
+
+static void forced_mps_unavailable(void) {
+    reset();
+    state.native_zero_capacity = 1;
+    REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL) == -EIO);
+    REQUIRE(!state.loader_calls && !state.metal_committed);
+    clean();
+    const int failures[] = { -ENODEV, -ENOMEM, -EIO };
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+        reset();
+        state.native_open_failure = failures[i];
+        REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL) == failures[i]);
+        REQUIRE(!state.loader_calls && !state.metal_committed);
+        clean();
+    }
+    reset();
+    REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "mps", 1) == 0);
+    state.mps_enable_failure = 1;
+    REQUIRE(linea_gpu_open() == -ENODEV);
+    REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+    REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
+    clean();
+
+    reset();
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "mps", 1) == 0);
+    REQUIRE(linea_gpu_open() == -ENODEV);
+    REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
+    clean();
+}
+
+#if defined(__APPLE__)
+static void interop_admission_failures(void) {
+    const struct { const char *operation; VkResult status; long expected; } failures[] = {
+        { "CreateInstance", VK_ERROR_INITIALIZATION_FAILED, -EIO },
+        { "CreateDevice", VK_ERROR_INITIALIZATION_FAILED, -EIO },
+        { "CreateSemaphore", VK_ERROR_OUT_OF_HOST_MEMORY, -ENOMEM },
+        { "CreateSemaphore", VK_ERROR_OUT_OF_DEVICE_MEMORY, -ENOMEM },
+        { "CreateSemaphore", VK_ERROR_DEVICE_LOST, -EIO },
+        { "CreateSemaphore", VK_ERROR_INITIALIZATION_FAILED, -EIO },
+        { "CreateSemaphore", VK_ERROR_FEATURE_NOT_PRESENT, -ENODEV },
+    };
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "mps", 1) == 0);
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+        reset();
+        state.device_version = VK_API_VERSION_1_2;
+        state.metal_extension = 1;
+        inject(failures[i].operation, 1);
+        state.fail_result = failures[i].status;
+        REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN) == failures[i].expected);
+        REQUIRE(state.named_calls == 1 && !state.semaphore_live && !state.metal_committed);
+        clean();
+    }
+    reset();
+    state.device_version = VK_API_VERSION_1_2;
+    state.metal_extension = 1;
+    state.interop_failure = -EIO;
+    REQUIRE(linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN) == -EIO);
+    REQUIRE(state.semaphore_calls == 1 && !state.semaphore_live);
+    clean();
+    reset();
+    state.device_version = VK_API_VERSION_1_2;
+    state.metal_extension = 1;
+    long owner = linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN);
+    REQUIRE(owner > 0 && state.semaphore_live && state.semaphore_calls == 1);
+    REQUIRE(linea_gpu_execution_identity((uintptr_t)owner, 8) == 1);
+    linea_gpu_close((uintptr_t)owner);
+    REQUIRE(!state.semaphore_live);
+    clean();
+    reset();
+    state.device_version = VK_API_VERSION_1_2;
+    state.metal_extension = 1;
+    REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", "vulkan", 1) == 0);
+    owner = linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN);
+    REQUIRE(owner > 0 && !state.semaphore_calls && !state.enabled_metal);
+    linea_gpu_close((uintptr_t)owner);
+    REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
+    clean();
+}
+#endif
+
+static void explicit_backend_selection(void) {
+    reset();
+    REQUIRE(setenv("LINEA_GPU_BACKEND", "invalid", 1) == 0);
+    REQUIRE(linea_gpu_open() == -EINVAL);
+    REQUIRE(linea_gpu_open_backend(3) == -EINVAL);
+    long selected = linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN);
+    REQUIRE(selected > 0);
+    REQUIRE(linea_gpu_execution_identity((uintptr_t)selected, 0) == 0);
+    REQUIRE(strcmp(getenv("LINEA_GPU_BACKEND"), "invalid") == 0);
+    linea_gpu_close((uintptr_t)selected);
+    REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+    clean();
+
+    reset();
+    REQUIRE(setenv("LINEA_GPU_BACKEND", "vulkan", 1) == 0);
+    selected = linea_gpu_open_backend(LINEA_GPU_BACKEND_METAL);
+    REQUIRE(selected > 0);
+    REQUIRE(linea_gpu_execution_identity((uintptr_t)selected, 0) == 1);
+    REQUIRE(!state.loader_calls);
+    REQUIRE(strcmp(getenv("LINEA_GPU_BACKEND"), "vulkan") == 0);
+    linea_gpu_close((uintptr_t)selected);
+    REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+    clean();
+}
+
+static void native_matrix_retirement(void) {
+    enum { pipeline_refusal, prepare_refusal, terminal_failure, success, chain,
+           mps_plan_refusal, mps_refusal, mps_success, mps_chain, mps_terminal, mps_aligned32, mps_small_output,
+           mps_unaligned, mps_left, mps_both, auto_plan_refusal, auto_plan_error, auto_prepare_refusal, auto_allocation_failure, auto_plan_allocation_failure, auto_success };
+    for (unsigned scenario = pipeline_refusal; scenario <= auto_success; ++scenario) {
+        reset();
+        REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+        REQUIRE(setenv("LINEA_GPU_MATRIX_PROVIDER", scenario >= auto_plan_refusal ? "auto" : scenario >= mps_plan_refusal ? "mps" : "generated", 1) == 0);
+        long d = device();
+        REQUIRE(unsetenv("LINEA_GPU_MATRIX_PROVIDER") == 0);
+        REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+        REQUIRE(!state.loader_calls);
+        const uint32_t rows = scenario == mps_small_output ? 32 : 512;
+        const uint32_t inner = scenario == mps_small_output ? 8192 : 512;
+        const uint32_t columns = scenario == mps_unaligned ? 513 :
+            (scenario == mps_aligned32 || scenario == mps_small_output ? 32 : 512);
+        const unsigned long bytes = rows * inner * 4, output_bytes = rows * columns * 4;
+        long left = linea_gpu_buffer_new((unsigned long)d, bytes), right = linea_gpu_buffer_new((unsigned long)d, inner * columns * 4);
+        long output = linea_gpu_buffer_new((unsigned long)d, output_bytes);
+        REQUIRE(left > 0 && right > 0 && output > 0);
+        unsigned char blob[256];
+        const int layout = scenario == mps_left ? 2 : scenario == mps_both ? 3 : 0;
+        const char *entry = layout == 2 ? "linea_batched_matmul_lhs_transposed" : layout == 3 ? "linea_batched_matmul_both_transposed" : "linea_batched_matmul";
+        size_t length = native_test_record(blob, entry, 0x04030201);
+        length += native_test_record(blob + length, "linea_matmul_classify_accelerated", 0x04030201);
+        REQUIRE(length <= sizeof(blob));
+        const struct linea_gpu_kernel_metal_entries kernel = {
+            .spirv = { .variants = { .base = {
+                image_words, sizeof(image_words), 2 | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_METAL_ENTRIES
+            }}},
+            .metal = {blob, length},
+        };
+        if (scenario == mps_aligned32 || scenario == mps_small_output)
+            REQUIRE(linea_gpu_matrix_padding((unsigned long)left, (uintptr_t)&kernel, 1, rows, inner, columns) == 0);
+        if (scenario == pipeline_refusal) state.native_pipeline_failure = 2;
+        if (scenario == prepare_refusal) state.metal_prepare_failure = 1;
+        if (scenario == auto_allocation_failure) state.native_buffer_failure = 1;
+        if (scenario == auto_plan_allocation_failure) state.matrix_alloc_failure = 1;
+        if (scenario == terminal_failure || scenario == mps_terminal) state.metal_completion_failure = 1;
+        if (scenario == mps_plan_refusal || scenario == auto_plan_refusal) state.mps_plan_failure = -ENODEV;
+        if (scenario == auto_plan_error) state.mps_plan_failure = -EIO;
+        if (scenario == mps_refusal || scenario == auto_prepare_refusal) state.mps_prepare_failure = 1;
+        if (scenario == chain || scenario == mps_chain) state.allow_completion = 0;
+        long job = submit_batched_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output, (uintptr_t)&kernel, 1, rows, inner, columns,
+            NULL, NULL, 0, layout, 1, 0);
+        if (scenario == pipeline_refusal || scenario == prepare_refusal || scenario == mps_plan_refusal || scenario == mps_refusal ||
+            scenario == auto_prepare_refusal || scenario == auto_plan_error ||
+            scenario == auto_allocation_failure || state.matrix_alloc_failure) {
+            REQUIRE(job < 0 && !state.metal_committed);
+            if (scenario == pipeline_refusal || scenario == auto_plan_error) REQUIRE(job == -EIO);
+            if (scenario == mps_plan_refusal) REQUIRE(job == -ENODEV);
+            if (scenario == mps_refusal || scenario == auto_prepare_refusal) REQUIRE(job == -EIO);
+            if (scenario == auto_allocation_failure || state.matrix_alloc_failure) REQUIRE(job == -ENOMEM);
+            REQUIRE(!state.native_batch_commands);
+            REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->in_flight == 0);
+        } else {
+            REQUIRE(job > 0);
+            if (scenario == chain || scenario == mps_chain) {
+                struct timespec end = deadline();
+                lock_state();
+                while (!state.wait_entered) wait_changed(&end);
+                REQUIRE(state.metal_committed == 1 && !state.metal_waited);
+                unlock_state();
+                long next = linea_gpu_buffer_new((unsigned long)d, bytes);
+                REQUIRE(next > 0);
+                long successor = submit_batched_matmul((unsigned long)output, (unsigned long)right, (unsigned long)next, (uintptr_t)&kernel,
+                    1, 512, 512, 512, (struct gpu_submission *)(uintptr_t)job, NULL, 0, 0, 1, 0);
+                REQUIRE(successor > 0 && state.metal_committed == 2 && !state.metal_waited);
+                if (scenario == mps_chain) {
+                    const struct gpu_submission *first = (struct gpu_submission *)(uintptr_t)job;
+                    const struct gpu_submission *second = (struct gpu_submission *)(uintptr_t)successor;
+                    REQUIRE(first->dispatch_arguments && second->dispatch_arguments);
+                    REQUIRE(first->dispatch_arguments != second->dispatch_arguments);
+                }
+                linea_gpu_buffer_drop((unsigned long)next);
+                linea_gpu_buffer_drop((unsigned long)output);
+                output = 0;
+                release_completion();
+                REQUIRE(linea_gpu_wait((unsigned long)successor) == 0);
+                linea_gpu_submission_drop((unsigned long)successor);
+            }
+            REQUIRE(linea_gpu_wait((unsigned long)job) == ((scenario == terminal_failure || scenario == mps_terminal) ? -EIO : 0));
+            linea_gpu_submission_drop((unsigned long)job);
+            if (scenario < mps_plan_refusal || scenario == mps_unaligned || scenario == auto_plan_refusal)
+                REQUIRE(state.native_batch_prepared == 0 && state.native_batch_commands == (scenario == chain ? 2u : 1u));
+            else REQUIRE(state.native_batch_prepared == ((scenario == chain || scenario == mps_chain) ? 2u : 1u));
+            if (scenario == terminal_failure || scenario == mps_terminal)
+                REQUIRE(linea_gpu_buffer_new((unsigned long)d, 4) == -EIO);
+        }
+        REQUIRE(!state.queue_submits && !state.loader_calls);
+        const unsigned expected_mps = scenario == mps_chain ? 2u :
+            (scenario == mps_success || scenario == mps_terminal || scenario == mps_aligned32 || scenario == mps_small_output || scenario == mps_left || scenario == mps_both || scenario == auto_success ? 1u : 0u);
+        REQUIRE(state.mps_committed == expected_mps);
+        if (expected_mps) REQUIRE(state.mps_layout == (unsigned)layout);
+        if (scenario == auto_success) {
+            struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+            REQUIRE(dev->idle_count == 1);
+            struct gpu_buffer *arguments = dev->idle_results[0];
+            REQUIRE(arguments->bytes == matrix_indirect_words * sizeof(uint32_t));
+            memset(arguments->mapped, 0xff, arguments->bytes);
+            state.native_buffer_failure = 1;
+            long repeat = submit_batched_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output,
+                (uintptr_t)&kernel, 1, rows, inner, columns, NULL, NULL, 0, layout, 1, 0);
+            REQUIRE(repeat > 0 && linea_gpu_wait((unsigned long)repeat) == 0);
+            linea_gpu_submission_drop((unsigned long)repeat);
+            REQUIRE(state.mps_committed == 2 && dev->idle_count == 1 && dev->idle_results[0] == arguments);
+            const uint32_t *grid = arguments->mapped;
+            REQUIRE(grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && grid[3] == 0 && grid[5] == 1);
+            REQUIRE(grid[4] > 0 && grid[6] > 0);
+        }
+        linea_gpu_buffer_drop((unsigned long)left);
+        linea_gpu_buffer_drop((unsigned long)right);
+        if (output) linea_gpu_buffer_drop((unsigned long)output);
+        linea_gpu_close((unsigned long)d);
+        clean();
+    }
+}
+
+static void mixed_metal_retirement(void) {
+    enum { prepare_failure, classifier_refusal, final_refusal, refusal_then_loss, classifier_lost,
+           metal_failure, final_lost, success };
+    for (unsigned scenario = prepare_failure; scenario <= success; ++scenario) {
+        reset();
+        long d = device(), left = buffer(d), right = buffer(d), output = buffer(d);
+        struct gpu_submission *s = metal_fixture(d, left, output, right, NULL);
+        struct gpu_device *owner = s->device;
+        struct gpu_completion_worker *worker = NULL;
+        REQUIRE(acquire_completion_worker(owner, &worker) == 0);
+        if (scenario == prepare_failure) state.metal_prepare_failure = 1;
+        if (scenario == classifier_refusal) inject("QueueSubmit", 1);
+        if (scenario == final_refusal || scenario == refusal_then_loss) inject("QueueSubmit", 2);
+        if (scenario == refusal_then_loss) state.fence_results[state.metal_classifier] = VK_ERROR_DEVICE_LOST;
+        if (scenario == classifier_lost) state.fence_results[state.metal_classifier] = VK_ERROR_DEVICE_LOST;
+        if (scenario == classifier_lost || scenario == final_lost)
+            state.fence_results[state.metal_final] = VK_ERROR_DEVICE_LOST;
+        if (scenario == metal_failure) state.metal_completion_failure = 1;
+        long job;
+        if (scenario == final_refusal) {
+            state.allow_completion = 0;
+            struct mixed_enqueue_work work = { .submission = s, .worker = worker };
+            pthread_t thread;
+            REQUIRE(pthread_create(&thread, NULL, mixed_enqueue_thread, &work) == 0);
+            struct timespec end = deadline();
+            lock_state();
+            while (!state.fence_entered[state.metal_classifier]) wait_changed(&end);
+            REQUIRE(state.gpu_pending == 1 && state.objects[state.metal_classifier].pending &&
+                !state.metal_committed && !state.metal_dropped);
+            unlock_state();
+            REQUIRE(pthread_mutex_lock(&owner->references_lock) == 0);
+            REQUIRE(s->input->in_flight && s->output->in_flight && s->right->in_flight);
+            REQUIRE(pthread_mutex_unlock(&owner->references_lock) == 0);
+            release_completion();
+            REQUIRE(pthread_join(thread, NULL) == 0);
+            job = work.result;
+        } else {
+            job = submission_enqueue(s, worker, 0, 1);
+        }
+        if (scenario <= refusal_then_loss) {
+            REQUIRE(job == (scenario == refusal_then_loss ? -EIO : -ENOMEM));
+            REQUIRE(owner->metal_value == (scenario >= final_refusal ? 1u : 0u));
+            if (scenario == refusal_then_loss) REQUIRE(linea_gpu_buffer_new((unsigned long)d, 4) == -EIO);
+        } else {
+            REQUIRE(job > 0 && owner->metal_value == 2);
+            REQUIRE(linea_gpu_wait((unsigned long)job) == (scenario == success ? 0 : -EIO));
+            linea_gpu_submission_drop((unsigned long)job);
+        }
+        owners(d, left, right, output);
+        clean();
+        REQUIRE(state.metal_prepared == (scenario == prepare_failure ? 0u : 1u));
+        REQUIRE(state.metal_prepared == state.metal_dropped);
+        REQUIRE(state.metal_committed == (scenario >= metal_failure ? 1u : 0u));
+        REQUIRE(state.metal_waited == state.metal_committed);
+        REQUIRE(state.queue_submits == (scenario < final_refusal ? 0u : scenario <= refusal_then_loss ? 1u : 2u));
+    }
+
+    /* The MPS product must never execute before the classifier selects
+     * its certified result. A refused forced provider preparation fails
+     * before submission; already accepted work retires before an error. */
+    for (unsigned scenario = 0; scenario < 9; ++scenario) {
+        reset();
+        long d = device(), left = buffer(d), right = buffer(d), output = buffer(d);
+        struct gpu_submission *s = metal_fixture(d, left, output, right, NULL);
+        struct gpu_device *owner = s->device;
+        uint32_t admitted = scenario == 1 ? 0 : 1;
+        REQUIRE(linea_gpu_buffer_write((unsigned long)(uintptr_t)s->dispatch_arguments, &admitted, 4) == 0);
+        state.mps_prepare_failure = scenario == 2;
+        if (scenario >= 6) {
+            const int failures[] = { -ENODEV, -ENOMEM, -EIO };
+            state.mps_plan_failure = failures[scenario - 6];
+        }
+        if (scenario == 3) inject("InvalidateMappedMemoryRanges", 1);
+        if (scenario == 4) state.allow_completion = 0;
+        if (scenario == 5) {
+            inject("InvalidateMappedMemoryRanges", 1);
+            state.fail_result = VK_ERROR_DEVICE_LOST;
+            state.fence_results[state.metal_final] = VK_ERROR_DEVICE_LOST;
+        }
+        struct gpu_completion_worker *worker = NULL;
+        REQUIRE(acquire_completion_worker(owner, &worker) == 0);
+        long job = submission_enqueue(s, worker, 0, 1);
+        if (scenario == 2 || scenario >= 6) {
+            REQUIRE(job == (scenario == 2 ? -EIO : state.mps_plan_failure));
+            owners(d, left, right, output); clean();
+            REQUIRE(state.queue_submits == 0 && state.metal_committed == 0);
+            REQUIRE(state.mps_plans == (scenario == 2) && state.mps_plan_drops == state.mps_plans);
+            REQUIRE(!state.metal_prepared && !state.metal_dropped);
+            continue;
+        }
+        REQUIRE(job > 0);
+        if (scenario == 4) {
+            struct timespec end = deadline();
+            lock_state();
+            while (!state.fence_entered[state.metal_classifier]) wait_changed(&end);
+            unlock_state();
+            // The classifier's private argument storage must be readable
+            // even while an unrelated public buffer access owns both locks.
+            linea_park_lock(&owner->storage_changed);
+            REQUIRE(pthread_mutex_lock(&owner->references_lock) == 0);
+            release_completion();
+            lock_state();
+            while (!state.mps_committed) wait_changed(&end);
+            unlock_state();
+            REQUIRE(pthread_mutex_unlock(&owner->references_lock) == 0);
+            linea_park_unlock(&owner->storage_changed);
+        }
+        REQUIRE(linea_gpu_wait((unsigned long)job) == (scenario == 5 ? -EIO : scenario == 3 ? -ENOMEM : 0));
+        linea_gpu_submission_drop((unsigned long)job);
+        owners(d, left, right, output); clean();
+        REQUIRE(state.mps_plans == 1 && state.mps_plan_drops == 1);
+        REQUIRE(state.mps_committed == (scenario == 0 || scenario == 4));
+        REQUIRE(state.metal_prepared == 1);
+        REQUIRE(state.metal_prepared == state.metal_dropped && state.metal_committed == (scenario == 5 ? 0u : 1u) && state.metal_waited == state.metal_committed);
+    }
+
+    /* Reject a successor after its classifier was accepted. The old
+     * completion worker must be able to settle the original submission,
+     * and the caller still owns its predecessor regardless of the error. */
+    for (unsigned loss = 0; loss <= 1; ++loss) {
+        reset();
+        state.allow_completion = 0;
+        long d = device(), input = buffer(d), middle = buffer(d), right = buffer(d), output = buffer(d);
+        long prior = linea_gpu_submit((unsigned long)input, (unsigned long)middle,
+            image_words, sizeof(image_words), 1);
+        REQUIRE(prior > 0);
+        struct gpu_submission *predecessor = (struct gpu_submission *)(uintptr_t)prior;
+        struct gpu_submission *s = metal_fixture(d, middle, output, right, predecessor);
+        inject("QueueSubmit", 2);
+        if (loss) state.fence_results[state.metal_classifier] = VK_ERROR_DEVICE_LOST;
+        struct mixed_enqueue_work work = { .submission = s, .follows_pending = 1 };
+        pthread_t thread;
+        REQUIRE(pthread_create(&thread, NULL, mixed_enqueue_thread, &work) == 0);
+        struct timespec end = deadline();
+        lock_state();
+        while (!state.fence_entered[state.metal_classifier]) wait_changed(&end);
+        REQUIRE(state.gpu_pending == 2 && !state.metal_committed && !state.metal_dropped);
+        unlock_state();
+        linea_park_lock(&predecessor->park);
+        REQUIRE(!predecessor->successor);
+        linea_park_unlock(&predecessor->park);
+        release_completion();
+        REQUIRE(pthread_join(thread, NULL) == 0 && work.result == (loss ? -EIO : -ENOMEM));
+        REQUIRE(linea_gpu_wait((unsigned long)prior) == 0);
+        linea_gpu_submission_drop((unsigned long)prior);
+        linea_gpu_buffer_drop((unsigned long)middle);
+        owners(d, input, right, output);
+        clean();
+        REQUIRE(state.queue_submits == 2 && state.metal_dropped == 1 && !state.metal_committed);
+    }
+}
+
 static void float_images(void) {
     static const uint32_t guarded[6] = {0x07230203, 0x00010300, 0, 2, 0, 1};
     static const uint32_t native[7] = {0x07230203, 0x00010300, 0, 3, 0, 1, 2};
@@ -371,21 +1523,36 @@ static void float_images(void) {
         VkBool32 rte, special, denorm;
         int queried, enabled;
         const uint32_t *expected;
+        const char *mode;
     } devices[] = {
-        {VK_API_VERSION_1_1, 0, 1, 1, 1, 0, 0, image_words},
-        {VK_API_VERSION_1_1, 1, 1, 1, 0, 1, 1, guarded},
-        {VK_API_VERSION_1_1, 1, 1, 1, 1, 1, 1, native},
-        {VK_API_VERSION_1_2, 0, 1, 1, 0, 1, 0, guarded},
-        {VK_API_VERSION_1_2, 1, 1, 1, 1, 1, 0, native},
-        {VK_API_VERSION_1_2, 0, 0, 1, 1, 1, 0, image_words},
-        {VK_API_VERSION_1_2, 0, 1, 0, 1, 1, 0, image_words},
+        {VK_API_VERSION_1_1, 0, 1, 1, 1, 0, 0, image_words, NULL},
+        {VK_API_VERSION_1_1, 1, 1, 1, 0, 1, 1, guarded, NULL},
+        {VK_API_VERSION_1_1, 1, 1, 1, 1, 1, 1, native, NULL},
+        {VK_API_VERSION_1_2, 0, 1, 1, 0, 1, 0, guarded, NULL},
+        {VK_API_VERSION_1_2, 1, 1, 1, 1, 1, 0, native, NULL},
+        {VK_API_VERSION_1_2, 0, 0, 1, 1, 1, 0, image_words, NULL},
+        {VK_API_VERSION_1_2, 0, 1, 0, 1, 1, 0, image_words, NULL},
+        {VK_API_VERSION_1_2, 0, 1, 1, 1, 1, 0, image_words, "software"},
+        {VK_API_VERSION_1_2, 0, 1, 1, 1, 1, 0, guarded, "guarded"},
+        {VK_API_VERSION_1_2, 0, 0, 1, 1, 1, 0, NULL, "guarded"},
     };
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); ++i) {
         reset(); state.device_version = devices[i].version;
         state.float_extension = devices[i].extension; state.subset_extension = 1;
         state.rte = devices[i].rte; state.preserve_special = devices[i].special;
         state.preserve_denorm = devices[i].denorm;
-        long d = device(), a = buffer(d), b = buffer(d);
+        if (devices[i].mode) REQUIRE(setenv("LINEA_GPU_NATIVE_FLOAT_MODE", devices[i].mode, 1) == 0);
+        long d = linea_gpu_open_backend(LINEA_GPU_BACKEND_VULKAN);
+        if (devices[i].mode) REQUIRE(unsetenv("LINEA_GPU_NATIVE_FLOAT_MODE") == 0);
+        if (!devices[i].expected) {
+            REQUIRE(d == -ENODEV);
+            clean();
+            continue;
+        }
+        REQUIRE(d > 0);
+        REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 2) == (devices[i].expected == native ? 2u : devices[i].expected == guarded ? 1u : 0u));
+        if (devices[i].mode) REQUIRE(linea_gpu_execution_identity((uintptr_t)d, 6) == (devices[i].expected == guarded ? 2u : 1u));
+        long a = buffer(d), b = buffer(d);
         REQUIRE(state.controls_queries == (unsigned)devices[i].queried);
         REQUIRE(state.enabled_float_extension == devices[i].enabled);
         REQUIRE(state.enabled_subset == 1);
@@ -438,6 +1605,7 @@ static void fma_images(void) {
         state.fma_extension = devices[i].fma_extension;
         state.controls2 = devices[i].controls2; state.fma32 = devices[i].fma32;
         state.rte = devices[i].rte; state.preserve_special = VK_TRUE;
+        state.int64 = VK_TRUE;
         state.preserve_denorm = devices[i].denorm;
         long d = device(), a = buffer(d), b = buffer(d);
         int enabled = devices[i].bound == 4 || devices[i].bound == 5;
@@ -451,6 +1619,17 @@ static void fma_images(void) {
         long job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&images, 1);
         REQUIRE(job > 0 && state.shader_bound == devices[i].bound);
         linea_gpu_submission_drop((unsigned long)job);
+        struct linea_gpu_kernel_fma_variants mixed = images;
+        mixed.variants.base.kind |= LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS |
+            UINT64_C(0x0008040400000000);
+        struct gpu_device *gpu = (struct gpu_device *)(uintptr_t)d;
+        struct gpu_kernel_selection selected;
+        REQUIRE(kernel_image(gpu, (uintptr_t)&mixed, 1u << 0, &selected) == 0);
+        REQUIRE(((const uint32_t *)selected.image)[3] == devices[i].bound);
+        REQUIRE(selected.input_bytes == 4 && selected.output_bytes == 8);
+        gpu->shader_int64 = 0;
+        REQUIRE(kernel_image(gpu, (uintptr_t)&mixed, 1u << 0, &selected) == -ENODEV);
+        gpu->shader_int64 = 1;
         if (enabled) {
             images.guarded_fma.image = images.native_fma.image = NULL;
             job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&images, 1);
@@ -844,6 +2023,98 @@ static void measured_matrix(long left, long right, long output, unsigned rows, u
 
 static void release_completion(void);
 
+static void guarded_matrix_classification_without_fma(void) {
+    reset();
+    enable_classified_image();
+    state.fma32 = VK_FALSE;
+    state.plan_clock = 1;
+    state.regular_ns = 100;
+    state.classified_ns = 50;
+    const unsigned long bytes = 32 * 32 * sizeof(uint32_t);
+    state.storage_limit = (uint32_t)bytes;
+    long d = device();
+    struct gpu_device *gpu = (struct gpu_device *)(uintptr_t)d;
+    REQUIRE(gpu->float_mode == f32_guarded && !gpu->f32_fma);
+    struct gpu_kernel_selection selection;
+    REQUIRE(kernel_image(gpu, (uintptr_t)&matrix_images, 1u << 2, &selection) == 0);
+    REQUIRE(selection.image == matrix_images.variants.guarded.image);
+    REQUIRE(selection.matrix_minimum == matrix_fixture_minimum);
+    struct linea_gpu_kernel_variants guarded = matrix_images.variants;
+    guarded.base.kind &= ~LINEA_GPU_KERNEL_FMA_VARIANTS;
+    REQUIRE(kernel_image(gpu, (uintptr_t)&guarded, 1u << 2, &selection) == 0);
+    REQUIRE(selection.image == guarded.guarded.image);
+    REQUIRE(selection.matrix_minimum == matrix_fixture_minimum);
+    long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0 && output > 0);
+    for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
+        measured_matrix(input, input, output, 32, 32, 32, (trial % 2) * 2);
+    measured_matrix(input, input, output, 32, 32, 32, 2);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void overlap_matrix_policy_uses_large_unmeasured_shape(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100;
+    state.classified_ns = 150;
+    const unsigned long bytes = 512 * 512 * sizeof(uint32_t);
+    state.storage_limit = (uint32_t)bytes;
+    long d = device();
+    long left = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long right = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long scratch = buffer(d);
+    REQUIRE(left > 0 && right > 0 && output > 0);
+    for (unsigned round = 0; round < 2; ++round) {
+        lock_state(); state.allow_completion = 0; unlock_state();
+        state.dispatched_x = 1;
+        long concurrent = linea_gpu_submit((unsigned long)left, (unsigned long)scratch,
+            image_words, sizeof(image_words), 1);
+        REQUIRE(concurrent > 0);
+        state.dispatched_x = 4096;
+        const unsigned before = state.indirect_calls;
+        long job = linea_gpu_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output,
+            (uintptr_t)&matrix_images, 512, 512, 512);
+        REQUIRE(job > 0 && state.indirect_calls == before + (round == 0 ? 2u : 0u));
+        release_completion();
+        REQUIRE(linea_gpu_wait((unsigned long)concurrent) == 0 && linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)concurrent);
+        linea_gpu_submission_drop((unsigned long)job);
+        if (round == 0) {
+            /* An overlapping request cannot count as an isolated timing.
+             * Calibration must still start with the ordinary product. */
+            for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
+                measured_matrix(left, right, output, 512, 512, 512, (trial % 2) * 2);
+        }
+    }
+    linea_gpu_buffer_drop((unsigned long)scratch);
+    owners(d, left, right, output);
+    clean();
+}
+
+static void matrix_retains_mixed_shapes(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 50;
+    const unsigned long bytes = 256 * 16 * sizeof(uint32_t);
+    state.storage_limit = (uint32_t)bytes;
+    long d = device();
+    long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0 && output > 0);
+    for (unsigned rows = 16; rows <= 256; rows += 16)
+        for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
+            measured_matrix(input, input, output, rows, 16, 16, (trial % 2) * 2);
+    for (unsigned rows = 16; rows <= 256; rows += 16)
+        measured_matrix(input, input, output, rows, 16, 16, 2);
+    owners(d, input, output, 0);
+    clean();
+}
+
 static void fresh_matrix_training(void) {
     reset();
     enable_classified_image();
@@ -994,8 +2265,19 @@ static void matrix_backs_off_failed_preparation(void) {
     for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
         measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
     inject("AllocateMemory", 0);
-    for (unsigned i = 0; i < 64; ++i)
-        measured_matrix(input, input, output, 16, 16, 16, 0);
+    state.dispatched_x = 4;
+    for (unsigned i = 0; i < 64; ++i) {
+        const unsigned submits = state.queue_submits;
+        long job = linea_gpu_matmul((unsigned long)input, (unsigned long)input, (unsigned long)output,
+            (uintptr_t)&matrix_images, 16, 16, 16);
+        if (job == -ENOMEM) {
+            REQUIRE(state.queue_submits == submits);
+            continue;
+        }
+        REQUIRE(job > 0 && state.queue_submits == submits + 1);
+        REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+    }
     REQUIRE(state.named_calls > 1 && state.named_calls <= 8);
     state.fail_name = NULL;
     unsigned tiled = 0;
@@ -1036,6 +2318,10 @@ static void matrix_overlapping_preparation_recovers(void) {
         const unsigned indirect = state.indirect_calls;
         long job = linea_gpu_matmul((unsigned long)input, (unsigned long)input, (unsigned long)output,
             (uintptr_t)&matrix_images, 16, 16, 16);
+        if (job == -ENOMEM) {
+            REQUIRE(i < 64 && state.indirect_calls == indirect);
+            continue;
+        }
         REQUIRE(job > 0);
         struct gpu_submission *submission = (struct gpu_submission *)(uintptr_t)job;
         REQUIRE(!submission->timing.started);
@@ -1151,6 +2437,71 @@ static void *submit_blocked_matrix(void *opaque) {
     work->job = linea_gpu_matmul((unsigned long)work->left, (unsigned long)work->right,
         (unsigned long)work->output, (uintptr_t)&matrix_images, 16, 16, 16);
     return NULL;
+}
+
+/* A classified submission may still be preparing when other geometries
+ * replace its calibration slot. Exercise eviction while command recording
+ * is deliberately held, then let preparation and completion both settle. */
+static void matrix_eviction_during_preparation(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 50;
+    const unsigned long bytes = (512 + 16 * matrix_plan_slots) * 512 * sizeof(uint32_t);
+    state.storage_limit = (uint32_t)bytes;
+    const long d = device();
+    struct blocked_matrix work = {
+        .left = linea_gpu_buffer_new((unsigned long)d, bytes),
+        .right = linea_gpu_buffer_new((unsigned long)d, bytes),
+        .output = linea_gpu_buffer_new((unsigned long)d, bytes),
+    };
+    REQUIRE(work.left > 0 && work.right > 0 && work.output > 0);
+    struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+    measured_matrix(work.left, work.right, work.output, 16, 16, 16, 0);
+    state.hold_matrix_recording = 1;
+    state.dispatched_x = 4;
+    pthread_t matrix_thread;
+    REQUIRE(pthread_create(&matrix_thread, NULL, submit_blocked_matrix, &work) == 0);
+    struct timespec end = deadline();
+    lock_state();
+    while (!state.matrix_recorded) wait_changed(&end);
+    REQUIRE(state.indirect_calls == 2);
+    // The first submission is already blocked in its end-recording wait.
+    // Permit the following independent recordings to complete.
+    state.hold_matrix_recording = 0;
+    unlock_state();
+
+    struct gpu_matrix_plan *slot = &device_state->matrix_plans[0];
+    const unsigned long original_generation = slot->generation;
+    long left = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long right = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(left > 0 && right > 0 && output > 0);
+    for (unsigned i = 0; i <= matrix_plan_slots; ++i) {
+        /* These products all exceed the overlapping classifier threshold.
+         * Each distinct geometry takes the actual cache lookup/insert path. */
+        measured_matrix(left, right, output, 512 + 16 * i, 512, 512, 2);
+    }
+    REQUIRE(pthread_mutex_lock(&device_state->references_lock) == 0);
+    slot->policy.preparation[1].delay = 8;
+    slot->policy.preparation[1].skip = 4;
+    REQUIRE(slot->generation != original_generation);
+    struct gpu_matrix_plan expected = *slot;
+    REQUIRE(pthread_mutex_unlock(&device_state->references_lock) == 0);
+
+    lock_state(); state.resume_matrix_recording = 1; changed(); unlock_state();
+    REQUIRE(pthread_join(matrix_thread, NULL) == 0 && work.job > 0);
+    REQUIRE(linea_gpu_wait((unsigned long)work.job) == 0);
+    linea_gpu_submission_drop((unsigned long)work.job);
+    REQUIRE(slot->generation == expected.generation);
+    REQUIRE(matrix_keys_match(slot->key, expected.key));
+    REQUIRE(slot->policy.preparation[1].delay == 8 && slot->policy.preparation[1].skip == 4);
+    REQUIRE(slot->policy.trials == 0 && slot->misses == 0);
+    linea_gpu_buffer_drop((unsigned long)left);
+    linea_gpu_buffer_drop((unsigned long)right);
+    linea_gpu_buffer_drop((unsigned long)output);
+    owners(d, work.left, work.right, work.output);
+    clean();
 }
 
 static void matrix_evidence_across_submissions(void) {
@@ -1312,30 +2663,49 @@ static void classified_matrix(void) {
         long c = linea_gpu_buffer_new((unsigned long)d, bytes);
         REQUIRE(a > 0 && c > 0);
         struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+        if (!i) {
+            struct gpu_classified_grid grid;
+            const uint32_t large[] = {512 * 512, 512, 513, 512};
+            const uint32_t small[] = {512 * 528, 512, 513, 528};
+            REQUIRE(matrix_classified_grid(device_state, large, matrix_fixture_minimum, &grid));
+            REQUIRE(!strcmp(matrix_tiled_entry(0), "linea_matmul_tiled"));
+            REQUIRE(!strcmp(matrix_tiled_entry(1), "linea_matmul_tiled_rhs_transposed"));
+            REQUIRE(!strcmp(matrix_tiled_entry(2), "linea_matmul_tiled_lhs_transposed"));
+            REQUIRE(!strcmp(matrix_tiled_entry(3), "linea_matmul_tiled_both_transposed"));
+            REQUIRE(grid.tiled_x == 1024 && grid.tiled_y == 1 && grid.tiled_width == 64);
+            REQUIRE(matrix_classified_grid(device_state, small, matrix_fixture_minimum, &grid));
+            REQUIRE(grid.tiled_x == 1056 && grid.tiled_y == 1);
+            const uint32_t packed[] = {48 * 256 * 256, 256, 64, 256};
+            REQUIRE(matrix_classified_grid(device_state, packed, matrix_fixture_minimum, &grid));
+            REQUIRE(grid.scan_x == 12288 && grid.scan_y == 1);
+            REQUIRE(grid.tiled_x == 12288 && grid.tiled_y == 1);
+            REQUIRE(grid.left_words == 48 * 256 * 64 && grid.right_words == 48 * 64 * 256);
+            const uint32_t single[] = {256 * 256, 256, 64, 256};
+            REQUIRE(!matrix_keys_match(matrix_key(1, packed, matrix_fixture_minimum),
+                                       matrix_key(1, single, matrix_fixture_minimum)));
+            const uint32_t incomplete[] = {48 * 256 * 256 - 1, 256, 64, 256};
+            REQUIRE(!matrix_classified_grid(device_state, incomplete, matrix_fixture_minimum, &grid));
+        }
         /* Seed a calibrated shape to isolate the production classifier's
          * resource construction and settlement. */
         device_state->matrix_plans[0] = (struct gpu_matrix_plan){
-            .key = { .pipeline = 1, .rows = 512, .inner = 512, .columns = 512,
+            .key = { .pipeline = 1, .rows = 512, .inner = 512, .columns = 512, .batches = 1,
                      .minimum = matrix_fixture_minimum },
             .policy = { .trials = matrix_plan_trials, .winner = 1, .regular_budget = UINT64_MAX },
         };
         unsigned cpu = state.cpu_live, handles = state.live;
         if (failures[i].fail) inject(failures[i].fail, failures[i].nth);
         long job = linea_gpu_matmul((unsigned long)a, (unsigned long)a, (unsigned long)c, (uintptr_t)&matrix_images, 512, 512, 512);
-        if (failures[i].fail && !strcmp(failures[i].fail, "QueueSubmit")) {
+        if (failures[i].fail) {
             REQUIRE(job == -ENOMEM && state.queue_submits == 0);
-            dispatch_clean(cpu + 3, handles + 9);
+            const unsigned cached = i == 2 ? 1 : (i == 3 ? 2 : 3);
+            dispatch_clean(cpu + cached, handles + 3 * cached);
             accessible(a); accessible(c);
         } else {
             REQUIRE(job > 0 && state.queue_submits == 1 && state.shader_bound == 4);
             REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
             linea_gpu_submission_drop((unsigned long)job);
-            if (!failures[i].fail) REQUIRE(state.indirect_calls == 2);
-            else {
-                unsigned cached = i == 2 ? 1 : (i == 3 ? 2 : 3);
-                dispatch_clean(cpu + cached + 1, handles + 3 * cached + 5);
-                REQUIRE(device_state->matrix_plans[0].policy.winner);
-            }
+            REQUIRE(state.indirect_calls == 2);
         }
         owners(d, a, c, 0); clean();
     }
@@ -1392,6 +2762,37 @@ static void submission_reuse(void) {
     linea_gpu_submission_drop((unsigned long)job);
     REQUIRE(state.thread_calls == 1 && state.named_calls == 1);
     owners(d, input, a, b);
+    clean();
+}
+
+static void idle_worker_pool(void) {
+    reset();
+    enum { width = idle_worker_limit + 2, waves = 3 };
+    long d = device(), input = buffer(d), outputs[width];
+    struct gpu_device *active = (struct gpu_device *)(uintptr_t)d;
+    for (unsigned i = 0; i < width; ++i) outputs[i] = buffer(d);
+    for (unsigned wave = 0; wave < waves; ++wave) {
+        long jobs[width];
+        lock_state(); state.allow_completion = 0; unlock_state();
+        for (unsigned i = 0; i < width; ++i) {
+            jobs[i] = linea_gpu_submit((unsigned long)input, (unsigned long)outputs[i],
+                image_words, sizeof(image_words), 1);
+            REQUIRE(jobs[i] > 0);
+        }
+        release_completion();
+        for (unsigned i = 0; i < width; ++i) {
+            REQUIRE(linea_gpu_wait((unsigned long)jobs[i]) == 0);
+            linea_gpu_submission_drop((unsigned long)jobs[i]);
+        }
+        REQUIRE(pthread_mutex_lock(&active->references_lock) == 0);
+        REQUIRE(active->idle_worker_count == idle_worker_limit);
+        REQUIRE(pthread_mutex_unlock(&active->references_lock) == 0);
+        lock_state();
+        REQUIRE(state.thread_calls == width + wave * (width - idle_worker_limit));
+        unlock_state();
+    }
+    for (unsigned i = 0; i < width; ++i) linea_gpu_buffer_drop((unsigned long)outputs[i]);
+    owners(d, input, 0, 0);
     clean();
 }
 
@@ -1631,6 +3032,109 @@ static void result_buffer_reuse(void) {
     linea_gpu_close((unsigned long)d);
     linea_gpu_buffer_drop((unsigned long)input); clean();
 }
+static void result_pool_sizes(void) {
+    reset(); long d = device(), input = buffer(d);
+    struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+    long a = linea_gpu_result_buffer_sized_like((uintptr_t)input, 64); REQUIRE(a > 0);
+    long b = linea_gpu_result_buffer_sized_like((uintptr_t)input, 64); REQUIRE(b > 0 && a != b);
+    ((struct gpu_buffer *)(uintptr_t)a)->content_identity = 17;
+    linea_gpu_buffer_drop((uintptr_t)a);
+    linea_gpu_buffer_drop((uintptr_t)b);
+    /* Same rounded allocation size, different logical size. */
+    long c = linea_gpu_result_buffer_sized_like((uintptr_t)input, 32); REQUIRE(c > 0);
+    REQUIRE(dev->idle_count == 2 && dev->idle_bytes == 512);
+    linea_gpu_buffer_drop((uintptr_t)c);
+    inject("CreateBuffer", 1);
+    REQUIRE(linea_gpu_result_buffer_sized_like((uintptr_t)input, 64) == b);
+    REQUIRE(linea_gpu_result_buffer_sized_like((uintptr_t)input, 64) == a);
+    REQUIRE(((struct gpu_buffer *)(uintptr_t)a)->content_identity == 0);
+    REQUIRE(linea_gpu_result_buffer_sized_like((uintptr_t)input, 32) == c);
+    REQUIRE(!state.named_calls && !dev->idle_count && !dev->idle_bytes);
+    linea_gpu_buffer_drop((uintptr_t)a);
+    linea_gpu_buffer_drop((uintptr_t)b);
+    linea_gpu_buffer_drop((uintptr_t)c);
+    /* Ordinary buffers never inherit private tensor contents. Their first
+     * allocation attempt fails, reclaiming the private cache for a retry. */
+    const long ordinary = linea_gpu_buffer_sized_like((uintptr_t)input, 32);
+    REQUIRE(ordinary > 0 && state.named_calls == 2);
+    REQUIRE(!dev->idle_count && !dev->idle_bytes);
+    owners(d, input, ordinary, 0); clean();
+}
+
+static void ordinary_allocations_preserve_private_results(void) {
+    reset();
+    const long d = device(), input = buffer(d);
+    struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+    long cached = linea_gpu_result_buffer_sized_like((uintptr_t)input, 64);
+    REQUIRE(cached > 0);
+    linea_gpu_buffer_drop((uintptr_t)cached);
+    const unsigned before = state.memory_calls;
+    long ordinary = linea_gpu_buffer_sized_like((uintptr_t)input, 64);
+    REQUIRE(ordinary > 0 && ordinary != cached && state.memory_calls == before + 1);
+    REQUIRE(dev->idle_count == 1 && dev->idle_results[0] == (struct gpu_buffer *)(uintptr_t)cached);
+    REQUIRE(linea_gpu_result_buffer_sized_like((uintptr_t)input, 64) == cached);
+    linea_gpu_buffer_drop((uintptr_t)cached);
+    linea_gpu_buffer_drop((uintptr_t)ordinary);
+    inject("AllocateMemory", 1);
+    state.fail_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    ordinary = linea_gpu_buffer_sized_like((uintptr_t)input, 32);
+    REQUIRE(ordinary > 0 && state.named_calls == 2);
+    REQUIRE(!dev->idle_count && !dev->idle_bytes);
+    owners(d, input, ordinary, 0);
+    clean();
+}
+
+static void result_pool_bounds(void) {
+    reset(); long d = device(), input = buffer(d);
+    struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+    state.requirement_round = 4096;
+    for (unsigned i = 0; i <= result_cache_slots; ++i) {
+        long result = linea_gpu_result_buffer_sized_like((uintptr_t)input, 4 * (i + 1));
+        REQUIRE(result > 0);
+        linea_gpu_buffer_drop((uintptr_t)result);
+    }
+    REQUIRE(dev->idle_count == result_cache_slots && dev->idle_results[0]->bytes == 8);
+    REQUIRE(dev->idle_bytes == result_cache_slots * state.requirement_round);
+    /* A large, repeatedly produced tensor should reuse its allocation. */
+    state.requirement_extra = 48 * 1024 * 1024 - state.requirement_round;
+    long expansion = linea_gpu_result_buffer_sized_like((uintptr_t)input, 4092);
+    REQUIRE(expansion > 0);
+    linea_gpu_buffer_drop((uintptr_t)expansion);
+    REQUIRE(dev->idle_bytes >= 48 * 1024 * 1024);
+    REQUIRE(linea_gpu_result_buffer_sized_like((uintptr_t)input, 4092) == expansion);
+    linea_gpu_buffer_drop((uintptr_t)expansion);
+    /* Budget uses Vulkan requirements. A full-budget result evicts
+     * multiple small entries, and an oversize result bypasses the pool. */
+    state.requirement_extra = result_cache_limit - state.requirement_round;
+    long large = linea_gpu_result_buffer_sized_like((uintptr_t)input, 4096); REQUIRE(large > 0);
+    linea_gpu_buffer_drop((uintptr_t)large);
+    REQUIRE(dev->idle_count == 1 && dev->idle_bytes == result_cache_limit);
+    long huge = linea_gpu_result_buffer_sized_like((uintptr_t)input, 4100); REQUIRE(huge > 0);
+    linea_gpu_buffer_drop((uintptr_t)huge);
+    REQUIRE(dev->idle_count == 1 && dev->idle_bytes == result_cache_limit);
+    REQUIRE(linea_gpu_result_buffer_sized_like((uintptr_t)input, 4096) == large);
+    linea_gpu_buffer_drop((uintptr_t)large);
+    owners(d, input, 0, 0); clean();
+}
+
+static void result_pool_pressure(void) {
+    reset(); long d = device(), input = buffer(d);
+    struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+    long a = linea_gpu_result_buffer_sized_like((uintptr_t)input, 16); REQUIRE(a > 0);
+    linea_gpu_buffer_drop((uintptr_t)a);
+    inject("AllocateMemory", 1);
+    state.fail_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    long b = linea_gpu_result_buffer_sized_like((uintptr_t)input, 32);
+    REQUIRE(b > 0 && state.named_calls == 2 && !dev->idle_count && !dev->idle_bytes);
+    linea_gpu_buffer_drop((uintptr_t)b);
+    inject("AllocateMemory", 1);
+    state.fail_result = VK_ERROR_DEVICE_LOST;
+    REQUIRE(linea_gpu_result_buffer_sized_like((uintptr_t)input, 64) == -EIO);
+    REQUIRE(linea_gpu_result_buffer_sized_like((uintptr_t)input, 32) == -EIO);
+    REQUIRE(state.named_calls == 1);
+    owners(d, input, 0, 0); clean();
+}
+
 static void arena_allocation_fallback(void) {
     const char *stages[] = {"CreateBuffer", "AllocateMemory", "BindBufferMemory", "MapMemory"};
     const VkResult recoverable[] = {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY};
@@ -1785,6 +3289,8 @@ static void linear_dispatch_grid(void) {
     REQUIRE(dispatch_grid(max_groups, 65535, 65535, 1, gpu_workgroup_width, &x, &y));
     REQUIRE((uint64_t)x * y == max_groups);
     REQUIRE(x <= 65535 && y <= 65535);
+    REQUIRE(!dispatch_grid(max_groups + 1, 65535, 65535, 1, gpu_workgroup_width, &x, &y));
+    REQUIRE(!dispatch_grid(max_groups + 1, UINT32_MAX, 65535, 1, gpu_workgroup_width, &x, &y));
 
     reset();
     state.group_limit_x = state.group_limit_y = 3;
@@ -1883,12 +3389,209 @@ static void strided_copy_checks_geometry_before_dispatch(void) {
     const uint64_t slice_extent[] = {2, 2};
     const long slice = linea_gpu_buffer_new((unsigned long)d, 16);
     REQUIRE(slice > 0);
+    // The first geometry has retired. Keep it private and overwrite all
+    // words before the next dispatch, even when the extents change.
+    const unsigned allocated = state.memory_calls;
     const long cropped = linea_gpu_copy_strided((unsigned long)input, (unsigned long)slice, (uintptr_t)slice_extent, index, 2, 4, 5);
     REQUIRE(cropped > 0 && linea_gpu_wait((unsigned long)cropped) == 0);
+    REQUIRE(state.memory_calls == allocated);
+    const struct gpu_device *dev = (const struct gpu_device *)(uintptr_t)d;
+    REQUIRE(dev->idle_count == 1 && dev->idle_results[0]->bytes == 16);
+    const uint32_t expected[] = {2, 1, 2, 4};
+    REQUIRE(!memcmp(dev->idle_results[0]->mapped, expected, sizeof(expected)));
     linea_gpu_submission_drop((unsigned long)cropped);
     linea_gpu_buffer_drop((unsigned long)slice);
     owners(d, input, output, 0);
     clean();
+}
+
+static void resident_range_store_checks_and_retires(void) {
+    reset();
+    const long d = device();
+    const long source = linea_gpu_buffer_new((unsigned long)d, 128);
+    REQUIRE(source > 0);
+    REQUIRE(linea_gpu_buffer_matches_device((unsigned long)source, (unsigned long)d) != 0);
+    REQUIRE(linea_gpu_buffer_matches_device((unsigned long)source, 0) == 0);
+    struct gpu_device other = {0};
+    REQUIRE(linea_gpu_buffer_matches_device((unsigned long)source, (uintptr_t)&other) == 0);
+    const long destination = linea_gpu_buffer_new((unsigned long)d, 256);
+    REQUIRE(source > 0 && destination > 0);
+    REQUIRE(linea_gpu_store_words(0, (unsigned long)source, (unsigned long)destination, 33) == -EINVAL);
+    REQUIRE(linea_gpu_store_words(0, (unsigned long)source, (unsigned long)destination, ULONG_MAX) == -EINVAL);
+    REQUIRE(linea_gpu_store_words(0, (unsigned long)source, (unsigned long)source, 0) == -EINVAL);
+    state.fail_cpu = state.cpu_calls + 1;
+    REQUIRE(linea_gpu_store_words(0, (unsigned long)source, (unsigned long)destination, 16) == -ENOMEM);
+    state.fail_cpu = 0;
+    lock_state(); state.allow_completion = 0; unlock_state();
+    const long job = linea_gpu_store_words(0, (unsigned long)source, (unsigned long)destination, 16);
+    REQUIRE(job > 0);
+    linea_gpu_buffer_drop((unsigned long)source);
+    linea_gpu_buffer_drop((unsigned long)destination);
+    release_completion();
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static void resident_range_store_retains_multiword_producer(void) {
+    reset();
+    state.allow_completion = 0;
+    const long d = device();
+    const long input = linea_gpu_buffer_new((unsigned long)d, 128);
+    const long produced = linea_gpu_buffer_new((unsigned long)d, 128);
+    const long destination = linea_gpu_buffer_new((unsigned long)d, 256);
+    REQUIRE(input > 0 && produced > 0 && destination > 0);
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const long producer = linea_gpu_map((unsigned long)input, (unsigned long)produced,
+        (uintptr_t)&unary, 32);
+    REQUIRE(producer > 0);
+    /* A same-sized allocation is not the producer's result. Neither this
+     * refusal nor failed resource admission may consume the predecessor. */
+    REQUIRE(linea_gpu_store_words((unsigned long)producer, (unsigned long)input,
+        (unsigned long)destination, 16) == -EINVAL);
+    state.fail_cpu = state.cpu_calls + 1;
+    REQUIRE(linea_gpu_store_words((unsigned long)producer, (unsigned long)produced,
+        (unsigned long)destination, 16) == -ENOMEM);
+    state.fail_cpu = 0;
+    const long written = linea_gpu_store_words((unsigned long)producer, (unsigned long)produced,
+        (unsigned long)destination, 16);
+    REQUIRE(written > 0);
+    struct gpu_device *owner = (struct gpu_device *)(uintptr_t)d;
+    REQUIRE(pthread_mutex_lock(&owner->references_lock) == 0);
+    REQUIRE(((struct gpu_buffer *)(uintptr_t)produced)->in_flight >= 1);
+    REQUIRE(((struct gpu_buffer *)(uintptr_t)destination)->in_flight >= 1);
+    REQUIRE(pthread_mutex_unlock(&owner->references_lock) == 0);
+    linea_gpu_buffer_drop((unsigned long)input);
+    linea_gpu_buffer_drop((unsigned long)produced);
+    linea_gpu_buffer_drop((unsigned long)destination);
+    release_completion();
+    REQUIRE(linea_gpu_wait((unsigned long)written) == 0);
+    linea_gpu_submission_drop((unsigned long)written);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static void scalar_collection_retains_private_slots(void) {
+    reset();
+    const long d = device();
+    const long source = linea_gpu_buffer_new((unsigned long)d, 4);
+    const long destination = linea_gpu_buffer_new((unsigned long)d, 12);
+    REQUIRE(source > 0 && destination > 0);
+    const long first = linea_gpu_ready((unsigned long)source);
+    const long second = linea_gpu_ready((unsigned long)source);
+    REQUIRE(first > 0 && second > 0);
+    REQUIRE(linea_gpu_store_scalar_after(0, (unsigned long)source, (unsigned long)destination, 0) == -EINVAL);
+    REQUIRE(linea_gpu_store_scalar_after((unsigned long)first, (unsigned long)source, (unsigned long)destination, 3) == -EINVAL);
+    REQUIRE(linea_gpu_store_scalar_after((unsigned long)first, (unsigned long)destination, (unsigned long)source, 0) == -EINVAL);
+    REQUIRE(linea_gpu_store_scalar_after((unsigned long)first, (unsigned long)source, (unsigned long)source, 0) == -EINVAL);
+    state.fail_cpu = state.cpu_calls + 1;
+    REQUIRE(linea_gpu_store_scalar_after((unsigned long)first, (unsigned long)source, (unsigned long)destination, 0) == -ENOMEM);
+    state.fail_cpu = 0;
+    lock_state(); state.allow_completion = 0; unlock_state();
+    /* Refusal leaves the source reference available. Distinct slots
+     * can remain in flight at the same time, and each retains the private
+     * destination even after its caller drops the buffer owner. */
+    const long a = linea_gpu_store_scalar_after((unsigned long)first, (unsigned long)source, (unsigned long)destination, 0);
+    REQUIRE(a > 0);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_store_scalar_after((unsigned long)second, (unsigned long)source, (unsigned long)destination, 1) == -ENOMEM);
+    const long b = linea_gpu_store_scalar_after((unsigned long)second, (unsigned long)source, (unsigned long)destination, 1);
+    REQUIRE(b > 0);
+    struct gpu_device *owner = (struct gpu_device *)(uintptr_t)d;
+    REQUIRE(pthread_mutex_lock(&owner->references_lock) == 0);
+    /* The rejected recording may still be retiring. Both accepted writers
+     * must hold their pins, irrespective of that asynchronous cleanup. */
+    REQUIRE(((struct gpu_buffer *)(uintptr_t)destination)->in_flight >= 2);
+    REQUIRE(pthread_mutex_unlock(&owner->references_lock) == 0);
+    /* ready issues an additional owned buffer reference for each result. */
+    linea_gpu_buffer_drop((unsigned long)source);
+    linea_gpu_buffer_drop((unsigned long)source);
+    linea_gpu_buffer_drop((unsigned long)source);
+    linea_gpu_buffer_drop((unsigned long)destination);
+    release_completion();
+    REQUIRE(linea_gpu_wait((unsigned long)b) == 0);
+    REQUIRE(linea_gpu_wait((unsigned long)a) == 0);
+    linea_gpu_submission_drop((unsigned long)b);
+    linea_gpu_submission_drop((unsigned long)a);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static void scalar_collection_reads_advanced_producer(void) {
+    reset();
+    state.allow_completion = 0;
+    const long d = device();
+    const long source = linea_gpu_buffer_new((unsigned long)d, 4);
+    const long destination = linea_gpu_buffer_new((unsigned long)d, 12);
+    REQUIRE(source > 0 && destination > 0);
+    /* The replay may already have advanced a selected scalar's producer.
+     * Its retained result still supplies a read-only collection write. */
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const long produced = linea_gpu_buffer_new((unsigned long)d, 4);
+    const long advanced = linea_gpu_buffer_new((unsigned long)d, 4);
+    REQUIRE(produced > 0 && advanced > 0);
+    const long producer = linea_gpu_map((unsigned long)source, (unsigned long)produced, (uintptr_t)&unary, 1);
+    REQUIRE(producer > 0);
+    REQUIRE(linea_gpu_submission_retain_output((unsigned long)producer, (unsigned long)produced) == 0);
+    const long successor = linea_gpu_map_after((unsigned long)producer, (unsigned long)produced,
+        (unsigned long)advanced, (uintptr_t)&unary, 1, 0, 0);
+    REQUIRE(successor > 0);
+    const long c = linea_gpu_store_scalar_after((unsigned long)producer, (unsigned long)produced,
+        (unsigned long)destination, 2);
+    REQUIRE(c > 0);
+    REQUIRE(((struct gpu_buffer *)(uintptr_t)destination)->in_flight == 1);
+    linea_gpu_buffer_drop((unsigned long)produced);
+    linea_gpu_buffer_drop((unsigned long)produced);
+    linea_gpu_buffer_drop((unsigned long)advanced);
+    linea_gpu_buffer_drop((unsigned long)source);
+    linea_gpu_buffer_drop((unsigned long)destination);
+    release_completion();
+    REQUIRE(linea_gpu_wait((unsigned long)c) == 0);
+    REQUIRE(linea_gpu_wait((unsigned long)successor) == 0);
+    linea_gpu_submission_drop((unsigned long)c);
+    linea_gpu_submission_drop((unsigned long)successor);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static void axis_regular_geometry_preserves_order(void) {
+    const uint64_t shapes[][4] = {{2, 3, 4, 5}, {2, 1, 3, 2}, {1, 1, 1, 1}};
+    for (size_t shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]); ++shape) {
+        const uint64_t *input = shapes[shape];
+        const unsigned long total = (unsigned long)(input[0] * input[1] * input[2] * input[3]);
+        for (unsigned mask = 0; mask < 16; ++mask) {
+            uint64_t kept[4];
+            unsigned long groups = 1;
+            for (unsigned axis = 0; axis < 4; ++axis) {
+                kept[axis] = (mask & (1u << axis)) ? 1 : input[axis];
+                groups *= (unsigned long)kept[axis];
+            }
+            const unsigned long count = total / groups;
+            unsigned long offsets[120], lengths[120] = {0};
+            for (unsigned long index = 0; index < total; ++index) {
+                unsigned long rest = index, group = 0, stride = 1;
+                for (unsigned axis = 4; axis > 0; --axis) {
+                    const unsigned long coordinate = rest % (unsigned long)input[axis - 1];
+                    rest /= (unsigned long)input[axis - 1];
+                    if (kept[axis - 1] > 1) group += coordinate * stride;
+                    stride *= (unsigned long)kept[axis - 1];
+                }
+                REQUIRE(lengths[group] < count);
+                offsets[group * count + lengths[group]++] = index;
+            }
+            const unsigned long expected = count > 1 ? offsets[1] - offsets[0] : 1;
+            int regular = 1;
+            for (unsigned long group = 0; group < groups; ++group) {
+                REQUIRE(lengths[group] == count);
+                for (unsigned long at = 0; at < count; ++at) {
+                    const unsigned long base = (group / expected) * count * expected + group % expected;
+                    if (offsets[group * count + at] != base + at * expected) regular = 0;
+                }
+            }
+            REQUIRE(axis_regular_stride(input, kept, 4, total) == (regular ? (long)expected : 0));
+        }
+    }
 }
 
 static void axis_reduce_checks_geometry_before_dispatch(void) {
@@ -1901,17 +3604,38 @@ static void axis_reduce_checks_geometry_before_dispatch(void) {
     const uint64_t source[] = {4, 4}, output_shape[] = {4, 1};
     const uint64_t short_source[] = {4, 2}, impossible_output[] = {2, 2}, empty_source[] = {4, 0};
     const unsigned long from = (uintptr_t)source, kept = (uintptr_t)output_shape;
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)short_source, kept, 2, 0) == -EINVAL);
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, (uintptr_t)impossible_output, 2, 0) == -EINVAL);
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)empty_source, kept, 2, 0) == -EINVAL);
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, UINT32_MAX, 0) == -EOVERFLOW);
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, 0, kept, 2, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)short_source, kept, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, (uintptr_t)impossible_output, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)empty_source, kept, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, UINT32_MAX, 0, 0) == -EOVERFLOW);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, 0, kept, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 1) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 0x100000000ul) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)short_source, kept, 2, 0, 0x80000000u) == -EINVAL);
     state.fail_cpu = state.cpu_calls + 1;
-    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0) == -ENOMEM);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 0) == -ENOMEM);
     state.fail_cpu = 0;
-    const long folded = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0);
+    const long folded = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 0);
     REQUIRE(folded > 0 && linea_gpu_wait((unsigned long)folded) == 0);
+    REQUIRE(state.push_bytes == 16 && state.push_words[1] == 1 && state.push_words[2] == 4);
     linea_gpu_submission_drop((unsigned long)folded);
+    const uint64_t columns[] = {1, 4};
+    const long column_fold = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, (uintptr_t)columns, 2, 0, 0);
+    REQUIRE(column_fold > 0 && linea_gpu_wait((unsigned long)column_fold) == 0);
+    REQUIRE(state.push_words[1] == 4 && state.push_words[2] == 4);
+    linea_gpu_submission_drop((unsigned long)column_fold);
+    const uint64_t plane[] = {2, 2, 4}, middle[] = {1, 2, 1};
+    const long irregular_output = linea_gpu_buffer_new((unsigned long)d, 8);
+    REQUIRE(irregular_output > 0);
+    const long irregular = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)irregular_output, handle, (uintptr_t)plane, (uintptr_t)middle, 3, 0, 0);
+    REQUIRE(irregular > 0 && linea_gpu_wait((unsigned long)irregular) == 0);
+    REQUIRE(state.push_words[1] == 3 && state.push_words[2] == 8);
+    linea_gpu_submission_drop((unsigned long)irregular);
+    linea_gpu_buffer_drop((unsigned long)irregular_output);
+    const long compensated = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0, 0x80000000u);
+    REQUIRE(compensated > 0 && linea_gpu_wait((unsigned long)compensated) == 0);
+    REQUIRE(state.push_bytes == 16 && state.push_words[2] == 0x80000004u && state.push_words[3] == 0);
+    linea_gpu_submission_drop((unsigned long)compensated);
     const long scan_output = buffer(d);
     REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)output, handle, 4, 4, 0, 0) == -EINVAL);
     REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)scan_output, handle, 0, 4, 0, 0) == -EINVAL);
@@ -1961,7 +3685,7 @@ static void gather_checks_rows_before_staging(void) {
     clean();
 }
 
-static void scatter_stages_row_groups_and_accepts_pending_updates(void) {
+static void scatter_stages_row_groups_and_accepts_pending_updates(int retained) {
     const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
     reset();
     state.selective_completion = 1;
@@ -1976,19 +3700,21 @@ static void scatter_stages_row_groups_and_accepts_pending_updates(void) {
     REQUIRE(prior > 0);
     const unsigned before = ID(((struct gpu_submission *)(uintptr_t)prior)->recording.fence);
     inject("CreateBuffer", 1);
-    REQUIRE(linea_gpu_scatter_add_rows((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4) == -ENOMEM);
+    REQUIRE((retained ? linea_gpu_scatter_add_rows_retained : linea_gpu_scatter_add_rows)((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4) == -ENOMEM);
     inject("QueueSubmit", 1);
-    REQUIRE(linea_gpu_scatter_add_rows((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4) == -ENOMEM);
-    const long job = linea_gpu_scatter_add_rows((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4);
+    REQUIRE((retained ? linea_gpu_scatter_add_rows_retained : linea_gpu_scatter_add_rows)((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4) == -ENOMEM);
+    const long job = (retained ? linea_gpu_scatter_add_rows_retained : linea_gpu_scatter_add_rows)((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4);
     REQUIRE(job > 0);
     const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
     const unsigned after = ID(submission->recording.fence);
+    REQUIRE((submission->right_predecessor != NULL) == retained);
+    REQUIRE((submission->predecessor != NULL) != retained);
     ids[0] = 0;
     const uint32_t groups[] = {0, 1, 2, 2, 4, 1, 3, 0, 2};
     REQUIRE(submission->right->in_flight == 1 && submission->right->bytes == sizeof(groups));
     REQUIRE(memcmp(submission->right->mapped, groups, sizeof(groups)) == 0);
     lock_state();
-    REQUIRE(state.thread_calls == 1 && state.queue_submits == 2);
+    REQUIRE((retained ? state.thread_calls >= 2 : state.thread_calls == 1) && state.queue_submits == 2);
     state.fence_allowed[before] = 1;
     state.fence_allowed[after] = 1;
     changed();
@@ -1999,9 +3725,182 @@ static void scatter_stages_row_groups_and_accepts_pending_updates(void) {
     clean();
 }
 
+static void pending_compaction_settles_every_stage(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel scan = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_SCAN_WORDS};
+    const unsigned long bytes = 257 * sizeof(uint32_t);
+    for (unsigned stage = 0; stage <= 10; ++stage) {
+        reset();
+        state.inspect_pipeline = 1;
+        const long d = device();
+        const long source = linea_gpu_buffer_new((unsigned long)d, bytes);
+        const long mask = linea_gpu_buffer_new((unsigned long)d, bytes);
+        const long target = linea_gpu_buffer_new((unsigned long)d, bytes);
+        const long count = linea_gpu_buffer_new((unsigned long)d, sizeof(uint32_t));
+        REQUIRE(source > 0 && mask > 0 && target > 0 && count > 0);
+        struct gpu_device foreign = {0};
+        struct gpu_buffer foreign_mask = {.device = &foreign, .bytes = bytes};
+        REQUIRE(linea_gpu_compact_pending((unsigned long)source, (uintptr_t)&foreign_mask, (unsigned long)target,
+            (unsigned long)count, (uintptr_t)&map, (uintptr_t)&scan) == -EINVAL);
+        REQUIRE(!state.queue_submits);
+        if (stage) {
+            if (stage <= 4) inject("CreateBuffer", stage);
+            else inject("QueueSubmit", stage - 4);
+            REQUIRE(linea_gpu_compact_pending((unsigned long)source, (unsigned long)mask, (unsigned long)target,
+                (unsigned long)count, (uintptr_t)&map, (uintptr_t)&scan) == -ENOMEM);
+            state.fail_name = NULL;
+        }
+        const unsigned before = state.queue_submits;
+        const long job = linea_gpu_compact_pending((unsigned long)source, (unsigned long)mask, (unsigned long)target,
+            (unsigned long)count, (uintptr_t)&map, (uintptr_t)&scan);
+        REQUIRE(job > 0 && state.queue_submits == before + 6);
+        if (stage) REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_buffer_drop((unsigned long)count);
+        owners(d, source, mask, target);
+        linea_gpu_submission_drop((unsigned long)job);
+        clean();
+    }
+}
+
+static void recursive_scan_settles_every_stage(void) {
+    const struct linea_gpu_kernel image = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_SCAN_WORDS};
+    const unsigned long bytes = 65537 * sizeof(uint32_t);
+    // Two levels of scratch and five dispatches. A failed enqueue or
+    // allocation must settle the partial chain before the next scan.
+    for (unsigned stage = 0; stage <= 9; ++stage) {
+        reset();
+        state.inspect_pipeline = 1;
+        const long d = device();
+        const long source = linea_gpu_buffer_new((unsigned long)d, bytes);
+        const long target = linea_gpu_buffer_new((unsigned long)d, bytes);
+        REQUIRE(source > 0 && target > 0);
+        if (stage) {
+            if (stage <= 4) inject("CreateBuffer", stage);
+            else inject("QueueSubmit", stage - 4);
+            REQUIRE(linea_gpu_scan_words((unsigned long)source, (unsigned long)target, (uintptr_t)&image, 21, 1) == -ENOMEM);
+            state.fail_name = NULL;
+        }
+        const unsigned before = state.queue_submits;
+        const long job = linea_gpu_scan_words((unsigned long)source, (unsigned long)target, (uintptr_t)&image, 21, 0);
+        REQUIRE(job > 0 && state.queue_submits == before + 5);
+        if (stage) REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        // Even dropping the owners first leaves all queued operands pinned.
+        owners(d, source, target, 0);
+        linea_gpu_submission_drop((unsigned long)job);
+        clean();
+    }
+}
+
+static void scan_scratch_reuses_only_retired_storage(void) {
+    const struct linea_gpu_kernel image = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_SCAN_WORDS};
+    const unsigned long bytes = 257 * sizeof(uint32_t);
+    reset();
+    state.inspect_pipeline = 1;
+    state.allow_completion = 0;
+    const long d = device();
+    const long source = linea_gpu_buffer_new((unsigned long)d, bytes);
+    const long left = linea_gpu_buffer_new((unsigned long)d, bytes);
+    const long right = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(source > 0 && left > 0 && right > 0);
+    const unsigned initial = state.memory_calls;
+    const long first = linea_gpu_scan_words((unsigned long)source, (unsigned long)left, (uintptr_t)&image, 21, 0);
+    REQUIRE(first > 0 && state.memory_calls == initial + 2);
+    const long second = linea_gpu_scan_words((unsigned long)source, (unsigned long)right, (uintptr_t)&image, 36, 1);
+    REQUIRE(second > 0 && state.memory_calls == initial + 4);
+    // The first chain still owns its summaries and offsets. Only after
+    // both terminal fences retire can the next scan borrow either pair.
+    release_completion();
+    REQUIRE(linea_gpu_wait((unsigned long)first) == 0);
+    REQUIRE(linea_gpu_wait((unsigned long)second) == 0);
+    linea_gpu_submission_drop((unsigned long)first);
+    linea_gpu_submission_drop((unsigned long)second);
+    const long third = linea_gpu_scan_words((unsigned long)source, (unsigned long)right, (uintptr_t)&image, 21, 0);
+    REQUIRE(third > 0 && linea_gpu_wait((unsigned long)third) == 0);
+    REQUIRE(state.memory_calls == initial + 4);
+    linea_gpu_submission_drop((unsigned long)third);
+    owners(d, source, left, right);
+    clean();
+}
+
+static void scan_and_compaction_reuse_retired_results(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel scan = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_SCAN_WORDS};
+    // The first size beyond two complete tile levels needs two pairs of
+    // summaries and offsets. Compaction also needs flags and ranks.
+    const unsigned long bytes = 65537 * sizeof(uint32_t);
+    reset();
+    state.inspect_pipeline = 1;
+    const long d = device();
+    struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+    const long source = linea_gpu_buffer_new((unsigned long)d, bytes);
+    const long mask = linea_gpu_buffer_new((unsigned long)d, bytes);
+    const long target = linea_gpu_buffer_new((unsigned long)d, bytes);
+    const long count = linea_gpu_buffer_new((unsigned long)d, sizeof(uint32_t));
+    REQUIRE(source > 0 && mask > 0 && target > 0 && count > 0);
+    const unsigned initial = state.memory_calls;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        const long job = linea_gpu_scan_words((unsigned long)source, (unsigned long)target, (uintptr_t)&scan, 21, 0);
+        REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+        REQUIRE(state.memory_calls == initial + 4 && dev->idle_count == 4);
+    }
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        const long job = linea_gpu_compact_pending((unsigned long)source, (unsigned long)mask, (unsigned long)target,
+            (unsigned long)count, (uintptr_t)&map, (uintptr_t)&scan);
+        REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+        REQUIRE(state.memory_calls == initial + 6 && dev->idle_count == 6);
+    }
+    // Distinct logical sizes fill the cache and evict every scratch buffer.
+    for (unsigned i = 0; i < result_cache_slots; ++i) {
+        const long buffer = linea_gpu_result_buffer_sized_like((unsigned long)source, 4096 + i * sizeof(uint32_t));
+        REQUIRE(buffer > 0);
+        linea_gpu_buffer_drop((unsigned long)buffer);
+    }
+    REQUIRE(dev->idle_count == result_cache_slots && state.memory_calls == initial + 6 + result_cache_slots);
+    const long job = linea_gpu_compact_pending((unsigned long)source, (unsigned long)mask, (unsigned long)target,
+        (unsigned long)count, (uintptr_t)&map, (uintptr_t)&scan);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    REQUIRE(state.memory_calls == initial + 12 + result_cache_slots && dev->idle_count == result_cache_slots);
+    linea_gpu_buffer_drop((unsigned long)count);
+    owners(d, source, mask, target);
+    clean();
+}
+
+static void recursive_scan_propagates_intermediate_failure(void) {
+    const struct linea_gpu_kernel image = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_SCAN_WORDS};
+    reset();
+    state.inspect_pipeline = state.selective_completion = 1;
+    const long d = device();
+    const long source = linea_gpu_buffer_new((unsigned long)d, 257 * sizeof(uint32_t));
+    const long target = linea_gpu_buffer_new((unsigned long)d, 257 * sizeof(uint32_t));
+    REQUIRE(source > 0 && target > 0);
+    const long handle = linea_gpu_scan_words((unsigned long)source, (unsigned long)target, (uintptr_t)&image, 21, 0);
+    REQUIRE(handle > 0 && state.queue_submits == 3);
+    struct gpu_submission *job = (struct gpu_submission *)(uintptr_t)handle;
+    lock_state();
+    REQUIRE(job->predecessor && job->predecessor->predecessor);
+    state.fence_results[ID(job->predecessor->recording.fence)] = VK_ERROR_DEVICE_LOST;
+    while (job) {
+        state.fence_allowed[ID(job->recording.fence)] = 1;
+        job = job->predecessor;
+    }
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)handle) == -EIO);
+    linea_gpu_submission_drop((unsigned long)handle);
+    owners(d, source, target, 0);
+    clean();
+}
+
 static void argmax_checks_geometry_before_dispatch(void) {
     reset();
     const long d = device(), input = buffer(d), output = buffer(d);
+    // Exercise admission without allocating a matrix larger than the device.
+    struct gpu_buffer source = {.device = (struct gpu_device *)(uintptr_t)d, .bytes = (UINT64_C(1) << 32) * 4};
+    struct gpu_buffer target = {.device = source.device, .bytes = 8};
+    REQUIRE(linea_gpu_argmax((uintptr_t)&source, (uintptr_t)&target, UINT64_C(1) << 32, 1, 0) == -EOVERFLOW);
     REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 0, 0) == -EINVAL);
     REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 3, 0) == -EINVAL);
     REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 3, 4, 0) == -EINVAL);
@@ -2031,27 +3930,33 @@ static void argmax_checks_geometry_before_dispatch(void) {
     clean();
 }
 
-static void random_uniform_uses_only_output_storage(void) {
+static void generate_words_uses_only_output_storage(void) {
     reset();
     state.group_limit_x = 1;
-    state.group_limit_y = 2;
+    state.group_limit_y = 5;
     state.dispatched_x = 1;
-    state.dispatched_y = 2;
+    state.dispatched_y = 5;
     const long d = device();
     const long output = linea_gpu_buffer_new((unsigned long)d, 259 * sizeof(uint32_t));
     const long malformed = linea_gpu_buffer_new((unsigned long)d, 3);
     const long empty = linea_gpu_buffer_new((unsigned long)d, 0);
     REQUIRE(output > 0 && malformed > 0 && empty > 0);
-    REQUIRE(linea_gpu_random_uniform((unsigned long)malformed, 0, 0) == -EINVAL);
-    REQUIRE(linea_gpu_random_uniform((unsigned long)output, 0, UINT64_C(4294967296)) == -EINVAL);
-    const long no_work = linea_gpu_random_uniform((unsigned long)empty, UINT64_MAX, UINT32_MAX);
+    const struct linea_gpu_kernel image = { image_words, sizeof image_words, LINEA_GPU_KERNEL_GENERATE_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID };
+    const struct linea_gpu_kernel other = { image_words, sizeof image_words, LINEA_GPU_KERNEL_SCAN_WORDS };
+    REQUIRE(linea_gpu_generate_words((unsigned long)malformed, (uintptr_t)&image, 0, 0, 0, 0, 0, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_generate_words((unsigned long)output, (uintptr_t)&other, 0, 0, 0, 0, 0, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_generate_words((unsigned long)output, (uintptr_t)&image, UINT64_C(4294967296), 0, 0, 0, 0, 0, 0) == -EINVAL);
+    const long no_work = linea_gpu_generate_words((unsigned long)empty, (uintptr_t)&image, 0, 0, 0, 0, 0, 0, 0);
     REQUIRE(no_work > 0 && linea_gpu_wait((unsigned long)no_work) == 0);
     REQUIRE(state.queue_submits == 0);
     linea_gpu_submission_drop((unsigned long)no_work);
 
     state.selective_completion = 1;
     const unsigned allocations = state.memory_calls;
-    const long job = linea_gpu_random_uniform((unsigned long)output, UINT64_MAX, UINT32_MAX);
+    const long job = linea_gpu_generate_words((unsigned long)output, (uintptr_t)&image, UINT32_MAX, 2, 3, 4, 5, 6, 7);
+    REQUIRE(state.push_bytes == 32 && state.push_words[0] == 259);
+    REQUIRE(state.push_words[1] == UINT32_MAX);
+    for (unsigned i = 2; i < 8; ++i) REQUIRE(state.push_words[i] == i);
     REQUIRE(job > 0);
     const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
     const unsigned fence = ID(submission->recording.fence);
@@ -2070,6 +3975,22 @@ static void random_uniform_uses_only_output_storage(void) {
     unlock_state();
     REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
     linea_gpu_submission_drop((unsigned long)job);
+    lock_state();
+    state.selective_completion = 0;
+    unlock_state();
+    const struct linea_gpu_kernel indexed = { image_words, sizeof image_words, LINEA_GPU_KERNEL_MAP_INDEXED_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID };
+    const long mapped = linea_gpu_buffer_new((unsigned long)d, 259 * sizeof(uint32_t));
+    REQUIRE(mapped > 0);
+    const long parent = linea_gpu_generate_words((unsigned long)output, (uintptr_t)&image, 0, 0, 0, 0, 0, 0, 0);
+    REQUIRE(parent > 0);
+    REQUIRE(linea_gpu_map_indexed_words((unsigned long)parent, (unsigned long)output, (unsigned long)mapped, (uintptr_t)&image, 0, 1, 2, 3, 4, 5, 6, 7) == -EINVAL);
+    REQUIRE(linea_gpu_map_indexed_words((unsigned long)parent, (unsigned long)output, (unsigned long)malformed, (uintptr_t)&indexed, 0, 1, 2, 3, 4, 5, 6, 7) == -EINVAL);
+    REQUIRE(linea_gpu_map_indexed_words((unsigned long)parent, (unsigned long)output, (unsigned long)mapped, (uintptr_t)&indexed, 2, 1, 2, 3, 4, 5, 6, 7) == -EINVAL);
+    REQUIRE(linea_gpu_generate_words((unsigned long)mapped, (uintptr_t)&indexed, 1, 2, 3, 4, 5, 6, 7) == -EINVAL);
+    const long next = linea_gpu_map_indexed_words((unsigned long)parent, (unsigned long)output, (unsigned long)mapped, (uintptr_t)&indexed, 0, 1, 2, 3, 4, 5, 6, 7);
+    REQUIRE(next > 0 && linea_gpu_wait((unsigned long)next) == 0);
+    linea_gpu_submission_drop((unsigned long)next);
+    linea_gpu_buffer_drop((unsigned long)mapped);
     owners(d, output, malformed, empty);
     clean();
 }
@@ -2210,6 +4131,9 @@ static void concat_checks_geometry_before_dispatch(void) {
     REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, 7, 8) == -EINVAL);
     REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, 4, 12) == -EINVAL);
     REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, ULONG_MAX, 1) == -EINVAL);
+    REQUIRE(linea_gpu_concat_join(0, 0, (unsigned long)left, (unsigned long)right, (unsigned long)output, 8, 8) == -EINVAL);
+    REQUIRE(linea_gpu_copy_strided_retained(0, (unsigned long)left, (unsigned long)output, 0, 0, 0, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_pad_retained(0, (unsigned long)left, (unsigned long)output, 0, 0, 0, 0, 4, 0) == -EINVAL);
     REQUIRE(state.queue_submits == 0);
     state.fail_cpu = state.cpu_calls + 1;
     REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, 8, 8) == -ENOMEM);
@@ -2228,6 +4152,55 @@ static void concat_checks_geometry_before_dispatch(void) {
     linea_gpu_buffer_drop((unsigned long)empty);
     linea_gpu_buffer_drop((unsigned long)empty_result);
     owners(d, left, right, output);
+    clean();
+}
+
+static void queued_regions_retry_failed_admission(void) {
+    reset();
+    const long d = device(), input = buffer(d);
+    const unsigned long source = (unsigned long)input;
+    const long small = linea_gpu_buffer_new((unsigned long)d, 32);
+    const long large = linea_gpu_buffer_new((unsigned long)d, 96);
+    const long output = linea_gpu_buffer_new((unsigned long)d, 128);
+    REQUIRE(small > 0 && large > 0 && output > 0);
+    const long a = linea_gpu_ready(source), b = linea_gpu_ready(source);
+    REQUIRE(a > 0 && b > 0);
+    const uint64_t shape[] = {4, 2}, strides[] = {4, 1};
+    const uint64_t original[] = {4, 4}, padded[] = {4, 6}, low[] = {0, 1};
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_copy_strided_retained((uintptr_t)a, source, (uintptr_t)small,
+            (uintptr_t)shape, (uintptr_t)strides, 2, 4, 2) == -ENOMEM);
+    const long slice = linea_gpu_copy_strided_retained((uintptr_t)a, source, (uintptr_t)small,
+            (uintptr_t)shape, (uintptr_t)strides, 2, 4, 2);
+    REQUIRE(slice > 0);
+    linea_gpu_buffer_drop(source);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_pad_retained((uintptr_t)b, source, (uintptr_t)large,
+            (uintptr_t)original, (uintptr_t)padded, (uintptr_t)low, 2, 4, 0) == -ENOMEM);
+    const long pad = linea_gpu_pad_retained((uintptr_t)b, source, (uintptr_t)large,
+            (uintptr_t)original, (uintptr_t)padded, (uintptr_t)low, 2, 4, 0);
+    REQUIRE(pad > 0);
+    linea_gpu_buffer_drop(source);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)slice, (uintptr_t)small) == 0);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)pad, (uintptr_t)large) == 0);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_concat_retained_pair((uintptr_t)slice, (uintptr_t)pad, (uintptr_t)small,
+            (uintptr_t)large, (uintptr_t)output, 2, 6) == -ENOMEM);
+    const long branch = linea_gpu_concat_retained_pair((uintptr_t)slice, (uintptr_t)pad, (uintptr_t)small,
+            (uintptr_t)large, (uintptr_t)output, 2, 6);
+    REQUIRE(branch > 0 && linea_gpu_wait((uintptr_t)branch) == 0);
+    linea_gpu_submission_drop((uintptr_t)branch);
+    linea_gpu_buffer_drop((uintptr_t)small);
+    linea_gpu_buffer_drop((uintptr_t)large);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_concat_join((uintptr_t)slice, (uintptr_t)pad, (uintptr_t)small,
+            (uintptr_t)large, (uintptr_t)output, 2, 6) == -ENOMEM);
+    const long joined = linea_gpu_concat_join((uintptr_t)slice, (uintptr_t)pad, (uintptr_t)small,
+            (uintptr_t)large, (uintptr_t)output, 2, 6);
+    REQUIRE(joined > 0 && linea_gpu_wait((uintptr_t)joined) == 0);
+    linea_gpu_submission_drop((uintptr_t)joined);
+    linea_gpu_buffer_drop(source);
+    owners(d, small, large, output);
     clean();
 }
 
@@ -2388,7 +4361,9 @@ static void pending_and_aliases(void) {
         REQUIRE(linea_gpu_buffer_write((unsigned long)c, &word, 4) == -EBUSY);
         if (kind >= 2) REQUIRE(linea_gpu_buffer_write((unsigned long)b, &word, 4) == -EBUSY);
         owners(d, a, b, c); /* Only the pending submission now owns resources. */
-        release_completion(); REQUIRE(linea_gpu_wait((unsigned long)job) == (kind == 3 ? -EIO : 0)); linea_gpu_submission_drop((unsigned long)job); clean();
+        release_completion();
+        REQUIRE(linea_gpu_submission_drop((unsigned long)job) == (kind == 3 ? -EIO : 0));
+        clean();
     }
     /* A zero map produces a settled job without creating GPU execution. */
     reset(); long d = device(), a = buffer(d), c = buffer(d);
@@ -2468,7 +4443,7 @@ static void concurrent_device_loss(void) {
     unlock_state();
     REQUIRE(linea_gpu_wait((unsigned long)completed) == 0);
     REQUIRE(pthread_mutex_lock(&device_state->references_lock) == 0);
-    REQUIRE(!device_state->idle_worker && !device_state->idle_recordings[0].fence);
+    REQUIRE(!device_state->idle_worker_count && !device_state->idle_recordings[0].fence);
     REQUIRE(pthread_mutex_unlock(&device_state->references_lock) == 0);
     REQUIRE(linea_gpu_submit((unsigned long)input, (unsigned long)first,
         image_words, sizeof(image_words), 1) == -EIO);
@@ -2755,6 +4730,595 @@ static void dependent_submission(void) {
         owners(d, input, output, 0);
         clean();
     }
+}
+
+static void broadcast_preserves_pending_dependencies(int retained) {
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    enum { scalar, empty, staged };
+    for (unsigned scenario = scalar; scenario <= staged; ++scenario) {
+        reset();
+        state.selective_completion = 1;
+        const long d = device(), input = buffer(d);
+        const long middle = linea_gpu_buffer_new((unsigned long)d, 4);
+        const long output = linea_gpu_buffer_new((unsigned long)d, scenario == empty ? 0 : (scenario == scalar ? 4 : 16));
+        REQUIRE(middle > 0 && output > 0);
+        const long first = linea_gpu_map((unsigned long)input, (unsigned long)middle, (uintptr_t)&kernel, 1);
+        REQUIRE(first > 0);
+        const unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+        const uint64_t extent = scenario == empty ? 0 : 4, stride = 0;
+        const unsigned rank = scenario == scalar ? 0 : 1;
+        if (scenario == staged) {
+            inject("QueueSubmit", 1);
+            REQUIRE((retained ? linea_gpu_broadcast_retained : linea_gpu_broadcast_after)((unsigned long)first, (unsigned long)middle,
+                        (unsigned long)output, (uintptr_t)&extent, (uintptr_t)&stride, rank, 4) == -ENOMEM);
+        }
+        const long second = (retained ? linea_gpu_broadcast_retained : linea_gpu_broadcast_after)((unsigned long)first, (unsigned long)middle,
+                        (unsigned long)output, (uintptr_t)&extent, (uintptr_t)&stride, rank, 4);
+        REQUIRE(second > 0);
+        linea_gpu_buffer_drop((unsigned long)middle);
+
+        lock_state();
+        REQUIRE((retained ? state.thread_calls >= 2 : state.thread_calls == 1) && state.queue_submits == (scenario == empty ? 1 : 2));
+        if (scenario == empty) {
+            state.fence_results[before] = VK_ERROR_DEVICE_LOST;
+        } else {
+            const unsigned after = ID(((struct gpu_submission *)(uintptr_t)second)->recording.fence);
+            if (!retained) REQUIRE(!state.fence_entered[after]);
+            state.fence_allowed[after] = 1;
+        }
+        state.fence_allowed[before] = 1;
+        changed();
+        unlock_state();
+
+        REQUIRE(linea_gpu_wait((unsigned long)second) == (scenario == empty ? -EIO : 0));
+        linea_gpu_submission_drop((unsigned long)second);
+        owners(d, input, output, 0);
+        clean();
+    }
+}
+
+static void gather_can_follow_a_pending_producer(int retained) {
+    long (*gather)(unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long) =
+        retained ? linea_gpu_gather_rows_retained : linea_gpu_gather_rows_after;
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    const uint32_t indices[] = {3, 0, 3, 1};
+    for (unsigned empty = 0; empty <= 1; ++empty) {
+        reset();
+        state.selective_completion = 1;
+        const long d = device();
+        const long input = buffer(d), middle = buffer(d);
+        const long output = empty ? linea_gpu_buffer_new((unsigned long)d, 0) : buffer(d);
+        REQUIRE(output > 0);
+        const long first = linea_gpu_map((unsigned long)input, (unsigned long)middle, (uintptr_t)&kernel, 16);
+        REQUIRE(first > 0);
+        const unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+        const unsigned count = empty ? 0 : 4;
+        REQUIRE(gather((unsigned long)first, (unsigned long)input, (unsigned long)output,
+                                     (uintptr_t)indices, count, 4, 4, 4) == -EINVAL);
+        if (!empty) {
+            inject("QueueSubmit", 1);
+            REQUIRE(gather((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+                                         (uintptr_t)indices, count, 4, 4, 4) == -ENOMEM);
+        }
+        const long second = gather((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+                                                  (uintptr_t)indices, count, 4, 4, 4);
+        REQUIRE(second > 0);
+        // An empty gather has no fence to hold its worker here. It may
+        // already have moved the retained producer into its local wait list.
+        // The injected loss below checks that dependency through completion.
+        if (!empty)
+            REQUIRE((((struct gpu_submission *)(uintptr_t)second)->right_predecessor != NULL) == retained);
+        linea_gpu_buffer_drop((unsigned long)middle);
+
+        lock_state();
+        REQUIRE((retained ? state.thread_calls >= 2 : state.thread_calls == 1) && state.queue_submits == (empty ? 1 : 2));
+        if (empty) {
+            state.fence_results[before] = VK_ERROR_DEVICE_LOST;
+        } else {
+            const unsigned after = ID(((struct gpu_submission *)(uintptr_t)second)->recording.fence);
+            if (!retained) REQUIRE(!state.fence_entered[after]);
+            state.fence_allowed[after] = 1;
+        }
+        state.fence_allowed[before] = 1;
+        changed();
+        unlock_state();
+
+        REQUIRE(linea_gpu_wait((unsigned long)second) == (empty ? -EIO : 0));
+        linea_gpu_submission_drop((unsigned long)second);
+        owners(d, input, output, 0);
+        clean();
+    }
+}
+
+static void compensated_axis_dispatch_failures(void) {
+    const struct {
+        const char *stage;
+        unsigned cached;
+    } failures[] = {
+        {NULL, 0}, {"CreateBuffer", 0}, {"AllocateMemory", 0}, {"BindBufferMemory", 0},
+        {"MapMemory", 0}, {"FlushMappedMemoryRanges", 0}, {"CreateShaderModule", 0},
+        {"AllocateDescriptorSets", 1}, {"QueueSubmit", 1},
+    };
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 1};
+    // Separated reduced axes still require staged geometry.
+    const uint64_t shape[] = {2, 4, 2}, kept[] = {1, 4, 1};
+    uint32_t input_words[16];
+    for (unsigned i = 0; i < 16; ++i) input_words[i] = UINT32_C(0x3f800000) + i;
+    const uint32_t output_words[] = {UINT32_C(0x40000000), UINT32_C(0x40400000), UINT32_C(0x40800000), UINT32_C(0x40a00000)};
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+        reset();
+        const long d = device(), input = buffer(d);
+        const long output = linea_gpu_buffer_new((unsigned long)d, 16);
+        REQUIRE(output > 0);
+        REQUIRE(linea_gpu_buffer_write((unsigned long)input, input_words, sizeof(input_words)) == 0);
+        REQUIRE(linea_gpu_buffer_write((unsigned long)output, output_words, sizeof(output_words)) == 0);
+        const unsigned cpu = state.cpu_live, handles = state.live;
+        if (failures[i].stage) inject(failures[i].stage, 1);
+        else state.fail_cpu = state.cpu_calls + 1;
+        REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel,
+            (uintptr_t)shape, (uintptr_t)kept, 3, 0, 0x80000000u) == -ENOMEM);
+        dispatch_clean(cpu + failures[i].cached, handles + 3 * failures[i].cached);
+        lock_state();
+        state.fail_name = NULL;
+        state.fail_cpu = 0;
+        state.allow_completion = 0;
+        unlock_state();
+        uint32_t observed_input[16], observed_output[4];
+        REQUIRE(linea_gpu_buffer_read((unsigned long)input, observed_input, sizeof(observed_input)) == 0);
+        REQUIRE(linea_gpu_buffer_read((unsigned long)output, observed_output, sizeof(observed_output)) == 0);
+        REQUIRE(memcmp(observed_input, input_words, sizeof(input_words)) == 0);
+        REQUIRE(memcmp(observed_output, output_words, sizeof(output_words)) == 0);
+
+        const long job = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel,
+            (uintptr_t)shape, (uintptr_t)kept, 3, 0, 0x80000000u);
+        REQUIRE(job > 0);
+        wait_started();
+        const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
+        REQUIRE(submission->right != submission->input && submission->right->bytes == 9 * sizeof(uint32_t));
+        REQUIRE(submission->right->in_flight == 1);
+        REQUIRE(linea_gpu_buffer_read((unsigned long)output, observed_output, sizeof(observed_output)) == -EBUSY);
+        release_completion();
+        REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+        owners(d, input, output, 0);
+        clean();
+    }
+}
+
+static void axis_reduce_can_follow_a_pending_map(int compensation) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
+    const uint64_t source[] = {4, 4}, output_shape[] = {4, 1};
+    reset();
+    state.selective_completion = 1;
+    const long d = device(), input = buffer(d), mapped = buffer(d);
+    const long output = linea_gpu_buffer_new((unsigned long)d, 16);
+    REQUIRE(output > 0);
+    const long first = linea_gpu_map((unsigned long)input, (unsigned long)mapped, (uintptr_t)&unary, 16);
+    REQUIRE(first > 0);
+    const unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+    inject("QueueSubmit", 1);
+    const unsigned long flags = compensation == 2 ? 0xc0000000u : compensation == 1 ? 0x80000000u : 0;
+    REQUIRE(linea_gpu_reduce_axes_after((unsigned long)first, (unsigned long)mapped, (unsigned long)output,
+            (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)output_shape, 2, 0, flags) == -ENOMEM);
+    const long folded = linea_gpu_reduce_axes_after((unsigned long)first, (unsigned long)mapped, (unsigned long)output,
+            (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)output_shape, 2, 0, flags);
+    REQUIRE(folded > 0);
+    REQUIRE(state.push_words[1] == 1 && state.push_words[2] == (compensation == 2 ? 0xc0000004u : compensation == 1 ? 0x80000004u : 4u));
+    const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)folded;
+    REQUIRE(submission->right == submission->input);
+    const unsigned after = ID(((struct gpu_submission *)(uintptr_t)folded)->recording.fence);
+    linea_gpu_buffer_drop((unsigned long)mapped);
+
+    lock_state();
+    REQUIRE(state.queue_submits == 2 && state.thread_calls == 1 && !state.fence_entered[after]);
+    state.fence_allowed[before] = state.fence_allowed[after] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)folded) == 0);
+    linea_gpu_submission_drop((unsigned long)folded);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void indexed_columns_pin_labels_and_reject_wrong_shapes(void) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        reset();
+        state.selective_completion = 1;
+        const long d = device(), input = buffer(d);
+        const long source = linea_gpu_buffer_new((unsigned long)d, mode == 2 ? 16 : 64);
+        const long target = linea_gpu_buffer_new((unsigned long)d, mode == 0 ? 16 : 64);
+        const long labels = linea_gpu_buffer_new((unsigned long)d, 16);
+        REQUIRE(source > 0 && target > 0 && labels > 0);
+        const unsigned long a = (unsigned long)source, b = (unsigned long)target, ids = (unsigned long)labels;
+        const uint32_t indices[] = {0, 2, 2, 3};
+        REQUIRE(linea_gpu_buffer_write(ids, indices, sizeof(indices)) == 0);
+        const long first = linea_gpu_map((unsigned long)input, a, (uintptr_t)&unary, mode == 2 ? 4 : 16);
+        REQUIRE(first > 0);
+        const unsigned long prior = (unsigned long)first;
+        REQUIRE(linea_gpu_indexed_columns(prior, a, b, ids, 3, mode) == -EINVAL);
+        REQUIRE(linea_gpu_indexed_columns(prior, a, b, ids, ULONG_MAX, mode) == -EOVERFLOW);
+        REQUIRE(linea_gpu_indexed_columns(prior, a, b, ids, 4, 3) == -EINVAL);
+        inject("QueueSubmit", 1);
+        REQUIRE(linea_gpu_indexed_columns(prior, a, b, ids, 4, mode) == -ENOMEM);
+        const long next = linea_gpu_indexed_columns(prior, a, b, ids, 4, mode);
+        REQUIRE(next > 0);
+        REQUIRE(linea_gpu_buffer_write(ids, indices, sizeof(indices)) == -EBUSY);
+        linea_gpu_buffer_drop(ids);
+        lock_state();
+        const struct gpu_submission *job = (const struct gpu_submission *)(uintptr_t)next;
+        REQUIRE(job->right->bytes == sizeof(indices));
+        REQUIRE(memcmp(job->right->mapped, indices, sizeof(indices)) == 0);
+        REQUIRE(state.push_words[0] == (mode == 0 ? 4u : 16u));
+        REQUIRE(state.push_words[1] == 4 && state.push_words[2] == mode);
+        state.fence_allowed[ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence)] = 1;
+        state.fence_allowed[ID(job->recording.fence)] = 1;
+        changed();
+        unlock_state();
+        REQUIRE(linea_gpu_wait((unsigned long)next) == 0);
+        linea_gpu_submission_drop((unsigned long)next);
+        owners(d, input, source, target);
+        clean();
+    }
+}
+
+static void ready_tensor_owns_a_reference_without_a_dispatch(void) {
+    reset();
+    const long d = device(), input = buffer(d);
+    struct gpu_device *device_ptr = (struct gpu_device *)(uintptr_t)d;
+    struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
+    const unsigned long references = source->references;
+    state.fail_cpu = state.cpu_calls + 1;
+    REQUIRE(linea_gpu_ready((unsigned long)input) == -ENOMEM);
+    REQUIRE(source->references == references);
+    state.fail_cpu = 0;
+    const long first = linea_gpu_ready((unsigned long)input);
+    const long second = linea_gpu_ready((unsigned long)input);
+    REQUIRE(first > 0 && second > 0 && first != second);
+    REQUIRE(source->references == references + 2);
+    REQUIRE(!device_ptr->active_submissions && !device_ptr->submission_credits);
+    REQUIRE(!source->in_flight && !state.queue_submits && !state.thread_calls);
+    linea_gpu_buffer_drop((unsigned long)input);
+    REQUIRE(linea_gpu_wait((unsigned long)first) == 0);
+    linea_gpu_submission_drop((unsigned long)first);
+    linea_gpu_buffer_drop((unsigned long)input);
+    REQUIRE(linea_gpu_wait((unsigned long)second) == 0);
+    accessible(input);
+    linea_gpu_submission_drop((unsigned long)second);
+    owners(d, input, 0, 0);
+    clean();
+}
+
+static void retained_fold_leaves_the_original_chain_available(int pair) {
+    const struct linea_gpu_kernel ternary = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_ZIP_UNIFORM};
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
+    const uint64_t shape[] = {4, 4}, kept[] = {1, 4};
+    reset();
+    state.selective_completion = 1;
+    const long d = device(), input = buffer(d), mapped = buffer(d), advanced = buffer(d);
+    const long output = linea_gpu_buffer_new((unsigned long)d, 16);
+    REQUIRE(output > 0);
+    const long first = linea_gpu_map((unsigned long)input, (unsigned long)mapped, (uintptr_t)&unary, 16);
+    REQUIRE(first > 0);
+    REQUIRE(linea_gpu_submission_retain_output((unsigned long)first, (unsigned long)mapped) == 0);
+    REQUIRE(linea_gpu_reduce_axes_retained((unsigned long)first, (unsigned long)input, (unsigned long)output, (uintptr_t)&binary,
+            (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0) == -EINVAL);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_reduce_axes_retained((unsigned long)first, (unsigned long)mapped, (unsigned long)output, (uintptr_t)&binary,
+            (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0) == -ENOMEM);
+    const long folded = linea_gpu_reduce_axes_retained((unsigned long)first, (unsigned long)mapped, (unsigned long)output, (uintptr_t)&binary,
+            (uintptr_t)shape, (uintptr_t)kept, 2, 0, 0);
+    REQUIRE(folded > 0);
+    const long branch = buffer(d);
+    REQUIRE(linea_gpu_submission_retain_output((unsigned long)first, (unsigned long)mapped) == 0);
+    REQUIRE(linea_gpu_map_retained((unsigned long)first, (unsigned long)input, (unsigned long)branch, (uintptr_t)&unary, 16, 0, 0) == -EINVAL);
+    const uintptr_t kernel = (uintptr_t)(pair ? &ternary : &unary);
+    const unsigned long bits = pair ? UINT64_C(0x800000003f800000) : 0;
+    const unsigned uniforms = pair ? 2 : 0;
+    REQUIRE(linea_gpu_map_retained((uintptr_t)first, (uintptr_t)mapped, (uintptr_t)branch, (uintptr_t)&binary, 16, 2, bits) == -EINVAL);
+    REQUIRE(linea_gpu_map_retained((uintptr_t)first, (uintptr_t)mapped, (uintptr_t)branch, kernel, 16, 3, bits) == -EINVAL);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_map_retained((uintptr_t)first, (uintptr_t)mapped, (uintptr_t)branch, kernel, 16, uniforms, bits) == -ENOMEM);
+    const long forked = linea_gpu_map_retained((uintptr_t)first, (uintptr_t)mapped, (uintptr_t)branch, kernel, 16, uniforms, bits);
+    REQUIRE(forked > 0);
+    if (pair) REQUIRE(state.push_bytes == 16 && state.push_words[0] == 16 &&
+                      state.push_words[1] == 0x3f800000 && state.push_words[2] == 0x80000000);
+    linea_gpu_buffer_drop((unsigned long)mapped);
+    const long next = linea_gpu_map_after((unsigned long)first, (unsigned long)mapped, (unsigned long)advanced, (uintptr_t)&unary, 16, 0, 0);
+    REQUIRE(next > 0);
+    linea_gpu_buffer_drop((unsigned long)mapped);
+    linea_gpu_buffer_drop((unsigned long)mapped);
+    lock_state();
+    const long jobs[] = {first, folded, forked, next};
+    for (unsigned i = 0; i < 4; ++i)
+        state.fence_allowed[ID(((struct gpu_submission *)(uintptr_t)jobs[i])->recording.fence)] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)next) == 0);
+    REQUIRE(linea_gpu_wait((unsigned long)forked) == 0);
+    linea_gpu_submission_drop((unsigned long)forked);
+    linea_gpu_buffer_drop((unsigned long)branch);
+    REQUIRE(linea_gpu_wait((unsigned long)folded) == 0);
+    linea_gpu_submission_drop((unsigned long)folded);
+    linea_gpu_submission_drop((unsigned long)next);
+    linea_gpu_buffer_drop((unsigned long)advanced);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void split_map_owns_two_distinct_generations(void) {
+    const struct linea_gpu_kernel split = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_MAP_SPLIT | LINEA_GPU_KERNEL_BINDING_WIDTHS | (UINT64_C(0x040404) << 32)};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
+    reset();
+    state.selective_completion = 1;
+    const long d = device(), input = buffer(d), first = buffer(d), second = buffer(d), joined = buffer(d);
+    const long producer = linea_gpu_ready((uintptr_t)input);
+    REQUIRE(producer > 0);
+    // Each refusal must leave the same producer available for the successful split below.
+    const unsigned long handles[] = {(uintptr_t)producer, (uintptr_t)input, (uintptr_t)first,
+        (uintptr_t)second, (uintptr_t)&split};
+    for (size_t missing = 0; missing < sizeof handles / sizeof *handles; ++missing) {
+        unsigned long args[5];
+        memcpy(args, handles, sizeof args);
+        args[missing] = 0;
+        REQUIRE(linea_gpu_map_split_retained(args[0], args[1], args[2], args[3], args[4], 16) == -EINVAL);
+    }
+    REQUIRE(linea_gpu_map_split_retained((uintptr_t)producer, (uintptr_t)input, (uintptr_t)first,
+        (uintptr_t)first, (uintptr_t)&split, 16) == -EINVAL);
+    REQUIRE(linea_gpu_map_split_retained((uintptr_t)producer, (uintptr_t)input, (uintptr_t)first,
+        (uintptr_t)input, (uintptr_t)&split, 16) == -EINVAL);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_map_split_retained((uintptr_t)producer, (uintptr_t)input, (uintptr_t)first,
+        (uintptr_t)second, (uintptr_t)&split, 16) == -ENOMEM);
+    accessible(input);
+    accessible(first);
+    accessible(second);
+    const long pair = linea_gpu_map_split_retained((uintptr_t)producer, (uintptr_t)input, (uintptr_t)first,
+        (uintptr_t)second, (uintptr_t)&split, 16);
+    REQUIRE(pair > 0);
+    // The consumed ready job also owned a reference to the input buffer.
+    linea_gpu_buffer_drop((uintptr_t)input);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)pair, (uintptr_t)input) == -EINVAL);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)pair, (uintptr_t)first) == 0);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)pair, (uintptr_t)second) == 0);
+    const long consumer = linea_gpu_zip_retained_pair((uintptr_t)pair, (uintptr_t)pair, (uintptr_t)first,
+        (uintptr_t)second, (uintptr_t)joined, (uintptr_t)&binary, 16);
+    REQUIRE(consumer > 0);
+    lock_state();
+    state.fence_allowed[ID(((struct gpu_submission *)(uintptr_t)pair)->recording.fence)] = 1;
+    state.fence_allowed[ID(((struct gpu_submission *)(uintptr_t)consumer)->recording.fence)] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((uintptr_t)consumer) == 0);
+    REQUIRE(linea_gpu_wait((uintptr_t)pair) == 0);
+    linea_gpu_submission_drop((uintptr_t)consumer);
+    linea_gpu_buffer_drop((uintptr_t)first);
+    linea_gpu_buffer_drop((uintptr_t)second);
+    const uint32_t replacement = 42;
+    REQUIRE(linea_gpu_buffer_write((uintptr_t)second, &replacement, sizeof(replacement)) == 0);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)pair, (uintptr_t)second) == -EINVAL);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)pair, (uintptr_t)first) == 0);
+    linea_gpu_submission_drop((uintptr_t)pair);
+    linea_gpu_buffer_drop((uintptr_t)first);
+    linea_gpu_submission_drop((uintptr_t)pair);
+    linea_gpu_buffer_drop((uintptr_t)joined);
+    owners(d, input, first, second);
+    clean();
+}
+
+static void empty_axis_reduce_preserves_pending_failure(int retained) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
+    const uint64_t source[] = {2, 0};
+    for (unsigned seed_output = 0; seed_output <= 1; ++seed_output) {
+        reset();
+        state.selective_completion = 1;
+        const long d = device(), input = buffer(d), mapped = buffer(d);
+        const long empty = linea_gpu_buffer_new((unsigned long)d, 0);
+        const long output = linea_gpu_buffer_new((unsigned long)d, seed_output ? 8 : 0);
+        REQUIRE(empty > 0 && output > 0);
+        const long first = linea_gpu_map((unsigned long)input, (unsigned long)mapped, (uintptr_t)&unary, 16);
+        REQUIRE(first > 0);
+        const unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+        const long skipped = linea_gpu_map_after((unsigned long)first, (unsigned long)mapped,
+                (unsigned long)empty, (uintptr_t)&unary, 0, 0, 0);
+        REQUIRE(skipped > 0);
+        const uint64_t kept[] = {2, seed_output};
+        const long folded = (retained ? linea_gpu_reduce_axes_retained : linea_gpu_reduce_axes_after)((unsigned long)skipped, (unsigned long)empty, (unsigned long)output,
+                (uintptr_t)&binary, (uintptr_t)source, (uintptr_t)kept, 2, 0, 0);
+        REQUIRE(folded > 0);
+        linea_gpu_buffer_drop((unsigned long)mapped);
+        linea_gpu_buffer_drop((unsigned long)empty);
+
+        lock_state();
+        REQUIRE(state.queue_submits == (seed_output ? 2 : 1) && state.thread_calls == (retained ? 2 : 1));
+        if (seed_output) {
+            const unsigned after = ID(((struct gpu_submission *)(uintptr_t)folded)->recording.fence);
+            if (!retained) REQUIRE(!state.fence_entered[after]);
+            state.fence_allowed[after] = 1;
+        }
+        state.fence_results[before] = VK_ERROR_DEVICE_LOST;
+        state.fence_allowed[before] = 1;
+        changed();
+        unlock_state();
+        REQUIRE(linea_gpu_wait((unsigned long)folded) == -EIO);
+        linea_gpu_submission_drop((unsigned long)folded);
+        owners(d, input, output, 0);
+        clean();
+    }
+}
+
+/* A saved left input can precede the right input on the very same
+ * chain. An advancing join in that order would deadlock. */
+static void retained_pair_reads_earlier_left(void) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
+    reset();
+    state.selective_completion = 1;
+    const long d = device(), input = buffer(d), a = buffer(d), b = buffer(d), out = buffer(d);
+    const long first = linea_gpu_map((uintptr_t)input, (uintptr_t)a, (uintptr_t)&unary, 1);
+    REQUIRE(first > 0);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)first, (uintptr_t)a) == 0);
+    const unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+    const long second = linea_gpu_map_after((uintptr_t)first, (uintptr_t)a, (uintptr_t)b, (uintptr_t)&unary, 1, 0, 0);
+    REQUIRE(second > 0);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)second, (uintptr_t)b) == 0);
+    const unsigned after = ID(((struct gpu_submission *)(uintptr_t)second)->recording.fence);
+    const long branch = linea_gpu_zip_retained_pair((uintptr_t)first, (uintptr_t)second, (uintptr_t)a,
+                                                    (uintptr_t)b, (uintptr_t)out, (uintptr_t)&binary, 1);
+    REQUIRE(branch > 0);
+    const unsigned joined = ID(((struct gpu_submission *)(uintptr_t)branch)->recording.fence);
+    linea_gpu_buffer_drop((uintptr_t)a);
+    linea_gpu_buffer_drop((uintptr_t)a);
+    linea_gpu_buffer_drop((uintptr_t)b);
+    lock_state();
+    state.fence_results[after] = VK_ERROR_DEVICE_LOST;
+    state.fence_allowed[before] = state.fence_allowed[after] = state.fence_allowed[joined] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((uintptr_t)branch) == -EIO);
+    linea_gpu_submission_drop((uintptr_t)branch);
+    linea_gpu_submission_drop((uintptr_t)second);
+    owners(d, input, b, out);
+    clean();
+}
+
+static void retained_pair_leaves_the_producer_available(int loss, int mode) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
+    reset();
+    state.selective_completion = 1;
+    const long d = device(), table = buffer(d), saved = buffer(d), derived = buffer(d), result = buffer(d);
+    const long first = linea_gpu_map((uintptr_t)table, (uintptr_t)saved, (uintptr_t)&unary, 1);
+    REQUIRE(first > 0);
+    const unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)first, (uintptr_t)saved) == 0);
+    REQUIRE(linea_gpu_submission_retain_output((uintptr_t)first, (uintptr_t)saved) == 0);
+    REQUIRE(linea_gpu_zip_retained_pair((uintptr_t)first, (uintptr_t)first, (uintptr_t)table, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1) == -EINVAL);
+    REQUIRE(linea_gpu_zip_retained_pair((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)table, (uintptr_t)result, (uintptr_t)&binary, 1) == -EINVAL);
+    long branch;
+    if (mode == 3 || mode == 4) {
+        const unsigned uniform_count = (unsigned)mode - 1;
+        const struct linea_gpu_kernel scaled = {image_words, sizeof(image_words),
+            uniform_count == 2 ? LINEA_GPU_KERNEL_ZIP_UNIFORM_PAIR : LINEA_GPU_KERNEL_ZIP_UNIFORM_TRIPLE};
+        const unsigned long first_bits = UINT32_C(0x3f800000), remaining = UINT32_C(0x80000000);
+        REQUIRE(linea_gpu_zip_uniforms_join((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)saved,
+            (uintptr_t)result, (uintptr_t)&scaled, 1, uniform_count, first_bits, remaining, 2) == -EINVAL);
+        branch = linea_gpu_zip_uniforms_join((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)saved,
+            (uintptr_t)result, (uintptr_t)&scaled, 1, uniform_count, first_bits, remaining, 1);
+        REQUIRE(state.push_bytes == 16 && state.push_words[0] == 1 && state.push_words[1] == first_bits && state.push_words[2] == remaining);
+    } else if (mode == 2) {
+        REQUIRE(linea_gpu_zip_columns_join((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1, 0, 1) == -EINVAL);
+        REQUIRE(linea_gpu_zip_columns_join((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1, 2, 1) == -EINVAL);
+        REQUIRE(linea_gpu_zip_columns_join((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1, 1, 2) == -EINVAL);
+        branch = linea_gpu_zip_columns_join((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1, 1, 1);
+    } else if (mode == 1) {
+        branch = linea_gpu_zip_rows_retained_pair((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1, 1);
+    } else {
+        branch = linea_gpu_zip_retained_pair((uintptr_t)first, (uintptr_t)first, (uintptr_t)saved, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1);
+    }
+    REQUIRE(branch > 0);
+    const unsigned joined = ID(((struct gpu_submission *)(uintptr_t)branch)->recording.fence);
+    const long second = linea_gpu_map_after((uintptr_t)first, (uintptr_t)saved, (uintptr_t)derived, (uintptr_t)&unary, 1, 0, 0);
+    REQUIRE(second > 0);
+    const unsigned after = ID(((struct gpu_submission *)(uintptr_t)second)->recording.fence);
+    for (unsigned i = 0; i < 3; ++i) linea_gpu_buffer_drop((uintptr_t)saved);
+    lock_state();
+    REQUIRE(state.queue_submits == 3);
+    if (loss) state.fence_results[before] = VK_ERROR_DEVICE_LOST;
+    state.fence_allowed[before] = state.fence_allowed[after] = state.fence_allowed[joined] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((uintptr_t)branch) == (loss ? -EIO : 0));
+    REQUIRE(linea_gpu_wait((uintptr_t)second) == (loss ? -EIO : 0));
+    linea_gpu_submission_drop((uintptr_t)branch);
+    linea_gpu_submission_drop((uintptr_t)second);
+    owners(d, table, derived, result);
+    clean();
+}
+
+static void saved_result_feeds_a_later_stage_on_the_same_worker(int mode) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
+    reset();
+    state.selective_completion = 1;
+    const long d = device(), table = buffer(d), saved = buffer(d), derived = buffer(d), result = buffer(d);
+
+    const long first = linea_gpu_map((unsigned long)table, (unsigned long)saved, (uintptr_t)&unary, 1);
+    REQUIRE(first > 0);
+    const unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+    REQUIRE(linea_gpu_submission_retain_output((unsigned long)first, (unsigned long)table) == -EINVAL);
+    REQUIRE(linea_gpu_submission_retain_output((unsigned long)first, (unsigned long)saved) == 0);
+    REQUIRE(linea_gpu_zip_join((unsigned long)first, (unsigned long)first, (unsigned long)saved,
+                               (unsigned long)saved, (unsigned long)result, (uintptr_t)&binary, 1) == -EINVAL);
+
+    const long second = linea_gpu_map_after((unsigned long)first, (unsigned long)saved,
+                                            (unsigned long)derived, (uintptr_t)&unary, 1, 0, 0);
+    REQUIRE(second > 0);
+    const unsigned after = ID(((struct gpu_submission *)(uintptr_t)second)->recording.fence);
+    linea_gpu_buffer_drop((unsigned long)saved);
+    REQUIRE(linea_gpu_zip_join((unsigned long)first, (unsigned long)second, (unsigned long)saved,
+                               (unsigned long)derived, (unsigned long)result, (uintptr_t)&binary, 1) == -EINVAL);
+    long third;
+    if (mode == 2) {
+        REQUIRE(linea_gpu_zip_rows_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1, 0) == -EINVAL);
+        REQUIRE(linea_gpu_zip_rows_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 3, 2) == -EINVAL);
+        REQUIRE(linea_gpu_zip_rows_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 0, ULONG_MAX) == -EINVAL);
+        REQUIRE(linea_gpu_zip_rows_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, UINT32_MAX, 1) == -EINVAL);
+        third = linea_gpu_zip_rows_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived, (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1, 1);
+        REQUIRE(state.push_bytes == 8 && state.push_words[0] == 1 && state.push_words[1] == 1);
+    } else if (mode == 3 || mode == 4) {
+        const unsigned uniform_count = (unsigned)mode - 1;
+        const struct linea_gpu_kernel scaled = {image_words, sizeof(image_words),
+            uniform_count == 2 ? LINEA_GPU_KERNEL_ZIP_UNIFORM_PAIR : LINEA_GPU_KERNEL_ZIP_UNIFORM_TRIPLE};
+        const unsigned long first_bits = UINT32_C(0x80000000), second_bits = UINT32_C(0x3e800000), third_bits = UINT32_C(0x7fc00000);
+        const unsigned long remaining = second_bits | (uniform_count == 3 ? third_bits << 32 : 0);
+        REQUIRE(linea_gpu_zip_uniform_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived,
+            (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&scaled, 1, first_bits) == -EINVAL);
+        REQUIRE(linea_gpu_zip_uniforms_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived,
+            (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&scaled, 1, 5 - uniform_count, first_bits, remaining, 0) == -EINVAL);
+        REQUIRE(linea_gpu_zip_uniforms_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived,
+            (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&scaled, 1, uniform_count, ULONG_MAX, remaining, 0) == -EINVAL);
+        third = linea_gpu_zip_uniforms_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived,
+            (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&scaled, 1, uniform_count, first_bits, remaining, 0);
+        REQUIRE(state.push_bytes == 16 && state.push_words[0] == 1 &&
+            state.push_words[1] == first_bits && state.push_words[2] == second_bits);
+        REQUIRE(state.push_words[3] == (uniform_count == 3 ? third_bits : 0));
+    } else if (mode == 1) {
+        const struct linea_gpu_kernel scaled = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_ZIP_UNIFORM};
+        const unsigned long bits = UINT32_C(0x80000000);
+        REQUIRE(linea_gpu_zip_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived,
+            (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&scaled, 1) == -EINVAL);
+        REQUIRE(linea_gpu_zip_uniform_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived,
+            (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&binary, 1, bits) == -EINVAL);
+        REQUIRE(linea_gpu_zip_uniform_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived,
+            (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&scaled, 1, ULONG_MAX) == -EINVAL);
+        third = linea_gpu_zip_uniform_join((uintptr_t)second, (uintptr_t)first, (uintptr_t)derived,
+            (uintptr_t)saved, (uintptr_t)result, (uintptr_t)&scaled, 1, bits);
+        REQUIRE(state.push_bytes == 8 && state.push_words[0] == 1 && state.push_words[1] == bits);
+    } else {
+        third = linea_gpu_zip_join((unsigned long)second, (unsigned long)first, (unsigned long)derived,
+                                    (unsigned long)saved, (unsigned long)result, (uintptr_t)&binary, 1);
+    }
+    REQUIRE(third > 0);
+    const unsigned joined = ID(((struct gpu_submission *)(uintptr_t)third)->recording.fence);
+    linea_gpu_buffer_drop((unsigned long)derived);
+    linea_gpu_buffer_drop((unsigned long)saved);
+
+    lock_state();
+    REQUIRE(state.queue_submits == 3 && state.thread_calls == 1);
+    REQUIRE(!state.fence_entered[after] && !state.fence_entered[joined]);
+    state.fence_allowed[before] = state.fence_allowed[after] = state.fence_allowed[joined] = 1;
+    changed();
+    unlock_state();
+
+    REQUIRE(linea_gpu_wait((unsigned long)third) == 0);
+    linea_gpu_submission_drop((unsigned long)third);
+    owners(d, table, result, 0);
+    clean();
 }
 
 static uint64_t dependent_test_time(void) {
@@ -4309,7 +6873,7 @@ static void *acquire_ordered_credit(void *context) {
         state.older_credit_caller = pthread_self();
         unlock_state();
     }
-    const enum gpu_credit credit = submission_acquire_credit(request->device, request->head);
+    const enum gpu_credit credit = submission_acquire_credit(request->device, request->head, NULL);
     REQUIRE(credit == shared_credit);
     lock_state();
     REQUIRE(state.admission_count < 2);
@@ -4339,7 +6903,7 @@ static void submission_credits_prevent_overtaking(void) {
         unlock_state();
     }
 
-    const enum gpu_credit reserve = submission_acquire_credit(d, NULL);
+    const enum gpu_credit reserve = submission_acquire_credit(d, NULL, NULL);
     REQUIRE(reserve == reserved_credit);
     submission_return_credit(d, NULL, shared_credit);
     const struct timespec end = deadline();
@@ -4895,7 +7459,7 @@ static void host_transfer_device_loss(void) {
         REQUIRE(work.result == -EIO && work.word == UINT32_C(0xdecafbad));
         REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
         REQUIRE(pthread_mutex_lock(&dev->references_lock) == 0);
-        REQUIRE(atomic_load(&dev->terminal) && !dev->idle_worker && !dev->idle_recordings[0].fence);
+        REQUIRE(atomic_load(&dev->terminal) && !dev->idle_worker_count && !dev->idle_recordings[0].fence);
         REQUIRE(pthread_mutex_unlock(&dev->references_lock) == 0);
         REQUIRE(linea_gpu_buffer_new((unsigned long)d, 64) == -EIO);
         REQUIRE(linea_gpu_submit((unsigned long)input, (unsigned long)output,
@@ -4910,21 +7474,70 @@ static void evict_in_flight_pipeline(void) {
     reset();
     state.allow_completion = 0;
     long d = device(), a = buffer(d), b = buffer(d);
-    unsigned long jobs[pipeline_cache_slots + 1];
+    /* Keep the in-flight cohort independent of cache capacity. Submitting
+     * an entire cache while fences are blocked can exhaust device credits. */
+    unsigned long jobs[9];
+    const unsigned count = sizeof(jobs) / sizeof(jobs[0]);
     uint32_t words[5];
     memcpy(words, image_words, sizeof(words));
-    for (unsigned i = 0; i <= pipeline_cache_slots; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         ++words[3];
         long job = linea_gpu_submit((unsigned long)a, (unsigned long)b, words, sizeof(words), 1);
         REQUIRE(job > 0);
         jobs[i] = (unsigned long)job;
     }
+    struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+    struct gpu_pipeline *first = ((struct gpu_submission *)(uintptr_t)jobs[0])->kernel;
+    REQUIRE(first != NULL);
+    /* Cycle through distinct images at the same address, then revisit
+     * the original image. Reuse must not consume a replacement slot. */
+    for (unsigned i = count; i < pipeline_cache_slots; ++i) {
+        ++words[3];
+        struct gpu_pipeline *p = NULL;
+        REQUIRE(acquire_pipeline(dev, words, sizeof(words), first->entry, &p) == VK_SUCCESS);
+        pipeline_release(dev, p);
+    }
+    struct gpu_pipeline *hit = NULL;
+    REQUIRE(acquire_pipeline(dev, first->image, first->image_bytes, first->entry, &hit) == VK_SUCCESS);
+    REQUIRE(hit == first);
+    pipeline_release(dev, hit);
+    ++words[3];
+    struct gpu_pipeline *extra = NULL;
+    REQUIRE(acquire_pipeline(dev, words, sizeof(words), first->entry, &extra) == VK_SUCCESS);
+    pipeline_release(dev, extra);
+    REQUIRE(pthread_mutex_lock(&dev->pipeline_lock) == 0);
+    REQUIRE(!find_pipeline(dev, first->image, first->image_bytes, first->entry));
+    REQUIRE(pthread_mutex_unlock(&dev->pipeline_lock) == 0);
     owners(d, a, b, 0);
     release_completion();
-    for (unsigned i = 0; i <= pipeline_cache_slots; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         REQUIRE(linea_gpu_wait(jobs[i]) == 0);
         linea_gpu_submission_drop(jobs[i]);
     }
+    clean();
+}
+/* A measured mixed workload touches 66 distinct pipelines during an update.
+ * Replaying that working set must retain pipeline identities and calibration
+ * keys instead of rebuilding every entry on each pass. */
+static void mixed_pipeline_working_set_stays_resident(void) {
+    reset();
+    long d = device();
+    struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+    enum { working_set = 66 };
+    unsigned long identities[working_set];
+    uint32_t words[5];
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        memcpy(words, image_words, sizeof(words));
+        for (unsigned i = 0; i < working_set; ++i) {
+            ++words[3];
+            struct gpu_pipeline *pipeline = NULL;
+            REQUIRE(acquire_pipeline(dev, words, sizeof(words), "linea_map", &pipeline) == VK_SUCCESS);
+            if (!pass) identities[i] = pipeline->identity;
+            else REQUIRE(pipeline->identity == identities[i]);
+            pipeline_release(dev, pipeline);
+        }
+    }
+    linea_gpu_close((unsigned long)d);
     clean();
 }
 /* Each argument occurrence owns a pin, including repeated read inputs. */
@@ -5189,7 +7802,274 @@ static void reuse_stress(void) {
     }
 }
 
+static char observed_command_name[128];
+static VkResult command_name_result;
+static unsigned command_name_calls;
+static VKAPI_ATTR VkResult VKAPI_CALL observe_command_name(VkDevice device, const VkDebugUtilsObjectNameInfoEXT *info) {
+    REQUIRE(device == HANDLE(VkDevice, 4));
+    REQUIRE(info->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT);
+    REQUIRE(info->objectType == VK_OBJECT_TYPE_COMMAND_BUFFER);
+    REQUIRE(info->objectHandle == 9);
+    REQUIRE(info->pObjectName != NULL);
+    ++command_name_calls;
+    REQUIRE(snprintf(observed_command_name, sizeof(observed_command_name), "%s", info->pObjectName) < (int)sizeof(observed_command_name));
+    return command_name_result;
+}
+
+static void profile_device_identity_records(int native, int conflict) {
+    reset();
+    char path[] = "/tmp/linea-profile-device-XXXXXX";
+    const int descriptor = mkstemp(path);
+    REQUIRE(descriptor >= 0 && close(descriptor) == 0 && unlink(path) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_CAPACITY", "4", 1) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_TIMESTAMPS", "0", 1) == 0);
+    REQUIRE(setenv("LINEA_GPU_BACKEND", native ? "metal" : "vulkan", 1) == 0);
+    if (!native) REQUIRE(setenv("LINEA_PROFILE_STORAGE_INTERVALS", "1", 1) == 0);
+    REQUIRE(linea_profile_open(path, 1, "[]") == 0);
+    const long owner = device();
+    const struct gpu_device *opened = (const struct gpu_device *)(uintptr_t)owner;
+    REQUIRE(opened->profile_identity == 1);
+    REQUIRE(linea_gpu_execution_identity((unsigned long)owner, 0) == (native ? 1u : 0u));
+    REQUIRE(linea_gpu_execution_identity((unsigned long)owner, 3) == (native ? UINT64_C(0x123456789abcdef0) : UINT64_C(0x4242424242424242)));
+    REQUIRE(linea_gpu_execution_identity((unsigned long)owner, 4) == (native ? 0 : UINT64_C(0x4242424242424242)));
+    if (!native) profile_device_metal(opened->profile_identity, UINT64_C(0x123456789abcdef0), "mock Metal");
+    if (conflict) {
+        const struct profile_device_identity duplicate = { .device = opened->profile_identity };
+        profile_device_record(&duplicate);
+        profile_device_metal(opened->profile_identity, UINT64_C(0x123456789abcdeff), "different device");
+    }
+    const long input = buffer(owner);
+    const long result = linea_gpu_result_buffer_sized_like((unsigned long)input, 64);
+    REQUIRE(result > 0);
+    uint64_t observation[13] = { 17 };
+    const uint32_t sent[2] = { 7, 11 };
+    uint32_t received = 0;
+    REQUIRE(linea_gpu_buffer_write((unsigned long)input, sent, sizeof(sent)) == 0);
+    REQUIRE(linea_gpu_buffer_read((unsigned long)input, &received, sizeof(received)) == 0);
+    REQUIRE(received == sent[0]);
+    REQUIRE(linea_gpu_buffer_read((unsigned long)input, &received, 0) == 0);
+    REQUIRE(linea_gpu_buffer_read((unsigned long)input, &received, 65) == -EINVAL);
+    if (!native) {
+        REQUIRE(linea_gpu_storage_observation((unsigned long)owner, 0, 13) == -EINVAL);
+        REQUIRE(linea_gpu_storage_observation((unsigned long)owner, (uintptr_t)observation + 1, 13) == -EINVAL);
+        REQUIRE(observation[0] == 17);
+        REQUIRE(linea_gpu_storage_observation((unsigned long)owner, (uintptr_t)observation, 12) < 0);
+        REQUIRE(linea_gpu_storage_observation((unsigned long)owner, (uintptr_t)observation, 13) == 0);
+        REQUIRE(observation[1] == 512 && observation[2] == 512 && observation[3] == 512 && observation[4] == 512 && observation[5] == 2 && observation[10] == 0);
+    }
+    linea_gpu_buffer_drop((unsigned long)result);
+    if (!native) {
+        REQUIRE(linea_gpu_storage_observation((unsigned long)owner, (uintptr_t)observation, 13) == 0);
+        REQUIRE(observation[1] == 512 && observation[2] == 256 && observation[4] == 512);
+        REQUIRE(linea_gpu_storage_observation((unsigned long)owner, (uintptr_t)observation, 13) == 0);
+        REQUIRE(observation[2] == 256 && observation[4] == 256);
+    }
+    const long reused = linea_gpu_result_buffer_sized_like((unsigned long)input, 64);
+    REQUIRE(reused == result);
+    linea_gpu_buffer_drop((unsigned long)reused);
+    linea_gpu_buffer_drop((unsigned long)input);
+    linea_gpu_close((unsigned long)owner);
+    REQUIRE(linea_profile_close() == 0);
+    FILE *file = fopen(path, "r");
+    char json[8192];
+    REQUIRE(file);
+    const size_t bytes = fread(json, 1, sizeof(json) - 1, file);
+    REQUIRE(!ferror(file) && feof(file) && fclose(file) == 0 && unlink(path) == 0);
+    json[bytes] = 0;
+    REQUIRE(strstr(json, "\"gpu_devices\":[{\"device_id\":1,"));
+    REQUIRE(strstr(json, "\"metal_registry_id\":\"123456789abcdef0\""));
+    REQUIRE(strstr(json, "\"metal_name\":\"mock Metal\""));
+    REQUIRE(strstr(json, conflict ? "\"dropped_events\":2" : "\"dropped_events\":0"));
+    REQUIRE(strstr(json, "\"storage\":{\"complete\":true"));
+    REQUIRE(strstr(json, "\"allocated_bytes\":\"0\",\"live_bytes\":\"0\""));
+    REQUIRE(strstr(json, native ? "\"peak_allocated_bytes\":\"128\",\"peak_live_bytes\":\"128\"" : "\"peak_allocated_bytes\":\"512\",\"peak_live_bytes\":\"512\""));
+    REQUIRE(strstr(json, "\"allocations\":\"2\",\"reuses\":\"1\""));
+    REQUIRE(strstr(json, native ? "\"reused_bytes\":\"64\"" : "\"reused_bytes\":\"256\""));
+    REQUIRE(strstr(json, "\"host_access\":{\"reads\":\"1\",\"read_bytes\":\"4\",\"writes\":\"1\",\"write_bytes\":\"8\"}"));
+    if (native) {
+        REQUIRE(strstr(json, "\"backend\":\"metal\""));
+        REQUIRE(strstr(json, "\"name\":\"mock Metal\""));
+    } else {
+        REQUIRE(strstr(json, "\"backend\":\"vulkan\""));
+        REQUIRE(strstr(json, "\"vulkan_uuid\":\"42424242424242424242424242424242\""));
+        REQUIRE(strstr(json, "\"vulkan_physical_count\":1"));
+        REQUIRE(strstr(json, "\"vulkan_vendor_id\":4203"));
+    }
+    REQUIRE(unsetenv("LINEA_PROFILE_CAPACITY") == 0);
+    REQUIRE(unsetenv("LINEA_PROFILE_TIMESTAMPS") == 0);
+    REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+    REQUIRE(unsetenv("LINEA_PROFILE_STORAGE_INTERVALS") == 0);
+    clean();
+}
+
+static void *profile_summary_worker(void *context) {
+    const unsigned long identity = *(const unsigned long *)context;
+    const char *entries[] = {
+        "linea_matmul_classify_accelerated", "linea_mps_matrix_product", "linea_batched_matmul",
+        "linea_matmul_rows", "linea_batched_matmul_seeded", "linea_uniform",
+    };
+    for (unsigned i = 0; i < 250; ++i) {
+        const unsigned long outer = linea_profile_begin("host.lin", "main", "outer", 1, 1, 1);
+        const unsigned long inner = linea_profile_begin("host.lin", "outer", "inner", 2, 1, 2);
+        REQUIRE(outer == 0 && inner == 0 && profile_source_capture().call_id == 0);
+        for (unsigned stage = 0; stage < sizeof(entries) / sizeof(entries[0]); ++stage) {
+            const struct profile_gpu_event event = { .device = identity, .entry = entries[stage],
+                .classifier_outcome = stage >= 3 ? -1 : (int)(i % 2) };
+            profile_gpu_record(&event);
+        }
+        linea_profile_end(inner, "host.lin", "outer", "inner", 2, 1, 2);
+        linea_profile_end(outer, "host.lin", "main", "outer", 1, 1, 1);
+    }
+    return NULL;
+}
+
+static void profile_provider_summary_bounded(void) {
+    reset();
+    char path[] = "/tmp/linea-profile-summary-XXXXXX";
+    const int descriptor = mkstemp(path);
+    REQUIRE(descriptor >= 0 && close(descriptor) == 0 && unlink(path) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_RUNTIME_SUMMARY", path, 1) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_CAPACITY", "1", 1) == 0);
+    REQUIRE(setenv("LINEA_GPU_BACKEND", "metal", 1) == 0);
+    const long owner = device();
+    struct gpu_device *opened = (struct gpu_device *)(uintptr_t)owner;
+    REQUIRE(profile_gpu_enabled() && !profile_timestamps_enabled() && profile_classifier_enabled());
+    pthread_t workers[4];
+    unsigned long identity = opened->profile_identity;
+    for (unsigned i = 0; i < 4; ++i)
+        REQUIRE(pthread_create(&workers[i], NULL, profile_summary_worker, &identity) == 0);
+    for (unsigned i = 0; i < 4; ++i) REQUIRE(pthread_join(workers[i], NULL) == 0);
+    const struct profile_gpu_event missing = { .device = opened->profile_identity + 1, .entry = "linea_mps_matrix_product", .classifier_outcome = 1 };
+    profile_gpu_record(&missing);
+    linea_gpu_close((unsigned long)owner);
+    REQUIRE(linea_profile_close() == 0);
+    FILE *file = fopen(path, "r");
+    REQUIRE(file != NULL);
+    char json[16384];
+    const size_t bytes = fread(json, 1, sizeof(json) - 1, file);
+    REQUIRE(!ferror(file) && feof(file) && fclose(file) == 0 && unlink(path) == 0);
+    json[bytes] = 0;
+    REQUIRE(strstr(json, "\"runtime_summary_only\":true"));
+    REQUIRE(strstr(json, "\"observed_events\":\"6000\""));
+    REQUIRE(strstr(json, "\"row_product\":{\"unknown\":\"1000\",\"rejected\":\"0\",\"admitted\":\"0\"}"));
+    REQUIRE(strstr(json, "\"seeded_product\":{\"unknown\":\"1000\",\"rejected\":\"0\",\"admitted\":\"0\"}"));
+    REQUIRE(strstr(json, "\"mps_product\":{\"unknown\":\"0\",\"rejected\":\"500\",\"admitted\":\"500\"}"));
+    REQUIRE(strstr(json, "\"dropped_events\":1"));
+    REQUIRE(!strstr(json, "\"cat\":\"gpu.metal.command\""));
+    REQUIRE(!strstr(json, "host.lin"));
+    REQUIRE(unsetenv("LINEA_PROFILE_RUNTIME_SUMMARY") == 0);
+    REQUIRE(unsetenv("LINEA_PROFILE_CAPACITY") == 0);
+    REQUIRE(unsetenv("LINEA_GPU_BACKEND") == 0);
+    char full_path[] = "/tmp/linea-profile-after-summary-XXXXXX";
+    const int full_fd = mkstemp(full_path);
+    REQUIRE(full_fd >= 0 && close(full_fd) == 0 && unlink(full_path) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_CAPACITY", "4", 1) == 0);
+    REQUIRE(linea_profile_open(full_path, 0, "[]") == 0);
+    const unsigned long outer = linea_profile_begin("host.lin", "main", "outer", 1, 1, 1);
+    const unsigned long inner = linea_profile_begin("host.lin", "outer", "inner", 2, 1, 2);
+    REQUIRE(outer != 0 && inner != 0 && outer != inner);
+    linea_profile_end(inner, "host.lin", "outer", "inner", 2, 1, 2);
+    linea_profile_end(outer, "host.lin", "main", "outer", 1, 1, 1);
+    REQUIRE(linea_profile_close() == 0);
+    file = fopen(full_path, "r");
+    REQUIRE(file != NULL);
+    const size_t full_bytes = fread(json, 1, sizeof(json) - 1, file);
+    REQUIRE(!ferror(file) && feof(file) && fclose(file) == 0 && unlink(full_path) == 0);
+    json[full_bytes] = 0;
+    REQUIRE(strstr(json, "\"runtime_summary_only\":false"));
+    REQUIRE(strstr(json, "\"dropped_events\":0"));
+    REQUIRE(strstr(json, "\"name\":\"outer\"") && strstr(json, "\"name\":\"inner\""));
+    REQUIRE(unsetenv("LINEA_PROFILE_CAPACITY") == 0);
+    clean();
+}
+
+static void profile_directory_relocation(void) {
+    char directory[] = "/tmp/linea-profile-directory-XXXXXX";
+    const int seed = mkstemp(directory);
+    REQUIRE(seed >= 0 && close(seed) == 0 && unlink(directory) == 0);
+    REQUIRE(mkdir(directory, 0700) == 0);
+    char renamed[PATH_MAX], path[PATH_MAX], published[PATH_MAX];
+    REQUIRE(snprintf(renamed, sizeof(renamed), "%s-renamed", directory) < (int)sizeof(renamed));
+    REQUIRE(snprintf(path, sizeof(path), "%s/trace.json", directory) < (int)sizeof(path));
+    REQUIRE(snprintf(published, sizeof(published), "%s/trace.json", renamed) < (int)sizeof(published));
+    REQUIRE(linea_profile_open(path, 0, "[]") == 0);
+    REQUIRE(rename(directory, renamed) == 0);
+    REQUIRE(linea_profile_close() == 0);
+    FILE *file = fopen(published, "r");
+    REQUIRE(file != NULL && fgetc(file) == '{' && fclose(file) == 0);
+    REQUIRE(unlink(published) == 0);
+    // Recreate the original pathname while the second trace is open.
+    // A competing writer in the renamed directory must retain its file.
+    REQUIRE(linea_profile_open(published, 0, "[]") == 0);
+    REQUIRE(rename(renamed, directory) == 0);
+    file = fopen(path, "w");
+    REQUIRE(file != NULL && fputs("sentinel", file) >= 0 && fclose(file) == 0);
+    REQUIRE(linea_profile_close() != 0);
+    file = fopen(path, "r");
+    char text[9] = {0};
+    REQUIRE(file != NULL && fread(text, 1, 8, file) == 8 && fgetc(file) == EOF && fclose(file) == 0);
+    REQUIRE(strcmp(text, "sentinel") == 0);
+    // Removing the directory also proves that no staging entries survived.
+    REQUIRE(unlink(path) == 0 && rmdir(directory) == 0);
+}
+
+static void profile_command_names_follow_submissions(void) {
+    reset();
+    struct gpu_device device = { .logical = HANDLE(VkDevice, 4), .profile_identity = 12 };
+    struct gpu_profile_submission profile = { .identity = 20 };
+    struct gpu_submission submission = { .device = &device, .profile = &profile,
+        .recording = { .command = HANDLE(VkCommandBuffer, 9), .profile_identity = 3 } };
+    command_name_calls = 0;
+    command_name_result = VK_SUCCESS;
+    REQUIRE(profile_name_submission(&submission) == 0);
+    REQUIRE(command_name_calls == 0);
+    device.profile.name_object = observe_command_name;
+    REQUIRE(!profile_labels_enabled());
+    REQUIRE(!profile_name_submission(&submission));
+    REQUIRE(command_name_calls == 0);
+    char path[] = "/tmp/linea-profile-names-XXXXXX";
+    const int descriptor = mkstemp(path);
+    REQUIRE(descriptor >= 0 && close(descriptor) == 0 && unlink(path) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_LABELS", "1", 1) == 0);
+    REQUIRE(setenv("LINEA_PROFILE_CAPACITY", "8", 1) == 0);
+    REQUIRE(linea_profile_open(path, 1, "[]") == 0);
+    profile_record_prepare(&submission);
+    REQUIRE(profile.command_named == 1);
+    REQUIRE(command_name_calls == 1);
+    REQUIRE(strcmp(observed_command_name, "linea-submit-12-20-3") == 0);
+    profile.identity = 21;
+    profile_record_prepare(&submission);
+    REQUIRE(profile.command_named == 1);
+    REQUIRE(command_name_calls == 2);
+    REQUIRE(strcmp(observed_command_name, "linea-submit-12-21-3") == 0);
+    /* A split logical submission records multiple physical buffers. A
+     * later failed naming call must not alter the earlier stage's identity. */
+    const struct gpu_pipeline pipeline = { .entry = "linea_matmul_classify_accelerated", .profile_identity = 42 };
+    const uint32_t push[] = {1, 1, 1, 1};
+    profile_dispatch_begin(&submission, &pipeline, push, sizeof(push), 1, 1, 64, 0);
+    REQUIRE(profile.stages[0].command_named == 1 && profile.stages[0].command == 3);
+    command_name_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    submission.recording.profile_identity = 4;
+    profile.command_named = profile_name_submission(&submission);
+    profile_dispatch_begin(&submission, &pipeline, push, sizeof(push), 1, 1, 64, 1);
+    REQUIRE(profile.command_named == 0);
+    REQUIRE(profile.stages[0].command_named == 1 && profile.stages[0].command == 3);
+    REQUIRE(profile.stages[1].command_named == 0 && profile.stages[1].command == 4);
+    REQUIRE(command_name_calls == 3);
+    submission.profile = NULL;
+    REQUIRE(profile_name_submission(&submission) == 0);
+    REQUIRE(command_name_calls == 3);
+    REQUIRE(linea_profile_close() == 0 && unlink(path) == 0);
+    REQUIRE(unsetenv("LINEA_PROFILE_LABELS") == 0 && unsetenv("LINEA_PROFILE_CAPACITY") == 0);
+    clean();
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--scalar-collection")) {
+        resident_range_store_checks_and_retires(); resident_range_store_retains_multiword_producer(); scalar_collection_retains_private_slots(); scalar_collection_reads_advanced_producer(); return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--result-pool")) { result_pool_bounds(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "--worker-pool")) { idle_worker_pool(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--joint-float-controls")) { joint_float_controls(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--dependent-chains")) { long_dependent_chains(1); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--arena-alias")) { arena_alias_pins(); return 0; }
@@ -5221,7 +8101,11 @@ int main(int argc, char **argv) {
     const int stress_only = argc == 2 && !strcmp(argv[1], "--reuse-stress");
     if (!stress_only) fatal_fence_policy(argv[0], 0);
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
+    idle_worker_pool();
+    guarded_matrix_classification_without_fma();
+    overlap_matrix_policy_uses_large_unmeasured_shape();
     fresh_matrix_training();
+    matrix_retains_mixed_shapes();
     matrix_exploration_earns_setup();
     matrix_screens_unrecoverable_exploration_cost();
     matrix_ready_policy_expires_on_observed_change();
@@ -5231,6 +8115,7 @@ int main(int argc, char **argv) {
     matrix_rejection_does_not_train_shape();
     matrix_training_recovers_after_rejections();
     matrix_planning();
+    matrix_eviction_during_preparation();
     matrix_evidence_across_submissions();
     calibrated_workgroup_width();
     workgroup_screens_unrecoverable_preparation();
@@ -5285,24 +8170,80 @@ int main(int argc, char **argv) {
     scratch_pool_does_not_keep_device_alive();
     map_batch_rejection_preserves_predecessor();
     device_recording_backpressure();
+#if defined(__APPLE__)
+    interop_admission_failures();
+#endif
     long_dependent_chains(0);
+    mixed_pipeline_working_set_stays_resident();
     reuse_stress();
     if (!stress_only) {
-        float_images(); fma_images(); wide_images(); wide_dispatch(); joint_float_controls(); empty_wide_arena(); classified_matrix();
+        float_images(); fma_images(); wide_images(); wide_dispatch(); joint_float_controls(); empty_wide_arena(); classified_matrix(); mixed_metal_retirement(); native_float32_selection(); native_shared_zip_retirement(); native_dependent_zip_retirement(); native_uniform_map_group_retirement(); native_uniform_zip_program_retirement(); native_axis_reduction_selection(); native_medium_matrix_padding(); native_automatic_matrix_provider(); forced_mps_unavailable(); native_matrix_retirement();
+        explicit_backend_selection();
         pipeline_reuse();
         result_buffer_reuse();
+        result_pool_sizes(); ordinary_allocations_preserve_private_results();
+        result_pool_bounds(); result_pool_pressure();
         pending_result_buffer();
         system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown();
         arena_submission_paths(); arena_alias_pins(); loader_policy(); loader_api_version(); constructors(); dispatch_failures();
+        profile_device_identity_records(0, 0);
+        profile_device_identity_records(1, 0);
+        profile_device_identity_records(1, 1);
+        profile_provider_summary_bounded();
+        profile_directory_relocation();
+        profile_command_names_follow_submissions();
         transfers(); boolean_transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
-        strided_copy_checks_geometry_before_dispatch(); axis_reduce_checks_geometry_before_dispatch(); gather_checks_rows_before_staging();
-        scatter_stages_row_groups_and_accepts_pending_updates();
+        strided_copy_checks_geometry_before_dispatch();
+        resident_range_store_checks_and_retires();
+        resident_range_store_retains_multiword_producer();
+        scalar_collection_retains_private_slots();
+        scalar_collection_reads_advanced_producer();
+        axis_regular_geometry_preserves_order(); axis_reduce_checks_geometry_before_dispatch(); gather_checks_rows_before_staging();
+        broadcast_preserves_pending_dependencies(0);
+        broadcast_preserves_pending_dependencies(1);
+        gather_can_follow_a_pending_producer(0);
+        gather_can_follow_a_pending_producer(1);
+        compensated_axis_dispatch_failures();
+        axis_reduce_can_follow_a_pending_map(0);
+        axis_reduce_can_follow_a_pending_map(1);
+        axis_reduce_can_follow_a_pending_map(2);
+        indexed_columns_pin_labels_and_reject_wrong_shapes();
+        ready_tensor_owns_a_reference_without_a_dispatch();
+        retained_fold_leaves_the_original_chain_available(0);
+        retained_fold_leaves_the_original_chain_available(1);
+        split_map_owns_two_distinct_generations();
+        empty_axis_reduce_preserves_pending_failure(0);
+        empty_axis_reduce_preserves_pending_failure(1);
+        retained_pair_reads_earlier_left();
+        retained_pair_leaves_the_producer_available(0, 0);
+        retained_pair_leaves_the_producer_available(1, 0);
+        retained_pair_leaves_the_producer_available(0, 1);
+        retained_pair_leaves_the_producer_available(1, 1);
+        retained_pair_leaves_the_producer_available(0, 2);
+        retained_pair_leaves_the_producer_available(1, 2);
+        retained_pair_leaves_the_producer_available(0, 3);
+        retained_pair_leaves_the_producer_available(1, 3);
+        retained_pair_leaves_the_producer_available(0, 4);
+        retained_pair_leaves_the_producer_available(1, 4);
+        saved_result_feeds_a_later_stage_on_the_same_worker(0);
+        saved_result_feeds_a_later_stage_on_the_same_worker(1);
+        saved_result_feeds_a_later_stage_on_the_same_worker(2);
+        saved_result_feeds_a_later_stage_on_the_same_worker(3);
+        saved_result_feeds_a_later_stage_on_the_same_worker(4);
+        scatter_stages_row_groups_and_accepts_pending_updates(0);
+        scatter_stages_row_groups_and_accepts_pending_updates(1);
+        pending_compaction_settles_every_stage();
+        recursive_scan_settles_every_stage();
+        recursive_scan_propagates_intermediate_failure();
+        scan_scratch_reuses_only_retired_storage();
+        scan_and_compaction_reuse_retired_results();
         argmax_checks_geometry_before_dispatch(); argmax_accepts_word_aligned_coordinates();
         axis_sort_checks_geometry_and_scratch();
         top_k_checks_both_outputs();
         top_k_accepts_word_aligned_coordinates();
-        random_uniform_uses_only_output_storage();
+        generate_words_uses_only_output_storage();
         concat_checks_geometry_before_dispatch(); pad_checks_geometry_before_dispatch();
+        queued_regions_retry_failed_admission();
         max_pool_checks_geometry_before_dispatch(); pending_and_aliases();
         single_carrier();
     }

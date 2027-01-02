@@ -1,0 +1,12 @@
+import std.nn
+
+use nn.ModuleSpec
+
+fn main() -> UInt8 {
+    let model = nn.LastStepSpec[3, 2] {}.then(nn.seeded_dense[2, 2]())
+    let trainer = nn.train_model(model, nn.adamw(learning_rate: 0.03).unwrap()).unwrap()
+    let values: [[[Float32; 3]; 2]; 1] = [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]]
+    let batch = nn.sequences(values).unwrap()
+    defer let trained = trainer.fit_batch(batch, nn.class_labels([UInt32(0)]), updates: 1).unwrap()
+    0
+}

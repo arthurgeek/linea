@@ -264,3 +264,48 @@ template impl Inspect where reflect.target: trait, reflect.parameters: excluding
         parameters: (identifier)
         mode: (identifier)
         convention: (convention)))))
+
+
+==================
+Structural product type fold
+==================
+
+template impl PipelineLayout where
+    reflect.target: struct,
+    reflect.components: StageSpec,
+{
+    type Composed = reflect.product.fold[Chain, reflect.component.Type.Built]
+}
+
+---
+
+(source_file
+  (template_impl_block
+    (trait_reference
+      (type_identifier))
+    (template_requirements
+      (template_requirement
+        (reflection_root)
+        (identifier))
+      (template_requirement
+        (reflection_root)
+        (identifier)
+        (bound
+          (trait_reference
+            (type_identifier)))))
+    (associated_type
+      (type_identifier)
+      (settled_ref_type
+        (settled_ref_type
+          (reflection_root)
+          (type_identifier))
+        (type_identifier)
+        (type_arguments
+          (type_identifier)
+          (settled_ref_type
+            (settled_ref_type
+              (settled_ref_type
+                (reflection_root)
+                (type_identifier))
+              (type_identifier))
+            (type_identifier)))))))

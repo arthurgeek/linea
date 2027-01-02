@@ -1,0 +1,248 @@
+import std.mem
+import std.tensor
+import std.testing
+
+/// Initialized parameter values can come from a deterministic random stream,
+/// a constant, or a user-supplied source. The choice is independent of the
+/// shape, canonical name and optimizer group.
+@(copyable, derive(Release))
+pub enum ParameterInitializer {
+    Constant(Float32),
+    Sample(tensor.Initializer),
+}
+
+/// A source produces independent owned values for the requested canonical
+/// leaf. The registry's slot determines stream order, including constants;
+/// tied aliases never request a new source value.
+pub trait ParameterSource: Release {
+    fn values(self: Self, name: Str, shape: [UInt64; 2], initializer: ParameterInitializer, slot: UInt64) -> Result[mem.Vec[Float32, mem.SystemAllocator], TrainingError] where carries()
+}
+
+@(opaque, derive(Release))
+struct SeededParameterSource {
+    key: tensor.RandomKey,
+    first_stream: UInt64,
+}
+
+impl SeededParameterSource {
+    pub fn new(seed: UInt64, first_stream: UInt64 = 0) -> Self {
+        .{ key = tensor.RandomKey.from_seed(seed), first_stream }
+    }
+}
+
+impl ParameterSource for SeededParameterSource {
+    fn values(self: Self, _name: Str, shape: [UInt64; 2], initializer: ParameterInitializer, slot: UInt64) -> Result[mem.Vec[Float32, mem.SystemAllocator], TrainingError] where carries() {
+        match read initializer {
+            Constant(value) => {
+                let count = tensor.element_count(shape) else {
+                    return .Err(.InvalidState)
+                }
+                .Ok(mem.Vec.filled(count, value)?)
+            },
+            Sample(rule) => {
+                if self.first_stream > UInt64(UInt32.max) || slot > UInt64(UInt32.max) - self.first_stream {
+                    return .Err(.InvalidState)
+                }
+                let key = self.key.with_stream(UInt32(self.first_stream + slot))
+                .Ok(rule.sample_values_in(mem.system(), key, shape)?)
+            },
+        }
+    }
+}
+
+/// Construct the schema for loading archived values without sampling
+/// initializers which are about to be overwritten.
+@derive(Release)
+pub struct ZeroParameterSource {}
+
+impl ParameterSource for ZeroParameterSource {
+    fn values(self: Self, _name: Str, shape: [UInt64; 2], _initializer: ParameterInitializer, _slot: UInt64) -> Result[mem.Vec[Float32, mem.SystemAllocator], TrainingError] where carries() {
+        let _ = borrow self
+        let count = tensor.element_count(shape) else {
+            return .Err(.InvalidState)
+        }
+        .Ok(mem.Vec.filled(count, Float32(0.0))?)
+    }
+}
+
+/// A scoped, owned construction path for non-sequential models and runtime
+/// layer counts. Parameter handles can compose ordinary layer constructors.
+/// No separately mutable registry is exposed until finish.
+@(opaque, derive(Release))
+struct ParameterBuilder[S: ParameterSource] {
+    parameters: Parameters,
+    source: S,
+}
+
+impl[S: ParameterSource] ParameterBuilder[S] {
+    pub fn new(sink source: S) -> Self where carries(source) {
+        .{ parameters = Parameters.new(), source }
+    }
+
+    /// Register a relative canonical name and return its owned handle. The
+    /// source cannot mutate the registry, and shape and finiteness are
+    /// checked before publishing either the new handle or its storage.
+    pub fn parameter(inout self: Self, name: Str, shape: [UInt64; 2], group: tensor.ParameterGroup, initializer: ParameterInitializer) -> Result[Parameter, TrainingError] where carries() {
+        register_from_source(&self.parameters, self.source, name, shape, group, initializer)
+    }
+
+    /// Name an existing canonical parameter without consuming a stream.
+    pub fn tie(inout self: Self, name: Str, existing: Parameter) -> Result[Parameter, TrainingError] where carries() {
+        tie_in_scope(&self.parameters, name, existing)
+    }
+
+    /// Within a nested canonical path, build an arbitrary owned component.
+    /// Refusal retires every new registration and alias and restores the
+    /// previous path; successful components retain their ordinary handles.
+    pub fn scoped[T: Owned + Release, F: inout fn(inout builder: ParameterBuilderScope[S]) -> Result[T, TrainingError] where carries()](inout self: Self, name: Str, inout body: F) -> Result[T, TrainingError] where carries() {
+        let registry = mem.replace(&self.parameters, Parameters.new())
+        var scope = ParameterBuilderScope[S] { parameters = registry, source = borrow self.source }
+        let result = &scope.scoped(name, &body)
+        let ParameterBuilderScope { parameters, source: _ } = scope
+        mem.replace(&self.parameters, parameters).release()
+        result
+    }
+
+    pub fn finish(sink self: Self) -> Parameters where carries() {
+        let ParameterBuilder { parameters, source } = self
+        source.release()
+        parameters
+    }
+}
+
+/// Register a relative canonical name and return its owned handle. The
+/// source cannot mutate the registry, and shape and finiteness are
+/// checked before publishing either the new handle or its storage.
+fn register_from_source[S: ParameterSource](inout parameters: Parameters, source: S, name: Str, shape: [UInt64; 2], group: tensor.ParameterGroup, initializer: ParameterInitializer) -> Result[Parameter, TrainingError] where carries() {
+    let count = tensor.element_count(shape) else {
+        return .Err(.InvalidState)
+    }
+    match read initializer {
+        Constant(value) => if !value.is_finite() {
+            return .Err(.Nonfinite)
+        },
+        Sample(_) => (),
+    }
+    defer let canonical = parameters.scoped_name(name)?
+    if !parameters.registration_valid(canonical.view(), shape, count) {
+        return .Err(.Graph(.Shape))
+    }
+    defer let values = source.values(canonical.view(), shape, initializer, parameters.length())?
+    if values.length() != count {
+        return .Err(.InvalidState)
+    }
+    if !state_dict_finite(values.as_slice()) {
+        return .Err(.Nonfinite)
+    }
+    .Ok(&parameters.publish_owned_parameter(canonical, shape, group, values)?)
+}
+
+/// Name an existing canonical parameter without consuming a stream.
+fn tie_in_scope(inout parameters: Parameters, name: Str, existing: Parameter) -> Result[Parameter, TrainingError] where carries() {
+    if parameters.prefix.length() == 0 && name.length() != 0 {
+        return .Ok(&parameters.tie_parameter(name, existing)?)
+    }
+    defer let canonical = parameters.scoped_name(name)?
+    .Ok(&parameters.tie_parameter(canonical.view(), existing)?)
+}
+
+/// The original builder retains its source. Each callback sees only the
+/// registry and a lifetime-bound observation of that immutable source.
+@(opaque, linear)
+struct ParameterBuilderScope[S: ParameterSource] {
+    parameters: Parameters,
+    source: borrow S,
+}
+
+impl[S: ParameterSource] ParameterBuilderScope[S] {
+    /// Register a relative canonical name and return its owned handle. The
+    /// source cannot mutate the registry, and shape and finiteness are
+    /// checked before publishing either the new handle or its storage.
+    pub fn parameter(inout self: Self, name: Str, shape: [UInt64; 2], group: tensor.ParameterGroup, initializer: ParameterInitializer) -> Result[Parameter, TrainingError] where carries() {
+        register_from_source(&self.parameters, *self.source, name, shape, group, initializer)
+    }
+
+    /// Name an existing canonical parameter without consuming a stream.
+    pub fn tie(inout self: Self, name: Str, existing: Parameter) -> Result[Parameter, TrainingError] where carries() {
+        tie_in_scope(&self.parameters, name, existing)
+    }
+
+    /// Within a nested canonical path, build an arbitrary owned component.
+    /// Refusal retires every new registration and alias and restores the
+    /// previous path; successful components retain their ordinary handles.
+    pub fn scoped[T: Owned + Release, F: inout fn(inout builder: ParameterBuilderScope[S]) -> Result[T, TrainingError] where carries()](inout self: Self, name: Str, inout body: F) -> Result[T, TrainingError] where carries() {
+        let before = self.parameters.length()
+        let aliases = self.parameters.aliases.length()
+        let previous = &self.parameters.enter_scope(name)?
+        let result = &body(&self)
+        &self.parameters.prefix.truncate(previous)
+        if result.is_err() {
+            &self.parameters.rollback_registrations(before, aliases)
+        }
+        result
+    }
+}
+
+test "parameter builder preserves scoped names exact leaf streams and tied identities" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let init = tensor.Initializer.normal(0.02).unwrap()
+    let rule = ParameterInitializer.Sample(copy(init))
+    var builder = ParameterBuilder.new(SeededParameterSource.new(1337, first_stream: 2048))
+    var block = inout [group, rule] |inout at: ParameterBuilderScope[SeededParameterSource]| -> Result[Parameter, TrainingError] where carries() {
+        defer let _gain = &at.parameter("gain", [UInt64(1), 2], group, .Constant(1.0))?
+        defer let weight = &at.parameter("weight", [UInt64(2), 2], group, rule)?
+        defer let _alias = &at.tie("shared", weight)?
+        .Ok(weight)
+    }
+    defer let weight = &builder.scoped("layer.0", &block).unwrap()
+    defer let model = builder.finish()
+    testing.assert_eq(model.length(), UInt64(2), "one scoped weight and gain")?
+    testing.assert_eq(weight.name(), "layer.0.weight", "canonical leaf name")?
+    testing.assert_eq(model.find("layer.0.shared"), model.find("layer.0.weight"), "tied leaf slot")?
+    testing.assert_eq(model.values(0).unwrap(), [Float32(1.0), 1.0].as_slice(), "constant gain")?
+    defer let expected = init.sample_values_in(mem.system(), tensor.RandomKey.from_seed(1337).with_stream(2049), [UInt64(2), 2]).unwrap()
+    testing.assert_eq(model.values(1).unwrap(), expected.as_slice(), "constant leaf must consume a stream position")
+}
+
+test "parameter builder restores scoped identities after a refused component" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    let init = tensor.Initializer.normal(0.02).unwrap()
+    let rule = ParameterInitializer.Sample(copy(init))
+    defer var builder = ParameterBuilder.new(SeededParameterSource.new(42, first_stream: 10))
+    defer let existing = &builder.parameter("existing", [UInt64(1), 1], group, .Constant(5.0)).unwrap()
+    var refused = inout [group, rule] |inout at: ParameterBuilderScope[SeededParameterSource]| -> Result[(), TrainingError] where carries() {
+        defer let temporary = &at.parameter("temporary", [UInt64(1), 1], group, rule)?
+        defer let _alias = &at.tie("alias", temporary)?
+        defer let _invalid = &at.parameter("invalid", [UInt64(1), 1], group, .Constant(Float32.from_bits(2143289344)))?
+        .Ok(())
+    }
+    defer let rejected = &builder.scoped("refused", &refused)
+    testing.assert(rejected.is_err(), "nonfinite initializer was accepted")?
+    defer let retry = &builder.parameter("retry", [UInt64(1), 1], group, rule).unwrap()
+    defer let model = builder.finish()
+    testing.assert_eq(model.length(), UInt64(2), "partial component published")?
+    testing.assert(model.find("refused.temporary").is_none() && model.find("refused.alias").is_none(), "refused scope survived")?
+    testing.assert_eq(retry.name(), "retry", "scope was not restored")?
+    testing.assert_eq(model.values(existing.slot).unwrap()[0], Float32(5.0), "prior canonical value changed")?
+    defer let expected = init.sample_values_in(mem.system(), tensor.RandomKey.from_seed(42).with_stream(11), [UInt64(1), 1]).unwrap()
+    testing.assert_eq(model.values(1).unwrap(), expected.as_slice(), "refusal consumed a canonical stream")
+}
+
+@derive(Release)
+struct WrongExtentSource {}
+
+impl ParameterSource for WrongExtentSource {
+    fn values(self: Self, _name: Str, _shape: [UInt64; 2], _initializer: ParameterInitializer, _slot: UInt64) -> Result[mem.Vec[Float32, mem.SystemAllocator], TrainingError] where carries() {
+        let _ = borrow self
+        .Ok(mem.Vec.filled(1, Float32(1.0))?)
+    }
+}
+
+test "parameter builder refuses wrong source extent without publishing storage" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    defer var builder = ParameterBuilder.new(WrongExtentSource {})
+    defer let refused = &builder.parameter("bad", [UInt64(2), 2], group, .Constant(0.0))
+    testing.assert(refused.is_err(), "wrong extent accepted")?
+    defer let model = builder.finish()
+    testing.assert_eq(model.length(), UInt64(0), "wrong extent published a registry entry")
+}

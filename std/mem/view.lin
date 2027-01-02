@@ -1,5 +1,6 @@
 import std.mem
 import std.mem.address
+import std.testing
 
 // A View is a writable run of `len` elements, starting at `at`, that another
 // value owns, such as one side of a vector `Vec.split` lends. It is
@@ -19,6 +20,18 @@ impl[T] View[T] {
 
     pub fn is_empty(self: Self) -> Bool {
         self.len == 0
+    }
+
+    // Lend only the requested elements for the duration of the callback.
+    internal fn with_span[F: inout fn(inout part: View[T])](inout self: Self, start: UInt64, count: UInt64, inout body: F) {
+        if start > self.len || count > self.len - start {
+            panic("view span is out of bounds")
+        }
+        var write = inout [count, inout body] |inout _: View[T], inout suffix: View[T]| {
+            suffix.len = count
+            &body(&suffix)
+        }
+        &self.split(start, &write)
     }
 
     // Lend the prefix and suffix as disjoint mutable views for this call.
@@ -48,4 +61,23 @@ impl[T: Owned] Index[UInt64] for View[T] {
     proj at(inout self: Self, i: UInt64) -> T where carries(self) {
         view_place(self, i)
     }
+}
+
+test "a scoped view lends exactly the requested part of its parent" {
+    let length = UInt64(6)
+    defer var data = mem.Vec.filled(length, UInt64(0)).unwrap()
+    var write = [length] |inout parent: View[UInt64], inout _: View[UInt64]| {
+        var mark = |inout part: View[UInt64]| {
+            testing.assert_eq(part.length(), UInt64(3), "subview length").unwrap()
+            part[0] = 1
+            part[2] = 3
+        }
+        &parent.with_span(2, 3, &mark)
+        var check_empty = |inout part: View[UInt64]| {
+            testing.assert(part.is_empty(), "empty span at the end").unwrap()
+        }
+        &parent.with_span(length, 0, &check_empty)
+    }
+    &data.split(length, &write)
+    testing.assert_eq(data.as_slice(), [UInt64(0), 0, 1, 0, 3, 0].as_slice(), "writes outside the subview")
 }

@@ -44,6 +44,18 @@ fn main() -> UInt8 {
             return 3
         }
     }
+    // Lane three needs an extra Philox block for a full workgroup.
+    for offset in [UInt64(3), 17179869183, UInt64.max] {
+        let shifted = tensor.random_uniform_in(arena.handle(), distinct.with_offset(offset), [UInt64(256)]).unwrap()
+        defer let observed = gpu.download(shifted).unwrap()
+        for i in UInt64(0)..256 {
+            let at = offset % 4 + i
+            let block = distinct.uniform_block(offset / 4 + at / 4)
+            if observed[i].to_bits() != block[at % 4].to_bits() {
+                return 8
+            }
+        }
+    }
     let empty = tensor.random_uniform_in(arena.handle(), baseline, [UInt64.max, 2, 0]).unwrap()
     defer let empty_values = gpu.download(empty).unwrap()
     if empty.dimensions() != [UInt64.max, 2, 0] || empty_values.length() != 0 {

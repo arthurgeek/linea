@@ -1,0 +1,23 @@
+import std.gpu
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let values = [Float32(1000.0), 1001.0, 999.0, 20.0, 20.0, 20.0]
+    defer let input = device.upload(values.as_slice(), [UInt64(2), 3])?
+    defer let probabilities = input.softmax(axis: 1)?
+    defer let mass = probabilities.sum_keep_dims([UInt64(1)])?
+    defer let actual = gpu.download(probabilities)?
+    let expected = [Float64(0.24472847105479764), 0.6652409557748218, 0.09003057317038046, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+    for index in UInt64(0)..expected.length() {
+        if !((Float64(actual[index]) - expected[index]).abs() <= 0.0000002) {
+            return .Ok(1)
+        }
+    }
+    defer let sums = gpu.download(mass)?
+    for index in UInt64(0)..2 {
+        if !((Float64(sums[index]) - 1.0).abs() <= 0.0000002) {
+            return .Ok(2)
+        }
+    }
+    .Ok(0)
+}

@@ -1,0 +1,186 @@
+// Resident feed-forward sublayer and its explicit pullback.
+import std.gpu
+import std.mem
+import std.tensor
+import std.testing
+
+alias OwnedPendingMatrix = gpu.Pending[mem.GpuBuffer, Float32, 2]
+alias SavedMatrix = gpu.PendingInput[mem.GpuBuffer, Float32, 2]
+
+fn identity_f32(value: Float32) -> Float32 {
+    value
+}
+
+fn check_resident_reference[let count: UInt64](actual: mem.Slice[Float32], expected: [Float64; count]) -> Result[(), testing.Failure] where carries() {
+    check_resident_reference_slice(actual, expected.as_slice())
+}
+
+fn check_resident_reference_slice(actual: mem.Slice[Float32], expected: mem.Slice[Float64]) -> Result[(), testing.Failure] where carries() {
+    testing.assert_eq(actual.length(), expected.length(), "the resident computation returned the wrong number of values")?
+    for index in UInt64(0)..expected.length() {
+        testing.assert_close(Float64(actual[index]), expected[index], .Absolute(0.000002), "the resident value differs from the independent reference")?
+    }
+    .Ok(())
+}
+
+@linear
+pub struct QueuedFeedForward {
+    output: OwnedPendingMatrix,
+    tape: QueuedFeedTape,
+}
+
+@linear
+pub struct QueuedFeedTape {
+    matrix_arithmetic: tensor.MatrixArithmetic,
+    gelu: Bool,
+    saved_input: SavedMatrix,
+    activation_for_weights: SavedMatrix,
+    activation_for_gate: SavedMatrix,
+    up: OwnedPendingMatrix,
+    down: OwnedPendingMatrix,
+}
+
+impl Release for QueuedFeedTape {
+    fn release(sink self: Self) {
+        let QueuedFeedTape { matrix_arithmetic: _, gelu: _, saved_input, activation_for_weights, activation_for_gate, up, down } = self
+        saved_input.release()
+        activation_for_weights.release()
+        activation_for_gate.release()
+        up.release()
+        down.release()
+    }
+}
+
+@linear
+pub struct QueuedFeedGradient {
+    input: OwnedPendingMatrix,
+    up: OwnedPendingMatrix,
+    up_bias: OwnedPendingMatrix,
+    down: OwnedPendingMatrix,
+    down_bias: OwnedPendingMatrix,
+}
+
+pub fn queue_feed_forward(sink input: OwnedPendingMatrix, sink up: OwnedPendingMatrix, sink up_bias: OwnedPendingMatrix, sink down: OwnedPendingMatrix, sink down_bias: OwnedPendingMatrix, gelu: Bool = false, matrix_arithmetic: tensor.MatrixArithmetic = .Accelerated) -> Result[QueuedFeedForward, gpu.GpuError] where carries(.Ok: input, up, up_bias, down, down_bias) {
+    defer let features = input
+    defer let up_weights = up
+    defer let up_offsets = up_bias
+    defer let down_weights = down
+    defer let down_offsets = down_bias
+    if up_offsets.dimensions() != [UInt64(1), up_weights.dimensions()[0]] || down_offsets.dimensions() != [UInt64(1), down_weights.dimensions()[0]] {
+        return .Err(.Shape)
+    }
+    defer let saved_input = features.retain_output()?
+    let forward_up = up_weights.retain_output()?
+    defer let projected = features.batched_matmul_right_transposed_retained(forward_up, policy: matrix_arithmetic)?
+    let first_bias = up_offsets.then_broadcast_to(projected.dimensions())?
+    let (values, gate) = if gelu {
+        defer let biased = projected.zip(first_bias, tensor.add_elements)?
+        defer let saved = biased.retain_output()?
+        (biased.map(tensor.gelu)?, saved)
+    } else {
+        defer let relu = projected.zip(first_bias, tensor.bias_relu)?
+        let saved = relu.retain_output()?
+        (relu, saved)
+    }
+    defer let activated = values
+    defer let activation_for_gate = gate
+    defer let activation_for_weights = activated.retain_output()?
+    let forward_down = down_weights.retain_output()?
+    defer let projected_down = activated.batched_matmul_right_transposed_retained(forward_down, policy: matrix_arithmetic)?
+    let second_bias = down_offsets.then_broadcast_to(projected_down.dimensions())?
+    let output = projected_down.zip(second_bias, tensor.add_elements)?
+    .Ok(.{ output, tape = .{ matrix_arithmetic, gelu, saved_input, activation_for_weights, activation_for_gate, up = up_weights, down = down_weights } })
+}
+
+pub fn queue_feed_backward(sink incoming: OwnedPendingMatrix, sink tape: QueuedFeedTape) -> Result[QueuedFeedGradient, gpu.GpuError] where carries(.Ok: incoming, tape) {
+    let QueuedFeedTape { matrix_arithmetic, gelu, saved_input, activation_for_weights, activation_for_gate, up, down } = tape
+    defer let up_weights = up
+    defer let down_weights = down
+    defer let input_values = saved_input
+    defer let weights_activation = activation_for_weights
+    defer let gate_activation = activation_for_gate
+    defer let upstream = incoming
+    defer let saved_upstream = upstream.retain_output()?
+    let upstream_for_weights = upstream.retain_output()?
+    let upstream_transposed = upstream_for_weights.permute_axes([UInt64(1), 0])?
+    defer let down_gradient = upstream_transposed.then_batched_matmul_retained(weights_activation, policy: matrix_arithmetic)?
+    defer let down_bias_gradient = saved_upstream.reduce_axes_keep_dims([UInt64(0)], 0.0, tensor.add_elements)?
+
+    let activation_gradient = upstream.matmul(down_weights, policy: matrix_arithmetic)?
+    defer let active = if gelu {
+        activation_gradient.then_zip_retained(gate_activation, tensor.gelu_backward)?
+    } else {
+        activation_gradient.then_zip_retained(gate_activation, tensor.relu_backward)?
+    }
+    defer let saved_active = active.retain_output()?
+    let active_for_weights = active.retain_output()?
+    let active_transposed = active_for_weights.permute_axes([UInt64(1), 0])?
+    defer let up_gradient = active_transposed.then_batched_matmul_retained(input_values, policy: matrix_arithmetic)?
+    defer let up_bias_gradient = saved_active.reduce_axes_keep_dims([UInt64(0)], 0.0, tensor.add_elements)?
+    let input_gradient = active.matmul(up_weights, policy: matrix_arithmetic)?
+    .Ok(.{ input = input_gradient, up = up_gradient, up_bias = up_bias_gradient, down = down_gradient, down_bias = down_bias_gradient })
+}
+
+test "queued feed forward computes every adjoint" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
+    }
+    let features = [UInt64(3), 2]
+    let input_values = [Float32(1.0), -1.0, 0.5, 2.0, -2.0, 0.25]
+    let up_values = [Float32(2.0), 1.0, -1.0, 0.5, 0.5, -0.5]
+    let up_bias_values = [Float32(0.0), 0.0, -1.0]
+    let down_values = [Float32(1.0), 2.0, -1.0, 0.5, -2.0, 1.0]
+    let down_bias_values = [Float32(0.5), -0.5]
+    let incoming_values = [Float32(2.0), -1.0, 0.25, 1.5, -0.5, 2.0]
+    defer let input = device.upload(input_values.as_slice(), features).unwrap()
+    defer let up = device.upload(up_values.as_slice(), [UInt64(3), 2]).unwrap()
+    defer let up_bias = device.upload(up_bias_values.as_slice(), [UInt64(1), 3]).unwrap()
+    defer let down = device.upload(down_values.as_slice(), [UInt64(2), 3]).unwrap()
+    defer let down_bias = device.upload(down_bias_values.as_slice(), [UInt64(1), 2]).unwrap()
+    defer let incoming = device.upload(incoming_values.as_slice(), features).unwrap()
+
+    let features_pending = gpu.submit_map(input, identity_f32).unwrap()
+    let pending_up = gpu.submit_map(up, identity_f32).unwrap()
+    let pending_up_bias = gpu.submit_map(up_bias, identity_f32).unwrap()
+    let pending_down = gpu.submit_map(down, identity_f32).unwrap()
+    let pending_down_bias = gpu.submit_map(down_bias, identity_f32).unwrap()
+    let { output, tape } = queue_feed_forward(features_pending, pending_up, pending_up_bias, pending_down, pending_down_bias).unwrap()
+    let incoming_pending = gpu.submit_map(incoming, identity_f32).unwrap()
+    let { input: input_gradient, up: up_gradient, up_bias: up_bias_gradient, down: down_gradient, down_bias: down_bias_gradient } = queue_feed_backward(incoming_pending, tape).unwrap()
+
+    defer let output_tensor = output.wait().unwrap()
+    defer let input_tensor = input_gradient.wait().unwrap()
+    defer let up_tensor = up_gradient.wait().unwrap()
+    defer let up_bias_tensor = up_bias_gradient.wait().unwrap()
+    defer let down_tensor = down_gradient.wait().unwrap()
+    defer let down_bias_tensor = down_bias_gradient.wait().unwrap()
+    defer let host_output = gpu.download(output_tensor).unwrap()
+    defer let host_input = gpu.download(input_tensor).unwrap()
+    defer let host_up = gpu.download(up_tensor).unwrap()
+    defer let host_up_bias = gpu.download(up_bias_tensor).unwrap()
+    defer let host_down = gpu.download(down_tensor).unwrap()
+    defer let host_down_bias = gpu.download(down_bias_tensor).unwrap()
+
+    // Independent reference with derivative zero at the ReLU kink.
+    let expected_output: [Float64; 6] = [1.5, 0.0, 4.5, 0.0, 4.750, -4.750]
+    let expected_input: [Float64; 6] = [3.0, 1.5, 4.50, -0.250, 5.0, -2.50]
+    let expected_up: [Float64; 6] = [2.0, 0.50, 8.750, -6.250, 0.0, 0.0]
+    let expected_up_bias: [Float64; 3] = [2.50, -7.50, 0.0]
+    let expected_down: [Float64; 6] = [2.750, -0.9375, 0.0, 3.50, 5.0, 0.0]
+    let expected_down_bias: [Float64; 2] = [1.75, 2.5]
+    testing.assert_eq(output_tensor.dimensions(), features, "feed forward changed the output shape")?
+    testing.assert_eq(input_tensor.dimensions(), features, "feed forward changed the input gradient shape")?
+    testing.assert_eq(up_tensor.dimensions(), up.dimensions(), "up gradient changed weight orientation")?
+    testing.assert_eq(down_tensor.dimensions(), down.dimensions(), "down gradient changed weight orientation")?
+    testing.assert_eq(up_bias_tensor.dimensions(), up_bias.dimensions(), "up bias gradient has the wrong shape")?
+    testing.assert_eq(down_bias_tensor.dimensions(), down_bias.dimensions(), "down bias gradient has the wrong shape")?
+    check_resident_reference(host_output.as_slice(), expected_output)?
+    check_resident_reference(host_input.as_slice(), expected_input)?
+    check_resident_reference(host_up.as_slice(), expected_up)?
+    check_resident_reference(host_up_bias.as_slice(), expected_up_bias)?
+    check_resident_reference(host_down.as_slice(), expected_down)?
+    check_resident_reference(host_down_bias.as_slice(), expected_down_bias)?
+    testing.assert_eq(host_up_bias[2].to_bits(), UInt32(0), "the inactive third unit has a nonzero gradient")?
+}

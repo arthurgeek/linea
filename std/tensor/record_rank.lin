@@ -1,0 +1,167 @@
+import std.mem
+import std.testing
+
+fn rank_error[T: Release](sink result: Result[T, GradientError], expected: GradientError) -> Bool {
+    match result {
+        Err(cause) => cause == expected,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+test "mixed rank tape broadcasts a vector and restores a flat seed through reshape" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    defer let x = matrix([[Float32(1.0), 2.0], [3.0, 4.0]]).unwrap()
+    defer let gain = from_slice_typed([Float32(2.0), 3.0].as_slice(), [UInt64(2)]).unwrap()
+    let a = &tape.input(x).unwrap()
+    let b = &tape.input_ranked(gain).unwrap()
+    let product = &tape.binary_broadcast(a, b, .Multiply).unwrap()
+    let flat = &tape.reshape_ranked(product, [UInt64(4)]).unwrap()
+    defer let y = tape.value_ranked[1](flat).unwrap()
+    testing.assert_eq(y.values(), [Float32(2.0), 6.0, 6.0, 12.0].as_slice(), "row order")?
+    testing.assert_eq(tape.storage().forward_bytes, UInt64(40), "reshape copied the output")?
+    defer let seed = from_slice_typed([Float32(1.0), 0.0, 2.0, -1.0].as_slice(), [UInt64(4)]).unwrap()
+    testing.assert(rank_error(tape.backward_ranked(product, seed), .Shape), "equal length does not imply equal shape")?
+    defer let gradients = tape.backward_ranked(flat, seed).unwrap()
+    defer let db = gradients.value_ranked[1](b).unwrap()
+    testing.assert_eq(db.dimensions(), [UInt64(2)], "vector rank")?
+    testing.assert_eq(db.values(), [Float32(7.0), -4.0].as_slice(), "broadcast accumulation")?
+    defer let dx = gradients.value(a).unwrap()
+    testing.assert_eq(dx.values(), [Float32(2.0), 0.0, 4.0, -3.0].as_slice(), "matrix gradient")?
+    testing.assert(rank_error(gradients.value_ranked[1](a), .Shape), "non-singleton batch was lost")?
+}
+
+test "mixed rank tape preserves scalars and zero extents and rejects oversized ranks" {
+    defer var tape: GradientTape[Float64, 2] = GradientTape.new()
+    let scalar: [UInt64; 0] = []
+    let data = [Float64(1.5)]
+    defer let one = from_slice_typed(data.as_slice(), scalar).unwrap()
+    defer let too_wide = from_slice_typed(data.as_slice(), [UInt64(1), 1, 1]).unwrap()
+    testing.assert((&tape.input_ranked(too_wide)).is_err(), "input rank exceeds recording")?
+    let a = &tape.input_ranked(one).unwrap()
+    testing.assert_eq(a, UInt64(0), "invalid input recorded a node")?
+    testing.assert((&tape.reshape_ranked(a, [UInt64(1), 1, 1])).is_err(), "reshape rank exceeds recording")?
+    testing.assert(rank_error(tape.value_ranked[3](a), .Shape), "read rank exceeds recording")?
+    testing.assert(rank_error(tape.value_ranked[0](99), .UnknownNode), "missing node")?
+    let product = &tape.binary(a, a, .Multiply).unwrap()
+    defer let gradients = tape.backward_ranked(product, one).unwrap()
+    defer let dx = gradients.value_ranked[0](a).unwrap()
+    testing.assert_eq(dx.values()[0], Float64(4.5), "scalar seed")?
+    defer let empty = from_slice_typed(data.as_slice().subspan(0, 0).unwrap(), [UInt64(0)]).unwrap()
+    let z = &tape.input_ranked(empty).unwrap()
+    defer let vector = tape.value_ranked[1](z).unwrap()
+    testing.assert_eq(vector.dimensions(), [UInt64(0)], "empty vector")?
+    testing.assert(rank_error(tape.value_ranked[0](z), .Shape), "empty vector became scalar")?
+}
+
+test "mixed rank tape copies a bias slice once and restores a batched reduction" {
+    defer var tape: GradientTape[Float32, 3] = GradientTape.new()
+    var bias = [Float32(1.0), -2.0]
+    testing.assert(rank_error(&tape.input_slice(bias.as_slice(), [UInt64(1)]), .Shape), "length mismatch")?
+    testing.assert(rank_error(&tape.input_slice(bias.as_slice(), [UInt64.max, 2]), .Shape), "shape overflow")?
+    let b = &tape.input_slice(bias.as_slice(), [UInt64(2)]).unwrap()
+    bias[0] = 99.0
+    let data = [Float32(1.0), 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0]
+    let x = &tape.input_slice(data.as_slice(), [UInt64(2), 2, 2]).unwrap()
+    let y = &tape.binary_broadcast(x, b, .Add).unwrap()
+    let rows = &tape.reshape_ranked(y, [UInt64(4), 2]).unwrap()
+    defer let matrix_output = tape.value_ranked[2](rows).unwrap()
+    testing.assert_eq(matrix_output.values()[0], Float32(2.0), "recording retained the caller's buffer")?
+    testing.assert_eq(tape.storage().nodes, UInt64(4), "unexpected nodes")?
+    let loss = &tape.sum(rows).unwrap()
+    defer let gradients = tape.backward(loss).unwrap()
+    defer let db = gradients.value_ranked[1](b).unwrap()
+    testing.assert_eq(db.values(), [Float32(4.0), 4.0].as_slice(), "batch and row reductions")?
+}
+
+// Align with the trailing axes, just as broadcast_plan does. A read may
+// remove only singleton axes. Zero is a real extent even on empty tensors.
+fn recording_shape[let rank: UInt64, let axes: UInt64](shape: [UInt64; axes]) -> Result[[UInt64; rank], GradientError] {
+    if axes > rank {
+        return .Err(.Shape)
+    }
+    var padded: [UInt64; rank] = mem.filled(1)
+    for i in UInt64(0)..axes {
+        padded[rank - axes + i] = shape[i]
+    }
+    .Ok(padded)
+}
+
+fn ranked_location[let axes: UInt64, let rank: UInt64](location: GradientLocation[rank]) -> Result[GradientLocation[axes], GradientError] {
+    if axes > rank {
+        return .Err(.Shape)
+    }
+    for i in UInt64(0)..(rank - axes) {
+        if location.shape[i] != 1 {
+            return .Err(.Shape)
+        }
+    }
+    var shape: [UInt64; axes] = mem.filled(1)
+    for i in UInt64(0)..axes {
+        shape[i] = location.shape[rank - axes + i]
+    }
+    .Ok(.{ shape, start = location.start, count = location.count })
+}
+
+fn checked_gradient_slice[T: GradientFloat + Owned, let rank: UInt64, let axes: UInt64](values: mem.Slice[T], location: GradientLocation[rank], shape: [UInt64; axes]) -> Result[mem.Slice[T], GradientError] where carries(.Ok: values) {
+    let expected = recording_shape[rank, axes](shape)?
+    if expected != location.shape {
+        return .Err(.Shape)
+    }
+    .Ok(values.subspan(location.start, location.count).unwrap())
+}
+
+impl[T: GradientFloat + Owned + Shareable, let rank: UInt64] GradientTape[T, rank] {
+    /// Borrow the row-major primal, checking shape as for input_slice.
+    pub fn value_slice[let axes: UInt64](self: Self, node: UInt64, shape: [UInt64; axes]) -> Result[mem.Slice[T], GradientError] where borrows(.Ok: self) {
+        checked_gradient_slice(self.values.as_slice(), self.forward_location(node)?, shape)
+    }
+
+    /// Copy row-major elements directly into the tape without a temporary tensor.
+    pub fn input_slice[let axes: UInt64](inout self: Self, values: mem.Slice[T], shape: [UInt64; axes]) -> Result[UInt64, GradientError] {
+        let padded = recording_shape[rank, axes](shape)?
+        if element_count(shape) != .Some(values.length()) {
+            return .Err(.Shape)
+        }
+        &self.record_input(padded, values)
+    }
+
+    /// Record a tensor of at most the tape rank without expanding its data.
+    pub fn input_ranked[let axes: UInt64, S: CpuValues[T]](inout self: Self, tensor: Tensor[T, axes, S]) -> Result[UInt64, GradientError] {
+        let shape = recording_shape[rank, axes](tensor.dimensions())?
+        &self.record_input(shape, tensor.values())
+    }
+
+    /// Change the logical shape in row-major order and reuse the forward storage.
+    pub fn reshape_ranked[let axes: UInt64](inout self: Self, input: UInt64, shape: [UInt64; axes]) -> Result[UInt64, GradientError] {
+        let padded = recording_shape[rank, axes](shape)?
+        &self.reshape(input, padded)
+    }
+
+    /// Read a value after removing leading singleton dimensions.
+    pub fn value_ranked[let axes: UInt64](self: Self, node: UInt64) -> Result[Tensor[T, axes, Cpu[mem.SystemAllocator, T]], GradientError] {
+        let location = self.forward_location(node)?
+        gradient_tensor(self.values.as_slice(), ranked_location[axes, rank](location)?)
+    }
+
+    /// Accept a smaller-rank seed only when padding makes the shapes identical.
+    pub fn backward_ranked[let axes: UInt64, S: CpuValues[T]](self: Self, output: UInt64, seed: Tensor[T, axes, S]) -> Result[Gradients[T, rank], GradientError] {
+        let shape = recording_shape[rank, axes](seed.dimensions())?
+        let roots = [GradientSeed[T, rank] { output, shape, values = seed.values() }]
+        self.backward_many(roots.as_slice())
+    }
+}
+
+impl[T: GradientFloat + Owned, let rank: UInt64] Gradients[T, rank] {
+    /// Borrow the row-major adjoint until the next mutation of this result.
+    pub fn value_slice[let axes: UInt64](self: Self, node: UInt64, shape: [UInt64; axes]) -> Result[mem.Slice[T], GradientError] where borrows(.Ok: self) {
+        checked_gradient_slice(self.values.as_slice(), self.gradient_location(node)?, shape)
+    }
+
+    /// Read an adjoint after removing leading singleton dimensions.
+    pub fn value_ranked[let axes: UInt64](self: Self, node: UInt64) -> Result[Tensor[T, axes, Cpu[mem.SystemAllocator, T]], GradientError] {
+        gradient_tensor(self.values.as_slice(), ranked_location[axes, rank](self.gradient_location(node)?)?)
+    }
+}

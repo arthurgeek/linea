@@ -1,0 +1,1389 @@
+import std.mem
+import std.tensor
+import std.testing
+
+/// A parameter and its two running moments. The clock counts completed
+/// mathematical updates, including any restored from a checkpoint.
+@(linear, derive(Release))
+pub struct PendingAdamW[R: mem.GpuResidentBuffer, let rank: UInt64] {
+    weights: Pending[R, Float32, rank],
+    first: Pending[R, Float32, rank],
+    second: Pending[R, Float32, rank],
+    steps: UInt64,
+}
+
+@derive(Debug, Display, Release, From[GpuError])
+pub enum UpdateError {
+    Device(GpuError),
+    Configuration,
+    StepOverflow,
+    NonFiniteGradient,
+    InvalidState,
+}
+
+/// The two moment chains, update counter and rule for one device parameter.
+/// The parameter itself remains available to the application's forward pass.
+@(opaque, linear, derive(Release))
+struct AdamMoments[let rank: UInt64] {
+    first: Pending[mem.GpuBuffer, Float32, rank],
+    second: Pending[mem.GpuBuffer, Float32, rank],
+    completed: UInt64,
+    rule: tensor.AdamW,
+    schedule: Option[tensor.LearningRate],
+}
+
+impl[let rank: UInt64] AdamMoments[rank] {
+    pub fn upload_from[A: mem.Allocator](device: Device, state: tensor.OptimizerState[rank, A]) -> Result[Self, UpdateError] {
+        let rule = state.adam_settings() else {
+            return .Err(.Configuration)
+        }
+        let shape = state.dimensions()
+        defer let m = device.upload(state.first_moment(), shape)?
+        defer let v = device.upload(state.second_moment(), shape)?
+        defer let first = ready(m)?
+        let second = ready(v)?
+        .Ok(.{ first, second, completed = state.steps(), rule, schedule = state.group_schedule() })
+    }
+
+    pub fn steps(self: Self) -> UInt64 {
+        self.completed
+    }
+
+    /// Use the uploaded parameter group's schedule without a host wait.
+    pub fn step_scheduled_retained(sink self: Self, sink weight: PendingInput[mem.GpuBuffer, Float32, rank], sink gradient: Pending[mem.GpuBuffer, Float32, rank]) -> Result[(Pending[mem.GpuBuffer, Float32, rank], Self), UpdateError] {
+        defer let current = self
+        defer let saved = weight
+        defer let change = gradient
+        let plan = copy(current.schedule) else {
+            return .Err(.Configuration)
+        }
+        let rate = plan.at(current.completed)
+        current.step_retained(saved, change, rate)
+    }
+
+    /// Use the clock from the last successful update or checkpoint.
+    pub fn step_retained(sink self: Self, sink weight: PendingInput[mem.GpuBuffer, Float32, rank], sink gradient: Pending[mem.GpuBuffer, Float32, rank], rate: Float32) -> Result[(Pending[mem.GpuBuffer, Float32, rank], Self), UpdateError] {
+        let AdamMoments { first, second, completed, rule, schedule } = self
+        let next = adamw_retained(weight, first, second, completed, gradient, rule, rate)?
+        let PendingAdamW { weights, first: m, second: v, steps } = next
+        .Ok((weights, Self { first = m, second = v, completed = steps, rule, schedule }))
+    }
+
+    /// Settle both chains and publish the pair together after both downloads.
+    pub fn download_into[A: mem.Allocator](sink self: Self, inout state: tensor.OptimizerState[rank, A]) -> Result[(), UpdateError] {
+        defer let pending = self
+        let rule = state.adam_settings() else {
+            return .Err(.Configuration)
+        }
+        if pending.rule != rule || pending.schedule != state.group_schedule() {
+            return .Err(.Configuration)
+        }
+        if pending.first.dimensions() != state.dimensions() {
+            return .Err(.Device(.Shape))
+        }
+        let AdamMoments { first, second, completed, rule: _, schedule: _ } = pending
+        restore_moments(&state, completed, .Some(first), .Some(second))
+    }
+}
+
+// Device Float32 has log and exp. Refine their estimate once to remove
+// sensitivity to the magnitude of the logarithm. Preserve zero and infinity.
+fn adam_root(square: Float32) -> Float32 {
+    if square == 0.0 || square == Float32.from_bits(2139095040) {
+        square
+    } else {
+        let estimate = (0.5 * square.ln()).exp()
+        0.5 * (estimate + square / estimate)
+    }
+}
+
+fn adam_denominator(moment: Float32, correction: Float32, epsilon: Float32) -> Float32 {
+    // An infinite stored variance would hide the failure behind a zero
+    // direction. Mark the affected weight even at a zero learning rate.
+    if !(moment >= 0.0 && moment.is_finite()) {
+        return Float32.from_bits(2143289344)
+    }
+    let (numerator, divisor) = tensor.corrected_variance(moment, correction)
+    let root = if divisor == 1.0 {
+        adam_root(numerator)
+    } else {
+        adam_root(numerator) / adam_root(divisor)
+    }
+    root + epsilon
+}
+
+// Keep the same rounded scalar operations, without materializing the
+// denominator and decayed weight tensors between them.
+fn adam_moment_direction(second: Float32, first: Float32, correction1: Float32, correction2: Float32, epsilon: Float32) -> Float32 {
+    tensor.adam_direction(adam_denominator(second, correction2, epsilon), first, correction1)
+}
+
+fn adam_update[R: mem.GpuResidentBuffer, let rank: UInt64](sink weights: Pending[R, Float32, rank], sink first: Pending[R, Float32, rank], sink second: Pending[R, Float32, rank], sink gradient: Pending[R, Float32, rank], steps: UInt64, rule: tensor.AdamW, rate: Float32, retained: Bool) -> Result[PendingAdamW[R, rank], UpdateError] where carries(.Ok: weights, first, second, gradient) {
+    let params = copy(rule.moments)
+    let (c1, c2) = tensor.adam_corrections(params, steps + 1)
+    let (square, mean, updated) = zip_uniform_fanout_chain(second, first, gradient, weights, [mem.gpu_zip_uniform(tensor.moving_square), mem.gpu_zip_uniform(tensor.moving_mean), mem.gpu_zip_uniform_triple(adam_moment_direction), mem.gpu_zip_uniform_pair(tensor.adam_decay_step)], [params.beta2, params.beta1, c1, c2, params.epsilon, 1.0 - rate * rule.decay, rate], retained)?
+    .Ok(.{ weights = updated, first = mean, second = square, steps = steps + 1 })
+}
+
+fn validate_update[let rank: UInt64](shape: [UInt64; rank], first: [UInt64; rank], second: [UInt64; rank], gradient: [UInt64; rank], steps: UInt64, rule: tensor.AdamW, rate: Float32) -> Result[(), UpdateError] {
+    if shape != first || shape != second || shape != gradient {
+        return .Err(.Device(.Shape))
+    }
+    if !tensor.valid_adam_update(rule, rate) {
+        return .Err(.Configuration)
+    }
+    if steps == UInt64.max {
+        return .Err(.StepOverflow)
+    }
+    .Ok(())
+}
+
+/// Update a weight whose advancing chain has already been used by the
+/// forward pass. The saved reference supplies the pre-update value.
+pub fn adamw_retained[R: mem.GpuResidentBuffer, let rank: UInt64](sink weights: PendingInput[R, Float32, rank], sink first: Pending[R, Float32, rank], sink second: Pending[R, Float32, rank], steps: UInt64, sink gradient: Pending[R, Float32, rank], rule: tensor.AdamW, rate: Float32) -> Result[PendingAdamW[R, rank], UpdateError] where carries(.Ok: weights, first, second, gradient) {
+    defer let saved = weights
+    defer let m = first
+    defer let v = second
+    defer let g = gradient
+    validate_update(saved.shape, m.dimensions(), v.dimensions(), g.dimensions(), steps, rule, rate)?
+    adam_update(saved.dependency(), m, v, g, steps, rule, rate, true)
+}
+
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingAdamW[R, rank] {
+    /// Consume all four chains. Return the three updated chains without
+    /// waiting for a download. A zero decay selects Adam.
+    pub fn step(sink self: Self, sink gradient: Pending[R, Float32, rank], rule: tensor.AdamW, rate: Float32) -> Result[Self, UpdateError] where carries(.Ok: self, gradient) {
+        defer let current = self
+        defer let g = gradient
+        validate_update(current.weights.dimensions(), current.first.dimensions(), current.second.dimensions(), g.dimensions(), current.steps, rule, rate)?
+        let PendingAdamW { weights, first, second, steps } = current
+        adam_update(weights, first, second, g, steps, rule, rate, false)
+    }
+}
+
+test "queued saved maps leave the producer available for advancement" {
+    defer let device = compiled_test_device()?
+    defer let source = device.matrix([[Float32(-3.0), 8.0]]).unwrap()
+    let pending = submit_map(source, identity_f32).unwrap()
+    let branch = pending.retain_output().unwrap().map(double).unwrap()
+    let main = pending.map(increment).unwrap()
+    defer let result = main.zip(branch, subtract_broadcast_values).unwrap().wait().unwrap()
+    defer let values = download(result).unwrap()
+    testing.assert_eq(values[0], Float32(4.0), "lost saved value")?
+    testing.assert_eq(values[1], Float32(-7.0), "lost advancing value")?
+}
+
+fn adam_fixture(weights: tensor.Matrix[Float32, Storage], zeros: tensor.Matrix[Float32, Storage], steps: UInt64) -> PendingAdamW[mem.GpuBuffer, 2] where carries(weights, zeros) {
+    .{ weights = submit_map(weights, identity_f32).unwrap(), first = submit_map(zeros, identity_f32).unwrap(), second = submit_map(zeros, identity_f32).unwrap(), steps }
+}
+
+test "learning rate uses completed resident Adam steps without downloading moments" {
+    defer let device = compiled_test_device()?
+    defer let weights = device.matrix([[Float32(2.0)]]).unwrap()
+    defer let zeros = device.matrix([[Float32(0.0)]]).unwrap()
+    defer let ones = device.matrix([[Float32(1.0)]]).unwrap()
+    let plan = tensor.LearningRate.cosine(0.5, 0.0, 2, warmup: 2).unwrap()
+    let rule: tensor.AdamW = .{ moments = .{ beta1 = 0.0, beta2 = 0.0, epsilon = 1.0 }, decay = 0.0 }
+    let initial = adam_fixture(weights, zeros, 0)
+    let a = plan.at(initial.steps)
+    let first = initial.step(submit_map(ones, identity_f32).unwrap(), rule, a).unwrap()
+    let b = plan.at(first.steps)
+    let second = first.step(submit_map(ones, identity_f32).unwrap(), rule, b).unwrap()
+    let c = plan.at(second.steps)
+    let last = second.step(submit_map(ones, identity_f32).unwrap(), rule, c).unwrap()
+    let PendingAdamW { weights: w, first: m, second: v, steps } = last
+    defer let result = w.wait().unwrap()
+    m.release()
+    v.release()
+    defer let actual = download(result).unwrap()
+    // Unit gradients and epsilon one give direction 1/2 at each step.
+    testing.assert_eq(actual[0], Float32(1.5), "expected 2 - (0.25 + 0.5 + 0.25) / 2")?
+    testing.assert_eq(steps, UInt64(3), "lost a resident update")
+}
+
+test "shared uniform zip preserves both independently rounded results" {
+    defer let device = compiled_test_device()?
+    let patterns = [Float32(-0.0), 0.0, 1.0, -1.0, 0.3, Float32.from_bits(1), Float32.from_bits(2147483649), Float32.from_bits(2139095039), Float32.from_bits(4286578687), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2139095041), Float32.from_bits(4290772997)]
+    for length in [UInt64(0), 1, 65, 8193] {
+        defer let a = mem.Vec.from_fn(length, [patterns] |i| patterns[(i + 1) % patterns.length()]).unwrap()
+        defer let b = mem.Vec.from_fn(length, [patterns] |i| patterns[(i + 4) % patterns.length()]).unwrap()
+        defer let g = mem.Vec.from_fn(length, [patterns] |i| patterns[i % patterns.length()]).unwrap()
+        defer let first = device.upload(a.as_slice(), [UInt64(1), length]).unwrap()
+        defer let second = device.upload(b.as_slice(), [UInt64(1), length]).unwrap()
+        defer let gradient = device.upload(g.as_slice(), [UInt64(1), length]).unwrap()
+        let expected_first = ready(first).unwrap().zip_uniform(ready(gradient).unwrap(), tensor.moving_square, 0.75).unwrap()
+        let expected_second = ready(second).unwrap().zip_uniform(ready(gradient).unwrap(), tensor.moving_mean, 0.5).unwrap()
+        let (actual_first, actual_second) = zip_uniform_shared(ready(first).unwrap(), ready(second).unwrap(), ready(gradient).unwrap(), tensor.moving_square, tensor.moving_mean, 0.75, 0.5).unwrap()
+        defer let first_reference_resident = expected_first.wait().unwrap()
+        defer let first_reference = download(first_reference_resident).unwrap()
+        defer let second_reference_resident = expected_second.wait().unwrap()
+        defer let second_reference = download(second_reference_resident).unwrap()
+        defer let first_result_resident = actual_first.wait().unwrap()
+        defer let first_result = download(first_result_resident).unwrap()
+        defer let second_result_resident = actual_second.wait().unwrap()
+        defer let second_result = download(second_result_resident).unwrap()
+        for i in UInt64(0)..length {
+            testing.assert_eq(first_result[i].to_bits(), first_reference[i].to_bits(), "shared zip changed first result")?
+            testing.assert_eq(second_result[i].to_bits(), second_reference[i].to_bits(), "shared zip changed second result")?
+        }
+    }
+    .Ok(())
+}
+
+test "dependent uniform zip preserves the rounded intermediate and weight" {
+    defer let device = compiled_test_device()?
+    let patterns = [Float32(-0.0), 0.0, 1.0, -1.0, 0.3, Float32.from_bits(1), Float32.from_bits(2147483649), Float32.from_bits(2139095039), Float32.from_bits(4286578687), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2139095041), Float32.from_bits(4290772997)]
+    for length in [UInt64(0), 1, 65, 8193] {
+        defer let a = mem.Vec.from_fn(length, [patterns] |i| patterns[(i + 1) % patterns.length()]).unwrap()
+        defer let b = mem.Vec.from_fn(length, [patterns] |i| patterns[(i + 4) % patterns.length()]).unwrap()
+        defer let g = mem.Vec.from_fn(length, [patterns] |i| patterns[i % patterns.length()]).unwrap()
+        defer let square = device.upload(a.as_slice(), [UInt64(1), length]).unwrap()
+        defer let mean = device.upload(b.as_slice(), [UInt64(1), length]).unwrap()
+        defer let weight = device.upload(g.as_slice(), [UInt64(1), length]).unwrap()
+        let intermediate = ready(square).unwrap().zip_uniform_triple(ready(mean).unwrap(), adam_moment_direction, 0.75, 0.5, 1e-8).unwrap()
+        let expected = ready(weight).unwrap().zip_uniform_pair(intermediate, tensor.adam_decay_step, 0.95, 0.125).unwrap()
+        let actual = zip_uniform_chain(ready(square).unwrap(), ready(mean).unwrap(), ready(weight).unwrap(), adam_moment_direction, tensor.adam_decay_step, [0.75, 0.5, 1e-8], [0.95, 0.125], false).unwrap()
+        defer let expected_resident = expected.wait().unwrap()
+        defer let actual_resident = actual.wait().unwrap()
+        defer let reference = download(expected_resident).unwrap()
+        defer let result = download(actual_resident).unwrap()
+        for i in UInt64(0)..length {
+            testing.assert_eq(result[i].to_bits(), reference[i].to_bits(), "dependent zip changed rounded result")?
+        }
+    }
+    .Ok(())
+}
+
+test "uniform zip program preserves three published rounded results" {
+    defer let device = compiled_test_device()?
+    let patterns = [Float32(-0.0), 0.0, 1.0, -1.0, 0.3, Float32.from_bits(1), Float32.from_bits(2147483649), Float32.from_bits(2139095039), Float32.from_bits(4286578687), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2139095041), Float32.from_bits(4290772997)]
+    for length in [UInt64(0), 1, 65, 8193] {
+        defer let a = mem.Vec.from_fn(length, [patterns] |i| patterns[(i + 1) % patterns.length()]).unwrap()
+        defer let b = mem.Vec.from_fn(length, [patterns] |i| patterns[(i + 4) % patterns.length()]).unwrap()
+        defer let g = mem.Vec.from_fn(length, [patterns] |i| patterns[i % patterns.length()]).unwrap()
+        defer let w = mem.Vec.from_fn(length, [patterns] |i| patterns[(i + 7) % patterns.length()]).unwrap()
+        defer let square = device.upload(a.as_slice(), [UInt64(1), length]).unwrap()
+        defer let mean = device.upload(b.as_slice(), [UInt64(1), length]).unwrap()
+        defer let gradient = device.upload(g.as_slice(), [UInt64(1), length]).unwrap()
+        defer let weight = device.upload(w.as_slice(), [UInt64(1), length]).unwrap()
+        let expected_square = ready(square).unwrap().zip_uniform(ready(gradient).unwrap(), tensor.moving_square, 0.75).unwrap()
+        let expected_mean = ready(mean).unwrap().zip_uniform(ready(gradient).unwrap(), tensor.moving_mean, 0.5).unwrap()
+        let direction = expected_square.retain_output().unwrap().dependency().zip_uniform_triple(expected_mean.retain_output().unwrap().dependency(), adam_moment_direction, 0.75, 0.5, 1e-8).unwrap()
+        let expected_weight = ready(weight).unwrap().zip_uniform_pair(direction, tensor.adam_decay_step, 0.95, 0.125).unwrap()
+        let (actual_square, actual_mean, actual_weight) = zip_uniform_fanout_chain(ready(square).unwrap(), ready(mean).unwrap(), ready(gradient).unwrap(), ready(weight).unwrap(), [mem.gpu_zip_uniform(tensor.moving_square), mem.gpu_zip_uniform(tensor.moving_mean), mem.gpu_zip_uniform_triple(adam_moment_direction), mem.gpu_zip_uniform_pair(tensor.adam_decay_step)], [0.75, 0.5, 0.75, 0.5, 1e-8, 0.95, 0.125], false).unwrap()
+        defer let e0 = expected_square.wait().unwrap()
+        defer let e1 = expected_mean.wait().unwrap()
+        defer let e2 = expected_weight.wait().unwrap()
+        defer let a0 = actual_square.wait().unwrap()
+        defer let a1 = actual_mean.wait().unwrap()
+        defer let a2 = actual_weight.wait().unwrap()
+        defer let r0 = download(e0).unwrap()
+        defer let r1 = download(e1).unwrap()
+        defer let r2 = download(e2).unwrap()
+        defer let v0 = download(a0).unwrap()
+        defer let v1 = download(a1).unwrap()
+        defer let v2 = download(a2).unwrap()
+        for i in UInt64(0)..length {
+            testing.assert_eq(v0[i].to_bits(), r0[i].to_bits(), "program changed square")?
+            testing.assert_eq(v1[i].to_bits(), r1[i].to_bits(), "program changed mean")?
+            testing.assert_eq(v2[i].to_bits(), r2[i].to_bits(), "program changed weight")?
+        }
+    }
+    .Ok(())
+}
+
+test "queued AdamW preserves two resident moments across consecutive steps" {
+    defer let device = compiled_test_device()?
+    defer let weights = device.matrix([[Float32(2.0), -1.0, 1.5]]).unwrap()
+    defer let zeros = device.matrix([[Float32(0.0), 0.0, 0.0]]).unwrap()
+    defer let g1 = device.matrix([[Float32(4.0), 0.0, -2.0]]).unwrap()
+    defer let g2 = device.matrix([[Float32(-2.0), 0.0, 3.0]]).unwrap()
+    let rule: tensor.AdamW = .{ moments = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }, decay = 0.25 }
+    let start = adam_fixture(weights, zeros, 0)
+    let one = start.step(submit_map(g1, identity_f32).unwrap(), rule, 0.25).unwrap()
+    let PendingAdamW { weights: previous, first: a1, second: a2, steps: completed_steps } = one
+    let saved = previous.retain_output().unwrap()
+    let two = adamw_retained(saved, a1, a2, completed_steps, submit_map(g2, identity_f32).unwrap(), rule, 0.25).unwrap()
+    previous.release()
+    let PendingAdamW { weights: w, first: m, second: v, steps } = two
+    defer let result = w.wait().unwrap()
+    defer let moment = m.wait().unwrap()
+    defer let square = v.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    defer let first = download(moment).unwrap()
+    defer let second = download(square).unwrap()
+    defer var cpu = tensor.matrix([[Float32(2.0), -1.0, 1.5]]).unwrap()
+    defer let a = tensor.matrix([[Float32(4.0), 0.0, -2.0]]).unwrap()
+    defer let b = tensor.matrix([[Float32(-2.0), 0.0, 3.0]]).unwrap()
+    defer var state = tensor.OptimizerState.new_in(mem.system(), cpu.dimensions(), .AdamW(rule)).unwrap()
+    &state.step(&cpu, a, 0.25).unwrap()
+    &state.step(&cpu, b, 0.25).unwrap()
+    for i in UInt64(0)..3 {
+        testing.assert((actual[i] - cpu.values()[i]).abs() < 0.000001, "CPU and device weights diverged")?
+        testing.assert_eq(first[i], state.first_moment()[i], "CPU and device momentum diverged")?
+        testing.assert_eq(second[i], state.second_moment()[i], "CPU and device squares diverged")?
+    }
+    testing.assert_eq(steps, UInt64(2), "update counter")?
+    testing.assert_eq(first[0], Float32(0.0), "moment cancellation")?
+    testing.assert_eq(second[0], Float32(4.0), "second moment")?
+    let expected = (Float64(2.0) * 0.9375 - 1.0 / 4.125) * 0.9375
+    testing.assert((Float64(actual[0]) - expected).abs() < 0.000001, "decay ordering")?
+    testing.assert_eq(actual[1], Float32(-0.87890625), "zero gradient")?
+    let after = Float64(1.5) * 0.9375 + 0.5 / 2.125
+    let reference = after * 0.9375 - 0.25 * (1.0 / 0.75) / ((Float64(48.0) / 7.0).sqrt() + 0.125)
+    testing.assert((Float64(actual[2]) - reference).abs() < 0.000001, "second bias correction")?
+    testing.assert_eq(first[2], Float32(1.0), "first moment")?
+    testing.assert_eq(second[2], Float32(3.0), "square accumulation")?
+}
+
+test "queued AdamW scales a large gradient before the square overflows" {
+    defer let device = compiled_test_device()?
+    defer let zeros = device.matrix([[Float32(0.0), 0.0]]).unwrap()
+    // At +/-2^64 the square overflows Float32. Scaling by 1/4 first
+    // gives an exactly representable 2^126 in the stored second moment.
+    let large = Float32.from_bits(1602224128)
+    defer let gradient = device.matrix([[large, 0.0 - large]]).unwrap()
+    let rule: tensor.AdamW = .{ moments = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }, decay = 0.0 }
+    let start = adam_fixture(zeros, zeros, 0)
+    let PendingAdamW { weights, first, second, steps: _ } = start.step(submit_map(gradient, identity_f32).unwrap(), rule, 0.25).unwrap()
+    defer let result = weights.wait().unwrap()
+    defer let mean = first.wait().unwrap()
+    defer let variance = second.wait().unwrap()
+    defer let values = download(variance).unwrap()
+    let expected = Float32.from_bits(2122317824)
+    testing.assert_eq(values[0], expected, "positive second moment")?
+    testing.assert_eq(values[1], expected, "negative second moment")?
+    defer let updated = download(result).unwrap()
+    testing.assert_eq(updated[0], Float32(-0.25), "positive gradient update")?
+    testing.assert_eq(updated[1], Float32(0.25), "negative gradient update")?
+    testing.assert_eq(result.dimensions(), mean.dimensions(), "moment shape")?
+}
+
+test "AdamW denominator separates invalid variance from finite bias correction overflow" {
+    let infinity = Float32.from_bits(2139095040)
+    let variance = Float32.from_bits(2122317824)
+    let expected = Float32.from_bits(1602224128)
+    let safe = adam_denominator(variance, 0.25, 1e-8)
+    testing.assert((safe / expected - 1.0).abs() < 0.000001, "representable square root rejected")?
+    for invalid in [infinity, -infinity, Float32.from_bits(2143289344), -1.0] {
+        let denominator = adam_denominator(invalid, 0.25, 1e-8)
+        testing.assert(tensor.adam_direction(denominator, 1.0, 0.5).is_nan(), "invalid variance produced a usable direction")?
+    }
+    .Ok(())
+}
+
+test "queued AdamW marks unrepresentable stored variance on the affected weights" {
+    defer let device = compiled_test_device()?
+    let rule: tensor.AdamW = .{ moments = .{ beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8 }, decay = 0.01 }
+    defer let zeros = device.matrix([[Float32(0.0), 0.0, 0.0]]).unwrap()
+    defer let gradient = device.matrix([[Float32(1e21), 1.0, -1e21]]).unwrap()
+    for rate in [Float32(0.001), 0.0] {
+        let start = adam_fixture(zeros, zeros, 0)
+        let PendingAdamW { weights, first, second, steps: _ } = start.step(ready(gradient).unwrap(), rule, rate).unwrap()
+        defer let result = weights.wait().unwrap()
+        defer let mean = first.wait().unwrap()
+        defer let variance = second.wait().unwrap()
+        defer let m = download(mean).unwrap()
+        defer let v = download(variance).unwrap()
+        defer let values = download(result).unwrap()
+        for i in [UInt64(0), 2] {
+            testing.assert(m[i].is_finite(), "expected a finite first moment")?
+            testing.assert_eq(v[i], Float32.from_bits(2139095040), "fixture must overflow the stored variance")?
+            testing.assert(values[i].is_nan(), "infinite variance silently froze a finite weight")?
+        }
+        testing.assert((values[1] + rate).abs() < 1e-8, "invalid neighbors contaminated the valid update")?
+    }
+}
+
+test "queued AdamW resolves gradients around epsilon against a Float64 reference" {
+    // With a constant gradient, both bias-corrected moments are known
+    // exactly at every step. Isolate the optimizer from upstream rounding.
+    defer let device = compiled_test_device()?
+    let initial = [[Float32(0.0), 0.0, 0.0, 0.0, 0.0, 0.0]]
+    let gradients = [[Float32(0.0), 1e-10, 1e-8, -1e-8, -2.5306859e-8, -2.7124776e-8]]
+    let rule: tensor.AdamW = .{ moments = .{ beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8 }, decay = 0.01 }
+    let rate = Float32(0.001)
+    defer let zeros = device.matrix(initial).unwrap()
+    defer let g = device.matrix(gradients).unwrap()
+    let start = adam_fixture(zeros, zeros, 0)
+    let one = start.step(submit_map(g, identity_f32).unwrap(), rule, rate).unwrap()
+    let two = one.step(submit_map(g, identity_f32).unwrap(), rule, rate).unwrap()
+    let PendingAdamW { weights, first, second, steps } = two.step(submit_map(g, identity_f32).unwrap(), rule, rate).unwrap()
+    defer let w = weights.wait().unwrap()
+    defer let m = first.wait().unwrap()
+    defer let v = second.wait().unwrap()
+    defer let values = download(w).unwrap()
+    defer let means = download(m).unwrap()
+    defer let squares = download(v).unwrap()
+    defer var cpu = tensor.matrix(initial).unwrap()
+    defer let change = tensor.matrix(gradients).unwrap()
+    defer var state = tensor.OptimizerState.new_in(mem.system(), cpu.dimensions(), .AdamW(copy(rule))).unwrap()
+    for _ in UInt64(0)..3 {
+        &state.step(&cpu, change, rate).unwrap()
+    }
+    testing.assert_eq(steps, UInt64(3), "update count")?
+    let retain = 1.0 - Float64(rate) * Float64(rule.decay)
+    let factor = Float64(rate) * (1.0 + retain + retain * retain)
+    let beta1 = Float64(rule.moments.beta1)
+    let beta2 = Float64(rule.moments.beta2)
+    for i in UInt64(0)..gradients[0].length() {
+        let x = Float64(gradients[0][i])
+        let expected = (0.0 - factor * x) / (x.abs() + Float64(rule.moments.epsilon))
+        let mean = x * (1.0 - beta1 * beta1 * beta1)
+        let square = x * x * (1.0 - beta2 * beta2 * beta2)
+        testing.assert((Float64(values[i]) - expected).abs() <= expected.abs() * 1e-6, "resident weight")?
+        testing.assert((Float64(cpu.values()[i]) - expected).abs() <= expected.abs() * 1e-6, "CPU weight")?
+        testing.assert((Float64(means[i]) - mean).abs() <= mean.abs() * 1e-6, "first moment")?
+        testing.assert((Float64(squares[i]) - square).abs() <= square * 1e-6, "second moment")?
+        testing.assert_eq(means[i], state.first_moment()[i], "first moment parity")?
+        testing.assert_eq(squares[i], state.second_moment()[i], "second moment parity")?
+    }
+}
+
+test "queued AdamW rejects invalid settings and inconsistent shapes" {
+    defer let device = compiled_test_device()?
+    defer let w = device.matrix([[Float32(1.0)]]).unwrap()
+    defer let other = device.matrix([[Float32(1.0), 0.0]]).unwrap()
+    let rule: tensor.AdamW = .{ moments = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }, decay = 0.0 }
+    defer let invalid = adam_fixture(w, w, 0).step(submit_map(w, identity_f32).unwrap(), rule, -1.0)
+    defer let overflow = adam_fixture(w, w, UInt64.max).step(submit_map(w, identity_f32).unwrap(), rule, 0.25)
+    defer let mismatch = adam_fixture(w, other, 0).step(submit_map(w, identity_f32).unwrap(), rule, 0.25)
+    testing.assert(invalid.is_err(), "negative rate accepted")?
+    testing.assert(overflow.is_err(), "counter wrapped")?
+    testing.assert(mismatch.is_err(), "unequal shapes accepted")?
+}
+
+test "queued Adam moments resume CPU training and preserve the clock and orientation" {
+    defer let device = compiled_test_device()?
+    let rule: tensor.Adam = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }
+    let shape = [UInt64(1), 2]
+    defer var cpu = tensor.OptimizerState.new_in(mem.system(), shape, .Adam(copy(rule))).unwrap()
+    defer var weights = tensor.matrix([[Float32(2.0), -1.0]]).unwrap()
+    defer let first = tensor.matrix([[Float32(4.0), -1.0]]).unwrap()
+    &cpu.step(&weights, first, 0.25).unwrap()
+    defer let state = AdamMoments.upload_from(device, cpu).unwrap()
+    testing.assert_eq(state.steps(), UInt64(1), "upload lost completed steps")?
+    defer let w = device.upload(weights.values(), shape).unwrap()
+    defer let producer = submit_map(w, identity_f32).unwrap()
+    let gradient = [[Float32(-2.0), 3.0]]
+    defer let g = device.matrix(gradient).unwrap()
+    let (updated, moments) = state.step_retained(producer.retain_output().unwrap(), submit_map(g, identity_f32).unwrap(), 0.25).unwrap()
+    defer let result = updated.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    defer var restored = tensor.OptimizerState.new_in(mem.system(), shape, .Adam(rule)).unwrap()
+    moments.download_into(&restored).unwrap()
+    defer let second = tensor.matrix(gradient).unwrap()
+    &cpu.step(&weights, second, 0.25).unwrap()
+    testing.assert_eq(restored.steps(), UInt64(2), "download lost completed steps")?
+    testing.assert_eq(restored.first_moment(), cpu.first_moment(), "first moment mismatch")?
+    testing.assert_eq(restored.second_moment(), cpu.second_moment(), "second moment mismatch")?
+    for i in UInt64(0)..2 {
+        testing.assert((actual[i] - weights.values()[i]).abs() < 0.000001, "bias correction restarted")?
+    }
+}
+
+test "queued Adam moment upload retains bitwise snapshots after host changes and release" {
+    defer let device = compiled_test_device()?
+    let rule: tensor.Adam = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }
+    let shape = [UInt64(1), 3]
+    let first = [Float32.from_bits(2147483648), 0.125, -0.25]
+    let second = [Float32(0.0), 0.5, 0.25]
+    defer var source = tensor.OptimizerState.new_in(mem.system(), shape, .Adam(copy(rule))).unwrap()
+    &source.restore(7, first.as_slice(), second.as_slice()).unwrap()
+    AdamMoments.upload_from(device, source).unwrap().release()
+    defer let pending = AdamMoments.upload_from(device, source).unwrap()
+    let overwritten = [Float32(1.0), 2.0, 3.0]
+    &source.restore(8, overwritten.as_slice(), overwritten.as_slice()).unwrap()
+    testing.assert_eq(pending.steps(), UInt64(7), "uploaded clock changed with host")?
+    defer var restored = tensor.OptimizerState.new_in(mem.system(), shape, .Adam(rule)).unwrap()
+    pending.download_into(&restored).unwrap()
+    testing.assert_eq(restored.steps(), UInt64(7), "downloaded clock")?
+    for index in UInt64(0)..3 {
+        testing.assert_eq(restored.first_moment()[index].to_bits(), first[index].to_bits(), "first moment bits")?
+        testing.assert_eq(restored.second_moment()[index].to_bits(), second[index].to_bits(), "second moment bits")?
+        testing.assert_eq(source.first_moment()[index].to_bits(), overwritten[index].to_bits(), "host values are independent")?
+    }
+    .Ok(())
+}
+
+test "queued Adam moments reject incompatible destinations before changing them" {
+    defer let device = compiled_test_device()?
+    let rule: tensor.Adam = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 0.125 }
+    let shape = [UInt64(1), 2]
+    defer let source = tensor.OptimizerState.new_in(mem.system(), shape, .Adam(copy(rule))).unwrap()
+    defer var wrong = tensor.OptimizerState.new_in(mem.system(), [UInt64(2), 1], .Adam(copy(rule))).unwrap()
+    let values = [Float32(1.0), 2.0]
+    &wrong.restore(7, values.as_slice(), values.as_slice()).unwrap()
+    let state = AdamMoments.upload_from(device, source).unwrap()
+    defer let mismatch = state.download_into(&wrong)
+    testing.assert(mismatch.is_err(), "same element count hid a shape mismatch")?
+    testing.assert_eq(wrong.steps(), UInt64(7), "shape mismatch changed steps")?
+    testing.assert_eq(wrong.first_moment(), values.as_slice(), "shape mismatch changed moments")?
+    defer var decayed = tensor.OptimizerState.new_in(mem.system(), shape, .AdamW(.{ moments = rule, decay = 0.1 })).unwrap()
+    defer let incompatible = AdamMoments.upload_from(device, source).unwrap().download_into(&decayed)
+    testing.assert(incompatible.is_err(), "changed decay accepted")?
+    defer let sgd = tensor.OptimizerState.new_in(mem.system(), shape, .Sgd).unwrap()
+    defer let invalid = AdamMoments.upload_from(device, sgd)
+    testing.assert(invalid.is_err(), "SGD uploaded as Adam")?
+}
+
+// Reduce flattened views of saved gradients so the callers keep every
+// advancement right. Empty tensors contribute neither a maximum nor a sum.
+fn gradient_maximum(previous: Float32, value: Float32) -> Float32 {
+    // Propagate a NaN even when a later element is finite. Comparing
+    // both signs keeps the fold within the admitted device operations.
+    if previous != previous {
+        previous
+    } else if value != value || value > previous {
+        value
+    } else if 0.0 - value > previous {
+        0.0 - value
+    } else {
+        previous
+    }
+}
+
+// Finiteness is a Boolean reduction. Preserve a failure using the positive
+// infinity encoding, including for NaNs of either sign and any payload.
+fn finite_sentinel(previous: Float32, value: Float32) -> Float32 {
+    if !previous.is_finite() || !value.is_finite() {
+        Float32.from_bits(2139095040)
+    } else {
+        0.0
+    }
+}
+
+// All lane counts divide one another. Broadcast smaller summaries across the
+// larger one without a separate reduction; repeating a Boolean failure is
+// idempotent. Both inputs keep their original completion dependencies.
+fn merge_finite_lanes(sink narrow: Pending[mem.GpuBuffer, Float32, 2], sink wide: Pending[mem.GpuBuffer, Float32, 2]) -> Result[Pending[mem.GpuBuffer, Float32, 2], GpuError] {
+    let columns = narrow.dimensions()[1]
+    let lanes = wide.dimensions()[1]
+    let grid = wide.reshape([lanes / columns, columns]).unwrap()
+    let merged = narrow.then_broadcast_zip_pending(grid, finite_sentinel)?
+    .Ok(merged.reshape([UInt64(1), lanes]).unwrap())
+}
+
+/// Collect finiteness checks on independent resident results. Only wait
+/// reads a scalar. The original chains remain available to their owners.
+@(opaque, linear, derive(Release))
+struct FiniteCheck {
+    peaks: Option[Pending[mem.GpuBuffer, Float32, 2]],
+}
+
+impl FiniteCheck {
+    pub fn new() -> Self {
+        .{ peaks = .None }
+    }
+
+    pub fn including[let rank: UInt64](sink self: Self, values: Pending[mem.GpuBuffer, Float32, rank]) -> Result[Self, GpuError] {
+        defer let current = self
+        let size = tensor.element_count(values.dimensions()) else {
+            return .Err(.Shape)
+        }
+        if size == 0 {
+            return .Ok(current)
+        }
+        let source = values.retain_output()?
+        current.including_input(source, size)
+    }
+
+    fn including_input[let rank: UInt64](sink self: Self, sink source: PendingInput[mem.GpuBuffer, Float32, rank], size: UInt64) -> Result[Self, GpuError] {
+        defer let current = self
+        // Wider tensors expose more independent reduction columns.
+        let lanes = if size % 1024 == 0 {
+            UInt64(1024)
+        } else if size % 64 == 0 {
+            UInt64(64)
+        } else {
+            UInt64(1)
+        }
+        let PendingInput { job, shape: _, inputs } = source
+        let grid: PendingInput[mem.GpuBuffer, Float32, 2] = .{ job, shape = [size / lanes, lanes], inputs }
+        let next = grid.reduce_axes_keep_dims([UInt64(0)], 0.0, finite_sentinel)?
+        current.merge_peak(next)
+    }
+
+    /// Check two retained values without advancing either original producer.
+    pub fn including_pair[let rank: UInt64](sink self: Self, sink first: PendingInput[mem.GpuBuffer, Float32, rank], sink second: PendingInput[mem.GpuBuffer, Float32, rank]) -> Result[Self, GpuError] {
+        defer let current = self
+        defer let left = first
+        defer let right = second
+        if left.shape != right.shape {
+            return .Err(.Shape)
+        }
+        let count = tensor.element_count(left.shape) else {
+            return .Err(.Shape)
+        }
+        if count == 0 {
+            return .Ok(current)
+        }
+        current.including_input(left, count)?.including_input(right, count)
+    }
+
+    fn merge_peak(sink self: Self, sink next: Pending[mem.GpuBuffer, Float32, 2]) -> Result[Self, GpuError] {
+        let incoming = next
+        let lanes = incoming.dimensions()[1]
+        let FiniteCheck { peaks } = self
+        let prior = peaks else {
+            return .Ok(.{ peaks = .Some(incoming) })
+        }
+        let merged = if prior.dimensions()[1] <= lanes {
+            merge_finite_lanes(prior, incoming)?
+        } else {
+            merge_finite_lanes(incoming, prior)?
+        }
+        .Ok(.{ peaks = .Some(merged) })
+    }
+
+    /// Queue the final reduction now so independent work can follow it
+    /// before the caller reads the result.
+    pub fn submit(sink self: Self) -> Result[PendingFiniteCheck, GpuError] {
+        let FiniteCheck { peaks } = self
+        let pending = peaks else {
+            return .Ok(.{ scalar = .None })
+        }
+        let scalar = pending.then_reduce_axes_keep_dims([UInt64(1)], 0.0, finite_sentinel)?
+        .Ok(.{ scalar = .Some(scalar) })
+    }
+
+    pub fn wait(sink self: Self) -> Result[Bool, GpuError] {
+        self.submit()?.wait()
+    }
+}
+
+test "paired finite checks preserve both retained inputs and reject exceptional words" {
+    defer let device = compiled_test_device()?
+    for count in [UInt64(128), 4097] {
+        for bits in [UInt32(2147483648), 2139095040, 4286578688, 2143289345, 4290772993] {
+            let bad = (bits & 2139095040) == 2139095040
+            defer let ordinary = mem.Vec.filled(count, Float32.from_bits(1)).unwrap()
+            defer var other = mem.Vec.filled(count, Float32(-0.0)).unwrap()
+            other[count - 1] = Float32.from_bits(bits)
+            defer let a = device.upload(ordinary.as_slice(), [UInt64(1), count]).unwrap()
+            defer let b = device.upload(other.as_slice(), [UInt64(1), count]).unwrap()
+            defer let first = ready(a).unwrap()
+            defer let second = ready(b).unwrap()
+            let check = FiniteCheck.new().including_pair(first.retain_output().unwrap(), second.retain_output().unwrap()).unwrap()
+            testing.assert_eq(check.wait().unwrap(), !bad, "paired finiteness result")?
+            let reversed = FiniteCheck.new().including_pair(second.retain_output().unwrap(), first.retain_output().unwrap()).unwrap()
+            testing.assert_eq(reversed.wait().unwrap(), !bad, "paired reverse finiteness result")?
+            let same = FiniteCheck.new().including_pair(first.retain_output().unwrap(), first.retain_output().unwrap()).unwrap()
+            testing.assert(same.wait().unwrap(), "shared producer rejected")?
+            defer let first_result = first.wait().unwrap()
+            defer let values = download(first_result).unwrap()
+            testing.assert_eq(values[count - 1].to_bits(), UInt32(1), "finite check changed original bits")?
+        }
+    }
+    .Ok(())
+}
+
+/// A submitted check owns only the pending scalar chain. An empty
+/// collection has no submission and needs no device.
+@(opaque, linear, derive(Release))
+struct PendingFiniteCheck {
+    scalar: Option[Pending[mem.GpuBuffer, Float32, 2]],
+}
+
+impl PendingFiniteCheck {
+    pub fn wait(sink self: Self) -> Result[Bool, GpuError] {
+        defer var host: mem.Vec[Float32] = mem.Vec.new()
+        self.wait_into(&host)
+    }
+
+    internal fn wait_into(sink self: Self, inout host: mem.Vec[Float32]) -> Result[Bool, GpuError] {
+        let PendingFiniteCheck { scalar } = self
+        let pending = scalar else {
+            return .Ok(true)
+        }
+        defer let result = pending.wait()?
+        download_into_in(result, &host)?
+        .Ok(host[0].is_finite())
+    }
+}
+
+test "resident finite checks accept empty submissions without a device" {
+    let empty = FiniteCheck.new().submit().unwrap()
+    testing.assert(empty.wait().unwrap(), "empty submission")?
+    testing.assert(FiniteCheck.new().wait().unwrap(), "empty collection")?
+}
+
+test "resident finite checks preserve pending ownership across mixed shapes" {
+    defer let device = compiled_test_device()?
+    defer let short = device.matrix([[Float32(-3.0), 0.0, Float32.from_bits(2139095039)]]).unwrap()
+    let row: [Float32; 128] = mem.filled(-7.0)
+    defer let wide = device.matrix([row]).unwrap()
+    defer let a = ready(short).unwrap()
+    let b = ready(wide).unwrap()
+    let checks = FiniteCheck.new().including(a).unwrap().including(b).unwrap().including(a).unwrap()
+    let submitted = checks.submit().unwrap()
+    defer let result = b.wait().unwrap()
+    testing.assert(submitted.wait().unwrap(), "finite input rejected")?
+    defer let host = download(result).unwrap()
+    testing.assert_eq(host[127], Float32(-7.0), "check consumed producer")?
+}
+
+test "resident finite checks retain early and late failures across lanes" {
+    defer let device = compiled_test_device()?
+    defer let short = device.matrix([[Float32(1.0)]]).unwrap()
+    defer let valid = ready(short).unwrap()
+    for bits in [UInt32(2139095040), 4286578688, 2143289344] {
+        var row: [Float32; 128] = mem.filled(0.0)
+        row[127] = Float32.from_bits(bits)
+        defer let wide = device.matrix([row]).unwrap()
+        defer let bad = ready(wide).unwrap()
+        let early = FiniteCheck.new().including(bad).unwrap().including(valid).unwrap().submit().unwrap()
+        defer let late = FiniteCheck.new().including(valid).unwrap().including(bad).unwrap()
+        testing.assert(!early.wait().unwrap(), "lost early failure")?
+        testing.assert(!late.wait().unwrap(), "lost late failure")?
+    }
+}
+
+test "resident finite checks retain failures across 1, 64 and 1024 lanes" {
+    defer let device = compiled_test_device()?
+    defer let short = device.matrix([[Float32.from_bits(1)]]).unwrap()
+    let row: [Float32; 64] = mem.filled(Float32.from_bits(2147483648))
+    defer let narrow = device.matrix([row]).unwrap()
+    var values: [Float32; 1024] = mem.filled(Float32.from_bits(4286578687))
+    defer let a = ready(short).unwrap()
+    defer let b = ready(narrow).unwrap()
+    for bits in [UInt32(2139095039), 2139095040, 4286578688, 2139095041, 4290772994] {
+        values[1001] = Float32.from_bits(bits)
+        defer let wide = device.upload(values.as_slice(), [UInt64(1), 1024]).unwrap()
+        defer let c = ready(wide).unwrap()
+        let expected = bits == 2139095039
+        let forward = FiniteCheck.new().including(a).unwrap().including(b).unwrap().including(c).unwrap()
+        testing.assert_eq(forward.wait().unwrap(), expected, "narrow to wide")?
+        let reverse = FiniteCheck.new().including(c).unwrap().including(b).unwrap().including(a).unwrap()
+        testing.assert_eq(reverse.wait().unwrap(), expected, "wide to narrow")?
+    }
+}
+
+fn relative_square(value: Float32, maximum: Float32) -> Float32 {
+    let relative = value / maximum
+    relative * relative
+}
+
+// A balanced tree limits both host recursion and the dependency depth to
+// logarithmic in the number of tensors. A missing branch contributes zero.
+fn gradient_tree[R: mem.GpuResidentBuffer, let rank: UInt64](gradients: mem.Slice[Pending[R, Float32, rank]], start: UInt64, count: UInt64, maximum: Float32, peak: Option[Pending[R, Float32, 1]]) -> Result[Option[Pending[R, Float32, 1]], GpuError] where carries(.Ok: gradients, peak) {
+    if count == 0 {
+        return .Ok(.None)
+    }
+    if count == 1 {
+        let size = tensor.element_count(gradients[start].dimensions()) else {
+            return .Err(.Shape)
+        }
+        if size == 0 {
+            return .Ok(.None)
+        }
+        let PendingInput { job, shape: _, inputs } = gradients[start].retain_output()?
+        // Spread long aligned folds over adjacent columns. Small and
+        // unaligned leaves keep a single pass with no padding.
+        let lanes = if size >= 16384 && size % 256 == 0 {
+            UInt64(256)
+        } else {
+            UInt64(1)
+        }
+        defer let flat: PendingInput[R, Float32, 1] = .{ job, shape = [size], inputs }
+        if maximum == 0.0 && peak.is_none() {
+            let PendingInput { job: source, shape: _, inputs: carried } = flat
+            if lanes > 1 {
+                let grid: PendingInput[R, Float32, 2] = .{ job = source, shape = [size / lanes, lanes], inputs = carried }
+                let columns = grid.reduce_axes_keep_dims([UInt64(0)], 0.0, gradient_maximum)?
+                let scalar = columns.reduce_pending_axes([UInt64(1)], 0.0, gradient_maximum, compensated: false)?
+                return .Ok(.Some(scalar.reshape([UInt64(1)]).unwrap()))
+            }
+            let ordered: PendingInput[R, Float32, 1] = .{ job = source, shape = [size], inputs = carried }
+            return .Ok(.Some(ordered.reduce_axes_keep_dims([UInt64(0)], 0.0, gradient_maximum)?))
+        }
+        let squares = match read peak {
+            Some(value) => value.retain_output()?.broadcast_zip(flat, device_relative_square)?,
+            None => flat.map(tensor.uniform(relative_square, maximum))?,
+        }
+        if lanes > 1 {
+            let grid = squares.reshape([size / lanes, lanes]).unwrap()
+            let columns = grid.reduce_pending_axes([UInt64(0)], 0.0, tensor.add_elements, compensated: true)?
+            let scalar = columns.reduce_pending_axes([UInt64(1)], 0.0, tensor.add_elements, compensated: true)?
+            return .Ok(.Some(scalar.reshape([UInt64(1)]).unwrap()))
+        }
+        return .Ok(.Some(squares.reduce_pending_axes([UInt64(0)], 0.0, tensor.add_elements, compensated: true)?))
+    }
+    let half = count / 2
+    defer let left = gradient_tree(gradients, start, half, maximum, peak)?
+    let right = gradient_tree(gradients, start + half, count - half, maximum, peak)?
+    let a = left else {
+        return .Ok(right)
+    }
+    let b = right else {
+        return .Ok(.Some(a))
+    }
+    if maximum == 0.0 && peak.is_none() {
+        return .Ok(.Some(a.zip(b, softmax_row_max)?))
+    }
+    .Ok(.Some(a.zip(b, tensor.add_elements)?))
+}
+
+fn gradient_statistic[R: mem.GpuResidentBuffer, let rank: UInt64](gradients: mem.Slice[Pending[R, Float32, rank]], maximum: Float32) -> Result[Float32, GpuError] {
+    defer let none: Option[Pending[R, Float32, 1]] = .None
+    let pending = gradient_tree(gradients, 0, gradients.length(), maximum, none)? else {
+        return .Ok(0.0)
+    }
+    defer let scalar = pending.wait()?
+    defer let value = download(scalar)?
+    .Ok(value[0])
+}
+
+/// Measure same-rank gradients of possibly different shapes on one device.
+/// Wait for at most two scalar readbacks. Keep the original chains available.
+pub fn wait_gradient_norm[R: mem.GpuResidentBuffer, let rank: UInt64](gradients: mem.Slice[Pending[R, Float32, rank]]) -> Result[tensor.GradientNorm, UpdateError] {
+    let maximum = gradient_statistic(gradients, 0.0)?
+    if !maximum.is_finite() {
+        return .Err(.NonFiniteGradient)
+    }
+    if maximum == 0.0 {
+        return .Ok(tensor.GradientNorm.new())
+    }
+    let squares = gradient_statistic(gradients, maximum)?
+    if !(squares >= 1.0 && squares.is_finite()) {
+        return .Err(.NonFiniteGradient)
+    }
+    .Ok(tensor.GradientNorm.from_scaled_squares(maximum, squares))
+}
+
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
+    /// Apply the same global clipping factor to each measured tensor.
+    pub fn then_clip(sink self: Self, clip: tensor.GradientClip) -> Result[Self, GpuError] where carries(.Ok: self) {
+        let scale = clip.multiplier()
+        if scale == 1.0 {
+            return .Ok(self)
+        }
+        // A single Float32 multiplier can underflow even when the product
+        // is normal. Multiply twice by its square root in that case.
+        if scale > 0.0 && scale < Float64(Float32.from_bits(8388608)) {
+            let half = Float32(scale.sqrt())
+            let first = self.map(tensor.uniform(norm_multiply, half))?
+            return first.map(tensor.uniform(norm_multiply, half))
+        }
+        self.map(tensor.uniform(norm_multiply, Float32(scale)))
+    }
+}
+
+// A negative value encodes the square root of a subnormal multiplier.
+// Apply it twice so a normal result can survive a vanishing direct ratio.
+fn clip_factor(squares: Float32, maximum: Float32, limit: Float32) -> Float32 {
+    if maximum == 0.0 {
+        return 1.0
+    }
+    if !(maximum > 0.0 && maximum.is_finite() && squares >= 1.0 && squares.is_finite()) {
+        return Float32.from_bits(2143289344)
+    }
+    if limit == 0.0 {
+        return 0.0
+    }
+    let root = adam_root(squares)
+    let ratio = (limit / maximum) / root
+    if ratio >= 1.0 {
+        return 1.0
+    }
+    if ratio < Float32.from_bits(8388608) {
+        return 0.0 - (adam_root(limit) / adam_root(maximum)) / adam_root(root)
+    }
+    ratio
+}
+
+fn scaled_gradient(factor: Float32, value: Float32) -> Float32 {
+    if factor < 0.0 {
+        (value * factor) * factor
+    } else {
+        value * factor
+    }
+}
+
+fn device_relative_square(maximum: Float32, value: Float32) -> Float32 {
+    if maximum == 0.0 {
+        0.0
+    } else {
+        relative_square(value, maximum)
+    }
+}
+
+/// A single queued global multiplier. Keep it until every consumer
+/// has been submitted, then observe it at the loss boundary.
+@(opaque, linear, derive(Release))
+struct PendingGradientClip[R: mem.GpuResidentBuffer] {
+    factor: Option[Pending[R, Float32, 1]],
+    observation: Option[Pending[R, Float32, 1]],
+    statistics: Option[(PendingInput[R, Float32, 1], PendingInput[R, Float32, 1])],
+}
+
+impl[R: mem.GpuResidentBuffer] PendingGradientClip[R] {
+    /// No reductions or device work for a disabled policy.
+    pub fn identity() -> Self {
+        .{ factor = .None, observation = .None, statistics = .None }
+    }
+
+    /// Consume one gradient using the same factor as the rest of its group.
+    pub fn apply[let rank: UInt64](self: Self, sink gradient: Pending[R, Float32, rank]) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok: self, gradient) {
+        defer let dense = gradient
+        let size = tensor.element_count(dense.dimensions()) else {
+            return .Err(.Shape)
+        }
+        if size == 0 {
+            return .Ok(dense)
+        }
+        let branch = match read self.factor {
+            Some(value) => value.retain_output()?.map(identity_f32)?,
+            None => return .Ok(dense),
+        }
+        let Pending { job, shape, inputs } = dense
+        let flat: Pending[R, Float32, 1] = .{ job, shape = [size], inputs }
+        let Pending { job: next, shape: _, inputs: loans } = flat.apply_row_factors(branch, scaled_gradient)?
+        .Ok(.{ job = next, shape, inputs = loans })
+    }
+
+    /// Read the multiplier once. Invalid gradients poison every output.
+    pub fn wait(sink self: Self) -> Result[Float64, UpdateError] {
+        let (scale, _) = self.wait_with_norm()?
+        .Ok(scale)
+    }
+
+    /// The optional norm uses the same peak and scaled squares that produced
+    /// the factor. Read the saved scalars only after their consumer completes.
+    pub fn wait_with_norm(sink self: Self) -> Result[(Float64, Option[Float64]), UpdateError] {
+        let PendingGradientClip { factor, observation, statistics } = self
+        defer let _shared = factor
+        defer let saved = statistics
+        let pending = observation else {
+            return .Ok((1.0, .None))
+        }
+        defer let result = pending.wait()?
+        defer let host = download(result)?
+        let scale = Float64(host[0])
+        if !(scale >= -1.0 && scale <= 1.0) {
+            return .Err(.NonFiniteGradient)
+        }
+        let norm: Option[Float64] = match saved {
+            None => .None,
+            Some((peak, squares)) => {
+                defer let retained_squares = squares
+                defer let maximum = peak.wait()?
+                defer let sum = retained_squares.wait()?
+                defer let a = download(maximum)?
+                defer let b = download(sum)?
+                .Some(tensor.GradientNorm.from_scaled_squares(a[0], b[0]).value())
+            },
+        }
+        let multiplier = if scale < 0.0 {
+            scale * scale
+        } else {
+            scale
+        }
+        .Ok((multiplier, norm))
+    }
+}
+
+/// Borrow the gradients and submit both reductions before returning.
+/// No host scalar is needed to queue the clipped parameter updates.
+pub fn queue_gradient_clip[R: mem.GpuResidentBuffer, let rank: UInt64](gradients: mem.Slice[Pending[R, Float32, rank]], limit: Float32, observe_norm: Bool = false) -> Result[PendingGradientClip[R], UpdateError] where carries(.Ok: gradients) {
+    if !(limit >= 0.0 && limit.is_finite()) {
+        return .Err(.Configuration)
+    }
+    defer let none: Option[Pending[R, Float32, 1]] = .None
+    defer let peak = gradient_tree(gradients, 0, gradients.length(), 0.0, none)?
+    if peak.is_none() {
+        return .Ok(PendingGradientClip.identity())
+    }
+    defer let squares = gradient_tree(gradients, 0, gradients.length(), 0.0, peak)?.unwrap()
+    defer let maximum = peak.unwrap()
+    defer let statistics = if observe_norm {
+        defer let saved_peak = maximum.retain_output()?
+        let saved_squares = squares.retain_output()?
+        Option.Some((saved_peak, saved_squares))
+    } else {
+        .None
+    }
+    defer let factor = squares.zip_uniform(maximum, clip_factor, limit)?
+    // Consumers can still be reading the factor when the host asks for
+    // its value. Give the host a private scalar before queuing any readers.
+    let observation = factor.retain_output()?.map(identity_f32)?
+    .Ok(.{ factor = .Some(factor), observation = .Some(observation), statistics })
+}
+
+test "resident queued clipping includes every lane of a large aligned gradient" {
+    defer let device = compiled_test_device()?
+    let size = UInt64(589824)
+    defer var values: mem.Vec[Float32] = mem.Vec.new()
+    &values.reserve(size).unwrap()
+    for i in 0..size {
+        let value: Float32 = if i == size - 1 {
+            -4.0
+        } else if i == 0 || i == 257 {
+            3.0
+        } else {
+            0.0
+        }
+        &values.push(value).unwrap()
+    }
+    defer let data = device.upload(values.as_slice(), [UInt64(384), 1536]).unwrap()
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    &group.push(ready(data).unwrap()).unwrap()
+    let norm = wait_gradient_norm(group.as_slice()).unwrap()
+    testing.assert((norm.value() * norm.value() - 34.0).abs() < 1e-5, "missing lane in global norm")?
+    let factor = queue_gradient_clip(group.as_slice(), 1.0).unwrap().wait().unwrap()
+    testing.assert((factor * factor * 34.0 - 1.0).abs() < 1e-5, "incorrect queued scale")
+}
+
+test "resident queued clipping shares one multiplier across independent shapes" {
+    defer let device = compiled_test_device()?
+    defer let x = device.matrix([[Float32(3.0), 0.0]]).unwrap()
+    defer let y = device.matrix([[Float32(-4.0)]]).unwrap()
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    &group.push(ready(x).unwrap()).unwrap()
+    &group.push(ready(y).unwrap()).unwrap()
+    let plan = queue_gradient_clip(group.as_slice(), 2.5, observe_norm: true).unwrap()
+    let b = plan.apply(&group.pop().unwrap()).unwrap()
+    let a = plan.apply(&group.pop().unwrap()).unwrap()
+    // Observe the scalar while both device consumers are still pending.
+    let (scale, norm) = plan.wait_with_norm().unwrap()
+    defer let first = a.wait().unwrap()
+    defer let second = b.wait().unwrap()
+    testing.assert((norm.unwrap() - 5.0).abs() < 1e-6, "reused pre-clip norm")?
+    defer let u = download(first).unwrap()
+    defer let v = download(second).unwrap()
+    testing.assert((scale - 0.5).abs() < 1e-6, "global multiplier")?
+    testing.assert((u[0] - 1.5).abs() < 1e-6 && u[1] == 0.0 && (v[0] + 2.0).abs() < 1e-6, "different shape or scale")
+}
+
+test "resident queued clipping handles empty zero and invalid groups" {
+    defer let device = compiled_test_device()?
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    testing.assert_eq(queue_gradient_clip(group.as_slice(), 0.0).unwrap().wait().unwrap(), Float64(1.0), "empty")?
+    let (empty_scale, empty_norm) = queue_gradient_clip(group.as_slice(), 0.0, observe_norm: true).unwrap().wait_with_norm().unwrap()
+    testing.assert(empty_scale == 1.0 && empty_norm.is_none(), "empty group produced a reduction")?
+    for limit in [Float32(-1.0), Float32.from_bits(2139095040), Float32.from_bits(2143289344)] {
+        defer let invalid = queue_gradient_clip(group.as_slice(), limit)
+        testing.assert(invalid.is_err(), "invalid limit")?
+    }
+    defer let zeros = device.matrix([[Float32(0.0)]]).unwrap()
+    &group.push(ready(zeros).unwrap()).unwrap()
+    testing.assert_eq(queue_gradient_clip(group.as_slice(), 0.0).unwrap().wait().unwrap(), Float64(1.0), "zero norm")?
+    let (zero_scale, zero_norm) = queue_gradient_clip(group.as_slice(), 0.0, observe_norm: true).unwrap().wait_with_norm().unwrap()
+    testing.assert(zero_scale == 1.0 && zero_norm == .Some(Float64(0.0)), "zero gradient lost its observation")?
+    defer let bad = device.matrix([[Float32.from_bits(2139095040), 1.0]]).unwrap()
+    &group.push(ready(bad).unwrap()).unwrap()
+    defer let plan = queue_gradient_clip(group.as_slice(), 1.0, observe_norm: true).unwrap()
+    let _bad = &group.pop().unwrap()
+    _bad.release()
+    defer let output = plan.apply(&group.pop().unwrap()).unwrap().wait().unwrap()
+    defer let values = download(output).unwrap()
+    testing.assert(values[0] != values[0], "failed group left a usable gradient")?
+    match plan.wait_with_norm() {
+        Err(NonFiniteGradient) => .Ok(()),
+        _ => testing.assert(false, "nonfinite input accepted"),
+    }
+}
+
+test "resident queued clipping preserves a normal product with a tiny factor" {
+    defer let device = compiled_test_device()?
+    defer let x = device.matrix([[Float32(1e30)]]).unwrap()
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    &group.push(ready(x).unwrap()).unwrap()
+    let plan = queue_gradient_clip(group.as_slice(), 1e-20).unwrap()
+    let result = plan.apply(&group.pop().unwrap()).unwrap()
+    let factor = plan.wait().unwrap()
+    defer let output = result.wait().unwrap()
+    defer let values = download(output).unwrap()
+    testing.assert((factor * 1e50 - 1.0).abs() < 1e-5, "underflowed multiplier")?
+    testing.assert((values[0] * 1e20 - 1.0).abs() < 1e-5, "underflowed product")
+}
+
+test "resident global clipping combines different shapes and keeps the original chains" {
+    defer let device = compiled_test_device()?
+    defer let x = device.matrix([[Float32(3.0), 0.0]]).unwrap()
+    defer let y = device.matrix([[Float32(-4.0)]]).unwrap()
+    let a = submit_map(x, identity_f32).unwrap()
+    let b = submit_map(y, identity_f32).unwrap()
+    defer var pair: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    &pair.push(a).unwrap()
+    &pair.push(b).unwrap()
+    let norm = wait_gradient_norm(pair.as_slice()).unwrap()
+    let clip = norm.clip(2.5).unwrap()
+    let second = &pair.pop().unwrap()
+    let first = &pair.pop().unwrap()
+    defer let p = first.then_clip(clip).unwrap().wait().unwrap()
+    defer let q = second.then_clip(clip).unwrap().wait().unwrap()
+    defer let u = download(p).unwrap()
+    defer let v = download(q).unwrap()
+    testing.assert_eq(norm.value(), Float64(5.0), "group norm")?
+    testing.assert_eq(u[0], Float32(1.5), "first gradient")?
+    testing.assert_eq(u[1], Float32(0.0), "zero component")?
+    testing.assert_eq(v[0], Float32(-2.0), "second gradient")
+}
+
+test "resident global clipping accepts empty groups and zero gradients" {
+    defer let device = compiled_test_device()?
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 1]] = mem.Vec.new()
+    testing.assert_eq(wait_gradient_norm(group.as_slice()).unwrap().value(), Float64(0.0), "empty group")?
+    let zero = Float32.from_bits(2147483648)
+    defer let data = device.upload([zero, 0.0].as_slice(), [UInt64(2)]).unwrap()
+    &group.push(submit_map(data, identity_f32).unwrap()).unwrap()
+    let norm = wait_gradient_norm(group.as_slice()).unwrap()
+    let clip = norm.clip(0.0).unwrap()
+    let original = &group.pop().unwrap()
+    defer let result = original.then_clip(clip).unwrap().wait().unwrap()
+    defer let values = download(result).unwrap()
+    testing.assert_eq(norm.value(), Float64(0.0), "zero gradient")?
+    testing.assert_eq(values[0].to_bits(), zero.to_bits(), "zero norm changed the sign")
+}
+
+test "resident global clipping rejects nonfinite gradients before updates" {
+    defer let device = compiled_test_device()?
+    for bad in [Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289344)] {
+        defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 1]] = mem.Vec.new()
+        defer let first = device.upload([Float32(1.0)].as_slice(), [UInt64(1)]).unwrap()
+        defer let other = device.upload([bad, Float32(7.0)].as_slice(), [UInt64(2)]).unwrap()
+        &group.push(submit_map(first, identity_f32).unwrap()).unwrap()
+        &group.push(submit_map(other, identity_f32).unwrap()).unwrap()
+        match wait_gradient_norm(group.as_slice()) {
+            Err(NonFiniteGradient) => (),
+            _ => return testing.assert(false, "missed invalid gradient"),
+        }
+        let rejected = &group.pop().unwrap()
+        rejected.release()
+        let good = &group.pop().unwrap()
+        defer let result = good.map(double).unwrap().wait().unwrap()
+        defer let values = download(result).unwrap()
+        testing.assert_eq(values[0], Float32(2.0), "validation consumed an input")?
+    }
+}
+
+test "resident global clipping scales before squaring and avoids a vanishing multiplier" {
+    defer let device = compiled_test_device()?
+    let large = Float32.from_bits(2139095039)
+    defer let data = device.upload([large, large, large, large].as_slice(), [UInt64(4)]).unwrap()
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 1]] = mem.Vec.new()
+    &group.push(submit_map(data, identity_f32).unwrap()).unwrap()
+    let norm = wait_gradient_norm(group.as_slice()).unwrap()
+    testing.assert_eq(norm.value(), Float64(large) * 2.0, "length overflowed")?
+    let clip = norm.clip(1e-20).unwrap()
+    let gradient = &group.pop().unwrap()
+    defer let result = gradient.then_clip(clip).unwrap().wait().unwrap()
+    defer let values = download(result).unwrap()
+    for i in UInt64(0)..4 {
+        testing.assert((Float64(values[i]) - 5e-21).abs() < 1e-26, "product lost")?
+    }
+}
+
+test "resident global clipping preserves arena loans and handles empty tensors" {
+    defer let device = compiled_test_device()?
+    defer var arena = Arena.open(device, 1048576).unwrap()
+    {
+        let handle = arena.handle()
+        let empty: [Float32; 0] = []
+        defer let x = handle.upload(empty.as_slice(), [UInt64(0)]).unwrap()
+        defer let y = handle.upload([Float32(-3.0), 4.0].as_slice(), [UInt64(2)]).unwrap()
+        defer var gradients: mem.Vec[Pending[mem.GpuArenaView, Float32, 1]] = mem.Vec.new()
+        &gradients.push(submit_map(x, identity_f32).unwrap()).unwrap()
+        &gradients.push(submit_map(y, identity_f32).unwrap()).unwrap()
+        let norm = wait_gradient_norm(gradients.as_slice()).unwrap()
+        testing.assert_eq(norm.value(), Float64(5.0), "empty gradient changed the length")?
+    }
+    &arena.reset().unwrap()
+}
+
+test "resident global clipping combines an odd number of tensors" {
+    defer let device = compiled_test_device()?
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 1]] = mem.Vec.new()
+    for value in [Float32(1.0), -2.0, 3.0, 4.0, -5.0] {
+        defer let x = device.upload([value].as_slice(), [UInt64(1)]).unwrap()
+        &group.push(submit_map(x, identity_f32).unwrap()).unwrap()
+    }
+    let norm = wait_gradient_norm(group.as_slice()).unwrap()
+    testing.assert((norm.value() - Float64(55.0).sqrt()).abs() < 1e-6, "five operands")
+}
+
+test "resident global clipping measures a subnormal without squaring it directly" {
+    defer let device = compiled_test_device()?
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 1]] = mem.Vec.new()
+    let tiny = Float32.from_bits(1)
+    defer let x = device.upload([tiny].as_slice(), [UInt64(1)]).unwrap()
+    &group.push(submit_map(x, identity_f32).unwrap()).unwrap()
+    let norm = wait_gradient_norm(group.as_slice()).unwrap()
+    testing.assert_eq(norm.value(), Float64(tiny), "subnormal")?
+    let (scale, measured) = queue_gradient_clip(group.as_slice(), 1.0, observe_norm: true).unwrap().wait_with_norm().unwrap()
+    testing.assert(scale == 1.0 && measured == .Some(Float64(tiny)), "subnormal observation")
+}
+
+test "resident global clipping returns allocation failure without losing the gradient" {
+    defer let device = compiled_test_device()?
+    defer var arena = Arena.open(device, 65536).unwrap()
+    {
+        let handle = arena.handle()
+        defer let input = handle.upload([Float32(3.0)].as_slice(), [UInt64(1)]).unwrap()
+        defer var group: mem.Vec[Pending[mem.GpuArenaView, Float32, 1]] = mem.Vec.new()
+        &group.push(submit_map(input, identity_f32).unwrap()).unwrap()
+        // Only reset recovers space. End with scalar reservations so
+        // this works independently of the device's alignment.
+        for bytes in [UInt64(4096), 256, 4] {
+            loop {
+                match handle.resource.allocate(bytes) {
+                    Ok(filler) => filler.release(),
+                    Err(code) => {
+                        testing.assert_eq(runtime_error(code), GpuError.Allocation, "unexpected reservation error")?
+                        break
+                    },
+                }
+            }
+        }
+        match wait_gradient_norm(group.as_slice()) {
+            Err(Device(Allocation)) => (),
+            _ => return testing.assert(false, "expected scalar allocation failure"),
+        }
+        let original = &group.pop().unwrap()
+        defer let result = original.wait().unwrap()
+        defer let values = download(result).unwrap()
+        testing.assert_eq(values[0], Float32(3.0), "original gradient lost")?
+    }
+    &arena.reset().unwrap()
+}
+
+test "parameter groups keep the restored schedule in resident Adam moments" {
+    defer let device = compiled_test_device()?
+    let rule: tensor.AdamW = .{ moments = .{ beta1 = 0.5, beta2 = 0.75, epsilon = 1.0 }, decay = 0.25 }
+    let group: tensor.ParameterGroup = .{ rule = .AdamW(copy(rule)), schedule = tensor.LearningRate.constant(0.5, warmup: 2).unwrap() }
+    let shape = [UInt64(1), 1]
+    defer var state = group.state_in(mem.system(), shape).unwrap()
+    defer var weight = tensor.matrix([[Float32(4.0)]]).unwrap()
+    defer let gradient = tensor.matrix([[Float32(1.0)]]).unwrap()
+    &state.step_scheduled(&weight, gradient).unwrap()
+    defer let w = device.upload(weight.values(), shape).unwrap()
+    defer let g = device.upload(gradient.values(), shape).unwrap()
+    defer let producer = submit_map(w, identity_f32).unwrap()
+    let pending = AdamMoments.upload_from(device, state).unwrap()
+    let (updated, next) = pending.step_scheduled_retained(producer.retain_output().unwrap(), submit_map(g, identity_f32).unwrap()).unwrap()
+    defer let result = updated.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    next.download_into(&state).unwrap()
+    testing.assert_eq(state.steps(), UInt64(2), "lost clock")?
+    testing.assert_eq(actual[0], Float32(2.921875), "wrong second rate")?
+    testing.assert_eq(state.first_moment()[0], Float32(0.75), "wrong moment")?
+    let other: tensor.ParameterGroup = .{ rule = .AdamW(copy(rule)), schedule = tensor.LearningRate.constant(0.5).unwrap() }
+    defer var target = other.state_in(mem.system(), shape).unwrap()
+    defer let mismatch = AdamMoments.upload_from(device, state).unwrap().download_into(&target)
+    testing.assert(mismatch.is_err(), "accepted a different warmup")?
+    testing.assert_eq(target.steps(), UInt64(0), "overwrote target")?
+    defer let manual = tensor.OptimizerState.new_in(mem.system(), shape, .AdamW(rule)).unwrap()
+    let bare = AdamMoments.upload_from(device, manual).unwrap()
+    defer let missing = bare.step_scheduled_retained(producer.retain_output().unwrap(), submit_map(g, identity_f32).unwrap())
+    testing.assert(missing.is_err(), "invented a schedule")
+}
+
+test "resident gradient peak preserves first NaN in the historical fold order" {
+    defer let device = compiled_test_device()?
+    for size in [UInt64(24960), 589824] {
+        let columns = if size % 256 == 0 {
+            UInt64(256)
+        } else {
+            1
+        }
+        let first = columns - 1
+        let last = size - columns
+        let negative = Float32.from_bits(4286653253)
+        let positive = Float32.from_bits(2143634209)
+        defer let values = mem.Vec.from_fn(
+            size,
+            [first, last, negative, positive] |i| {
+                if i == first {
+                    negative
+                } else if i == last {
+                    positive
+                } else {
+                    Float32(1.0)
+                }
+            },
+        ).unwrap()
+        defer let input = device.upload(values.as_slice(), [size]).unwrap()
+        defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 1]] = mem.Vec.new()
+        &group.push(ready(input).unwrap()).unwrap()
+        defer let none: Option[Pending[mem.GpuBuffer, Float32, 1]] = .None
+        defer let maximum = gradient_tree(group.as_slice(), 0, 1, 0.0, none).unwrap().unwrap().wait().unwrap()
+        defer let actual = download(maximum).unwrap()
+        let expected = if columns == 1 {
+            negative
+        } else {
+            positive
+        }
+        testing.assert_eq(actual[0].to_bits(), expected.to_bits(), "ordered NaN payload")?
+    }
+}
+
+test "resident gradient peak preserves unaligned subnormal magnitude" {
+    defer let device = compiled_test_device()?
+    let size = UInt64(24960)
+    let sample = Float32.from_bits(2155872255)
+    defer let values = mem.Vec.from_fn(
+        size,
+        [sample, size] |i| {
+            if i == size - 1 {
+                sample
+            } else {
+                Float32.from_bits(2147483648)
+            }
+        },
+    ).unwrap()
+    defer let input = device.upload(values.as_slice(), [size]).unwrap()
+    defer var group: mem.Vec[Pending[mem.GpuBuffer, Float32, 1]] = mem.Vec.new()
+    &group.push(ready(input).unwrap()).unwrap()
+    defer let none: Option[Pending[mem.GpuBuffer, Float32, 1]] = .None
+    defer let maximum = gradient_tree(group.as_slice(), 0, 1, 0.0, none).unwrap().unwrap().wait().unwrap()
+    defer let actual = download(maximum).unwrap()
+    testing.assert_eq(actual[0].to_bits(), UInt32(8388607), "subnormal maximum")
+}
+
+test "resident compensated sums preserve ordered Float32 prefixes" {
+    defer let device = compiled_test_device()?
+    let rows = UInt64(130)
+    let columns = UInt64(4)
+    defer let values = mem.Vec.from_fn(
+        rows * columns,
+        |i| {
+            let row = i / 4
+            let column = i % 4
+            if row == 65 && column == 2 {
+                Float32.from_bits(1)
+            } else if row == 129 && column == 3 {
+                Float32.from_bits(2139095040)
+            } else if column == 1 {
+                if row % 2 == 0 {
+                    Float32(16777216.0)
+                } else {
+                    -16777216.0
+                }
+            } else {
+                Float32(i % 13) * 0.000001
+            }
+        },
+    ).unwrap()
+    defer let input = device.upload(values.as_slice(), [rows, columns]).unwrap()
+    defer let result = ready(input).unwrap().reduce_pending_axes([UInt64(0)], 0.0, tensor.add_elements, compensated: true).unwrap().wait().unwrap()
+    defer let actual = download(result).unwrap()
+    for col in UInt64(0)..columns {
+        var sum = Float32(0.0)
+        var correction = Float32(0.0)
+        for row in UInt64(0)..rows {
+            let value = values[row * columns + col] - correction
+            let next = sum + value
+            correction = (next - sum) - value
+            sum = next
+        }
+        testing.assert_eq(actual[col].to_bits(), sum.to_bits(), "compensated scalar order")?
+    }
+    // An infinite term must not poison the correction used by later terms.
+    let infinity = Float32.from_bits(2139095040)
+    defer let exceptional = device.matrix([[infinity, 1.0, 2.0], [infinity, -infinity, 1.0]]).unwrap()
+    defer let sums = ready(exceptional).unwrap().reduce_pending_axes([UInt64(1)], 0.0, tensor.add_elements, compensated: true).unwrap().wait().unwrap()
+    defer let totals = download(sums).unwrap()
+    testing.assert_eq(totals[0], infinity, "nonfinite correction contaminated the sum")?
+    testing.assert(totals[1].is_nan(), "opposite infinities must remain invalid")
+}

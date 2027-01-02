@@ -1,0 +1,37 @@
+import std.bench
+import std.mem
+import std.num
+
+fn float_product() -> Bool {
+    let input = bench.black_box([[Float32(-1.0), Float32.from_bits(1065353217), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    var weights: [[Float32; 9]; 8] = mem.filled(mem.filled[Float32, 9](0.0))
+    weights[0] = mem.filled(1.0)
+    weights[1] = mem.filled(Float32.from_bits(1065353214))
+    weights[2][8] = 3.0
+    let result = num.matrix(input) * num.matrix(bench.black_box(weights))
+    result[(UInt64(0), UInt64(0))].to_bits() == 0 && result[(UInt64(1), UInt64(8))] == 6.0
+}
+
+fn integer_product() -> Bool {
+    let row = mem.filled[Int32, 8](1)
+    let input = bench.black_box([copy(row), row])
+    let weights: [[Int32; 9]; 8] = bench.black_box(mem.filled[[Int32; 9], 8](mem.filled[Int32, 9](2)))
+    let result = num.matrix(input) * num.matrix(weights)
+    result[(UInt64(1), UInt64(8))] == 16
+}
+
+fn wide_product() -> Bool {
+    let row = mem.filled[Float32, 8](1.0)
+    let input = bench.black_box([copy(row), row])
+    let weights: [[Float32; 64]; 8] = bench.black_box(mem.filled[[Float32; 64], 8](mem.filled[Float32, 64](0.5)))
+    let result = num.matrix(input) * num.matrix(weights)
+    result[(UInt64(1), UInt64(63))] == 4.0
+}
+
+fn main() -> UInt8 {
+    if float_product() && integer_product() && wide_product() {
+        0
+    } else {
+        1
+    }
+}

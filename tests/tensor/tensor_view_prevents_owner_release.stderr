@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+ --> tests/tensor/tensor_view_prevents_owner_release.lin:6:5
+  |
+6 |     owner.release()
+  |     ^^^^^ keep this place available until the last use of its observation
+7 |     if *view.get([UInt64(0), 1]).unwrap() == 2.0 {
+  |         ---- the observation is still used here

@@ -1,0 +1,11 @@
+error[O-Leak]: `Pair.second` (a linear `String[mem.SystemAllocator]`) is still owned when this path leaves
+  --> tests/construction_derive/a_value_fold_requires_explicit_prefix_settlement.lin:38:9
+   |
+25 |                     |previous, field| {
+   |                                       - generated from this template code for `Pair.second`
+38 | @derive(Build)
+   |         ^^^^^ still owned here
+41 |     second: Str,
+   |     ------ the code was generated for this field
+   |
+   = help: give it to something that takes it

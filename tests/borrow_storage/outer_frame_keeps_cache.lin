@@ -1,0 +1,17 @@
+import std.tensor.execution
+import std.mem
+
+use execution.Context
+use execution.OuterCache
+
+fn main() -> UInt8 {
+    defer let context = Context.open(.Cpu).unwrap()
+    defer var cache: OuterCache[Float32, Float32, 2] = OuterCache.new()
+    var update = inout [] |inout _columns: mem.Vec[[Float32; 2]], inout _rows: mem.Vec[Float32]| -> Result[(), execution.ExecutionError] {
+        .Ok(())
+    }
+    &cache.rebind(0, &update).unwrap()
+    defer let frame = context.prepare_outer_tiles(&cache).unwrap()
+    &cache.rebind(0, &update).unwrap()
+    UInt8(frame.dimensions()[0])
+}

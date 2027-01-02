@@ -1,7 +1,13 @@
 # 342. Batched matrix products share strict contraction
 
 Status: Accepted, 2026-12-10. Extends
-[0309](0309-tensors-separate-storage-from-numerical-operations.md).
+[0309](0309-tensors-separate-storage-from-numerical-operations.md). Extended by
+[0363](0363-selected-matrix-replay-can-read-right-transposes-directly.md) and
+[0364](0364-matrix-products-select-a-numerical-contract.md). The latter
+selects accelerated products by default and preserves this ordered algorithm
+for the strict policy. Also extended by
+[0381](0381-pending-operations-and-selections-own-execution.md) and
+[0383](0383-feed-forward-weights-use-output-major-layout.md).
 
 ## Context
 

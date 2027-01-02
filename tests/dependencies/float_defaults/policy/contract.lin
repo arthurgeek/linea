@@ -1,0 +1,24 @@
+@(copyable, derive(Release))
+pub struct Bounds {
+    narrow: [Float32; 5],
+    wide: [Float64; 2],
+}
+
+pub let limits = Bounds {
+    narrow = [1.401298464324817e-45, 1.1754943508222875e-38, 3.4028234663852886e38, 0.0, -0.0],
+    wide = [0.0, -0.0],
+}
+
+pub let rate: Float32 = 0.125
+
+pub fn selected_bounds(bounds: Bounds = limits) -> Bounds {
+    copy(bounds)
+}
+
+pub fn select[T: Copyable](_label: T, value: Float32 = rate) -> Float32 {
+    value
+}
+
+pub fn wide(value: Float64 = -0.0) -> Float64 {
+    value
+}

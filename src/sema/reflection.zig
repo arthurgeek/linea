@@ -675,11 +675,27 @@ pub const ComponentTypePlan = struct {
     pack_input: bool = false,
 };
 
+/// One nonempty product type fold. The constructor and element recipe
+/// retain their authored tokens; concrete component types are rendered by
+/// the same spelling table as construction recipes.
+pub const TypeFoldPlan = struct {
+    tokens: token.TokenRange,
+    constructor: token.TokenRange,
+    element: token.TokenRange,
+    associated: token.TokenId = .none,
+    mapper: ?token.TokenRange = null,
+};
+
+pub const ValueFoldPlan = struct { call: ExprId, seed: ExprId, step: ExprId, input: ExprId };
+
+pub const ComponentCoverage = enum { all, first, remainder };
+
 pub const LocalRename = struct {
     at: token.TokenId,
     binding: BindingId,
     kind: enum { plain, field_value, field_binder, capture } = .plain,
     source: BindingId = .none,
+    coverage: ComponentCoverage = .all,
 };
 
 /// A selected type or case, retaining its authored diagnostic position.
@@ -728,6 +744,8 @@ pub const ReflectionMemberPlan = struct {
     member_type_parameters: []const MemberTypeParameterReference = &.{},
     constructions: []const ConstructionPlan = &.{},
     component_types: []const ComponentTypePlan = &.{},
+    type_fold: ?TypeFoldPlan = null,
+    value_folds: []const ValueFoldPlan = &.{},
     locals: []const LocalRename = &.{},
     texts: []const TextPlan = &.{},
     decisions: []const DecisionPlan = &.{},
@@ -748,6 +766,7 @@ pub const ReflectionMemberPlan = struct {
         gpa.free(self.member_type_parameters);
         gpa.free(self.constructions);
         gpa.free(self.component_types);
+        gpa.free(self.value_folds);
         gpa.free(self.locals);
         gpa.free(self.texts);
         gpa.free(self.decisions);
@@ -760,6 +779,7 @@ pub const OriginSegment = struct {
     start: u32,
     end: u32,
     template_expr: ExprId,
+    template_type: ?token.TokenRange = null,
     case_ordinal: ?CaseOrdinal,
     component_ordinal: ?ComponentOrdinal,
     /// The text is copied as the target or the derive writes it: a
@@ -797,7 +817,7 @@ const Operation = struct {
     kind: Kind,
     index: u32,
 
-    const Kind = enum { case, same_case, loop, place, metadata, text, decision, erasable_declaration, erasable_use, ordinal, free_reference, parameter_declaration, parameter_reference, parameter_contract_reference, type_parameter, member_type_parameter, construction, component_type, local, wrap };
+    const Kind = enum { case, same_case, loop, place, metadata, text, decision, erasable_declaration, erasable_use, ordinal, free_reference, parameter_declaration, parameter_reference, parameter_contract_reference, type_parameter, member_type_parameter, construction, component_type, type_fold, value_fold, local, wrap };
 
     fn before(_: void, lhs: Operation, rhs: Operation) bool {
         if (lhs.span.start != rhs.span.start) return lhs.span.start < rhs.span.start;
@@ -1062,28 +1082,42 @@ const Renderer = struct {
             if (!found) try subjects.append(self.gpa, same_case.subject_binding);
         }
 
-        var local_subjects: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
+        var local_subjects: std.AutoHashMapUnmanaged(BindingId, ComponentCoverage) = .empty;
         defer local_subjects.deinit(self.gpa);
         for (self.plan.locals) |local| {
             if (local.kind == .capture) continue;
             const entry = try local_subjects.getOrPut(self.gpa, local.binding);
-            if (!entry.found_existing) try subjects.append(self.gpa, local.binding);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = local.coverage;
+                try subjects.append(self.gpa, local.binding);
+            } else {
+                std.debug.assert(entry.value_ptr.* == local.coverage);
+            }
         }
         const case_count = try self.caseCount();
+        const Component = struct { case: CaseOrdinal, component: ComponentOrdinal };
+        var next_local: std.AutoHashMapUnmanaged(Component, u32) = .empty;
+        defer next_local.deinit(self.gpa);
         for (subjects.items, 0..) |subject, subject_ordinal| {
+            const coverage = local_subjects.get(subject) orelse .all;
             for (0..case_count) |case_index| {
                 const case: CaseOrdinal = @enumFromInt(case_index);
                 const component_count = try self.componentCount(case);
-                for (0..component_count) |component_index| {
+                const start = if (coverage == .remainder) @min(component_count, 1) else 0;
+                const end = if (coverage == .first) @min(component_count, 1) else component_count;
+                for (start..end) |component_index| {
                     const component: ComponentOrdinal = @enumFromInt(component_index);
-                    const index = try self.freshBinding(derive.index(), case_index, component_index, subject_ordinal);
+                    const cursor = try next_local.getOrPut(self.gpa, .{ .case = case, .component = component });
+                    if (!cursor.found_existing) cursor.value_ptr.* = 0;
+                    const ordinal = std.math.cast(u32, subject_ordinal) orelse return error.Overflow;
+                    const index = try self.freshBinding(derive.index(), case_index, component_index, @max(ordinal, cursor.value_ptr.*), cursor.value_ptr);
                     try self.binding_index.put(self.gpa, .{ .subject = subject, .case = case, .component = component }, index);
                 }
             }
         }
     }
 
-    fn freshBinding(self: *Renderer, source: usize, case: usize, component: usize, ordinal: usize) RenderError!u32 {
+    fn freshBinding(self: *Renderer, source: usize, case: usize, component: usize, ordinal: usize, next: ?*u32) RenderError!u32 {
         var local = std.math.cast(u32, ordinal) orelse return error.Overflow;
         while (true) : (local = try std.math.add(u32, local, 1)) {
             const candidate = try std.fmt.allocPrint(self.gpa, "_linea_derive_{d}_{d}_{d}_{d}", .{ source, case, component, local });
@@ -1095,7 +1129,9 @@ const Renderer = struct {
             const index = std.math.cast(u32, self.bindings.items.len) orelse return error.Overflow;
             try self.occupied.put(self.gpa, candidate, {});
             errdefer _ = self.occupied.remove(candidate);
+            const following = if (next != null) try std.math.add(u32, local, 1) else 0;
             try self.bindings.append(self.gpa, candidate);
+            if (next) |cursor| cursor.* = following;
             return index;
         }
     }
@@ -1125,6 +1161,8 @@ const Renderer = struct {
             try self.append(self.source[copied..operation.span.start]);
             switch (operation.kind) {
                 .construction => try self.renderConstruction(self.plan.constructions[operation.index], state),
+                .type_fold => try self.renderTypeFold(self.plan.type_fold.?),
+                .value_fold => try self.renderValueFold(self.plan.value_folds[operation.index], state),
                 .component_type => {
                     const case = state.case orelse return error.UnsupportedReflectionTarget;
                     const component = state.component orelse return error.ComponentPlaceOutsideLoop;
@@ -1202,6 +1240,21 @@ const Renderer = struct {
         return index;
     }
 
+    fn beginTypeOrigin(self: *Renderer, recipe: token.TokenRange, state: RenderState) RenderError!usize {
+        const start = std.math.cast(u32, self.out.items.len) orelse return error.GeneratedSourceTooLarge;
+        const index = self.origins.items.len;
+        try self.origins.append(self.gpa, .{
+            .start = start,
+            .end = start,
+            .template_expr = .none,
+            .template_type = recipe,
+            .case_ordinal = state.case,
+            .component_ordinal = state.component,
+        });
+        try self.open_origins.append(self.gpa, index);
+        return index;
+    }
+
     fn endOrigin(self: *Renderer, index: usize) RenderError!void {
         self.origins.items[index].end = std.math.cast(u32, self.out.items.len) orelse return error.GeneratedSourceTooLarge;
         if (self.open_origins.items.len != 0 and self.open_origins.items[self.open_origins.items.len - 1] == index) _ = self.open_origins.pop();
@@ -1220,11 +1273,12 @@ const Renderer = struct {
         const start = std.math.cast(u32, self.out.items.len) orelse return error.GeneratedSourceTooLarge;
         try self.append(text);
         const end = std.math.cast(u32, self.out.items.len) orelse return error.GeneratedSourceTooLarge;
-        const enclosing = self.origins.items[self.open_origins.items[self.open_origins.items.len - 1]].template_expr;
+        const enclosing = self.origins.items[self.open_origins.items[self.open_origins.items.len - 1]];
         try self.origins.append(self.gpa, .{
             .start = start,
             .end = end,
-            .template_expr = enclosing,
+            .template_expr = enclosing.template_expr,
+            .template_type = enclosing.template_type,
             .case_ordinal = state.case,
             .component_ordinal = state.component,
             .copied = true,
@@ -1410,7 +1464,7 @@ const Renderer = struct {
             const child_origin = try self.beginOrigin(plan.body, child_state);
             const part = if (plan.packing == .direct) try self.beginPackedPart(count, step) else null;
             if (staged) {
-                const local = try self.freshBinding(plan.loop.index(), ordinalIndex(case.?), ordinalIndex(state.component.?), step);
+                const local = try self.freshBinding(plan.loop.index(), ordinalIndex(case.?), ordinalIndex(state.component.?), step, null);
                 try self.append(if (step + 1 == count) "let " else "defer let ");
                 try self.append(self.bindings.items[local]);
                 try self.append(": ");
@@ -1558,6 +1612,79 @@ const Renderer = struct {
         if (checked_newtype and !refined) try self.append(")");
         try self.append("\n}");
         try self.endOrigin(origin);
+    }
+
+    /// The left-associated type fold emits constructor prefixes from the
+    /// outside in and components from the inside out. Each component's
+    /// spelling is copied once; no intermediate type text is retained.
+    fn renderTypeFold(self: *Renderer, plan: TypeFoldPlan) RenderError!void {
+        const case: CaseOrdinal = @enumFromInt(0);
+        const count = try self.componentCount(case);
+        if (count == 0) return error.UnsupportedReflectionTarget;
+        const constructor = self.ast.rangeSpan(plan.constructor);
+        for (1..count) |step| {
+            const component: ComponentOrdinal = @enumFromInt(count - step);
+            const state: RenderState = .{ .case = case, .component = component };
+            const origin = try self.beginTypeOrigin(plan.constructor, state);
+            try self.renderRange(constructor.start, constructor.end, state);
+            try self.append("[");
+            try self.endOrigin(origin);
+        }
+        for (0..count) |index| {
+            const component: ComponentOrdinal = @enumFromInt(index);
+            const state: RenderState = .{ .case = case, .component = component };
+            if (index != 0) try self.append(", ");
+            const origin = try self.beginTypeOrigin(plan.element, state);
+            if (plan.mapper) |mapper| {
+                const mapped = self.ast.rangeSpan(mapper);
+                try self.renderRange(mapped.start, mapped.end, state);
+                try self.append("[");
+            }
+            if (plan.associated != .none) try self.append("(");
+            const at = self.component_types.offsets[0] + index;
+            try self.appendCopied(self.component_types.text[at], state);
+            if (plan.associated != .none) {
+                try self.append(").");
+                try self.append(self.ast.tokenText(plan.associated));
+            }
+            if (plan.mapper != null) try self.append("]");
+            try self.endOrigin(origin);
+            if (index != 0) try self.append("]");
+        }
+    }
+
+    /// A step's only input placeholder is its first binding initializer.
+    /// Emit the nested prefixes and suffixes in opposite orders. Each recipe
+    /// is copied once per component and ordinary lexical scopes own settlement.
+    fn renderValueFold(self: *Renderer, plan: ValueFoldPlan, state: RenderState) RenderError!void {
+        const case = state.case orelse return error.UnsupportedReflectionTarget;
+        const count = try self.componentCount(case);
+        if (count == 0) return error.UnsupportedReflectionTarget;
+        const step = self.ast.exprSpan(plan.step);
+        const input = self.ast.exprSpan(plan.input);
+        // The call was an atomic operand in the authored expression. A
+        // single-field seed may be a binary or other low-precedence expression.
+        // Group the entire expansion to preserve its position as one operand.
+        try self.append("(");
+        for (1..count) |index| {
+            const component: ComponentOrdinal = @enumFromInt(count - index);
+            const current: RenderState = .{ .case = case, .component = component };
+            const origin = try self.beginOrigin(plan.step, current);
+            try self.renderRange(step.start, input.start, current);
+            try self.endOrigin(origin);
+        }
+        const first: RenderState = .{ .case = case, .component = @enumFromInt(0) };
+        const seed = self.ast.exprSpan(plan.seed);
+        const origin = try self.beginOrigin(plan.seed, first);
+        try self.renderRange(seed.start, seed.end, first);
+        try self.endOrigin(origin);
+        for (1..count) |index| {
+            const current: RenderState = .{ .case = case, .component = @enumFromInt(index) };
+            const suffix = try self.beginOrigin(plan.step, current);
+            try self.renderRange(input.end, step.end, current);
+            try self.endOrigin(suffix);
+        }
+        try self.append(")");
     }
 
     fn renderPlace(self: *Renderer, plan: ComponentPlacePlan, state: RenderState) RenderError!void {
@@ -2897,8 +3024,8 @@ pub fn renderMember(
     );
     const construction_operations = try std.math.add(
         usize,
-        try std.math.add(usize, plan.constructions.len, plan.wraps.len),
-        try std.math.add(usize, plan.component_types.len, plan.locals.len),
+        try std.math.add(usize, try std.math.add(usize, plan.constructions.len, plan.wraps.len), plan.value_folds.len),
+        try std.math.add(usize, try std.math.add(usize, plan.component_types.len, plan.locals.len), @intFromBool(plan.type_fold != null)),
     );
     const reflection_operations = try std.math.add(usize, existing_reflection_operations, construction_operations);
     var parameter_operations = try std.math.add(usize, try std.math.add(usize, plan.parameters.len, plan.type_parameters.len), plan.member_type_parameters.len);
@@ -2994,6 +3121,14 @@ pub fn renderMember(
     }
     for (plan.component_types, 0..) |component_type, i| {
         operations[at] = .{ .span = ast.rangeSpan(component_type.tokens), .kind = .component_type, .index = @intCast(i) };
+        at += 1;
+    }
+    if (plan.type_fold) |fold| {
+        operations[at] = .{ .span = ast.rangeSpan(fold.tokens), .kind = .type_fold, .index = 0 };
+        at += 1;
+    }
+    for (plan.value_folds, 0..) |fold, i| {
+        operations[at] = .{ .span = ast.exprSpan(fold.call), .kind = .value_fold, .index = @intCast(i) };
         at += 1;
     }
     for (plan.locals, 0..) |local, i| {

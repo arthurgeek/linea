@@ -1,0 +1,83 @@
+import std.testing
+
+/// A periodic event on the optimizer clock. Zero disables it. The same
+/// interval drives preflight and live execution, including resumed segments.
+@(opaque, copyable, derive(Release))
+struct UpdateInterval {
+    every: UInt64,
+}
+
+impl UpdateInterval {
+    pub fn new(every: UInt64) -> Self {
+        .{ every }
+    }
+
+    /// Update zero is the initial state, not a completed update.
+    pub fn due(self: Self, update: UInt64) -> Bool {
+        update != 0 && self.every != 0 && update % self.every == 0
+    }
+
+    /// Last scheduled boundary in the same half-open segment as next.
+    pub fn last(self: Self, completed: UInt64, limit: UInt64) -> Option[UInt64] {
+        if self.every == 0 || completed >= limit {
+            return .None
+        }
+        let boundary = limit - limit % self.every
+        if boundary <= completed {
+            return .None
+        }
+        .Some(boundary)
+    }
+
+    /// Return the next update strictly after completed, up to the inclusive
+    /// limit. No arithmetic wraps at the last representable update.
+    pub fn next(self: Self, completed: UInt64, limit: UInt64) -> Option[UInt64] {
+        if self.every == 0 || completed >= limit {
+            return .None
+        }
+        let distance = self.every - completed % self.every
+        if distance > limit - completed {
+            return .None
+        }
+        .Some(completed + distance)
+    }
+}
+
+/// A segment's best validation score. Only a finite, strictly lower loss
+/// replaces the winner, so ties retain the earliest observation.
+@(opaque, copyable, derive(Release))
+struct BestLoss {
+    minimum: Option[Float64],
+}
+
+impl BestLoss {
+    pub fn new() -> Self {
+        .{ minimum = .None }
+    }
+
+    /// Return true exactly when this observation becomes the new minimum.
+    pub fn observe(inout self: Self, loss: Float64) -> Bool {
+        if !loss.is_finite() || (self.minimum.is_some() && loss >= copy(self.minimum).unwrap()) {
+            return false
+        }
+        self.minimum = .Some(loss)
+        true
+    }
+}
+
+test "training events follow the restored clock and keep the earliest finite minimum" {
+    let interval = UpdateInterval.new(3)
+    testing.assert(!interval.due(0) && interval.due(6), "initial clock or boundary")?
+    testing.assert_eq(interval.next(4, 7), .Some(UInt64(6)), "resumed segment")?
+    testing.assert(interval.next(6, 8).is_none(), "boundary after the end")?
+    testing.assert_eq(interval.next(UInt64.max - 1, UInt64.max), .Some(UInt64.max), "last representable boundary")?
+    testing.assert(interval.next(UInt64.max, UInt64.max).is_none(), "wrapped update")?
+    let disabled = UpdateInterval.new(0)
+    testing.assert(!disabled.due(1) && disabled.next(0, 1).is_none(), "disabled schedule fired")?
+    var best = BestLoss.new()
+    testing.assert(!&best.observe(Float64.from_bits(9221120237041090560)), "NaN selected")?
+    testing.assert(&best.observe(4.0), "initial score")?
+    testing.assert(!&best.observe(4.0), "equal loss displaced the first winner")?
+    testing.assert(!&best.observe(5.0), "higher loss displaced the best")?
+    testing.assert(&best.observe(3.0), "improvement ignored")
+}

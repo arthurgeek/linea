@@ -1,0 +1,7 @@
+import std.nn
+
+fn main() -> UInt8 {
+    let layers = [nn.seeded_dense[2, 3]("projection")]
+    defer let stack = nn.module_stack(layers.as_slice())
+    0
+}

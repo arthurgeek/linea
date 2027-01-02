@@ -105,8 +105,8 @@ fn check_pending_widths(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     }
     let identity: fn(value: Float32) -> Float32 where carries() = |value| value
     let pending = gpu.submit_map(input, identity)?
-    let expanded = pending.then_map(widen)?
-    defer let narrowed = expanded.then_map(narrow)?.wait()?
+    let expanded = pending.map(widen)?
+    defer let narrowed = expanded.map(narrow)?.wait()?
     defer let actual = gpu.download(narrowed)?
     if narrowed.dimensions() != [UInt64(1), 3] || actual.length() != 3 {
         return .Ok(false)

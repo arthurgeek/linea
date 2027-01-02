@@ -1,0 +1,233 @@
+import std.fmt
+
+@derive(Release)
+enum PipelineError {
+    Build,
+    Parse,
+    Allocation,
+}
+
+trait Stage: Release {
+    type Input: Release
+    type Output: Release
+
+    fn apply(self: Self, sink value: Self.Input) -> Result[Self.Output, PipelineError] where carries()
+
+    fn then[N: Stage](sink self: Self, sink next: N) -> Chain[Self, N] where Self.Output == N.Input, carries(self, next) {
+        Chain.new(self, next)
+    }
+}
+
+@derive(Release)
+struct Chain[L: Stage, R: Stage] {
+    first: L,
+    second: R,
+}
+
+impl[L: Stage, R: Stage] Chain[L, R] where L.Output == R.Input {
+    fn new(sink first: L, sink second: R) -> Self where carries(first, second) {
+        .{ first, second }
+    }
+}
+
+impl[L: Stage, R: Stage] Stage for Chain[L, R] where L.Output == R.Input {
+    type Input = L.Input
+    type Output = R.Output
+
+    fn apply(self: Self, sink value: Self.Input) -> Result[Self.Output, PipelineError] where carries() {
+        self.second.apply(self.first.apply(value)?)
+    }
+}
+
+trait StageSpec: Release {
+    type Built: Stage
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries()
+
+    fn stage_kind(_self: Self) -> UInt8 {
+        1
+    }
+}
+
+@derive(Release)
+struct ReadDigits {
+    marker: String,
+}
+
+impl Stage for ReadDigits {
+    type Input = String
+    type Output = UInt8
+
+    fn apply(self: Self, sink value: String) -> Result[UInt8, PipelineError] where carries() {
+        defer let text = value
+        if self.marker.view().length() == 0 {
+            return .Err(.Build)
+        }
+        text.view().parse[UInt8]().map_err(|sink _| PipelineError.Parse)
+    }
+}
+
+@derive(Release)
+struct DecimalSpec {
+    marker: Str,
+}
+
+impl StageSpec for DecimalSpec {
+    type Built = ReadDigits
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries() {
+        if self.marker.length() == 0 {
+            return .Err(.Build)
+        }
+        .Ok(ReadDigits { marker = self.marker.to_owned().map_err(|sink _| PipelineError.Allocation)? })
+    }
+}
+
+@derive(Release)
+struct Scale {
+    factor: UInt64,
+}
+
+impl Stage for Scale {
+    type Input = UInt8
+    type Output = UInt64
+
+    fn apply(self: Self, sink value: UInt8) -> Result[UInt64, PipelineError] where carries() {
+        .Ok(UInt64(value) * self.factor)
+    }
+}
+
+@derive(Release)
+struct ScaleSpec {
+    factor: UInt64,
+}
+
+impl StageSpec for ScaleSpec {
+    type Built = Scale
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries() {
+        if self.factor == 0 || self.factor > 100 {
+            return .Err(.Build)
+        }
+        .Ok(Scale { factor = self.factor })
+    }
+}
+
+@derive(Release)
+struct Label {
+    prefix: String,
+}
+
+impl Stage for Label {
+    type Input = UInt64
+    type Output = String
+
+    fn apply(self: Self, sink value: UInt64) -> Result[String, PipelineError] where carries() {
+        fmt.render_owned("{self.prefix.view()}:{value}").map_err(|sink _| PipelineError.Allocation)
+    }
+}
+
+@derive(Release)
+struct LabelSpec {
+    prefix: Str,
+}
+
+impl StageSpec for LabelSpec {
+    type Built = Label
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries() {
+        if self.prefix.length() == 0 {
+            return .Err(.Build)
+        }
+        .Ok(Label { prefix = self.prefix.to_owned().map_err(|sink _| PipelineError.Allocation)? })
+    }
+}
+
+template impl StageSpec where
+    reflect.target: struct,
+    reflect.components: StageSpec,
+{
+    type Built = reflect.product.fold[Chain, reflect.component.Type.Built]
+
+    fn build(self: Self) -> Result[Self.Built, PipelineError] where carries() {
+        match read self {
+            reflect.case => {
+                let built = reflect.fold(
+                    reflect.components,
+                    |field| {
+                        // This local belongs only to the first component.
+                        let first = field.of(self).build()?
+                        first
+                    },
+                    |previous, field| {
+                        defer let prefix = previous
+                        let next = field.of(self).build()?
+                        prefix.then(next)
+                    },
+                )
+                .Ok(built)
+            },
+        }
+    }
+}
+
+@derive(Release, StageSpec)
+struct Pipeline {
+    decimal: DecimalSpec,
+    scale: ScaleSpec,
+    label: LabelSpec,
+}
+
+@derive(Release, StageSpec)
+struct SingleStage {
+    scale: ScaleSpec,
+}
+
+@derive(Release, StageSpec)
+struct NestedPipeline {
+    first: SingleStage,
+    last: LabelSpec,
+}
+
+fn main() -> UInt8 {
+    defer let nested = NestedPipeline { first = SingleStage { scale = ScaleSpec { factor = 4 } }, last = LabelSpec { prefix = "nested" } }
+    defer let built_nested = nested.build().unwrap()
+    defer let nested_output = built_nested.apply(UInt8(3)).unwrap()
+    if nested_output.view() != "nested:12" {
+        return 1
+    }
+    defer let single = SingleStage { scale = ScaleSpec { factor = 4 } }
+    defer let built_single = single.build().unwrap()
+    if built_single.apply(UInt8(3)).unwrap() != 12 {
+        return 1
+    }
+    defer let recipe = Pipeline { decimal = DecimalSpec { marker = "decimal" }, scale = ScaleSpec { factor = 3 }, label = LabelSpec { prefix = "total" } }
+    if recipe.stage_kind() != 1 {
+        return 1
+    }
+    defer let built = recipe.build().unwrap()
+    defer let output = built.apply("7".to_owned().unwrap()).unwrap()
+    if output.view() != "total:21" {
+        return 1
+    }
+    defer let bad_input = built.apply("x".to_owned().unwrap())
+    if !bad_input.is_err() {
+        return 1
+    }
+    defer let seed_failure = Pipeline { decimal = DecimalSpec { marker = "" }, scale = ScaleSpec { factor = 3 }, label = LabelSpec { prefix = "total" } }
+    defer let seed_refused = seed_failure.build()
+    if !seed_refused.is_err() {
+        return 1
+    }
+    defer let bad_recipe = Pipeline { decimal = DecimalSpec { marker = "decimal" }, scale = ScaleSpec { factor = 0 }, label = LabelSpec { prefix = "total" } }
+    defer let refused = bad_recipe.build()
+    if !refused.is_err() {
+        return 1
+    }
+    defer let last_failure = Pipeline { decimal = DecimalSpec { marker = "decimal" }, scale = ScaleSpec { factor = 3 }, label = LabelSpec { prefix = "" } }
+    defer let last_refused = last_failure.build()
+    if !last_refused.is_err() {
+        return 1
+    }
+    0
+}

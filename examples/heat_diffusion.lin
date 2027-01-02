@@ -1,0 +1,150 @@
+// One-dimensional heat diffusion on a rod with both ends held at 20 degrees.
+import std.cli
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.tensor
+import std.testing
+
+@derive(Display, Release, From[tensor.CpuError], From[gpu.GpuError], From[io.IoError])
+enum HeatError {
+    Cpu(tensor.CpuError),
+    Gpu(gpu.GpuError),
+    Output(io.IoError),
+    Incorrect,
+}
+
+let cells = UInt64(255)
+
+fn ambient() -> Float32 {
+    20.0
+}
+
+// The discrete sine mode vanishes at the two fixed endpoints. Its signed
+// temperature offset repeats every four grid points (including endpoints).
+fn temperature_profile(amplitude: Float32) -> [Float32; cells] {
+    var values: [Float32; cells] = mem.filled(ambient())
+    for i in UInt64(0)..cells {
+        values[i] = match i % 4 {
+            0 => ambient() + amplitude,
+            2 => ambient() - amplitude,
+            _ => ambient(),
+        }
+    }
+    values
+}
+
+// Explicit Euler with diffusivity * timestep / spacing^2 = 1/4, inside
+// the stability bound of 1/2. All intermediates stay in the chosen domain.
+fn diffuse[D: tensor.AllocationDomain](domain: D, steps: UInt64) -> Result[tensor.Vector[Float32, D.Store], D.Store.Error] where D.Store: tensor.PadStorage[Float32] + tensor.ConvolutionStorage[Float32] + Owned, carries(.Ok: domain) {
+    let initial = temperature_profile(4.0)
+    defer let stencil = tensor.from_slice_in(domain, [Float32(0.25), 0.5, 0.25].as_slice(), [UInt64(3)])?
+    defer var field = tensor.from_slice_in(domain, initial.as_slice(), [cells])?
+    for _ in UInt64(0)..steps {
+        defer let extended = field.pad([UInt64(1)], [UInt64(1)], ambient())?
+        let next = extended.convolve(stencil, [UInt64(1)])?
+        mem.replace(&field, next).release()
+    }
+    .Ok(field)
+}
+
+// For this mode the discrete heat equation halves the amplitude each step.
+fn analytic(steps: UInt64) -> [Float32; cells] {
+    var amplitude = Float32(4.0)
+    for _ in UInt64(0)..steps {
+        amplitude *= 0.5
+    }
+    temperature_profile(amplitude)
+}
+
+fn correct(values: mem.Slice[Float32], steps: UInt64) -> Bool {
+    let reference = analytic(steps)
+    if values.length() != cells {
+        return false
+    }
+    for i in UInt64(0)..cells {
+        if !((values[i] - reference[i]).abs() <= 0.00001) {
+            return false
+        }
+    }
+    true
+}
+
+fn report(values: mem.Slice[Float32], steps: UInt64) -> Result[UInt8, HeatError] {
+    if !correct(values, steps) {
+        return .Err(.Incorrect)
+    }
+    let mean = copy(values).fold(Float64(0.0), |sink sum, sink value| sum + Float64(*value)) / Float64(cells)
+    io.println("Heat diffusion: {cells} interior cells, {steps} steps")?
+    io.println("First four temperatures: [{values[0]:.4}, {values[1]:.4}, {values[2]:.4}, {values[3]:.4}]")?
+    io.println("Mean temperature: {mean:.4}")?
+    io.println("All temperatures match the discrete analytic solution.")?
+    .Ok(0)
+}
+
+fn main() -> Result[UInt8, HeatError] {
+    defer var command = cli.Command.new("heat_diffusion", "Simulate heat diffusion on a rod.")
+    &command.flag("cpu", "--cpu", "Run on the CPU (default)")
+    &command.flag("gpu", "--gpu", "Run on the selected GPU provider")
+    &command.option("device", "--device", "Select cpu, gpu, metal, vulkan or auto")
+    &command.option("steps", "--steps", "Number of timesteps", default: .Some("4"), short: .Some("-n"))
+    let args = env.args()
+    defer let options = command.parse_args(args) else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if options.is_help() {
+        return .Ok(command.print_help(borrow options))
+    }
+    let steps = options.get[UInt64]("steps") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if options.flag("gpu") && options.flag("cpu") {
+        return .Ok(command.usage_error(args, "Select either --cpu or --gpu."))
+    }
+    if options.is_supplied("device") && (options.flag("cpu") || options.flag("gpu")) {
+        return .Ok(command.usage_error(args, "--device conflicts with --cpu and --gpu."))
+    }
+    let requested = options.get_optional[gpu.DeviceRequest]("device") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    let request = if options.flag("gpu") {
+        gpu.DeviceRequest.Gpu
+    } else {
+        requested.unwrap_or(.Cpu)
+    }
+    defer let selected = request.open()?
+    match read selected {
+        Some(device) => {
+            defer let field = diffuse(device, steps)?
+            defer let values = gpu.download(field)?
+            report(values.as_slice(), steps)
+        },
+        None => {
+            defer let field = diffuse(mem.system(), steps)?
+            report(field.values(), steps)
+        },
+    }
+}
+
+test "CPU diffusion matches the analytic mode at successive timesteps" {
+    for steps in [UInt64(0), 1, 4, 12] {
+        defer let field = diffuse(mem.system(), steps).unwrap()
+        testing.assert(correct(field.values(), steps), "heat equation lost the analytic mode")?
+    }
+    .Ok(())
+}
+
+test "resident heat diffusion matches every analytic temperature" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    for steps in [UInt64(0), 1, 4, 12] {
+        defer let field = diffuse(device, steps).unwrap()
+        defer let values = gpu.download(field).unwrap()
+        testing.assert(correct(values.as_slice(), steps), "resident heat equation lost the analytic mode")?
+    }
+    .Ok(())
+}

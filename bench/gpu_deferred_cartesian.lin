@@ -45,9 +45,9 @@ fn compare(device: gpu.Device, width: UInt64, height: UInt64) -> Result[Bool, gp
                 defer let grid = gpu.outer_map(mapped_columns, mapped_rows, add)?
                 gpu.map(grid, encode)?
             } else {
-                defer let first = gpu.prepare_map(columns, shift)?.then_map(double)?
-                let second = gpu.prepare_map(rows, halve)?.then_map(halve)?
-                gpu.outer_deferred(first, second, add)?.then_map(encode)?.submit()?.wait()?
+                defer let first = gpu.prepare_map(columns, shift)?.map(double)?
+                let second = gpu.prepare_map(rows, halve)?.map(halve)?
+                gpu.outer_deferred(first, second, add)?.map(encode)?.submit()?.wait()?
             }
             let nanoseconds = start.elapsed().nanoseconds()
             if result.dimensions() != [height, width] {

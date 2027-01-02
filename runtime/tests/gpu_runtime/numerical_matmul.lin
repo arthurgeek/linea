@@ -5,26 +5,32 @@ fn negated_bits(value: Float32) -> UInt32 {
     (-value).to_bits()
 }
 
-fn classified_expected(row: UInt64, column: UInt64, difference: UInt32) -> UInt32 {
+fn classified_expected(row: UInt64, column: UInt64, difference: UInt32, tail: Float32) -> UInt32 {
     if row < 2 {
         return 2143289344
     }
-    if row % 2 == column % 2 {
+    let signed = if row % 2 == column % 2 {
         difference
     } else {
         difference + 2147483648
     }
+    if tail == 0.0 {
+        signed
+    } else {
+        (Float32.from_bits(signed) + tail).to_bits()
+    }
 }
 
-fn classified_matrix(device: gpu.Device, base: UInt32, difference: UInt32) -> Bool {
+fn classified_matrix(device: gpu.Device, base: UInt32, difference: UInt32, inner: UInt64, columns: UInt64) -> Bool {
     let rows = UInt64(512)
-    let inner = UInt64(512)
-    let columns = UInt64(528)
     defer let a = mem.Vec.from_fn(
         rows * inner,
         [inner, base] |i| {
             let row = i / inner
             let k = i % inner
+            if inner % 16 != 0 && k == inner - 1 {
+                return Float32.from_bits(base)
+            }
             if k == 2 && row < 2 {
                 return Float32.from_bits(
                     if row == 0 {
@@ -50,9 +56,12 @@ fn classified_matrix(device: gpu.Device, base: UInt32, difference: UInt32) -> Bo
     ).unwrap()
     defer let b = mem.Vec.from_fn(
         inner * columns,
-        [columns, base] |i| {
+        [inner, columns, base] |i| {
             let k = i / columns
             let column = i % columns
+            if inner % 16 != 0 && k == inner - 1 {
+                return Float32.from_bits(base)
+            }
             if k > 1 {
                 return Float32(0.0)
             }
@@ -69,13 +78,18 @@ fn classified_matrix(device: gpu.Device, base: UInt32, difference: UInt32) -> Bo
     ).unwrap()
     defer let left = device.upload(a.as_slice(), [rows, inner]).unwrap()
     defer let right = device.upload(b.as_slice(), [inner, columns]).unwrap()
+    let tail = if inner % 16 != 0 {
+        Float32.from_bits(base) * Float32.from_bits(base)
+    } else {
+        0.0
+    }
     // This executes the same resident rectangular operands through both
     // recordings during planning, then through the selected recording.
     for _ in UInt64(0)..9 {
-        defer let result = left.matmul(right).unwrap()
+        defer let result = left.matmul(right, policy: .Strict).unwrap()
         defer let host = gpu.download(result).unwrap()
         for i in UInt64(0)..rows * columns {
-            let expected = classified_expected(i / columns, i % columns, difference)
+            let expected = classified_expected(i / columns, i % columns, difference, tail)
             if host[i].to_bits() != expected {
                 return false
             }
@@ -90,8 +104,71 @@ fn classified_matrix(device: gpu.Device, base: UInt32, difference: UInt32) -> Bo
             return false
         }
         for i in UInt64(0)..rows * columns {
-            let expected = classified_expected(i / columns, i % columns, difference)
+            let expected = classified_expected(i / columns, i % columns, difference, tail)
             if host[i] != negated_bits(Float32.from_bits(expected)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Plane-specific values expose a right operand read from the wrong batch.
+// A single subnormal in the final plane must disable native arithmetic for
+// the entire packed product, including its partial contraction block.
+fn classified_batched_matrix(device: gpu.Device, columns: UInt64, reject: Bool) -> Bool {
+    let batches = UInt64(3)
+    let rows = UInt64(256)
+    let inner = UInt64(513)
+    defer let a = mem.Vec.from_fn(
+        batches * rows * inner,
+        [rows, inner] |i| {
+            let k = i % inner
+            if k == 0 {
+                Float32(i / inner / rows + 1)
+            } else if k == inner - 1 {
+                Float32(1.0)
+            } else {
+                Float32(0.0)
+            }
+        },
+    ).unwrap()
+    defer let b = mem.Vec.from_fn(
+        batches * inner * columns,
+        [inner, columns, reject, batches] |i| {
+            let plane = i / (inner * columns)
+            let k = i / columns % inner
+            let column = i % columns
+            if k == 0 && column != columns - 1 {
+                Float32(plane + 2)
+            } else if k == inner - 1 && column == columns - 1 {
+                if reject && plane == batches - 1 {
+                    Float32.from_bits(1)
+                } else {
+                    Float32(plane + 3)
+                }
+            } else {
+                Float32(0.0)
+            }
+        },
+    ).unwrap()
+    defer let left = device.upload(a.as_slice(), [batches, rows, inner]).unwrap()
+    defer let right = device.upload(b.as_slice(), [batches, inner, columns]).unwrap()
+    for _ in UInt64(0)..9 {
+        defer let result = left.batched_matmul(right, policy: .Strict).unwrap()
+        defer let host = gpu.download(result).unwrap()
+        for i in UInt64(0)..batches * rows * columns {
+            let plane = i / (rows * columns)
+            let expected = if i % columns == columns - 1 {
+                if reject && plane == batches - 1 {
+                    Float32.from_bits(1)
+                } else {
+                    Float32(plane + 3)
+                }
+            } else {
+                Float32((plane + 1) * (plane + 2))
+            }
+            if host[i].to_bits() != expected.to_bits() {
                 return false
             }
         }
@@ -103,7 +180,7 @@ fn main() -> UInt8 {
     let values = [Float32(1.0), 2.0, 3.0, 4.0]
     defer let device = gpu.Device.open().unwrap()
     defer let input = device.upload(values.as_slice(), [UInt64(2), 2]).unwrap()
-    defer let result = input.matmul(input).unwrap()
+    defer let result = input.matmul(input, policy: .Strict).unwrap()
     defer let host = gpu.download(result).unwrap()
     if host.length() != 4 || host[0] != 7.0 || host[1] != 10.0 || host[2] != 15.0 || host[3] != 22.0 {
         return 1
@@ -112,7 +189,7 @@ fn main() -> UInt8 {
     let b = [Float32(0.5), Float32.from_bits(2139095040), 0.0, 0.0]
     defer let left = device.upload(a.as_slice(), [UInt64(2), 2]).unwrap()
     defer let right = device.upload(b.as_slice(), [UInt64(2), 2]).unwrap()
-    defer let special = left.matmul(right).unwrap()
+    defer let special = left.matmul(right, policy: .Strict).unwrap()
     defer let actual = gpu.download(special).unwrap()
     let expected = [UInt32(4194304), 2139095040, 2143289344, 2143289344]
     for i in UInt64(0)..4 {
@@ -126,7 +203,7 @@ fn main() -> UInt8 {
     let factors = [Float32(1.0), 1.0, 0.5, 1.0]
     defer let signed_left = device.upload(signed.as_slice(), [UInt64(2), 2]).unwrap()
     defer let signed_right = device.upload(factors.as_slice(), [UInt64(2), 2]).unwrap()
-    defer let signed_product = signed_left.matmul(signed_right).unwrap()
+    defer let signed_product = signed_left.matmul(signed_right, policy: .Strict).unwrap()
     defer let signed_result = gpu.download(signed_product).unwrap()
     let signed_expected = [UInt32(0), 2147483649, 1, 0]
     for i in UInt64(0)..4 {
@@ -136,8 +213,19 @@ fn main() -> UInt8 {
     }
     // The admitted boundary keeps cancellation normal. Below the bound,
     // the same construction produces a signed subnormal on the exact path.
-    if !classified_matrix(device, 645922816, 33554432) || !classified_matrix(device, 629145600, 4194304) {
+    if !classified_matrix(device, 645922816, 33554432, 512, 528) || !classified_matrix(device, 629145600, 4194304, 512, 528) {
         return 4
+    }
+    // The cooperative tile must handle a final partial contraction block,
+    // special values, cancellation and a below-bound exact fallback.
+    if !classified_matrix(device, 645922816, 33554432, 513, 512) || !classified_matrix(device, 629145600, 4194304, 513, 512) {
+        return 5
+    }
+    if !classified_batched_matrix(device, 512, false) || !classified_batched_matrix(device, 512, true) {
+        return 6
+    }
+    if !classified_batched_matrix(device, 528, false) || !classified_batched_matrix(device, 528, true) {
+        return 7
     }
     0
 }

@@ -1,0 +1,129 @@
+// Direct controls for the medium contractions used by the byte decoder.
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.tensor
+
+fn product(left: tensor.Tensor[Float32, 3, gpu.Storage], right: tensor.Tensor[Float32, 3, gpu.Storage], transposed: Bool, policy: tensor.MatrixArithmetic) -> Result[tensor.Tensor[Float32, 3, gpu.Storage], gpu.GpuError] where carries(.Ok: left, right) {
+    if transposed {
+        defer let first = gpu.ready(left)?
+        let second = gpu.ready(right)?
+        first.batched_matmul_right_transposed(second, policy: policy)?.wait()
+    } else {
+        left.batched_matmul(right, policy: policy)
+    }
+}
+
+fn medium(device: gpu.Device, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64, transposed: Bool) -> Result[Bool, gpu.GpuError] {
+    defer var left = mem.Vec.from_fn(batches * rows * inner, |i| Float32(Int64((i * 13 + 11) % 127) - 63) / 117.0).unwrap()
+    defer var right = mem.Vec.from_fn(batches * inner * columns, |i| Float32(Int64((i * 19 + 7) % 131) - 65) / 119.0).unwrap()
+    defer let a = device.upload(left.as_slice(), [batches, rows, inner])?
+    let shape = if transposed {
+        [batches, columns, inner]
+    } else {
+        [batches, inner, columns]
+    }
+    defer let b = device.upload(right.as_slice(), shape)?
+    defer let multiplied = product(a, b, transposed, .Accelerated)?
+    defer let actual = gpu.download(multiplied)?
+    let unit = Float64(1.0 / 16777216.0)
+    let gamma = 2.0 * Float64(inner) * unit / (1.0 - 2.0 * Float64(inner) * unit)
+    var peak = Float64(0.0)
+    for batch in UInt64(0)..batches {
+        for row in UInt64(0)..rows {
+            for column in UInt64(0)..columns {
+                var expected = Float64(0.0)
+                var absolute = Float64(0.0)
+                for k in UInt64(0)..inner {
+                    let index = if transposed {
+                        (batch * columns + column) * inner + k
+                    } else {
+                        (batch * inner + k) * columns + column
+                    }
+                    let term = Float64(left[(batch * rows + row) * inner + k]) * Float64(right[index])
+                    expected += term
+                    absolute += term.abs()
+                }
+                let error = (Float64(actual[(batch * rows + row) * columns + column]) - expected).abs()
+                if !(error <= gamma * absolute) {
+                    return .Ok(false)
+                }
+                if error > peak {
+                    peak = error
+                }
+            }
+        }
+    }
+    if env.args().at(2) == .Some("--report") {
+        io.println("{batches},{rows},{inner},{columns},{transposed},{peak}").unwrap()
+    }
+    // A nonfinite last operand must reject the entire classified product.
+    left[left.length() - 1] = Float32.from_bits(2143289345)
+    right[right.length() - 1] = 0.0
+    defer let invalid_left = device.upload(left.as_slice(), [batches, rows, inner])?
+    defer let invalid_right = device.upload(right.as_slice(), shape)?
+    defer let fallback = product(invalid_left, invalid_right, transposed, .Accelerated)?
+    defer let strict = product(invalid_left, invalid_right, transposed, .Strict)?
+    defer let got = gpu.download(fallback)?
+    defer let expected = gpu.download(strict)?
+    for i in UInt64(0)..got.length() {
+        if got[i].to_bits() != expected[i].to_bits() {
+            return .Ok(false)
+        }
+    }
+    // A representable normal with nonzero low mantissa bits detects reduced
+    // operand formats independently of the contraction error bound.
+    for i in UInt64(0)..left.length() {
+        left[i] = 0.0
+    }
+    for i in UInt64(0)..right.length() {
+        right[i] = 0.0
+    }
+    for batch in UInt64(0)..batches {
+        for row in UInt64(0)..rows {
+            left[(batch * rows + row) * inner] = Float32.from_bits(1065353217)
+        }
+        for column in UInt64(0)..columns {
+            right[if transposed {
+                (batch * columns + column) * inner
+            } else {
+                batch * inner * columns + column
+            }] = 1.0
+        }
+    }
+    defer let precise_left = device.upload(left.as_slice(), [batches, rows, inner])?
+    defer let precise_right = device.upload(right.as_slice(), shape)?
+    defer let precise = product(precise_left, precise_right, transposed, .Accelerated)?
+    defer let bits = gpu.download(precise)?
+    for i in UInt64(0)..bits.length() {
+        if bits[i].to_bits() != 1065353217 {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    if env.args().at(2) == .Some("--report") {
+        io.println("batches,rows,inner,columns,transposed,max_abs").unwrap()
+    }
+    for shape in [[UInt64(1), 128, 128, 768], [1, 768, 128, 128], [1, 128, 768, 128], [24, 128, 32, 128], [24, 128, 128, 32], [24, 32, 128, 128], [1, 32, 8192, 32]] {
+        for transposed in [false, true] {
+            if !medium(device, shape[0], shape[1], shape[2], shape[3], transposed).unwrap() {
+                return 1
+            }
+        }
+    }
+    0
+}

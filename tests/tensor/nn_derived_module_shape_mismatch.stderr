@@ -1,0 +1,22 @@
+error[T-Bound]: `Built` requires `Module`, and `nn.Sequential[nn.Dense[2, 4], nn.Dense[3, 1]]` does not implement it
+ --> tests/tensor/nn_derived_module_shape_mismatch.lin:3:21
+  |
+3 | @derive(Release, nn.ModuleSpec)
+  |                     ^^^^^^^^^^ the library declares both `nn.Sequential[nn.Dense[2, 4], nn.Dense[3, 1]]` and `Module`; wrap it in a type this program declares that implements `Module`
+6 |     second: nn.SeededDense[3, 1],
+  |     ------ the code was generated for this field
+ ::: std/nn/model_facade.lin
+L |     type Built = reflect.product.fold[Sequential, BuiltOf[reflect.component.Type]]
+  |                                       ---------- generated from this template code for `InvalidModel.second`
+error[T-Equal]: `L.Output` must be the same type as `R.Input`, and here they are `nn.Features[4]` and `nn.Features[3]`
+ --> tests/tensor/nn_derived_module_shape_mismatch.lin:3:21
+  |
+3 | @derive(Release, nn.ModuleSpec)
+  |                     ^^^^^^^^^^ both sides of the equality must settle to one type
+6 |     second: nn.SeededDense[3, 1],
+  |     ------ the code was generated for this field
+ ::: std/nn/model_facade.lin
+L | pub fn compose_modules[L: Module, R: Module](sink first: L, sink second: R) -> Sequential[L, R] where L.Output == R.Inpu ...
+  |                                                                                                       ------------------ required by this `where` clause
+L |                     |previous, field| {
+  |                                       - generated from this template code for `InvalidModel.second`

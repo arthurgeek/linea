@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fenv.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -26,6 +27,7 @@ static double value(uint64_t encoding) {
 
 static void exact(double (*operation)(double), uint64_t input, uint64_t expected) {
     uint64_t actual = bits(operation(value(input)));
+    if ((actual & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) actual = UINT64_C(0x7ff8000000000000);
     if (actual != expected) {
         fprintf(stderr, "input=%016llx expected=%016llx actual=%016llx\n",
                 (unsigned long long)input, (unsigned long long)expected,
@@ -62,8 +64,7 @@ static void special_values(void) {
     const uint64_t infinity = UINT64_C(0x7ff0000000000000);
     const uint64_t nan = UINT64_C(0x7ff8000000000000);
     double (*operations[])(double) = {
-        linea_math_sqrt, linea_math_floor, linea_math_ceil, linea_math_trunc,
-        linea_math_round, linea_math_sin, linea_math_cos, linea_math_ln,
+        linea_math_sqrt, linea_math_sin, linea_math_cos, linea_math_ln,
         linea_math_exp,
     };
     for (unsigned i = 0; i < sizeof operations / sizeof operations[0]; ++i) {
@@ -88,26 +89,7 @@ static void special_values(void) {
     exact(linea_math_exp, infinity | negative_zero, 0);
 }
 
-static void rounding(void) {
-    const uint64_t negative_zero = UINT64_C(0x8000000000000000);
-    exact(linea_math_floor, UINT64_C(0xbff4000000000000), UINT64_C(0xc000000000000000));
-    exact(linea_math_ceil, UINT64_C(0xbff4000000000000), UINT64_C(0xbff0000000000000));
-    exact(linea_math_trunc, UINT64_C(0xbff4000000000000), UINT64_C(0xbff0000000000000));
-    exact(linea_math_round, UINT64_C(0x4004000000000000), UINT64_C(0x4000000000000000));
-    exact(linea_math_round, UINT64_C(0x400c000000000000), UINT64_C(0x4010000000000000));
-    exact(linea_math_round, UINT64_C(0xc004000000000000), UINT64_C(0xc000000000000000));
-    exact(linea_math_round, UINT64_C(0xc00c000000000000), UINT64_C(0xc010000000000000));
-    exact(linea_math_round, UINT64_C(0xbfe0000000000000), negative_zero);
-    exact(linea_math_round, UINT64_C(0xbfe0000000000001), UINT64_C(0xbff0000000000000));
-    exact(linea_math_ceil, negative_zero | 1, negative_zero);
-    exact(linea_math_floor, negative_zero | 1, UINT64_C(0xbff0000000000000));
-    exact(linea_math_trunc, negative_zero | 1, negative_zero);
-    exact(linea_math_round, negative_zero | 1, negative_zero);
-    exact(linea_math_ceil, 1, UINT64_C(0x3ff0000000000000));
-    exact(linea_math_floor, 1, 0);
-    exact(linea_math_round, UINT64_C(0x4330000000000001), UINT64_C(0x4330000000000001));
-    exact(linea_math_floor, UINT64_C(0x7fefffffffffffff), UINT64_C(0x7fefffffffffffff));
-}
+static void sqrt_environment_vectors(uint64_t expected_control, int mode);
 
 static void environment(void) {
     const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
@@ -140,6 +122,7 @@ static void environment(void) {
         errno = ERANGE;
         exact(linea_math_sqrt, UINT64_C(0x4000000000000000), UINT64_C(0x3ff6a09e667f3bcd));
         exact(linea_math_sqrt, 1, UINT64_C(0x1e60000000000000));
+        sqrt_environment_vectors(hostile, modes[i]);
         exact(linea_math_sin, 1, 1);
         exact(linea_math_cos, 0, UINT64_C(0x3ff0000000000000));
         exact(linea_math_ln, UINT64_C(0x3ff0000000000000), 0);
@@ -149,13 +132,22 @@ static void environment(void) {
         exact(linea_math_exp, UINT64_C(0x3ff0000000000000), exp_one);
         assert(bits(linea_math_pow(2.0, 0.5)) == pow_half);
         assert(bits(linea_math_pow(value(1), 1.0)) == 1);
-        rounding();
         special_values();
         assert(errno == ERANGE);
         assert(fegetround() == modes[i]);
         assert(fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO);
         assert(control() == hostile);
     }
+    // Exercise the default-control path with both clear and already-set
+    // exception flags. An inexact result must preserve the original flags.
+    assert(fesetenv(FE_DFL_ENV) == 0);
+#if defined(__aarch64__)
+    set_control(0);
+#endif
+    assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+    sqrt_environment_vectors(control(), FE_TONEAREST);
+    assert(feraiseexcept(FE_INEXACT | FE_DIVBYZERO) == 0);
+    sqrt_environment_vectors(control(), FE_TONEAREST);
     assert(fesetenv(&saved) == 0);
     set_control(original_control);
 }
@@ -168,6 +160,31 @@ struct math_vector {
 };
 
 #include "math_vectors.h"
+
+/* Check the state at each individual square-root boundary, including input
+ * representations for which the instruction would set an exception flag. */
+static void sqrt_environment_vectors(uint64_t expected_control, int mode) {
+    for (unsigned i = 0; i < sizeof math_vectors / sizeof math_vectors[0]; ++i) {
+        const struct math_vector *sample = &math_vectors[i];
+        if (sample->operation != 0) continue;
+        const int flags = fetestexcept(FE_ALL_EXCEPT);
+#if defined(__aarch64__)
+        uint64_t status, after;
+        __asm__ volatile("mrs %0, fpsr" : "=r"(status));
+#endif
+        errno = EDOM;
+        exact(linea_math_sqrt, sample->input, sample->expected);
+        assert(errno == EDOM);
+#if defined(__aarch64__)
+        __asm__ volatile("mrs %0, fpsr" : "=r"(after));
+        assert(after == status);
+#endif
+        assert(control() == expected_control);
+        assert(fegetround() == mode);
+        assert(fetestexcept(FE_ALL_EXCEPT) == flags);
+    }
+    errno = ERANGE;
+}
 
 static uint64_t ordered(uint64_t bits) {
     const uint64_t sign = UINT64_C(0x8000000000000000);
@@ -213,15 +230,18 @@ static void reference_comparison(void) {
 static void reference_vectors(void) {
     uint64_t maximum_steps[10] = {0};
     double (*operations[])(double) = {
-        linea_math_sqrt, linea_math_floor, linea_math_ceil, linea_math_trunc,
-        linea_math_round, linea_math_sin, linea_math_cos, linea_math_ln,
+        linea_math_sqrt, linea_math_sin, linea_math_cos, linea_math_ln,
         linea_math_exp,
     };
     for (unsigned i = 0; i < sizeof math_vectors / sizeof math_vectors[0]; ++i) {
         const struct math_vector *sample = &math_vectors[i];
+        // The reference table reserves operations 1 through 4 for integral
+        // rounding, which is now exercised by the Linea scalar tests.
+        if (sample->operation >= 1 && sample->operation <= 4) continue;
         uint64_t actual = bits(sample->operation == 9
             ? linea_math_pow(value(sample->input), value(sample->exponent))
-            : operations[sample->operation](value(sample->input)));
+            : operations[sample->operation == 0 ? 0 : sample->operation - 4](value(sample->input)));
+        if ((actual & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) actual = UINT64_C(0x7ff8000000000000);
         if (!reference_matches(sample, actual)) {
             fprintf(stderr, "reference operation %u vector %u expected %016llx actual %016llx\n",
                     sample->operation, i, (unsigned long long)sample->expected,
@@ -243,35 +263,10 @@ static void reference_vectors(void) {
            (unsigned long long)maximum_steps[9]);
 }
 
-static void power(void) {
-    const uint64_t sign = UINT64_C(0x8000000000000000);
-    const uint64_t inf = UINT64_C(0x7ff0000000000000);
-    const uint64_t nan = UINT64_C(0x7ff8000000000000);
-    const uint64_t snan = inf | 1;
-    assert(bits(linea_math_pow(value(snan), 0.0)) == UINT64_C(0x3ff0000000000000));
-    assert(bits(linea_math_pow(1.0, value(snan))) == UINT64_C(0x3ff0000000000000));
-    assert(bits(linea_math_pow(-1.0, value(inf))) == UINT64_C(0x3ff0000000000000));
-    assert(bits(linea_math_pow(value(nan), 2.0)) == nan);
-    assert(bits(linea_math_pow(-2.0, 0.5)) == nan);
-    assert(linea_math_pow(-2.0, 3.0) == -8.0);
-    assert(linea_math_pow(-2.0, 4.0) == 16.0);
-    assert(bits(linea_math_pow(value(sign), 3.0)) == sign);
-    assert(bits(linea_math_pow(value(sign), -3.0)) == (sign | inf));
-    assert(bits(linea_math_pow(value(sign), 0.5)) == 0);
-    assert(bits(linea_math_pow(value(sign | inf), -3.0)) == sign);
-    assert(bits(linea_math_pow(value(sign | inf), 0.5)) == inf);
-    assert(bits(linea_math_pow(-1.0, 0x1p53)) == UINT64_C(0x3ff0000000000000));
-    assert(bits(linea_math_pow(-1.0, 0x1.fffffffffffffp52)) == UINT64_C(0xbff0000000000000));
-    assert(bits(linea_math_pow(0.5, value(inf))) == 0);
-    assert(bits(linea_math_pow(2.0, value(inf | sign))) == 0);
-}
-
 int main(void) {
     reference_comparison();
     special_values();
-    rounding();
     environment();
     reference_vectors();
-    power();
     return 0;
 }

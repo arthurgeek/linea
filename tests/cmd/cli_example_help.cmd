@@ -1,3 +1,4 @@
+Exclusive transcript.
 The examples use the command schema to answer help without opening a file,
 fetching a page or requiring operands.
 

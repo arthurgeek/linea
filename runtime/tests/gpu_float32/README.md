@@ -42,7 +42,7 @@ The arithmetic harness checks all four operations against volatile CPU binary32
 arithmetic under round-to-nearest, ties-to-even, canonicalizing computed NaNs.
 It covers independently specified boundary answers, signed zeros, infinities,
 both NaN kinds, all 256 × 256 exponent pairs at six significand edges and two
-relative signs, and 262,144 deterministic random pairs: 1,048,937 pairs per
+relative signs, and 262,144 deterministic random pairs: 1,048,946 pairs per
 operation. Known answers first check that the CPU reference preserves subnormals.
 
 The comparison harness covers `eq`, `ne`, `lt`, `le`, `gt`, `ge`: 1,048,576

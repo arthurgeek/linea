@@ -1,0 +1,5 @@
+error[T-Bound]: `M` requires `Module`, and `nn.Sequential[nn.Sequential[nn.Dense[2, 4], nn.Dense[4, 2]], nn.Dense[3, 1]]` does not implement it
+  --> tests/tensor/nn_incompatible_sequential_type.lin:18:11
+   |
+18 |     check[nn.Sequential[nn.Sequential[nn.Dense[2, 4], nn.Dense[4, 2]], nn.Dense[3, 1]]]()
+   |           ^^^^^^^^^^^^^ the library declares both `nn.Sequential[nn.Sequential[nn.Dense[2, 4], nn.Dense[4, 2]], nn.Dense[3, 1]]` and `Module`; wrap it in a type this program declares that implements `Module`, or drop the bound

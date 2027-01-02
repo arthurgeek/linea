@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if [ -z "${LINEA_DEV_ROOT:-}" ]; then
+    echo "linea-update: enter the development shell from a Linea checkout" >&2
+    exit 1
+fi
+
+cd "$LINEA_DEV_ROOT"
+exec zig run build/qualification/compiler_identity.zig -O ReleaseSmall -- build "$LINEA_RELEASE_PREFIX/bin/linea" "$LINEA_DEV_GPU"

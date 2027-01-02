@@ -1,0 +1,232 @@
+import std.json
+import std.text
+import std.hash
+import std.mem
+import std.nn
+import std.num
+import std.testing
+
+let corpus_limit = UInt64(1073741824)
+
+@derive(Display, Debug, Release, From[mem.Oom])
+enum DatasetError {
+    Allocation(mem.Oom),
+    UnknownSymbol(UInt8, UInt64),
+    Geometry,
+    Digest,
+}
+
+// The checkpoint stores the complete set of allowed bytes. Token IDs
+// follow byte order, so two alphabets of equal size can still differ.
+@(copyable, derive(Release, Equatable, json.Encode, json.Decode[mem.SystemAllocator]))
+struct DecoderVocabulary {
+    first: UInt64,
+    second: UInt64,
+    third: UInt64,
+    fourth: UInt64,
+}
+
+let byte_vocabulary = DecoderVocabulary { first = UInt64.max, second = UInt64.max, third = UInt64.max, fourth = UInt64.max }
+
+impl text.Parse for DecoderVocabulary {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        if text == "bytes" {
+            return .Ok(byte_vocabulary)
+        }
+        DecoderVocabulary.from_bytes(text.as_bytes(), distinct: true)
+    }
+}
+
+impl DecoderVocabulary {
+    fn from_bytes(bytes: mem.Slice[UInt8], distinct: Bool = false) -> Result[Self, text.ParseError] {
+        var members: [UInt64; 4] = mem.filled(0)
+        for i in UInt64(0)..bytes.length() {
+            let byte = UInt64(bytes[i])
+            let bit = UInt64(1) << (byte % 64)
+            if distinct && (members[byte / 64] & bit) != 0 {
+                return .Err(.Syntax(i))
+            }
+            members[byte / 64] = members[byte / 64] | bit
+        }
+        let vocabulary = DecoderVocabulary { first = members[0], second = members[1], third = members[2], fourth = members[3] }
+        if vocabulary.size() < 2 {
+            return .Err(.Syntax(0))
+        }
+        .Ok(vocabulary)
+    }
+
+    fn members(self: Self) -> [UInt64; 4] {
+        [self.first, self.second, self.third, self.fourth]
+    }
+
+    fn contains(self: Self, byte: UInt64) -> Bool {
+        (self.members()[byte / 64] & (UInt64(1) << (byte % 64))) != 0
+    }
+
+    fn name(self: Self) -> Str {
+        if self == byte_vocabulary {
+            "bytes"
+        } else {
+            "alphabet"
+        }
+    }
+
+    fn size(self: Self) -> UInt64 {
+        var count = UInt64(0)
+        for member in self.members() {
+            var bits = member
+            while bits != 0 {
+                bits = bits & (bits - 1)
+                count += 1
+            }
+        }
+        count
+    }
+
+    fn token_byte(self: Self, token: UInt32) -> Option[UInt8] {
+        if self == byte_vocabulary && token < 256 {
+            return .Some(UInt8(token))
+        }
+        var index = UInt32(0)
+        for byte in UInt64(0)..256 {
+            if self.contains(byte) {
+                if index == token {
+                    return .Some(UInt8(byte))
+                }
+                index += 1
+            }
+        }
+        .None
+    }
+
+    // Construct the same inverse table for corpus and prompt encoding.
+    fn encode_tokens(self: Self, bytes: mem.Slice[UInt8]) -> Result[mem.Vec[UInt32, mem.SystemAllocator], DatasetError] {
+        let invalid = UInt32.max
+        var lookup: [UInt32; 256] = mem.filled(invalid)
+        var token = UInt32(0)
+        for byte in UInt64(0)..256 {
+            if self.contains(byte) {
+                lookup[byte] = token
+                token += 1
+            }
+        }
+        defer var encoded = mem.Vec.filled(bytes.length(), UInt32(0))?
+        for index in UInt64(0)..bytes.length() {
+            let id = lookup[UInt64(bytes[index])]
+            if id == invalid {
+                return .Err(.UnknownSymbol(bytes[index], index))
+            }
+            encoded[index] = id
+        }
+        .Ok(encoded)
+    }
+}
+
+/// Reserve the final percentage of bytes for validation, rounding down.
+fn training_boundary(count: UInt64, split: UInt64) -> Option[UInt64] {
+    if split == 0 || split >= 100 {
+        return .None
+    }
+    .Some(count - (count / 100 * split + count % 100 * split / 100))
+}
+
+@derive(Release)
+struct Dataset {
+    tokens: mem.Vec[UInt32, mem.SystemAllocator],
+    training_count: UInt64,
+    digest: [UInt8; 32],
+    vocabulary: DecoderVocabulary,
+    split: UInt64,
+}
+
+impl Dataset {
+    fn new(bytes: mem.Slice[UInt8], vocabulary: DecoderVocabulary, context: UInt64, split: UInt64 = 10) -> Result[Self, DatasetError] {
+        let boundary = training_boundary(bytes.length(), split) else {
+            return .Err(.Geometry)
+        }
+        if context == 0 || boundary <= context || bytes.length() - boundary <= context {
+            return .Err(.Geometry)
+        }
+        let digest = hash.sha256(bytes) else {
+            return .Err(.Digest)
+        }
+        let tokens = vocabulary.encode_tokens(bytes)?
+        .Ok(.{ tokens, training_count = boundary, digest, vocabulary = copy(vocabulary), split })
+    }
+
+    fn training(self: Self) -> mem.Slice[UInt32] where borrows(self) {
+        self.tokens.as_slice().subspan(0, self.training_count).unwrap()
+    }
+
+    fn validation(self: Self) -> mem.Slice[UInt32] where borrows(self) {
+        self.tokens.as_slice().subspan(self.training_count, self.tokens.length() - self.training_count).unwrap()
+    }
+
+    fn sample(self: Self, cursor: nn.WindowSampler, span: UInt64, inout inputs: mem.Vec[UInt32, mem.SystemAllocator], inout targets: mem.Vec[UInt32, mem.SystemAllocator]) -> Result[nn.WindowSampler, DatasetError] {
+        let next = cursor.next_windows(self.training(), span, &inputs, &targets) else {
+            return .Err(.Geometry)
+        }
+        .Ok(next)
+    }
+}
+
+fn test_vocabulary() -> DecoderVocabulary {
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .\n".parse[DecoderVocabulary]().unwrap()
+}
+
+test "configurable byte alphabets preserve token identity and validate input" {
+    let alphabet = "zba".parse[DecoderVocabulary]().unwrap()
+    testing.assert(alphabet == "abz".parse[DecoderVocabulary]().unwrap(), "sorted IDs")?
+    testing.assert(alphabet != "abc".parse[DecoderVocabulary]().unwrap(), "equal width is not equal vocabulary")?
+    defer let encoded = alphabet.encode_tokens("abz".as_bytes()).unwrap()
+    testing.assert_eq(encoded.as_slice(), [UInt32(0), 1, 2].as_slice(), "alphabet IDs")?
+    testing.assert_eq(alphabet.token_byte(2).unwrap(), UInt8(122), "alphabet round trip")?
+    testing.assert(alphabet.token_byte(3).is_none(), "out-of-range token")?
+    defer let unknown = alphabet.encode_tokens("a@b".as_bytes())
+    testing.assert(match read unknown { Err(UnknownSymbol(64, 1)) => true, _ => false }, "unlisted byte")?
+    testing.assert("aa".parse[DecoderVocabulary]().is_err(), "duplicate alphabet member")?
+    let discovered = DecoderVocabulary.from_bytes([UInt8(255), 0, 255, 0].as_slice()).unwrap()
+    testing.assert_eq(discovered.size(), UInt64(2), "distinct discovered bytes")?
+    testing.assert_eq(discovered.token_byte(0).unwrap(), UInt8(0), "binary vocabulary")?
+    testing.assert(DecoderVocabulary.from_bytes("aa".as_bytes()).is_err(), "single-symbol alphabet")?
+    defer let binary = byte_vocabulary.encode_tokens([UInt8(0), 128, 255].as_slice()).unwrap()
+    testing.assert_eq(binary.as_slice(), [UInt32(0), 128, 255].as_slice(), "byte mode changed binary data")?
+    testing.assert_eq(training_boundary(101, 10).unwrap(), UInt64(91), "rounded validation size")?
+    testing.assert_eq(training_boundary(100, 25).unwrap(), UInt64(75), "configured split")?
+    testing.assert(training_boundary(100, 0).is_none() && training_boundary(100, 100).is_none(), "invalid percentages")?
+    testing.assert_eq(training_boundary(UInt64.max, 10).unwrap(), UInt64.max - UInt64.max / 10, "split overflow")
+}
+
+test "canonical dataset samples its training region and covers validation targets once" {
+    var source: [UInt8; 31] = mem.filled(0)
+    for i in UInt64(0)..source.length() {
+        source[i] = UInt8(i)
+    }
+    defer let dataset = Dataset.new(source.as_slice(), byte_vocabulary, 2).unwrap()
+    testing.assert_eq(dataset.training().length(), UInt64(28), "training length")?
+    testing.assert_eq(dataset.validation(), [UInt32(28), 29, 30].as_slice(), "validation has training context")?
+    testing.assert_eq(dataset.digest, hash.sha256(source.as_slice()).unwrap(), "raw corpus hash")?
+    let cursor = nn.WindowSampler.new(42).unwrap()
+    defer var inputs = mem.Vec.filled(4, UInt32(0)).unwrap()
+    defer var labels = mem.Vec.filled(4, UInt32(0)).unwrap()
+    let proposed = dataset.sample(cursor, 2, &inputs, &labels).unwrap()
+    var independent = num.XorShift64.new(42).unwrap()
+    let starts = (&independent.window_starts[2](dataset.training().length(), 3)).unwrap()
+    for row in UInt64(0)..inputs.length() {
+        testing.assert_eq(inputs[row], UInt32(starts[row / 2] + row % 2), "sampled window order")?
+        testing.assert_eq(labels[row], inputs[row] + 1, "adjacent target")?
+        testing.assert(labels[row] < 28, "validation leaked into training")?
+    }
+    testing.assert_eq(proposed.state_word(), independent.state_word(), "sampler state")?
+    testing.assert_eq(cursor.state_word(), UInt64(42), "caller cursor published early")?
+    defer let full = nn.EvaluationWindows.new(dataset.training(), 2).unwrap()
+    testing.assert_eq(full.targets(), UInt64(27), "exhaustive denominator")?
+    testing.assert_eq(full.at(full.length() - 1).unwrap(), (UInt64(25), UInt64(1)), "tail context")?
+    defer let sampled = nn.EvaluationWindows.new(dataset.validation(), 2, samples: 3).unwrap()
+    testing.assert_eq(sampled.targets(), UInt64(6), "sampled denominator with replacement")?
+    for i in UInt64(0)..sampled.length() {
+        testing.assert_eq(sampled.at(i).unwrap(), (UInt64(0), UInt64(0)), "singleton window sample")?
+    }
+    defer let wrong = Dataset.new(source.as_slice(), byte_vocabulary, 3)
+    testing.assert(wrong.is_err(), "short validation admitted")
+}

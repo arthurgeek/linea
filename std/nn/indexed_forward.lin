@@ -1,0 +1,860 @@
+import std.gpu
+import std.mem
+import std.tensor
+import std.task
+import std.testing
+
+// Count the authoritative inputs retained by this recording. The same
+// model parameter used by two independent plans has two physical snapshots.
+@(copyable, derive(Release))
+struct ForwardSnapshot {
+    parameters: UInt64,
+    bytes: UInt64,
+}
+
+@derive(Release)
+struct ForwardBindings {
+    slots: mem.Vec[Option[UInt64]],
+    snapshot: ForwardSnapshot,
+}
+
+/// A prepared forward-only indexed recording on a single device. The
+/// constructor snapshots current model weights once; changes to the original
+/// model require preparing a new snapshot. Replays update only indices and
+/// labels and recycle the selected execution's workspace. Stochastic
+/// dropout is refused for inference.
+@(opaque, derive(Release))
+struct IndexedForwardPlan {
+    execution: gpu.MatrixExecutionPlan[mem.GpuBuffer],
+    bindings: ResidentWeights,
+    pending: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]],
+    mutable_inputs: mem.Vec[UInt64],
+    snapshot: ForwardSnapshot,
+    targets: mem.Vec[gpu.ClassTargets[mem.GpuBuffer]],
+    seed: tensor.Matrix[Float32, gpu.Storage],
+    device_instance: UInt64,
+    failed: Bool,
+}
+
+impl IndexedForwardPlan {
+    /// Record the supplied model's current forward computation exactly once.
+    /// The example index and label slices identify the packed bindings in
+    /// recording order; every subsequent call must provide the same geometry.
+    pub fn prepare[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: gpu.Device, model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, shapes_only: Bool = false) -> Result[Self, TrainingError] {
+        IndexedForwardPlan.prepare_source(device, model, indices, labels, &forward, numerics, matrix_arithmetic, shapes_only, .None)
+    }
+
+    fn prepare_source[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: gpu.Device, model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], shapes_only: Bool, resident: Option[borrow ResidentTrainingPlan]) -> Result[Self, TrainingError] {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics, training: false)
+        defer let parameters = model.bind(&graph, shapes_only: shapes_only)?
+        let output = &forward(&graph, parameters, indices, labels)?
+        let root = graph.node_id(output)?
+        let program = graph.recording().matrix_indexed_forward(root, indices, labels)?
+        let output_slot = program.output()
+        IndexedForwardPlan.prepare_matrix(device, model, graph, parameters, program, [output_slot].as_slice(), mem.Vec.new(), indices, labels, resident)
+    }
+
+    /// Compile an already recorded forward graph retaining its root followed
+    /// by the requested intermediate values. Returned indices are in that
+    /// order and can be taken from the selected replay. All bindings use the
+    /// supplied model's current authoritative parameters.
+    pub fn prepare_recorded(device: gpu.Device, model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], output: Value, observed: mem.Slice[Value], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[(Self, mem.Vec[UInt64, mem.SystemAllocator]), TrainingError] {
+        let immutable: [Value; 0] = []
+        IndexedForwardPlan.prepare_rebound_recorded(device, model, graph, parameters, output, observed, immutable.as_slice(), indices, labels)
+    }
+
+    /// Mutable inputs must be distinct recording input nodes, in recording
+    /// order, and cannot replace authoritative model parameters. The selected
+    /// plan accepts one pending device value for each declared input.
+    pub fn prepare_rebound_recorded(device: gpu.Device, model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], output: Value, observed: mem.Slice[Value], mutable_inputs: mem.Slice[Value], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[(Self, mem.Vec[UInt64, mem.SystemAllocator]), TrainingError] {
+        let (program, selected, changing) = indexed_forward_selection(graph, output, observed, mutable_inputs, indices, labels)?
+        defer let retained = selected
+        let plan = IndexedForwardPlan.prepare_matrix(device, model, graph, parameters, program, retained.as_slice(), changing, indices, labels, .None)?
+        .Ok((plan, retained))
+    }
+
+    fn prepare_matrix(device: gpu.Device, model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], sink program: tensor.MatrixProgram, retained: mem.Slice[UInt64], sink mutable_inputs: mem.Vec[UInt64], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], resident: Option[borrow ResidentTrainingPlan]) -> Result[Self, TrainingError] {
+        defer let program = program
+        defer let changing = mutable_inputs
+        defer let bindings_map = indexed_forward_slots(model, graph, parameters, program, indices)?
+        for slot in changing.as_slice() {
+            if bindings_map.slots[*slot].is_some() {
+                return .Err(.InvalidState)
+            }
+        }
+        defer var bindings: ResidentWeights = mem.Vec.new()
+        bind_recorded_values(device, *graph.recording(), program, &bindings, .Some(.{ resident = copy(resident), model = borrow model, slots = bindings_map.slots.as_slice() }))?
+        defer let targets = gpu.bind_class_targets(device, program, labels)?
+        let selection = gpu.MatrixSelection.compile(program, retained)?
+        defer let execution: gpu.MatrixExecutionPlan[mem.GpuBuffer] = gpu.MatrixExecutionPlan.new_in(selection, mem.system(), 1)?
+        let seed = device.matrix([[Float32(1.0)]])?
+        .Ok(.{ execution, bindings, pending = mem.Vec.new(), mutable_inputs = changing, snapshot = copy(bindings_map.snapshot), targets, seed, device_instance = device.instance(), failed = false })
+    }
+
+    pub fn output_shape(self: Self) -> [UInt64; 2] {
+        let program = self.execution.program()
+        copy(program.steps()[program.output()].shape)
+    }
+
+    // Update only a declared mutable binding, after its previous replay
+    // has settled. The shape check precedes any device write.
+    fn refresh_input(inout self: Self, device: gpu.Device, index: UInt64, values: mem.Slice[Float32]) -> Result[(), TrainingError] {
+        if self.failed || device.instance() != self.device_instance || self.execution.available() != 1 || index >= self.mutable_inputs.length() {
+            return .Err(.InvalidState)
+        }
+        let slot = self.mutable_inputs[index]
+        if tensor.element_count(self.bindings[slot].dimensions()) != .Some(values.length()) {
+            return .Err(.Graph(.Shape))
+        }
+        self.failed = true
+        gpu.overwrite_input(&self.bindings[slot], values)?
+        self.failed = false
+        .Ok(())
+    }
+
+    // A predictor has one mutable input. Lend the caller's matrix for this
+    // replay only, restoring the upload buffer even if execution fails.
+    fn run_device_input(inout self: Self, device: gpu.Device, features: tensor.Matrix[Float32, gpu.Storage], inout scratch: mem.Vec[Float32], checked: Bool) -> Result[tensor.Matrix[Float32, gpu.Storage], TrainingError] {
+        if self.failed || device.instance() != self.device_instance || self.execution.available() != 1 || self.mutable_inputs.length() != 1 {
+            return .Err(.InvalidState)
+        }
+        let slot = self.mutable_inputs[0]
+        if features.dimensions() != self.bindings[slot].dimensions() {
+            return .Err(.Graph(.Shape))
+        }
+        defer let ready = gpu.ready(features)?
+        if !ready.belongs_to(device) {
+            return .Err(.InvalidState)
+        }
+        if !checked && !gpu.FiniteCheck.new().including(ready)?.submit()?.wait_into(&scratch)? {
+            return .Err(.Nonfinite)
+        }
+        let original = mem.exchange(&self.bindings[slot], ready.wait()?)
+        let empty: [UInt32; 0] = []
+        let result = &self.run(device, empty.as_slice(), empty.as_slice())
+        mem.exchange(&self.bindings[slot], original).release()
+        result
+    }
+
+    /// Complete the selected forward result without downloading it. Invalid
+    /// samples are refused before any update; a backend failure invalidates
+    /// the plan, because its label bindings may be partially overwritten.
+    pub fn run(inout self: Self, device: gpu.Device, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[tensor.Matrix[Float32, gpu.Storage], TrainingError] {
+        let output = self.execution.program().output()
+        defer var replay = &self.queue_selected(device, indices, labels)?
+        let observed = &replay.take(output) else {
+            return .Err(.InvalidState)
+        }
+        defer let result = observed.wait()?
+        &self.finish_selected(replay)?
+        .Ok(result)
+    }
+
+    /// Borrow a single workspace for all retained outputs. The plan remains
+    /// unavailable until the caller settles transferred outputs and returns
+    /// the replay through finish_selected. Releasing an unfinished replay
+    /// leaves the plan invalidated.
+    pub fn queue_selected(inout self: Self, device: gpu.Device, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[gpu.SelectedMatrixReplay[mem.GpuBuffer, mem.SystemAllocator], TrainingError] {
+        &self.queue_bound(device, indices, labels, mem.Vec.new())
+    }
+
+    /// Supply the changed dense inputs as device-resident pending values,
+    /// without a host transfer or a wait between recorded segments.
+    pub fn queue_rebound(inout self: Self, device: gpu.Device, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], sink replacements: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2], mem.SystemAllocator]) -> Result[gpu.SelectedMatrixReplay[mem.GpuBuffer, mem.SystemAllocator], TrainingError] {
+        if replacements.length() != self.mutable_inputs.length() {
+            replacements.release()
+            return .Err(.InvalidState)
+        }
+        &self.queue_bound(device, indices, labels, replacements)
+    }
+
+    fn queue_bound(inout self: Self, device: gpu.Device, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], sink replacements: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2], mem.SystemAllocator]) -> Result[gpu.SelectedMatrixReplay[mem.GpuBuffer, mem.SystemAllocator], TrainingError] {
+        defer let replacements = replacements
+        if self.failed || device.instance() != self.device_instance || self.execution.available() != 1 {
+            return .Err(.InvalidState)
+        }
+        let program = self.execution.program()
+        if !program.valid_indices(indices) {
+            return .Err(.InvalidState)
+        }
+        for index in UInt64(0)..replacements.length() {
+            let slot = self.mutable_inputs[index]
+            if replacements[index].dimensions() != program.steps()[slot].shape || !replacements[index].belongs_to(device) {
+                return .Err(.InvalidState)
+            }
+        }
+        var position = UInt64(0)
+        for index in UInt64(0)..program.target_count() {
+            let shape = program.target_shape(index).unwrap()
+            let values = labels.subspan(position, shape[0]) else {
+                return .Err(.InvalidState)
+            }
+            gpu.validate_class_targets(shape, values)?
+            position += shape[0]
+        }
+        if position != labels.length() {
+            return .Err(.InvalidState)
+        }
+        // Refreshing existing targets can mutate persistent device state.
+        // Target-free inference stays reusable through binding preparation.
+        self.failed = self.targets.length() != 0
+        gpu.refresh_class_targets(&self.targets, labels)?
+        // A failed binding or submission must release any partial inputs.
+        // On success the replay takes every input and leaves only capacity.
+        defer &self.pending.clear()
+        if replacements.length() == 0 {
+            replacements.release()
+            gpu.bind_pending_into(device, self.bindings.as_slice(), *program, 1, 0, &self.pending)?
+        } else {
+            gpu.bind_pending_rebound(self.bindings.as_slice(), self.mutable_inputs.as_slice(), replacements, &self.pending)?
+        }
+        let seed = gpu.ready(self.seed)?
+        self.failed = true
+        .Ok((&self.execution.queue_with_bindings(&self.pending, seed, targets: .Some(self.targets.as_slice()), indices: indices, prepared_transposes: .None))?)
+    }
+
+    /// Observe failures from untaken outputs and retired intermediates before
+    /// returning the exact leased workspace. Externally transferred outputs
+    /// must already have been settled by their owners.
+    pub fn finish_selected(inout self: Self, sink replay: gpu.SelectedMatrixReplay[mem.GpuBuffer, mem.SystemAllocator]) -> Result[(), TrainingError] {
+        let workspace = replay.recycle()?
+        &self.execution.recycle(workspace)?
+        self.failed = false
+        .Ok(())
+    }
+}
+
+// Map requested, graph-associated values to unique retained slots. A
+// foreign, expired or aliased duplicate is refused before allocating
+// backend resources; independent selected roots participate in the same graph.
+fn indexed_forward_selection(graph: Graph, output: Value, observed: mem.Slice[Value], mutable_inputs: mem.Slice[Value], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[(tensor.MatrixProgram, mem.Vec[UInt64], mem.Vec[UInt64]), TrainingError] {
+    let root = graph.node_id(output)?
+    defer var requested: mem.Vec[UInt64] = mem.Vec.new()
+    &requested.reserve(observed.length())?
+    for index in UInt64(0)..observed.length() {
+        &requested.push(graph.node_id(observed[index])?).unwrap()
+    }
+    let (compiled, observed_slots) = graph.recording().matrix_indexed_forward_observed(root, indices, labels, additional_roots: .Some(requested.as_slice()))?
+    defer let program = compiled
+    defer let mapping = observed_slots
+    defer var retained: mem.Vec[UInt64] = mem.Vec.new()
+    defer var selected: mem.Vec[Bool] = mem.Vec.filled(program.steps().length(), false)?
+    let root_slot = program.output()
+    if observed.length() == UInt64.max {
+        return .Err(.InvalidState)
+    }
+    &retained.reserve(observed.length() + 1)?
+    &retained.push(root_slot).unwrap()
+    selected[root_slot] = true
+    for index in UInt64(0)..requested.length() {
+        let slot = mapping.slot(requested[index]) else {
+            return .Err(.InvalidState)
+        }
+        if selected[slot] {
+            return .Err(.InvalidState)
+        }
+        selected[slot] = true
+        &retained.push(slot).unwrap()
+    }
+    defer var changing: mem.Vec[UInt64] = mem.Vec.new()
+    &changing.reserve(mutable_inputs.length())?
+    for index in UInt64(0)..mutable_inputs.length() {
+        let node = graph.node_id(mutable_inputs[index])?
+        let slot = mapping.slot(node) else {
+            return .Err(.InvalidState)
+        }
+        if slot >= program.input_count() || (index > 0 && slot <= changing[index - 1]) {
+            return .Err(.InvalidState)
+        }
+        &changing.push(slot).unwrap()
+    }
+    .Ok((program, retained, changing))
+}
+
+// The same authoritative name/alias/shape mapping for either backend.
+fn indexed_forward_slots(model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], program: tensor.MatrixProgram, indices: mem.Slice[UInt32]) -> Result[ForwardBindings, TrainingError] {
+    if !program.valid_indices(indices) || parameters.length() != model.length() || !matches_parameter_aliases(model, parameters.aliases.as_slice()) {
+        return .Err(.InvalidState)
+    }
+    for slot in UInt64(0)..program.binding_count() {
+        if program.dropout(slot).is_some() {
+            return .Err(.InvalidState)
+        }
+    }
+    // Resolve only reachable model inputs. Constants keep their recorded
+    // values and aliases share their canonical parameter slot.
+    let empty: Option[UInt64] = .None
+    defer var slots = mem.Vec.filled(program.input_count(), empty)?
+    var snapshot = ForwardSnapshot { parameters = 0, bytes = 0 }
+    for index in UInt64(0)..parameters.length() {
+        let parameter = parameters.at(index).unwrap()
+        let node = graph.node_id(parameter.value())?
+        let slot = feature_binding(program, node) else {
+            continue
+        }
+        let current = model.at(index).unwrap()
+        if slots[slot].is_some() || current.name() != parameter.name() || current.shape() != program.steps()[slot].shape {
+            return .Err(.InvalidState)
+        }
+        let count = tensor.element_count(current.shape()) else {
+            return .Err(.InvalidState)
+        }
+        if count > (UInt64.max - snapshot.bytes) / 4 {
+            return .Err(.InvalidState)
+        }
+        snapshot.bytes += count * 4
+        snapshot.parameters += 1
+        slots[slot] = .Some(index)
+    }
+    .Ok(.{ slots, snapshot })
+}
+
+/// Prepared CPU inference owns the same authoritative snapshots as resident
+/// GPU inference. Repeated calls execute the forward program without a tape.
+@(opaque, derive(Release))
+struct CpuIndexedForwardPlan {
+    execution: tensor.CpuMatrixForwardPlan,
+    mutable_inputs: mem.Vec[UInt64],
+    snapshot: ForwardSnapshot,
+}
+
+impl CpuIndexedForwardPlan {
+    // A terminal prediction can adopt the model's owned buffers. Validate
+    // all bindings before taking storage, including tied parameters.
+    fn prepare_owned[D: DecoderRecording](sink model: Parameters, definition: D, indices: mem.Slice[UInt32], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy) -> Result[Self, TrainingError] {
+        defer var model = model
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics, training: false)
+        defer let parameters = model.bind(&graph, shapes_only: true)?
+        defer var projections: mem.Vec[UInt64] = mem.Vec.new()
+        let output = definition.record_prefill(&graph, parameters, indices, &projections)?
+        let labels: [UInt32; 0] = []
+        let program = graph.recording().matrix_indexed_forward(graph.node_id(output)?, indices, labels.as_slice())?
+        defer let program = program
+        let slot = program.output()
+        defer let bindings = indexed_forward_slots(model, graph, parameters, program, indices)?
+        let empty: mem.Vec[mem.Vec[Float32]] = mem.Vec.new()
+        let weights = mem.replace(&model.weights, empty)
+        CpuIndexedForwardPlan.bind_inputs(graph, program, bindings, [slot].as_slice(), mem.Vec.new(), workers, .None, weights)
+    }
+
+    pub fn prepare[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, shapes_only: Bool = false) -> Result[Self, TrainingError] {
+        var scope = GraphScope.new()
+        defer var graph = &scope.record(planning: true, matrix_arithmetic: matrix_arithmetic, numerics: numerics, training: false)
+        defer let parameters = model.bind(&graph, shapes_only: shapes_only)?
+        let output = &forward(&graph, parameters, indices, labels)?
+        let root = graph.node_id(output)?
+        let program = graph.recording().matrix_indexed_forward(root, indices, labels)?
+        let output_slot = program.output()
+        CpuIndexedForwardPlan.prepare_matrix(model, graph, parameters, program, [output_slot].as_slice(), mem.Vec.new(), indices, labels, workers)
+    }
+
+    /// CPU uses the same observation selection and recorded graph as GPU.
+    pub fn prepare_recorded(model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], output: Value, observed: mem.Slice[Value], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], workers: task.Policy = .Automatic) -> Result[(Self, mem.Vec[UInt64, mem.SystemAllocator]), TrainingError] {
+        let immutable: [Value; 0] = []
+        CpuIndexedForwardPlan.prepare_rebound_recorded(model, graph, parameters, output, observed, immutable.as_slice(), indices, labels, workers: workers)
+    }
+
+    pub fn prepare_rebound_recorded(model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], output: Value, observed: mem.Slice[Value], mutable_inputs: mem.Slice[Value], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], workers: task.Policy = .Automatic) -> Result[(Self, mem.Vec[UInt64, mem.SystemAllocator]), TrainingError] {
+        let (program, selected, changing) = indexed_forward_selection(graph, output, observed, mutable_inputs, indices, labels)?
+        defer let retained = selected
+        let plan = CpuIndexedForwardPlan.prepare_matrix(model, graph, parameters, program, retained.as_slice(), changing, indices, labels, workers)?
+        .Ok((plan, retained))
+    }
+
+    fn prepare_matrix(model: Parameters, graph: Graph, parameters: ParameterBindings[mem.SystemAllocator], sink program: tensor.MatrixProgram, retained: mem.Slice[UInt64], sink mutable_inputs: mem.Vec[UInt64], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], workers: task.Policy) -> Result[Self, TrainingError] {
+        defer let program = program
+        defer let changing = mutable_inputs
+        defer let bindings_map = indexed_forward_slots(model, graph, parameters, program, indices)?
+        CpuIndexedForwardPlan.bind_inputs(graph, program, bindings_map, retained, changing, workers, .Some(borrow model), mem.Vec.new())
+    }
+
+    fn bind_inputs(graph: Graph, sink program: tensor.MatrixProgram, bindings_map: ForwardBindings, retained: mem.Slice[UInt64], sink mutable_inputs: mem.Vec[UInt64], workers: task.Policy, source: Option[borrow Parameters], sink owned: mem.Vec[mem.Vec[Float32]]) -> Result[Self, TrainingError] {
+        defer let program = program
+        defer let changing = mutable_inputs
+        defer var weights = owned
+        for slot in changing.as_slice() {
+            if bindings_map.slots[*slot].is_some() {
+                return .Err(.InvalidState)
+            }
+        }
+        defer var bindings: mem.Vec[tensor.HostMatrix] = mem.Vec.new()
+        &bindings.reserve(program.input_count())?
+        for slot in UInt64(0)..program.input_count() {
+            let step = copy(program.steps()[slot])
+            let node = match copy(step.operation) {
+                Input(node) => node,
+                _ => return .Err(.InvalidState),
+            }
+            let matrix = match copy(bindings_map.slots[slot]) {
+                None => tensor.from_slice(graph.recording().value_slice(node, step.shape)?, step.shape)?,
+                Some(index) => match read source {
+                    Some(model) => tensor.from_slice((*model).values(index).unwrap(), step.shape)?,
+                    None => {
+                        let empty: mem.Vec[Float32] = mem.Vec.new()
+                        tensor.cpu_matrix_from_vec(mem.replace(&weights[index], empty), step.shape)?
+                    },
+                },
+            }
+            &bindings.push(matrix).unwrap()
+        }
+        let execution = tensor.CpuMatrixForwardPlan.new_selected(program, bindings, retained, mutable_inputs: changing.as_slice(), workers: workers)?
+        .Ok(.{ execution, mutable_inputs = changing, snapshot = copy(bindings_map.snapshot) })
+    }
+
+    /// Update one declared dense input, preserving its allocation.
+    pub fn refresh_input(inout self: Self, index: UInt64, values: mem.Slice[Float32]) -> Result[(), TrainingError] {
+        if index >= self.mutable_inputs.length() {
+            return .Err(.InvalidState)
+        }
+        .Ok((&self.execution.refresh_input(self.mutable_inputs[index], values))?)
+    }
+
+    pub fn run_selected(inout self: Self, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[(), TrainingError] {
+        .Ok((&self.execution.run_selected(indices, labels))?)
+    }
+
+    pub fn output_at(self: Self, slot: UInt64) -> Option[borrow tensor.HostMatrix] where borrows(.Some: self) {
+        self.execution.output_at(slot)
+    }
+
+    pub fn run(inout self: Self, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[tensor.HostMatrix, TrainingError] {
+        (&self.execution.run(indices, labels)).map_err(TrainingError.Graph)
+    }
+
+    pub fn output_shape(self: Self) -> [UInt64; 2] {
+        self.execution.output_shape()
+    }
+}
+
+/// Host observation of a prepared forward program on either backend.
+/// The GPU variant reads back only the requested forward output.
+@(opaque, derive(Release))
+struct IndexedInference {
+    backend: Option[IndexedInferenceBackend],
+    shape: [UInt64; 2],
+    numerics: Numerics,
+    workers: task.Policy,
+}
+
+@derive(Release)
+enum IndexedInferenceBackend {
+    Cpu(CpuIndexedForwardPlan),
+    Gpu(IndexedForwardPlan),
+}
+
+impl IndexedInference {
+    pub fn prepare[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: Option[gpu.Device], model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic, shapes_only: Bool = false) -> Result[Self, TrainingError] {
+        IndexedInference.prepare_source(device, model, indices, labels, &forward, numerics, matrix_arithmetic, workers, shapes_only, .None)
+    }
+
+    fn prepare_source[F: inout fn(inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph)](device: Option[gpu.Device], model: Parameters, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], inout forward: F, numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, shapes_only: Bool, resident: Option[borrow ResidentTrainingPlan]) -> Result[Self, TrainingError] {
+        let backend: IndexedInferenceBackend = match read device {
+            None => .Cpu(CpuIndexedForwardPlan.prepare(model, indices, labels, &forward, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers, shapes_only: shapes_only)?),
+            Some(gpu_device) => .Gpu(IndexedForwardPlan.prepare_source(gpu_device, model, indices, labels, &forward, numerics, matrix_arithmetic, shapes_only, resident)?),
+        }
+        let shape = match read backend {
+            Cpu(plan) => plan.output_shape(),
+            Gpu(plan) => plan.output_shape(),
+        }
+        .Ok(.{ backend = .Some(backend), shape, numerics, workers = copy(workers) })
+    }
+
+    pub fn output_shape(self: Self) -> [UInt64; 2] {
+        copy(self.shape)
+    }
+
+    pub fn run(inout self: Self, device: Option[gpu.Device], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[tensor.HostMatrix, TrainingError] {
+        let active = mem.exchange(&self.backend, .None) else {
+            return .Err(.InvalidState)
+        }
+        match active {
+            Cpu(cpu) => {
+                var plan = cpu
+                let result = if device.is_some() {
+                    .Err(.InvalidState)
+                } else {
+                    &plan.run(indices, labels)
+                }
+                mem.exchange(&self.backend, .Some(.Cpu(plan))).release()
+                result
+            },
+            Gpu(gpu_plan) => {
+                var plan = gpu_plan
+                let result = match read device {
+                    None => .Err(.InvalidState),
+                    Some(gpu_device) => indexed_gpu_host(&plan, gpu_device, indices, labels),
+                }
+                mem.exchange(&self.backend, .Some(.Gpu(plan))).release()
+                result
+            },
+        }
+    }
+
+    /// Score the selected root as class logits. Labels used inside the
+    /// recorded program and external scoring targets have distinct roles.
+    /// Strict scoring uses the Float64 host expression on both backends.
+    /// Accelerated resident scoring transfers only two words per row.
+    /// Refused targets and invalid sample geometry do not advance the plan.
+    /// Once resident replay is admitted, a failed loss submission or
+    /// observation retires that replay and leaves the plan terminal, just
+    /// as a failed selected forward operation does.
+    pub fn class_losses(inout self: Self, device: Option[gpu.Device], indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], targets: mem.Slice[UInt32]) -> Result[mem.Vec[Float64, mem.SystemAllocator], TrainingError] {
+        if self.shape[0] == 0 || self.shape[1] == 0 || targets.length() != self.shape[0] {
+            return .Err(.InvalidState)
+        }
+        for row in UInt64(0)..targets.length() {
+            if UInt64(targets[row]) >= self.shape[1] {
+                return .Err(.InvalidState)
+            }
+        }
+        if self.numerics == .Strict || device.is_none() {
+            defer let logits = &self.run(device, indices, labels)?
+            let workers = if device.is_none() {
+                copy(self.workers)
+            } else {
+                .Sequential
+            }
+            return .Ok(tensor.class_losses(logits, targets, workers: workers)?)
+        }
+        let active = mem.exchange(&self.backend, .None) else {
+            return .Err(.InvalidState)
+        }
+        match active {
+            Cpu(plan) => {
+                mem.exchange(&self.backend, .Some(.Cpu(plan))).release()
+                .Err(.InvalidState)
+            },
+            Gpu(plan) => {
+                var selected = plan
+                let result = match read device {
+                    None => .Err(.InvalidState),
+                    Some(accelerator) => indexed_gpu_losses(&selected, accelerator, indices, labels, targets),
+                }
+                mem.exchange(&self.backend, .Some(.Gpu(selected))).release()
+                result
+            },
+        }
+    }
+}
+
+fn indexed_gpu_host(inout plan: IndexedForwardPlan, device: gpu.Device, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32]) -> Result[tensor.HostMatrix, TrainingError] {
+    defer let output = &plan.run(device, indices, labels)?
+    let values = gpu.download(output)?
+    .Ok(tensor.cpu_matrix_from_vec(values, output.dimensions())?)
+}
+
+fn indexed_gpu_losses(inout plan: IndexedForwardPlan, device: gpu.Device, indices: mem.Slice[UInt32], labels: mem.Slice[UInt32], targets: mem.Slice[UInt32]) -> Result[mem.Vec[Float64, mem.SystemAllocator], TrainingError] {
+    let output = plan.execution.program().output()
+    defer var replay = &plan.queue_selected(device, indices, labels)?
+    let logits = &replay.take(output) else {
+        return .Err(.InvalidState)
+    }
+    defer let rows = gpu.class_losses_pending(device, logits, targets)?
+    &plan.finish_selected(replay)?
+    .Ok(rows)
+}
+
+test "indexed forward plan snapshots current weights and replays changing coordinates" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    let table = &model.register_rows("table", [[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]], group).unwrap()
+    (&model.register_rows("unused", [[Float32(9.0)]], group).unwrap()).release()
+    defer let layer = Embedding.new(table)
+    let held = borrow layer
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], _labels: mem.Slice[UInt32]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        (*held).forward(&graph, bindings, ids)
+    }
+    let first = [UInt32(2), 0]
+    let second = [UInt32(1), 2]
+    let none: [UInt32; 0] = []
+    defer var plan = IndexedForwardPlan.prepare(device, model, first.as_slice(), none.as_slice(), &forward).unwrap()
+    testing.assert_eq(plan.output_shape(), [UInt64(2), 2], "selected shape")?
+    let bad = [UInt32(3), 0]
+    defer let rejected = &plan.run(device, bad.as_slice(), none.as_slice())
+    testing.assert(rejected.is_err(), "invalid row admitted")?
+    let replacement = mem.Vec.filled(6, Float32(8.0)).unwrap()
+    &model.replace(0, replacement).unwrap()
+    defer let output = &plan.run(device, first.as_slice(), none.as_slice()).unwrap()
+    defer let values = gpu.download(output).unwrap()
+    testing.assert_eq(values.as_slice(), [Float32(5.0), 6.0, 1.0, 2.0].as_slice(), "snapshot changed")?
+    defer let next = &plan.run(device, second.as_slice(), none.as_slice()).unwrap()
+    defer let changed = gpu.download(next).unwrap()
+    testing.assert_eq(changed.as_slice(), [Float32(3.0), 4.0, 5.0, 6.0].as_slice(), "rebound index order")?
+    defer var fresh = IndexedForwardPlan.prepare(device, model, first.as_slice(), none.as_slice(), &forward).unwrap()
+    defer let new_output = &fresh.run(device, first.as_slice(), none.as_slice()).unwrap()
+    defer let new_values = gpu.download(new_output).unwrap()
+    testing.assert_eq(new_values.as_slice(), [Float32(8.0), 8.0, 8.0, 8.0].as_slice(), "current authoritative weights")
+}
+
+test "indexed forward plan refreshes class labels and refuses invalid samples before mutation" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    let table = &model.register_rows("logits", [[Float32(0.0), 2.0]], group).unwrap()
+    defer let layer = Embedding.new(table)
+    let held = borrow layer
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let logits = (*held).forward(&graph, bindings, ids)?
+        &graph.cross_entropy(logits, labels)
+    }
+    let ids = [UInt32(0)]
+    let high = [UInt32(1)]
+    let low = [UInt32(0)]
+    let invalid = [UInt32(2)]
+    defer var plan = IndexedForwardPlan.prepare(device, model, ids.as_slice(), high.as_slice(), &forward).unwrap()
+    defer let first = &plan.run(device, ids.as_slice(), high.as_slice()).unwrap()
+    defer let high_loss = gpu.download(first).unwrap()
+    defer let refused = &plan.run(device, ids.as_slice(), invalid.as_slice())
+    testing.assert(refused.is_err(), "invalid class admitted")?
+    defer let second = &plan.run(device, ids.as_slice(), low.as_slice()).unwrap()
+    defer let low_loss = gpu.download(second).unwrap()
+    testing.assert(high_loss[0].is_finite() && low_loss[0].is_finite() && low_loss[0] > high_loss[0] + 1.0, "updated labels were not used")
+}
+
+test "CPU indexed inference retains authoritative weights and replays new coordinates" {
+    defer let device: Option[gpu.Device] = .None
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    let table = &model.register_rows("table", [[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]], group).unwrap()
+    (&model.register_rows("unused", [[Float32(9.0)]], group).unwrap()).release()
+    defer let layer = Embedding.new(table)
+    let held = borrow layer
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], _labels: mem.Slice[UInt32]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        (*held).forward(&graph, bindings, ids)
+    }
+    let first = [UInt32(2), 0]
+    let second = [UInt32(1), 2]
+    let none: [UInt32; 0] = []
+    defer var plan = IndexedInference.prepare(device, model, first.as_slice(), none.as_slice(), &forward).unwrap()
+    testing.assert_eq(plan.output_shape(), [UInt64(2), 2], "prepared output shape")?
+    let bad = [UInt32(3), 0]
+    defer let rejected = &plan.run(device, bad.as_slice(), none.as_slice())
+    testing.assert(rejected.is_err(), "invalid row admitted")?
+    let replacement = mem.Vec.filled(6, Float32(8.0)).unwrap()
+    &model.replace(0, replacement).unwrap()
+    defer let output = &plan.run(device, first.as_slice(), none.as_slice()).unwrap()
+    testing.assert_eq(output.values(), [Float32(5.0), 6.0, 1.0, 2.0].as_slice(), "snapshot changed")?
+    defer let next = &plan.run(device, second.as_slice(), none.as_slice()).unwrap()
+    testing.assert_eq(next.values(), [Float32(3.0), 4.0, 5.0, 6.0].as_slice(), "rebound index order")?
+    defer var fresh = IndexedInference.prepare(device, model, first.as_slice(), none.as_slice(), &forward).unwrap()
+    defer let new_output = &fresh.run(device, first.as_slice(), none.as_slice()).unwrap()
+    testing.assert_eq(new_output.values(), [Float32(8.0), 8.0, 8.0, 8.0].as_slice(), "current authoritative weights")
+}
+
+test "CPU indexed forward retains selected intermediate and root from one recording" {
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.1).unwrap()
+    let table = &model.register_rows("table", [[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]], group).unwrap()
+    defer let layer = Embedding.new(table)
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true)
+    defer let bindings = model.bind(&graph).unwrap()
+    let ids = [UInt32(2), 0]
+    let none: [UInt32; 0] = []
+    let gathered = layer.forward(&graph, bindings, ids.as_slice()).unwrap()
+    let output = &graph.add(gathered, gathered).unwrap()
+    let (prepared, selected) = CpuIndexedForwardPlan.prepare_recorded(model, graph, bindings, output, [gathered].as_slice(), ids.as_slice(), none.as_slice()).unwrap()
+    defer var plan = prepared
+    defer let slots = selected
+    &plan.run_selected(ids.as_slice(), none.as_slice()).unwrap()
+    testing.assert_eq(plan.output_at(slots[0]).unwrap().values(), [Float32(10.0), 12.0, 2.0, 4.0].as_slice(), "selected root")?
+    testing.assert_eq(plan.output_at(slots[1]).unwrap().values(), [Float32(5.0), 6.0, 1.0, 2.0].as_slice(), "selected intermediate")?
+    let invalid = [UInt32(3), 0]
+    defer let rejected = &plan.run_selected(invalid.as_slice(), none.as_slice())
+    testing.assert(rejected.is_err() && plan.output_at(slots[1]).is_none(), "refused run published stale intermediate")?
+    let next = [UInt32(1), 2]
+    &plan.run_selected(next.as_slice(), none.as_slice()).unwrap()
+    testing.assert_eq(plan.output_at(slots[1]).unwrap().values(), [Float32(3.0), 4.0, 5.0, 6.0].as_slice(), "second sample")
+}
+
+test "resident indexed forward takes two selected outputs and recycles one replay" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.1).unwrap()
+    let table = &model.register_rows("table", [[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]], group).unwrap()
+    defer let layer = Embedding.new(table)
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true)
+    defer let bindings = model.bind(&graph).unwrap()
+    let ids = [UInt32(2), 0]
+    let none: [UInt32; 0] = []
+    let gathered = layer.forward(&graph, bindings, ids.as_slice()).unwrap()
+    let output = &graph.add(gathered, gathered).unwrap()
+    let (prepared, selected) = IndexedForwardPlan.prepare_recorded(device, model, graph, bindings, output, [gathered].as_slice(), ids.as_slice(), none.as_slice()).unwrap()
+    defer var plan = prepared
+    defer let slots = selected
+    for sample in [ids, [UInt32(1), 2]] {
+        var replay = &plan.queue_selected(device, sample.as_slice(), none.as_slice()).unwrap()
+        defer let root = (&replay.take(slots[0])).unwrap().wait().unwrap()
+        defer let intermediate = (&replay.take(slots[1])).unwrap().wait().unwrap()
+        &plan.finish_selected(replay).unwrap()
+        testing.assert_eq(plan.pending.length(), UInt64(0), "pending inputs survived replay")?
+        testing.assert(plan.pending.spare_capacity() >= plan.bindings.length(), "replay discarded binding storage")?
+        defer let values = gpu.download(root).unwrap()
+        defer let hidden = gpu.download(intermediate).unwrap()
+        for index in UInt64(0)..hidden.length() {
+            testing.assert_eq(values[index], hidden[index] * 2.0, "resident selected output")?
+        }
+    }
+    .Ok(())
+}
+
+test "CPU recorded dense input rebinds while immutable parameters remain authoritative" {
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.1).unwrap()
+    defer let parameter = &model.register_rows("bias", [[Float32(2.0), 3.0]], group).unwrap()
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true)
+    defer let bindings = model.bind(&graph).unwrap()
+    let bias = bindings.resolve(parameter).unwrap()
+    let input = &graph.input([Float32(0.0), 0.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let output = &graph.add(input, bias).unwrap()
+    let none: [UInt32; 0] = []
+    let observations: [Value; 0] = []
+    defer let rejected = CpuIndexedForwardPlan.prepare_rebound_recorded(model, graph, bindings, output, observations.as_slice(), [bias].as_slice(), none.as_slice(), none.as_slice())
+    testing.assert(rejected.is_err(), "model parameter admitted as mutable input")?
+    let (prepared, selected) = CpuIndexedForwardPlan.prepare_rebound_recorded(model, graph, bindings, output, observations.as_slice(), [input].as_slice(), none.as_slice(), none.as_slice()).unwrap()
+    defer var plan = prepared
+    defer let slots = selected
+    &plan.refresh_input(0, [Float32(1.0), 5.0].as_slice()).unwrap()
+    &plan.run_selected(none.as_slice(), none.as_slice()).unwrap()
+    testing.assert_eq(plan.output_at(slots[0]).unwrap().values(), [Float32(3.0), 8.0].as_slice(), "dense input replay")?
+    testing.assert((&plan.refresh_input(0, [Float32(9.0)].as_slice())).is_err(), "wrong input extent accepted")?
+    &plan.refresh_input(0, [Float32(7.0), 11.0].as_slice()).unwrap()
+    &plan.run_selected(none.as_slice(), none.as_slice()).unwrap()
+    testing.assert_eq(plan.output_at(slots[0]).unwrap().values(), [Float32(9.0), 14.0].as_slice(), "rebound input changed immutable bias")
+}
+
+test "resident recorded dense input takes a pending producer without host readback" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer let model = Parameters.new()
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true)
+    defer let bindings = model.bind(&graph).unwrap()
+    let input = &graph.input([Float32(0.0), 0.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let output = &graph.add(input, input).unwrap()
+    let none: [UInt32; 0] = []
+    let observations: [Value; 0] = []
+    let (prepared, selected) = IndexedForwardPlan.prepare_rebound_recorded(device, model, graph, bindings, output, observations.as_slice(), [input].as_slice(), none.as_slice(), none.as_slice()).unwrap()
+    defer var plan = prepared
+    defer let slots = selected
+    for sample in [[Float32(2.0), 3.0], [5.0, 7.0]] {
+        defer let initial = device.matrix([copy(sample)]).unwrap()
+        var replacements: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+        &replacements.push(gpu.ready(initial).unwrap()).unwrap()
+        var replay = &plan.queue_rebound(device, none.as_slice(), none.as_slice(), replacements).unwrap()
+        defer let root = (&replay.take(slots[0])).unwrap().wait().unwrap()
+        &plan.finish_selected(replay).unwrap()
+        defer let values = gpu.download(root).unwrap()
+        testing.assert_eq(values.as_slice(), [sample[0] * 2.0, sample[1] * 2.0].as_slice(), "rebound device input")?
+    }
+    defer let missing = &plan.queue_rebound(device, none.as_slice(), none.as_slice(), mem.Vec.new())
+    testing.assert(missing.is_err(), "missing replacement accepted")?
+    testing.assert((&plan.refresh_input(device, 0, [Float32(9.0)].as_slice())).is_err(), "wrong input extent accepted")?
+    &plan.refresh_input(device, 0, [Float32(7.0), 11.0].as_slice()).unwrap()
+    defer let result = &plan.run(device, none.as_slice(), none.as_slice()).unwrap()
+    defer let values = gpu.download(result).unwrap()
+    testing.assert_eq(values.as_slice(), [Float32(14.0), 22.0].as_slice(), "resident input refresh")
+}
+
+test "shape-only model bindings avoid a captured primal and execute authoritative weights" {
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.1).unwrap()
+    defer let weight = &model.register_rows("weight", [[Float32(2.0), 3.0]], group).unwrap()
+    var eager_scope = GraphScope.new()
+    defer var eager = &eager_scope.record()
+    defer let refused = model.bind(&eager, shapes_only: true)
+    testing.assert(refused.is_err(), "an eager graph accepted missing primal values")?
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true, numerics: .Strict)
+    defer let bindings = model.bind(&graph, shapes_only: true).unwrap()
+    let bound = bindings.resolve(weight).unwrap()
+    testing.assert(graph.values(bound, [UInt64(1), 2]).is_err(), "shape-only binding captured parameter data")?
+    let result = &graph.add(bound, bound).unwrap()
+    let empty_indices: [UInt32; 0] = []
+    let empty_values: [Value; 0] = []
+    &model.replace(0, mem.Vec.from_fn(2, |index: UInt64| Float32(4 + index)).unwrap()).unwrap()
+    let (prepared, selected) = CpuIndexedForwardPlan.prepare_recorded(model, graph, bindings, result, empty_values.as_slice(), empty_indices.as_slice(), empty_indices.as_slice()).unwrap()
+    defer var plan = prepared
+    defer let slots = selected
+    &plan.run_selected(empty_indices.as_slice(), empty_indices.as_slice()).unwrap()
+    testing.assert_eq(plan.output_at(slots[0]).unwrap().values(), [Float32(8.0), 10.0].as_slice(), "shape-only recording ignored the authoritative model")
+}
+
+test "indexed resident row-loss failure after admission settles the replay and invalidates the plan" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.01).unwrap()
+    defer let layer = Embedding.new(&model.register_rows("logits", [[Float32(0.0), 1.0]], group).unwrap())
+    let held = borrow layer
+    let ids = [UInt32(0)]
+    let empty: [UInt32; 0] = []
+    let good = [UInt32(1)]
+    let bad = [UInt32(2)]
+    var forward = inout [held] |inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], indices: mem.Slice[UInt32], _labels: mem.Slice[UInt32]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        held.forward(&graph, bindings, indices)
+    }
+    defer var plan = IndexedForwardPlan.prepare(device, model, ids.as_slice(), empty.as_slice(), &forward).unwrap()
+    // Bypass the public predictable-target precheck to exercise the owner
+    // retirement path after the selected forward output has been taken.
+    defer let refused = indexed_gpu_losses(&plan, device, ids.as_slice(), empty.as_slice(), bad.as_slice())
+    testing.assert(refused.is_err() && plan.failed, "failed resident scoring left a reusable plan")?
+    defer let retried = &plan.run(device, ids.as_slice(), empty.as_slice())
+    testing.assert(retried.is_err(), "failed plan returned stale logits")?
+    defer var fresh = IndexedForwardPlan.prepare(device, model, ids.as_slice(), empty.as_slice(), &forward).unwrap()
+    defer let result = indexed_gpu_losses(&fresh, device, ids.as_slice(), empty.as_slice(), good.as_slice()).unwrap()
+    testing.assert(result[0].is_finite(), "fresh plan failed after previous replay settlement")
+}
+
+test "resident indexed later-root refusal preserves the next selected replay" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    defer var model = Parameters.new()
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.1).unwrap()
+    defer let layer = Embedding.new(&model.register_rows("table", [[Float32(2.0)], [3.0]], group).unwrap())
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true)
+    defer let bindings = model.bind(&graph).unwrap()
+    let first = &graph.input([Float32(1.0)].as_slice(), []).unwrap()
+    let primary = &graph.add(first, first).unwrap()
+    let ids = [UInt32(1)]
+    let later = layer.forward(&graph, bindings, ids.as_slice()).unwrap()
+    let empty: [UInt32; 0] = []
+    let (prepared, selected) = IndexedForwardPlan.prepare_recorded(device, model, graph, bindings, primary, [later].as_slice(), ids.as_slice(), empty.as_slice()).unwrap()
+    defer var plan = prepared
+    defer let slots = selected
+    testing.assert(slots[1] > slots[0], "fixture must select a later root")?
+    defer let refused = &plan.queue_selected(device, [UInt32(2)].as_slice(), empty.as_slice())
+    testing.assert(refused.is_err() && !plan.failed, "invalid later coordinates admitted")?
+    var replay = &plan.queue_selected(device, [UInt32(0)].as_slice(), empty.as_slice()).unwrap()
+    defer let result = (&replay.take(slots[1])).unwrap().wait().unwrap()
+    &plan.finish_selected(replay).unwrap()
+    defer let actual = gpu.download(result).unwrap()
+    testing.assert_eq(actual[0], Float32(2.0), "valid next selected replay")
+}

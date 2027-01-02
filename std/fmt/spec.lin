@@ -300,7 +300,7 @@ impl NumberBody {
         match read self {
             Whole(_) => true,
             Hexadecimal(_, _) => true,
-            Fraction(magnitude, _, _) => magnitude == magnitude && magnitude != 1.0 / 0.0,
+            Fraction(magnitude, _, _) => magnitude.is_finite(),
         }
     }
 

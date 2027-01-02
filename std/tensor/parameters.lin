@@ -1,0 +1,69 @@
+import std.testing
+
+/// Derive on a struct of UInt64 fields. Each field names the position of
+/// one parameter in a flat collection, starting at the supplied offset.
+pub trait ParameterSlots {
+    fn parameter_slots(first: UInt64) -> Option[Self]
+
+    fn parameter_count(self: Self) -> UInt64
+
+    fn parameter_name(self: Self, slot: UInt64) -> Option[Str] where carries()
+}
+
+template impl ParameterSlots where reflect.target: struct {
+    fn parameter_slots(first: UInt64) -> Option[Self] {
+        let result: Self = reflect.construct(
+            reflect.product,
+            |field| {
+                if first > UInt64.max - field.ordinal {
+                    return .None
+                }
+                let index: field.Type = first + field.ordinal
+                index
+            },
+            {},
+        )
+        .Some(result)
+    }
+
+    fn parameter_count(self: Self) -> UInt64 {
+        match read self {
+            reflect.case => reflect.case.component_count,
+        }
+    }
+
+    fn parameter_name(self: Self, slot: UInt64) -> Option[Str] {
+        match read self {
+            reflect.case => {
+                for field in reflect.components {
+                    if field.of(self) == slot {
+                        return .Some(field.name)
+                    }
+                }
+                .None
+            },
+        }
+    }
+}
+
+@derive(ParameterSlots)
+struct SolverSlots {
+    position: UInt64,
+    velocity: UInt64,
+}
+
+test "parameter slots preserve named state across repeated solver stages" {
+    var state = [Float32(1.0), 2.0, 3.0, 4.0]
+    let first = SolverSlots.parameter_slots(0).unwrap()
+    let second = SolverSlots.parameter_slots(first.parameter_count()).unwrap()
+    state[second.position] += state[second.velocity]
+    testing.assert_eq(state, [Float32(1.0), 2.0, 7.0, 4.0], "updated the wrong stage")?
+    testing.assert_eq(second.parameter_name(second.velocity).unwrap(), "velocity", "lost field name")?
+    testing.assert(second.parameter_name(first.velocity).is_none(), "accepted another stage")?
+}
+
+test "parameter slots check the last representable offset" {
+    let slots = SolverSlots.parameter_slots(UInt64.max - 1).unwrap()
+    testing.assert_eq(slots.velocity, UInt64.max, "last field")?
+    testing.assert(SolverSlots.parameter_slots(UInt64.max).is_none(), "wrapped the second field")
+}

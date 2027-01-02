@@ -9,6 +9,7 @@ The reference/address ABI and storage lifetime clauses are superseded by
 
 Extends [0076](0076-a-raw-access-is-a-declaration-lowering-replaces.md) and
 [0088](0088-a-projecting-member-is-a-place-not-a-function.md).
+Extended by [0479](0479-checked-float-tail-initialization-publishes-after-workers.md).
 
 ## Context
 
@@ -94,3 +95,5 @@ references would require a new lifetime-bearing language value. General
 computational projections would add a broader control-flow construct. Public
 raw typed storage would expose the occupied-slot invariant outside its reviewed
 module. None is required by contiguous owning storage.
+
+[ADR 0479](0479-checked-float-tail-initialization-publishes-after-workers.md) admits a scoped initialization of reserved Float32 slots within initialized backing storage, without expanding raw field access for other element types.

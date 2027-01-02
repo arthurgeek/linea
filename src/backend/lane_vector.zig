@@ -5,6 +5,7 @@ const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const lanes = @import("lane_functions.zig");
 const floating = @import("floating.zig");
+const runtime_symbols = @import("../support/runtime_symbols.zig");
 const address_bounds = @import("address_bounds.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
 
@@ -592,6 +593,7 @@ pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?Capa
                 .check => lanes.packetCheck(f, id) or lanes.boundsCheck(f, id),
                 .load_indirect => plan.staticRead(id) != null,
                 .int_to_float, .float_extend, .float_truncate, .bit_cast => true,
+                .float_math => f.floatMathOf(id).operation == .sqrt,
                 .float_to_int => f.typeOf(id).integerInfo() != null,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => lanes.scalarValue(f.typeOf(f.binaryOf(id).lhs)),
                 else => false,
@@ -1684,6 +1686,32 @@ const Function = struct {
                 self.values[id.index()] = tested.value;
                 try recordFailure(&operations, &self.failed, self.active, tested.failure);
                 return;
+            },
+            .float_math => {
+                const math = self.f.floatMathOf(id);
+                std.debug.assert(math.operation == .sqrt);
+                const operand = self.values[math.lhs.index()].?;
+                const symbol = runtime_symbols.math_functions[@intFromEnum(math.operation)].symbol;
+                const raw = self.fresh(result.ty, role);
+                if (role == .uniform) {
+                    try self.w.print("    {s} = func.call @{s}({s}) : (f64) -> f64\n", .{ raw.text(), symbol, operand.text() });
+                } else {
+                    // Each scalar call preserves the caller's floating environment.
+                    var assembled = operand;
+                    for (0..self.width) |lane| {
+                        const input = self.fresh(operand.ty, .uniform);
+                        const output = self.fresh(result.ty, .uniform);
+                        const next = if (lane + 1 == self.width) raw else self.fresh(result.ty, .varying);
+                        try self.w.print("    {s} = vector.extract {s}[{d}] : f64 from vector<{d}xf64>\n", .{ input.text(), operand.text(), lane, self.width });
+                        try self.w.print("    {s} = func.call @{s}({s}) : (f64) -> f64\n", .{ output.text(), symbol, input.text() });
+                        try self.w.print("    {s} = vector.insert {s}, {s}[{d}] : f64 into vector<{d}xf64>\n", .{ next.text(), output.text(), assembled.text(), lane, self.width });
+                        assembled = next;
+                    }
+                }
+                // Match the scalar emitter even when the platform returns a
+                // negative NaN or preserves an input payload.
+                var operations = self.primitiveEmitter();
+                try operations.canonical(result, raw);
             },
             .call, .call_indirect => {
                 const call = self.report.calls[self.recipe.call_ids[id.index()].?.index()];

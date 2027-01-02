@@ -1,0 +1,10 @@
+import std.nn
+
+fn main() -> UInt8 {
+    var scope = nn.GraphScope.new()
+    defer var first = &scope.record()
+    defer var second = &scope.record()
+    let value = &first.input([Float32(1.0)].as_slice(), []).unwrap()
+    let _ = &second.add(value, value).unwrap()
+    0
+}

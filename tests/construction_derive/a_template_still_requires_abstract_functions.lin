@@ -1,0 +1,13 @@
+trait Required {
+    fn abstract(_self: Self) -> UInt8
+
+    fn provided(_self: Self) -> UInt8 {
+        0
+    }
+}
+
+template impl Required {}
+
+fn main() -> UInt8 {
+    0
+}

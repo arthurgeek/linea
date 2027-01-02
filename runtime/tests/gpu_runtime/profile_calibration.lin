@@ -1,0 +1,133 @@
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.time
+
+fn increase(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn arithmetic(value: Float32) -> Float32 {
+    let first = value * 0.75 + 0.125
+    let second = first * 0.625 + 0.25
+    let third = second * 0.5 + 0.375
+    third * 0.25 + 0.5
+}
+
+fn single_and_repeated(device: gpu.Device, count: UInt64) -> Result[UInt8, gpu.GpuError] {
+    defer let host = mem.Vec.filled(count, Float32(1.0)).unwrap()
+    defer let input = device.upload(host.as_slice(), [count])?
+    for _ in UInt64(0)..8 {
+        let pending = gpu.submit_map(input, increase)?
+        defer let result = pending.wait()?
+        defer let actual = gpu.download(result)?
+        if actual.length() != count || actual[0] != 2.0 {
+            return .Ok(1)
+        }
+    }
+    let pending = gpu.submit_map(input, arithmetic)?
+    defer let result = pending.wait()?
+    defer let actual = gpu.download(result)?
+    if actual.length() != count || actual[0] != arithmetic(1.0) {
+        return .Ok(2)
+    }
+    .Ok(0)
+}
+
+fn multiple_commands(device: gpu.Device, count: UInt64) -> Result[UInt8, gpu.GpuError] {
+    defer let host = mem.Vec.filled(count, Float32(1.0)).unwrap()
+    defer let input = device.upload(host.as_slice(), [count])?
+    let first = gpu.prepare_map(input, increase)?
+    let second = first.map(arithmetic)?
+    let third = second.map(increase)?
+    let pending = third.submit()?
+    defer let result = pending.wait()?
+    defer let actual = gpu.download(result)?
+    .Ok(
+        if actual.length() == count && actual[0] == increase(arithmetic(2.0)) {
+            0
+        } else {
+            3
+        },
+    )
+}
+
+// A separate heavy queue workload distinguishes isolated timestamp
+// resolution from behavior with many outstanding command buffers.
+fn overlapping(device: gpu.Device, count: UInt64, grouped: Bool) -> Result[UInt8, gpu.GpuError] {
+    defer let host = mem.Vec.filled(count, Float32(1.0)).unwrap()
+    defer let input = device.upload(host.as_slice(), [count])?
+    defer var jobs: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 1]] = mem.Vec.new()
+    for _ in UInt64(0)..64 {
+        let pending = if grouped {
+            let a = gpu.prepare_map(input, increase)?
+            let b = a.map(arithmetic)?
+            let c = b.map(increase)?
+            c.submit()?
+        } else {
+            gpu.submit_map(input, increase)?
+        }
+        &jobs.push(pending).unwrap()
+    }
+    let expected = if grouped {
+        increase(arithmetic(2.0))
+    } else {
+        2.0
+    }
+    while jobs.length() > 0 {
+        let pending = &jobs.pop().unwrap()
+        defer let result = pending.wait()?
+        defer let actual = gpu.download(result)?
+        if actual.length() != count || actual[0] != expected {
+            return .Ok(4)
+        }
+    }
+    .Ok(0)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    if env.args().at(1) == .Some("--named-capture") {
+        // Leave time for an external system trace to attach after warmup.
+        let warmed = single_and_repeated(device, 65536)?
+        if warmed != 0 {
+            return .Ok(warmed)
+        }
+        io.eprintln("ready for named command capture")
+        time.sleep(time.Duration.from_seconds(3))
+        for _ in UInt64(0)..32 {
+            let single = single_and_repeated(device, 65536)?
+            if single != 0 {
+                return .Ok(single)
+            }
+            let multiple = multiple_commands(device, 65536)?
+            if multiple != 0 {
+                return .Ok(multiple)
+            }
+        }
+        return .Ok(0)
+    }
+    if env.args().at(1) == .Some("--overlap") {
+        for count in [UInt64(64), 65536] {
+            for grouped in [false, true] {
+                let result = overlapping(device, count, grouped)?
+                if result != 0 {
+                    return .Ok(result)
+                }
+            }
+        }
+        return .Ok(0)
+    }
+    for count in [UInt64(1), 64, 1024, 65536, 1048576] {
+        let single = single_and_repeated(device, count)?
+        if single != 0 {
+            return .Ok(single)
+        }
+        let multiple = multiple_commands(device, count)?
+        if multiple != 0 {
+            return .Ok(multiple)
+        }
+    }
+    .Ok(0)
+}

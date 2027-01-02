@@ -1,0 +1,392 @@
+import std.cli
+import std.gpu
+import std.nn
+import std.task
+import std.tensor
+
+@(copyable, derive(Release))
+struct PolicyRequest {
+    device: gpu.DeviceRequest,
+    numerics: Option[nn.Numerics],
+    matrix: Option[tensor.MatrixArithmetic],
+}
+
+fn policy_request(values: GlobalArguments) -> PolicyRequest {
+    .{
+        device = copy(values.device).unwrap_or(.Auto),
+        numerics = copy(values.numerics),
+        matrix = copy(values.matrix),
+    }
+}
+
+fn resolve_policy(config: TrainingConfig, request: PolicyRequest, archived: Bool) -> TrainingConfig {
+    var selected = copy(config)
+    selected.numerics = copy(request.numerics).unwrap_or(selected.numerics)
+    selected.arithmetic = copy(request.matrix).unwrap_or(
+        if archived {
+            selected.arithmetic
+        } else {
+            selected.numerics.matrix()
+        },
+    )
+    selected
+}
+
+// Omitted options retain the base configuration. Explicit values, including
+// zero and an explicit schema default, remain distinct until resolution.
+@(copyable, derive(Release))
+struct TrainingOverrides {
+    vocabulary: Option[DecoderVocabulary],
+    discover_vocabulary: Bool,
+    split: Option[UInt64],
+    context: Option[UInt64],
+    depth: Option[UInt64],
+    width: Option[UInt64],
+    heads: Option[UInt64],
+    feed: Option[UInt64],
+    tied: Option[Bool],
+    physical: Option[UInt64],
+    effective: Option[UInt64],
+    initialization_seed: Option[UInt64],
+    sampling_seed: Option[UInt64],
+    dropout_seed: Option[UInt64],
+    dropout: Option[Float32],
+    clip: Option[Float32],
+    workers: Option[task.Policy],
+    replay_depth: Option[UInt64],
+}
+
+impl TrainingOverrides {
+    fn decode(values: TrainArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Err: values) {
+        let tied: Option[Bool] = if values.tied && values.untied {
+            return .Err(.InvalidValue("--tied and --untied are mutually exclusive"))
+        } else if values.tied {
+            .Some(true)
+        } else if values.untied {
+            .Some(false)
+        } else {
+            .None
+        }
+        let discover_vocabulary = option_view(values.vocabulary) == .Some("auto")
+        let vocabulary: Option[DecoderVocabulary] = if discover_vocabulary {
+            .None
+        } else {
+            match read values.vocabulary {
+                Some(text) => {
+                    let alphabet = text.view().parse[DecoderVocabulary]() else |_| {
+                        return .Err(.InvalidOptionValue("--vocabulary", text.view()))
+                    }
+                    .Some(alphabet)
+                },
+                None => .None,
+            }
+        }
+        .Ok(.{
+            vocabulary,
+            discover_vocabulary,
+            split = copy(values.split),
+            context = copy(values.context),
+            depth = copy(values.depth),
+            width = copy(values.width),
+            heads = copy(values.heads),
+            feed = copy(values.feed),
+            tied,
+            physical = copy(values.physical),
+            effective = copy(values.effective),
+            initialization_seed = copy(values.initialization_seed),
+            sampling_seed = copy(values.sampling_seed),
+            dropout_seed = copy(values.dropout_seed),
+            dropout = copy(values.dropout),
+            clip = copy(values.clip),
+            workers = copy(values.workers),
+            replay_depth = copy(values.replay),
+        })
+    }
+
+    // For an archive, test the smallest possible geometry consistent with
+    // the overrides. Larger inherited dimensions can only tighten the
+    // storage bounds. Resolve the actual values again after reading it.
+    fn validate_invocation(self: Self, resume: Bool, initialize: Bool) -> Result[(), cli.CliError] {
+        var base = fresh_config()
+        if resume || initialize {
+            base.geometry = DecoderGeometry.minimum(width: copy(self.heads).unwrap_or(1))
+            if resume {
+                // Either absent batch dimension can be inherited. Use
+                // the smallest physical batch and a compatible effective batch.
+                let physical = copy(self.physical).unwrap_or(1)
+                if physical > 0 {
+                    base.batch = nn.BatchGeometry.new(physical, physical).unwrap()
+                }
+            }
+        }
+        let request = PolicyRequest { device = .Auto, numerics = .None, matrix = .None }
+        let _ = self.resolve(base, request, archived: resume)?
+        .Ok(())
+    }
+
+    fn resolve(self: Self, base: TrainingConfig, request: PolicyRequest, archived: Bool) -> Result[TrainingConfig, cli.CliError] {
+        var config = resolve_policy(base, request, archived)
+        config.geometry.vocabulary = copy(self.vocabulary).unwrap_or(copy(config.geometry.vocabulary))
+        config.split = copy(self.split).unwrap_or(config.split)
+        if config.split == 0 || config.split >= 100 {
+            return .Err(.InvalidValue("--split must be a validation percentage from 1 to 99"))
+        }
+        config.geometry.context = copy(self.context).unwrap_or(config.geometry.context)
+        config.geometry.depth = copy(self.depth).unwrap_or(config.geometry.depth)
+        config.geometry.width = copy(self.width).unwrap_or(config.geometry.width)
+        config.geometry.heads = copy(self.heads).unwrap_or(config.geometry.heads)
+        config.geometry.feed = copy(self.feed).unwrap_or(config.geometry.feed)
+        config.geometry.tied = copy(self.tied).unwrap_or(config.geometry.tied)
+        config.initialization_seed = copy(self.initialization_seed).unwrap_or(config.initialization_seed)
+        config.sampling_seed = copy(self.sampling_seed).unwrap_or(config.sampling_seed)
+        config.dropout_seed = copy(self.dropout_seed).unwrap_or(config.dropout_seed)
+        config.dropout = copy(self.dropout).unwrap_or(config.dropout)
+        config.workers = copy(self.workers).unwrap_or(copy(config.workers))
+        config.replay_depth = copy(self.replay_depth).unwrap_or(config.replay_depth)
+        let physical = copy(self.physical).unwrap_or(config.batch.physical())
+        let effective = copy(self.effective).unwrap_or(config.batch.effective())
+        let batch = nn.BatchGeometry.new(physical, effective) else {
+            return .Err(.InvalidValue("--batch and --effective-batch must be positive and --effective-batch must be a multiple of --batch"))
+        }
+        config.batch = batch
+        if config.geometry.heads == 0 || config.geometry.width == 0 || config.geometry.width % config.geometry.heads != 0 {
+            return .Err(.InvalidValue("--width and --heads must be positive and --width must be divisible by --heads"))
+        }
+        match copy(self.clip) {
+            Some(value) => config.clipping = if value == 0.0 {
+                .Disabled
+            } else {
+                .GlobalNorm(value)
+            },
+            None => (),
+        }
+        match config.validation_issue() {
+            Some(issue) => return .Err(.InvalidValue(match issue {
+                Geometry => "invalid model or training geometry",
+                ReplayDepth => "--replay-depth must be 1 or 2",
+                Workers => "--workers must be auto, sequential or a positive worker count",
+                SamplingSeed => "--sampling-seed must be nonzero",
+                Dropout => "--dropout must be at least 0 and less than 1",
+                Clipping => "--clip-norm must be finite and nonnegative",
+            })),
+            None => (),
+        }
+        .Ok(config)
+    }
+}
+
+// Parse each command once while the matches still own its argument text.
+// Training overrides stay optional until the checkpoint or defaults select
+// a base. Execution only sees typed values and validated relationships.
+@(copyable, derive(Release))
+struct TrainingInvocation {
+    corpus: Str,
+    destination: Str,
+    steps: UInt64,
+    report_every: UInt64,
+    events: TrainingEvents,
+    profile_skip: UInt64,
+    profile_updates: UInt64,
+    overrides: TrainingOverrides,
+    vocabulary_file: Option[Str],
+    continuation: Continuation,
+    resume: Option[Str],
+    initialize: Option[Str],
+    export_path: Option[Str],
+}
+
+impl TrainingInvocation {
+    fn decode(values: TrainArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
+        let corpus = values.corpus.view()
+        let destination = values.checkpoint.view()
+        let steps = values.steps
+        let report_every = values.report
+        let evaluate_every = values.evaluate_every
+        if values.keep_best && evaluate_every == 0 {
+            return .Err(.InvalidValue("--keep-best requires a positive --evaluate-every"))
+        }
+        let events = TrainingEvents {
+            checkpoints = nn.UpdateInterval.new(values.checkpoint_every),
+            validation = nn.UpdateInterval.new(evaluate_every),
+            keep_best = values.keep_best,
+            destination = copy(destination),
+            identity = "",
+        }
+        if values.profile_gradients && steps == 0 {
+            return .Err(.InvalidValue("--profile-gradients requires positive steps"))
+        }
+        if !values.profile_gradients && (values.profile_skip.is_some() || values.profile_updates.is_some()) {
+            return .Err(.InvalidValue("gradient windows require --profile-gradients"))
+        }
+        let profile_skip = copy(values.profile_skip).unwrap_or(0)
+        if values.profile_gradients && profile_skip >= steps {
+            return .Err(.InvalidValue("--profile-skip must leave at least one update"))
+        }
+        let available = steps - profile_skip
+        let profile_updates = if values.profile_gradients {
+            copy(values.profile_updates).unwrap_or(
+                if available > 10000 {
+                    UInt64(10000)
+                } else {
+                    available
+                },
+            )
+        } else {
+            UInt64(0)
+        }
+        if values.profile_gradients && (profile_updates == 0 || profile_updates > available) {
+            return .Err(.InvalidValue("--profile-updates must fit the remaining training segment"))
+        }
+        let overrides = TrainingOverrides.decode(values)?
+        let vocabulary_file = option_view(values.vocabulary_file)
+        if vocabulary_file.is_some() && values.vocabulary.is_some() {
+            return .Err(.InvalidValue("--vocabulary and --vocabulary-file are mutually exclusive"))
+        }
+        let continuation: Continuation = if values.continue_run {
+            .Numerical
+        } else {
+            .Exact
+        }
+        let resume = option_view(values.resume)
+        let initialize = option_view(values.init_from)
+        let export_path = option_view(values.export_path)
+        if resume.is_some() && initialize.is_some() {
+            return .Err(.InvalidValue("--resume and --init-from are mutually exclusive"))
+        }
+        if export_path == .Some(copy(destination)) {
+            return .Err(.InvalidValue("checkpoint and weights export paths must differ"))
+        }
+        if resume.is_none() && continuation == .Numerical {
+            return .Err(.InvalidValue("--numerical-continuation requires --resume"))
+        }
+        overrides.validate_invocation(resume.is_some(), initialize.is_some())?
+        .Ok(.{ corpus, destination, steps, report_every, events, profile_skip, profile_updates, overrides, vocabulary_file, continuation, resume, initialize, export_path })
+    }
+}
+
+@(copyable, derive(Release))
+struct EvaluationInvocation {
+    corpus: Str,
+    span: Option[UInt64],
+    samples: UInt64,
+    seed: UInt64,
+    split: UInt64,
+    probe: Option[Str],
+    training_seed: Option[UInt64],
+    profile: Bool,
+    profile_windows: UInt64,
+    distributed: Bool,
+    scored_attention: Bool,
+    provenance: Option[Str],
+}
+
+impl EvaluationInvocation {
+    fn validate_limits(self: Self, geometry: DecoderGeometry, batch_limit: UInt64) -> Result[(), cli.CliError] {
+        let context = copy(self.span).unwrap_or(geometry.context)
+        if batch_limit == 0 || context == 0 || context > geometry.context || self.samples > UInt64.max / context {
+            return .Err(.InvalidValue("invalid evaluation context or sample count"))
+        }
+        if self.profile && self.profile_windows > batch_limit {
+            return .Err(.InvalidValue("--profile-windows exceeds the physical batch size"))
+        }
+        .Ok(())
+    }
+
+    fn decode(values: EvaluationArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
+        let corpus = values.corpus.view()
+        let span = copy(values.context)
+        let samples = values.samples
+        let seed = values.seed
+        let probe_seed = copy(values.training_seed)
+        let probe = option_view(values.probe)
+        let split = copy(values.split).unwrap_or(100)
+        if split == 0 || split > 100 {
+            return .Err(.InvalidValue("--split must be an evaluation percentage from 1 to 100"))
+        }
+        let count = copy(values.profile_windows)
+        if count.is_some() && !values.profile {
+            return .Err(.InvalidValue("--profile-windows requires --profile"))
+        }
+        if values.distributed && !values.profile {
+            return .Err(.InvalidValue("--profile-distributed requires --profile"))
+        }
+        if values.scored_attention && !values.profile {
+            return .Err(.InvalidValue("--profile-scored-attention requires --profile"))
+        }
+        let profile_windows = count.unwrap_or(1)
+        if profile_windows == 0 {
+            return .Err(.InvalidValue("--profile-windows must be positive"))
+        }
+        if probe_seed.is_some() && probe.is_none() {
+            return .Err(.InvalidValue("--training-seed requires --training-probe"))
+        }
+        if samples > 0 && seed == 0 {
+            return .Err(.InvalidValue("--seed must be nonzero for sampled evaluation"))
+        }
+        if probe_seed == .Some(UInt64(0)) {
+            return .Err(.InvalidValue("--training-seed must be nonzero"))
+        }
+        if values.profile && samples > 0 && profile_windows > samples {
+            return .Err(.InvalidValue("--profile-windows exceeds --samples"))
+        }
+        let training_seed: Option[UInt64] = if probe.is_some() {
+            .Some(probe_seed.unwrap_or(23))
+        } else {
+            .None
+        }
+        var minimum = DecoderGeometry.minimum()
+        minimum.context = copy(span).unwrap_or(1)
+        let invocation: Self = .{ corpus, span, samples, seed, split, probe, training_seed, profile = values.profile, profile_windows, distributed = values.distributed, scored_attention = values.scored_attention, provenance = option_view(values.provenance) }
+        invocation.validate_limits(minimum, minimum.physical_window_limit())?
+        .Ok(invocation)
+    }
+}
+
+@(copyable, derive(Release))
+struct GenerationInvocation {
+    prompt: Str,
+    count: UInt64,
+    seed: UInt64,
+    buffered: Bool,
+    sampling: nn.GenerationSampling[256],
+}
+
+impl GenerationInvocation {
+    fn decode(values: GenerationArguments) -> Result[Self, cli.CliError] where borrows(values), carries(.Ok: values), carries(.Err: values) {
+        let prompt = values.prompt.view()
+        let count = values.tokens
+        let seed = values.seed
+        let requested_k = values.top_k
+        let top_p = values.top_p
+        let temperature = values.temperature
+        let top_k = if requested_k > 256 {
+            UInt64(256)
+        } else {
+            requested_k
+        }
+        let sampling = nn.GenerationSampling[256] { top_k, top_p, temperature }
+        if !sampling.valid(256) {
+            return .Err(.InvalidValue("invalid generation sampling policy"))
+        }
+        if prompt.length() == 0 {
+            return .Err(.InvalidValue("prompt must contain at least one token"))
+        }
+        .Ok(.{ prompt, count, seed, sampling, buffered = values.buffered })
+    }
+
+    // Clamp the valid request to the vocabulary recorded by the archive.
+    fn for_vocabulary(sink self: Self, vocabulary: DecoderVocabulary) -> Self where carries(self) {
+        var selected = self
+        if selected.sampling.top_k > vocabulary.size() {
+            selected.sampling.top_k = vocabulary.size()
+        }
+        selected
+    }
+}
+
+fn option_view(value: Option[String]) -> Option[Str] where borrows(value), carries(.Some: value) {
+    match read value {
+        Some(text) => .Some(text.view()),
+        None => .None,
+    }
+}

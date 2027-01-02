@@ -1,0 +1,401 @@
+// One configurable causal decoder for custom or full byte vocabulary. No
+// backend operations belong here; training and cached inference record it.
+import std.json
+import std.gpu
+import std.mem
+import std.nn
+import std.tensor
+import std.testing
+
+let archive_limit = UInt64(4294967296)
+
+@(copyable, derive(Release, Equatable, json.Encode, json.Decode[mem.SystemAllocator]))
+struct DecoderGeometry {
+    vocabulary: DecoderVocabulary,
+    context: UInt64,
+    depth: UInt64,
+    width: UInt64,
+    heads: UInt64,
+    feed: UInt64,
+    tied: Bool,
+}
+
+impl DecoderGeometry {
+    // Lower bound for storage checks while the archive dimensions are unknown.
+    fn minimum(width: UInt64 = 1) -> Self {
+        let vocabulary = DecoderVocabulary { first = 3, second = 0, third = 0, fourth = 0 }
+        .{ vocabulary, context = 1, depth = 1, width, heads = 1, feed = 1, tied = true }
+    }
+
+    fn standard(vocabulary: DecoderVocabulary = byte_vocabulary, tied: Bool = true) -> Self {
+        .{ vocabulary = copy(vocabulary), context = 256, depth = 6, width = 384, heads = 6, feed = 1536, tied }
+    }
+
+    fn dimensions(self: Self) -> nn.DecoderDimensions {
+        .{ layers = self.depth, width = self.width, heads = self.heads, vocabulary = self.vocabulary.size(), context = self.context }
+    }
+
+    fn valid(self: Self) -> Bool {
+        // The application's Philox sites occupy the first 1024 streams.
+        self.vocabulary.size() >= 2 && self.depth <= 341 && self.physical_window_limit() > 0
+    }
+
+    fn permits(self: Self, batch: nn.BatchGeometry) -> Bool {
+        self.valid() && batch.physical() <= self.physical_window_limit() && tensor.element_count([batch.effective(), self.context]).is_some()
+    }
+
+    fn checkpoint_fits(self: Self, limit: UInt64 = archive_limit) -> Bool {
+        let (slots, elements) = self.dimensions().parameter_counts(self.feed, self.tied) else {
+            return false
+        }
+        nn.indexed_checkpoint_fits(slots, elements, limit)
+    }
+
+    fn physical_window_limit(self: Self) -> UInt64 {
+        self.dimensions().physical_window_limit(self.feed)
+    }
+}
+
+@(copyable, derive(Release))
+struct DecoderGroups {
+    matrix: tensor.ParameterGroup,
+    gain: tensor.ParameterGroup,
+}
+
+impl DecoderGroups {
+    fn adamw() -> Self {
+        let schedule = tensor.LearningRate.cosine(0.001, 0.0001, 4900, warmup: 101).unwrap()
+        .{
+            matrix = nn.scheduled_adamw(schedule, beta2: 0.99, weight_decay: 0.1).unwrap(),
+            gain = nn.scheduled_adamw(schedule, beta2: 0.99, weight_decay: 0.0).unwrap(),
+        }
+    }
+}
+
+// The model defines the external archive names once. The library registers
+// the leaves, allocates the blocks and binds the tied table in that order.
+let parameter_names = nn.DecoderNames {
+    tokens = "transformer.wte.weight",
+    positions = "transformer.wpe.weight",
+    blocks = "transformer.h",
+    attention_norm = "ln_1.weight",
+    qkv = "attn.c_attn.weight",
+    projection = "attn.c_proj.weight",
+    feed_norm = "ln_2.weight",
+    expansion = "mlp.c_fc.weight",
+    contraction = "mlp.c_proj.weight",
+    final_norm = "transformer.ln_f.weight",
+    output = "lm_head.weight",
+}
+
+fn architecture(geometry: DecoderGeometry) -> nn.DecoderArchitecture {
+    .{
+        dimensions = geometry.dimensions(),
+        feed = geometry.feed,
+        tied = geometry.tied,
+        activation = .Gelu,
+        epsilon = 1e-5,
+    }
+}
+
+let initialization_deviation: Float64 = 0.02
+
+let initialization_stream: UInt64 = 2048
+
+fn build_decoder[S: nn.ParameterSource](geometry: DecoderGeometry, groups: DecoderGroups, sink source: S) -> Result[nn.DecoderModel, nn.TrainingError] {
+    architecture(geometry).build(source, groups.matrix, groups.gain, names: parameter_names, deviation: initialization_deviation)
+}
+
+fn initialize_decoder(geometry: DecoderGeometry, groups: DecoderGroups, seed: UInt64 = 1337) -> Result[nn.DecoderModel, nn.TrainingError] {
+    build_decoder(geometry, groups, nn.SeededParameterSource.new(seed, first_stream: initialization_stream))
+}
+
+test "scheduled AdamW preserves the matrix and gain parameter groups" {
+    let groups = DecoderGroups.adamw()
+    let schedule = tensor.LearningRate.cosine(0.001, 0.0001, 4900, warmup: 101).unwrap()
+    let matrix = tensor.ParameterGroup.scheduled_adamw(schedule, beta1: 0.9, beta2: 0.99, epsilon: 1e-8, weight_decay: 0.1).unwrap()
+    let gain = tensor.ParameterGroup.scheduled_adamw(schedule, beta1: 0.9, beta2: 0.99, epsilon: 1e-8, weight_decay: 0.0).unwrap()
+    testing.assert(groups.matrix.rule == matrix.rule && groups.matrix.schedule == matrix.schedule, "matrix optimizer settings changed")?
+    testing.assert(groups.gain.rule == gain.rule && groups.gain.schedule == gain.schedule, "gain optimizer settings changed")
+}
+
+// Canonical parameter evidence is derived from the actual registry rather
+// than a duplicated model formula. Small geometry tests exercise both modes.
+test "canonical decoder custom and full byte alphabets share the parameter path and tying" {
+    for vocabulary in [test_vocabulary(), byte_vocabulary] {
+        for tied in [true, false] {
+            let geometry = DecoderGeometry { vocabulary = copy(vocabulary), context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied }
+            defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
+            let expected = if tied {
+                UInt64(15)
+            } else {
+                16
+            }
+            testing.assert_eq(model.parameters.length(), expected, "unique slots")?
+            let token = model.parameters.find("transformer.wte.weight").unwrap()
+            let output = model.parameters.find("lm_head.weight").unwrap()
+            testing.assert_eq(token == output, tied, "sharing")?
+            testing.assert_eq(model.parameters.at(token).unwrap().shape(), [vocabulary.size(), UInt64(4)], "vocabulary shape")?
+            let names = [
+                "transformer.wte.weight",
+                "transformer.wpe.weight",
+                "transformer.h.0.ln_1.weight",
+                "transformer.h.0.attn.c_attn.weight",
+                "transformer.h.0.attn.c_proj.weight",
+                "transformer.h.0.ln_2.weight",
+                "transformer.h.0.mlp.c_fc.weight",
+                "transformer.h.0.mlp.c_proj.weight",
+                "transformer.h.1.ln_1.weight",
+                "transformer.h.1.attn.c_attn.weight",
+                "transformer.h.1.attn.c_proj.weight",
+                "transformer.h.1.ln_2.weight",
+                "transformer.h.1.mlp.c_fc.weight",
+                "transformer.h.1.mlp.c_proj.weight",
+                "transformer.ln_f.weight",
+            ]
+            for slot in UInt64(0)..names.length() {
+                testing.assert_eq(model.parameters.at(slot).unwrap().name(), names[slot], "canonical leaf order")?
+            }
+            var scalars = UInt64(0)
+            for slot in UInt64(0)..model.parameters.length() {
+                scalars += model.parameters.values(slot).unwrap().length()
+            }
+            testing.assert_eq(geometry.dimensions().parameter_counts(geometry.feed, tied).unwrap(), (model.parameters.length(), scalars), "checkpoint planning disagreed with actual weight registry")?
+            let extra = if tied {
+                UInt64(0)
+            } else {
+                vocabulary.size() * 4
+            }
+            testing.assert_eq(scalars, vocabulary.size() * 4 + 292 + extra, "unique scalar storage")?
+            let key = tensor.RandomKey.from_seed(1337).with_stream(2052)
+            let deviation = Float32(0.02 / Float64(4).sqrt())
+            let projection = tensor.Initializer.normal(deviation).unwrap().matrix[4, 4](key)
+            testing.assert_eq(model.parameters.values(4).unwrap(), projection.as_slice().flatten(), "residual initializer stream")?
+            testing.assert_eq(model.parameters.values(2).unwrap(), [Float32(1.0), 1.0, 1.0, 1.0].as_slice(), "normalization gain")?
+        }
+    }
+}
+
+test "canonical decoder retains the reference dropout window and site addresses" {
+    let geometry = DecoderGeometry.standard()
+    let rule = tensor.Dropout.new(0.2).unwrap()
+    let keys = nn.DecoderDropout.new(geometry.dimensions(), rule, 1337, 64, 2, 3, 1).unwrap()
+    let expected = tensor.RandomKey.from_seed(1337)
+    let last = keys.block(5).unwrap()
+    let (_, probability) = copy(last.probabilities).unwrap()
+    let (_, residual) = copy(last.feed_forward).unwrap()
+    testing.assert_eq(probability.uniform_block(0), expected.with_stream(16).with_offset(67 * 6 * 256 * 256).uniform_block(0), "probability offset")?
+    testing.assert_eq(residual.uniform_block(0), expected.with_stream(18).with_offset(67 * 256 * 384).uniform_block(0), "feature offset")?
+    testing.assert(nn.DecoderDropout.new(geometry.dimensions(), rule, 1337, 64, 2, 64, 1).is_none(), "out-of-batch window")
+}
+
+test "canonical decoder records training and cached append using the same layers" {
+    let geometry = DecoderGeometry { vocabulary = test_vocabulary(), context = 4, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
+    defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
+    let input = [UInt32(1), 2, 3, 4]
+    let labels = [UInt32(2), 3, 4, 5]
+    {
+        var scope = nn.GraphScope.new()
+        defer var graph = &scope.record()
+        defer let bindings = model.parameters.bind(&graph).unwrap()
+        let dropout = nn.DecoderDropout.new(geometry.dimensions(), tensor.Dropout.new(0.2).unwrap(), 1337, 1, 1, 0, 1).unwrap()
+        let invalid = nn.DecoderDropout.new(geometry.dimensions(), tensor.Dropout.new(0.2).unwrap(), 1337, 2, 1, 0, 2).unwrap()
+        testing.assert(model.layers.loss(&graph, bindings, input.as_slice(), labels.as_slice(), 1, invalid).is_err(), "accepted dropout for another batch")?
+        let loss = model.layers.loss(&graph, bindings, input.as_slice(), labels.as_slice(), 1, dropout).unwrap()
+        testing.assert(graph.values(loss, []).unwrap()[0].is_finite(), "nonfinite training loss")?
+        defer let gradients = graph.backward(loss).unwrap()
+        let tokens = bindings.resolve(*model.layers.token_weight()).unwrap()
+        testing.assert_eq(gradients.value_slice(graph, tokens, [UInt64(65), 4]).unwrap().length(), UInt64(260), "tied gradient shape")?
+    }
+    let prompt = [UInt32(1), 2]
+    defer let device: Option[gpu.Device] = .None
+    defer var cache = nn.CachedDecoder.prepare(device, model.parameters, model.layers, prompt.as_slice(), geometry.context, numerics: .Strict).unwrap()
+    defer let initial = &cache.prefill(device, prompt.as_slice()).unwrap()
+    defer let next = &cache.append(device, 3).unwrap()
+    testing.assert_eq(initial.dimensions(), [UInt64(1), 65], "prefill classes")?
+    var scope = nn.GraphScope.new()
+    defer var graph = &scope.record(numerics: .Strict)
+    defer let bindings = model.parameters.bind(&graph).unwrap()
+    let reference = model.layers.logits(&graph, bindings, [UInt32(1), 2, 3].as_slice(), 1, 3, last_only: true).unwrap()
+    let full = model.layers.logits(&graph, bindings, [UInt32(1), 2, 3].as_slice(), 1, 3).unwrap()
+    let all_rows = graph.values(full, [UInt64(3), 65]).unwrap()
+    let expected = graph.values(reference, [UInt64(1), 65]).unwrap()
+    testing.assert_eq(next.dimensions(), [UInt64(1), 65], "cached classes")?
+    for i in UInt64(0)..65 {
+        testing.assert_eq(expected[i].to_bits(), all_rows[130 + i].to_bits(), "last-only strict logits changed")?
+        testing.assert((next.values()[i] - expected[i]).abs() <= 1e-6, "cached append differs from ordinary prefix")?
+    }
+    .Ok(())
+}
+
+test "canonical decoder fills the default context on CPU and GPU" {
+    defer let device: Option[gpu.Device] = match gpu.Device.open() {
+        Ok(value) => .Some(value),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU device opening failed"),
+    }
+    let geometry = DecoderGeometry.standard(vocabulary: test_vocabulary())
+    let classes = geometry.vocabulary.size()
+    defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
+    var tokens: [UInt32; 256] = mem.filled(0)
+    testing.assert_eq(tokens.length(), geometry.context, "default context changed")?
+    for position in UInt64(0)..geometry.context {
+        tokens[position] = UInt32((position * 17 + 3) % classes)
+    }
+    let prefix = tokens.as_slice().subspan(0, geometry.context - 1).unwrap()
+    defer var cache = nn.CachedDecoder.prepare(device, model.parameters, model.layers, prefix, geometry.context).unwrap()
+    defer let initial = &cache.prefill(device, prefix).unwrap()
+    defer let last = &cache.append(device, tokens[geometry.context - 1]).unwrap()
+    testing.assert_eq(cache.length(), geometry.context, "cache did not fill")?
+    let storage = cache.storage().unwrap()
+    testing.assert_eq(storage.visible_cache_bytes, geometry.depth * geometry.width * geometry.context * 8, "visible keys and values")?
+    testing.assert_eq(storage.cache_bytes, storage.visible_cache_bytes, "unused cache at capacity")?
+    defer let overflow = &cache.append(device, 0)
+    testing.assert(overflow.is_err() && cache.valid() && cache.length() == geometry.context, "overflow changed the full cache")?
+
+    // One ordinary CPU forward provides both reference rows without reusing
+    // the resident cache or its append implementation.
+    var scope = nn.GraphScope.new()
+    defer var graph = &scope.record(training: false)
+    defer let bindings = model.parameters.bind(&graph).unwrap()
+    let output = model.layers.logits(&graph, bindings, tokens.as_slice(), 1, geometry.context).unwrap()
+    let rows = graph.values(output, [geometry.context, classes]).unwrap()
+    let expected_initial = rows.subspan((geometry.context - 2) * classes, classes).unwrap()
+    let expected_last = rows.subspan((geometry.context - 1) * classes, classes).unwrap()
+    testing.assert_close(initial.values(), expected_initial, .NativeF32(0.00001), "default decoder prefill")?
+    testing.assert_close(last.values(), expected_last, .NativeF32(0.00001), "default decoder final append")
+}
+
+@derive(Release)
+struct NonfiniteSource {}
+
+impl nn.ParameterSource for NonfiniteSource {
+    fn values(self: Self, _name: Str, shape: [UInt64; 2], _initializer: nn.ParameterInitializer, _slot: UInt64) -> Result[mem.Vec[Float32], nn.TrainingError] where carries() {
+        let _ = borrow self
+        .Ok(mem.Vec.filled(tensor.element_count(shape).unwrap(), Float32.from_bits(2143289344))?)
+    }
+}
+
+test "canonical decoder refuses impossible geometry and nonfinite supplied weights" {
+    let geometry = DecoderGeometry { vocabulary = byte_vocabulary, context = 4, depth = 1, width = 4, heads = 2, feed = 8, tied = true }
+    var invalid = copy(geometry)
+    invalid.depth = 0
+    defer let no_depth = initialize_decoder(invalid, DecoderGroups.adamw())
+    testing.assert(no_depth.is_err(), "zero depth accepted")?
+    invalid = copy(geometry)
+    invalid.width = UInt64.max - 1
+    defer let oversized = initialize_decoder(invalid, DecoderGroups.adamw())
+    testing.assert(oversized.is_err(), "overflowing packed width accepted")?
+    defer let nonfinite = build_decoder(geometry, DecoderGroups.adamw(), NonfiniteSource {})
+    testing.assert(nonfinite.is_err(), "nonfinite source accepted")
+}
+
+fn check_profile(device: Option[gpu.Device]) -> Result[(), testing.Failure] {
+    let geometry = DecoderGeometry { vocabulary = test_vocabulary(), context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied = true }
+    defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
+    let ids = [UInt32(1), 2, 3, 4, 5, 6]
+    defer let cpu: Option[gpu.Device] = .None
+    defer let expected = model.layers.profile(model.parameters, ids.as_slice(), 2, 3, cpu, numerics: .Strict).unwrap()
+    defer let actual = model.layers.profile(model.parameters, ids.as_slice(), 2, 3, device, numerics: .Strict).unwrap()
+    defer let details = model.layers.profile_details(model.parameters, ids.as_slice(), 2, 3, device, numerics: .Strict).unwrap()
+    let ranges = [nn.AttentionQueryRange { first = 0, end = 1 }, .{ first = 1, end = 3 }]
+    defer let scoped_cpu = model.layers.profile_details(model.parameters, ids.as_slice(), 2, 3, cpu, numerics: .Strict, attention_queries: .Some(ranges.as_slice())).unwrap()
+    defer let scoped_device = model.layers.profile_details(model.parameters, ids.as_slice(), 2, 3, device, numerics: .Strict, attention_queries: .Some(ranges.as_slice())).unwrap()
+    for layer in UInt64(0)..geometry.depth {
+        for head in UInt64(0)..geometry.heads {
+            let reference = copy(scoped_cpu[layer].heads[head])
+            let selected = copy(scoped_device[layer].heads[head])
+            testing.assert_close(selected.mean_distance, reference.mean_distance, .Absolute(0.00001), "scoped query distance")?
+            testing.assert_close(selected.mean_peak, reference.mean_peak, .Absolute(0.00001), "scoped query peak")?
+            testing.assert_close(copy(selected.normalized_entropy).unwrap(), copy(reference.normalized_entropy).unwrap(), .Absolute(0.00001), "scoped query entropy")?
+            testing.assert_close(copy(selected.previous_mass).unwrap(), copy(reference.previous_mass).unwrap(), .Absolute(0.00001), "scoped previous mass")?
+        }
+    }
+    testing.assert_eq(actual.length(), UInt64(2), "layer count")?
+    testing.assert_eq(details.length(), actual.length(), "detailed layer count")?
+    for layer in UInt64(0)..actual.length() {
+        let wanted = expected.as_slice().get(layer).unwrap()
+        let observed = actual.as_slice().get(layer).unwrap()
+        let detail = details.as_slice().get(layer).unwrap()
+        testing.assert_eq(detail.heads.length(), geometry.heads, "head count")?
+        testing.assert_eq(detail.summary.activation_rms, observed.activation_rms, "detailed activation energy")?
+        testing.assert_eq(detail.summary.attention.covariance, observed.attention.covariance, "detailed attention covariance")?
+        testing.assert_eq(detail.summary.feed_forward.covariance, observed.feed_forward.covariance, "detailed feed covariance")?
+        testing.assert_eq(observed.activation_count, UInt64(48), "activation coordinates")?
+        testing.assert_eq(observed.activation_zeros, UInt64(0), "unexpected zero GELU output")?
+        testing.assert_close(observed.activation_rms, wanted.activation_rms, .Absolute(0.00001), "activation energy")?
+        testing.assert_close(observed.attention.covariance, wanted.attention.covariance, .Absolute(0.00001), "attention covariance")?
+        testing.assert_close(observed.feed_forward.covariance, wanted.feed_forward.covariance, .Absolute(0.00001), "feed covariance")?
+        testing.assert(observed.attention.right_rms > 0.0 && observed.feed_forward.right_rms > 0.0, "empty branch")?
+    }
+    defer let bad = model.layers.profile(model.parameters, ids.as_slice(), 2, 4, device)
+    testing.assert(bad.is_err(), "profile accepted truncated batch")
+}
+
+test "canonical decoder profiles both residual branches on CPU" {
+    defer let cpu: Option[gpu.Device] = .None
+    check_profile(cpu)
+}
+
+test "canonical decoder profiles both residual branches on GPU" {
+    defer let device: Option[gpu.Device] = match gpu.Device.open() {
+        Ok(value) => .Some(value),
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
+    }
+    check_profile(device)
+}
+
+// Keep the independent eager adjoints as an oracle for resident replay.
+// Every canonical leaf contributes once, including the tied vocabulary.
+test "canonical resident decoder tape matches every CPU adjoint across dropout replays" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU device opening failed"),
+    }
+    let geometry = DecoderGeometry { vocabulary = test_vocabulary(), context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied = true }
+    defer let model = initialize_decoder(geometry, DecoderGroups.adamw()).unwrap()
+    let ids = [UInt32(1), 2, 1, 4]
+    let labels = [UInt32(2), 1, 4, 5]
+    let rule = tensor.Dropout.new(0.2).unwrap()
+    for update in UInt64(1)..3 {
+        var scope = nn.GraphScope.new()
+        defer var graph = &scope.record(numerics: .Strict)
+        defer let bindings = model.parameters.bind(&graph).unwrap()
+        let dropout = nn.DecoderDropout.new(geometry.dimensions(), rule, 1337, 1, update, 0, 1).unwrap()
+        let loss = model.layers.loss(&graph, bindings, ids.as_slice(), labels.as_slice(), 1, dropout).unwrap()
+        defer let gradients = graph.backward(loss).unwrap()
+        defer var nodes = mem.Vec.filled(model.parameters.length(), UInt64(0)).unwrap()
+        for slot in UInt64(0)..nodes.length() {
+            nodes[slot] = graph.node_id(bindings.at(slot).unwrap().value()).unwrap()
+        }
+        let root = graph.node_id(loss).unwrap()
+        let recording = graph.recording()
+        defer let program = recording.matrix_indexed_training(root, nodes.as_slice(), ids.as_slice(), labels.as_slice()).unwrap()
+        defer let results = nn.execute_recorded(device, *recording, program, ids.as_slice(), labels.as_slice()).unwrap()
+        defer let actual_loss = gpu.download(results[program.output()]).unwrap()
+        let expected_loss = graph.values(loss, []).unwrap()[0]
+        testing.assert((actual_loss[0] - expected_loss).abs() < 0.00002, "resident decoder loss")?
+        for slot in UInt64(0)..nodes.length() {
+            let entry = bindings.at(slot).unwrap()
+            let expected = gradients.value_slice(graph, entry.value(), entry.shape()).unwrap()
+            let output = program.gradient(nodes[slot]).unwrap()
+            defer let actual = gpu.download(results[output]).unwrap()
+            testing.assert_eq(actual.length(), expected.length(), "resident decoder gradient shape")?
+            for index in UInt64(0)..expected.length() {
+                testing.assert((actual[index] - expected[index]).abs() <= 0.00002 * (1.0 + expected[index].abs()), "resident decoder leaf gradient")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+test "decoder rejects checkpoints beyond archive and header limits before allocation" {
+    let oversized = DecoderGeometry { vocabulary = test_vocabulary(), context = 256, depth = 2, width = 4096, heads = 16, feed = 16384, tied = true }
+    testing.assert(oversized.valid(), "expected portable geometry")?
+    testing.assert(!oversized.checkpoint_fits(), "oversized optimizer state admitted")?
+    let excessive = DecoderGeometry { vocabulary = byte_vocabulary, context = 8, depth = 171, width = 4, heads = 2, feed = 8, tied = true }
+    testing.assert(!excessive.checkpoint_fits(), "excessive header member count admitted")?
+    testing.assert(DecoderGeometry.standard().checkpoint_fits(), "reference checkpoint refused")
+}

@@ -1,0 +1,5 @@
+error[T-Reflection]: write reflect.product.fold[Constructor, reflect.component.Type] or select one associated type of a component
+  --> tests/construction_derive/a_product_type_fold_mapper_requires_a_unary_alias.lin:15:18
+   |
+15 |     type Built = reflect.product.fold[Pair, Box[reflect.component.Type]]
+   |                  ^^^^^^^^^^^^^^^^^^^^ the element mapper must name a type alias with one type parameter

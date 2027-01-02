@@ -1,0 +1,255 @@
+import std.gpu
+import std.mem
+import std.tensor
+import std.testing
+
+/// A resident or host matrix whose two extents are part of its type.
+@(opaque, derive(Release))
+struct Matrix[T: tensor.CpuArithmetic + gpu.Element + Owned, phantom let rows: UInt64, phantom let columns: UInt64] {
+    values: Array[T, 2],
+}
+
+/// A matrix with a runtime row count and a statically checked feature width.
+@(opaque, derive(Release))
+struct MatrixBatch[T: tensor.CpuArithmetic + gpu.Element + Owned, phantom let columns: UInt64] {
+    values: Array[T, 2],
+}
+
+impl Context {
+    /// Infer both extents without flattening or supplying a shape at the call site.
+    pub fn matrix[T: tensor.CpuArithmetic + gpu.Element + Owned, let rows: UInt64, let columns: UInt64](self: Self, values: [[T; columns]; rows]) -> Result[Matrix[T, rows, columns], ExecutionError] {
+        .Ok(.{ values = self.input(values.as_slice().flatten(), [rows, columns])? })
+    }
+
+    /// The slice length supplies the row count; each row has the same static width.
+    pub fn matrix_batch[T: tensor.CpuArithmetic + gpu.Element + Owned, let columns: UInt64](self: Self, rows: mem.Slice[[T; columns]]) -> Result[MatrixBatch[T, columns], ExecutionError] {
+        .Ok(.{ values = self.input(rows.flatten(), [rows.length(), columns])? })
+    }
+}
+
+impl[T: tensor.CpuArithmetic + gpu.Element + Owned, let rows: UInt64, let columns: UInt64] Matrix[T, rows, columns] {
+    /// Check a dynamically loaded matrix once. A refused shape returns its owner.
+    pub fn from_array(sink values: Array[T, 2]) -> Result[Self, Array[T, 2]] {
+        if values.dimensions() != [rows, columns] {
+            return .Err(values)
+        }
+        .Ok(.{ values })
+    }
+
+    pub fn as_array(self: Self) -> borrow Array[T, 2] where borrows(self) {
+        borrow self.values
+    }
+
+    pub fn into_array(sink self: Self) -> Array[T, 2] {
+        let Matrix { values } = self
+        values
+    }
+
+    /// Forget only the static row bound; no allocation or transfer is performed.
+    pub fn into_batch(sink self: Self) -> MatrixBatch[T, columns] {
+        .{ values = self.into_array() }
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; 2] {
+        let _ = borrow self
+        [rows, columns]
+    }
+
+    /// The inner dimension must agree at compile time. The context retains its
+    /// normal arithmetic policy, device validation and storage lifetime rules.
+    pub fn matmul[let output: UInt64](self: Self, right: Matrix[T, columns, output], on: Context) -> Result[Matrix[T, rows, output], ExecutionError] {
+        .Ok(.{ values = on.matmul(self.values, right.values)? })
+    }
+
+    /// Exchange the static row and column extents in the existing domain.
+    pub fn transpose(self: Self) -> Result[Matrix[T, columns, rows], ExecutionError] {
+        .Ok(.{ values = self.values.permute_axes([UInt64(1), 0])? })
+    }
+
+    /// Read the selected domain into a fixed-size rectangular value.
+    pub fn to_array(self: Self) -> Result[[[T; columns]; rows], ExecutionError] {
+        match read self.values {
+            Host(matrix) => .Ok(tensor.fixed_matrix[rows, columns, T](matrix.values()).unwrap()),
+            Device(_, matrix) => {
+                defer var scratch: mem.Vec[T] = mem.Vec.new()
+                .Ok(gpu.download_matrix(matrix, &scratch)?)
+            },
+        }
+    }
+}
+
+impl[let rows: UInt64, let columns: UInt64] Matrix[Float32, rows, columns] {
+    pub fn scale(self: Self, factor: Float32) -> Result[Self, ExecutionError] {
+        .Ok(.{ values = self.values.scale(factor)? })
+    }
+
+    pub fn add(self: Self, right: Self) -> Result[Self, ExecutionError] {
+        .Ok(.{ values = self.values.add(right.values)? })
+    }
+
+    pub fn sum(self: Self) -> Result[Array[Float32, 0], ExecutionError] {
+        self.values.sum()
+    }
+
+    pub fn softmax(self: Self, axis: UInt64) -> Result[Self, ExecutionError] {
+        .Ok(.{ values = self.values.softmax(axis: axis)? })
+    }
+}
+
+impl[T: tensor.CpuArithmetic + gpu.Element + Owned, let columns: UInt64] MatrixBatch[T, columns] {
+    /// Check the feature width of a dynamically shaped owner.
+    pub fn from_array(sink values: Array[T, 2]) -> Result[Self, Array[T, 2]] {
+        if values.dimensions()[1] != columns {
+            return .Err(values)
+        }
+        .Ok(.{ values })
+    }
+
+    pub fn as_array(self: Self) -> borrow Array[T, 2] where borrows(self) {
+        borrow self.values
+    }
+
+    pub fn into_array(sink self: Self) -> Array[T, 2] {
+        let MatrixBatch { values } = self
+        values
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; 2] {
+        self.values.dimensions()
+    }
+
+    pub fn matmul[let output: UInt64](self: Self, right: Matrix[T, columns, output], on: Context) -> Result[MatrixBatch[T, output], ExecutionError] {
+        .Ok(.{ values = on.matmul(self.values, right.values)? })
+    }
+
+    pub fn snapshot(self: Self) -> Result[mem.Vec[T, mem.SystemAllocator], ExecutionError] {
+        self.values.snapshot()
+    }
+}
+
+impl[let columns: UInt64] MatrixBatch[Float32, columns] {
+    pub fn softmax(self: Self, axis: UInt64) -> Result[Self, ExecutionError] {
+        .Ok(.{ values = self.values.softmax(axis: axis)? })
+    }
+}
+
+impl[I: tensor.CpuArithmetic + gpu.Element + Owned, T: tensor.CpuArithmetic + gpu.Element + Owned] Pointwise[I, T] {
+    pub fn run_matrix[let rows: UInt64, let columns: UInt64](self: Self, values: Matrix[I, rows, columns]) -> Result[Matrix[T, rows, columns], ExecutionError] {
+        .Ok(.{ values = self.run(values.values)? })
+    }
+
+    pub fn run_batch[let columns: UInt64](self: Self, values: MatrixBatch[I, columns]) -> Result[MatrixBatch[T, columns], ExecutionError] {
+        .Ok(.{ values = self.run(values.values)? })
+    }
+}
+
+fn shaped_double(value: Float32) -> Float32 where carries() {
+    value * 2.0
+}
+
+fn verify_shaped_matrices(context: Context) -> Result[(), testing.Failure] {
+    let rows = [[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]]
+    let coefficients = [[Float32(1.0)], [2.0]]
+    defer let weights = context.matrix(coefficients).unwrap()
+    defer let values = context.matrix(rows).unwrap()
+    defer let transposed: Matrix[Float32, 2, 3] = values.transpose().unwrap()
+    testing.assert_eq(transposed.to_array().unwrap(), [[Float32(1.0), 3.0, 5.0], [2.0, 4.0, 6.0]], "transpose exchanges static extents")?
+    defer let round_trip = transposed.transpose().unwrap()
+    testing.assert_eq(round_trip.to_array().unwrap(), rows, "transpose retains values")?
+    defer let rejected = values.as_array().permute_axes([UInt64(0), 0])
+    testing.assert(rejected.is_err(), "invalid dynamic permutation admitted")?
+    let high_bit = UInt64(9223372036854775807) + 1
+    let wide = [[UInt64.max, UInt64(0)], [UInt64(1), high_bit]]
+    defer let wide_matrix = context.matrix(wide).unwrap()
+    defer let wide_transposed = wide_matrix.transpose().unwrap()
+    testing.assert_eq(wide_transposed.to_array().unwrap(), [[UInt64.max, UInt64(1)], [UInt64(0), high_bit]], "transpose preserves wide integer bits")?
+    defer let projected: Matrix[Float32, 3, 1] = values.matmul(weights, on: context).unwrap()
+    testing.assert_eq(projected.to_array().unwrap(), [[Float32(5.0)], [11.0], [17.0]], "fixed-shape product")?
+    defer let scaled = projected.scale(0.5).unwrap()
+    defer let combined = scaled.add(projected).unwrap()
+    defer let total = combined.sum().unwrap()
+    testing.assert_eq(total.item().unwrap(), Float32(49.5), "matrix arithmetic and scalar observation")?
+    defer let invalid = values.as_array().add(projected.as_array())
+    testing.assert(invalid.is_err(), "addition silently broadcast unequal extents")?
+    defer let batch = context.matrix_batch(rows.as_slice().subspan(0, 2).unwrap()).unwrap()
+    defer let batch_projected: MatrixBatch[Float32, 1] = batch.matmul(weights, on: context).unwrap()
+    testing.assert_eq(batch_projected.dimensions(), [UInt64(2), 1], "dynamic row shape")?
+    defer let unit_columns: MatrixBatch[Float32, 1] = batch_projected.softmax(axis: 1).unwrap()
+    defer let unit_values = unit_columns.snapshot().unwrap()
+    testing.assert_eq(unit_values.as_slice(), [Float32(1.0), 1.0].as_slice(), "dynamic rows retain width through softmax")?
+    defer let fixed_unit_columns = projected.softmax(axis: 1).unwrap()
+    testing.assert_eq(fixed_unit_columns.to_array().unwrap(), [[Float32(1.0)], [1.0], [1.0]], "fixed softmax retains extents")?
+    defer let plan = context.compile[Float32, Float32](shaped_double).unwrap()
+    defer let doubled = plan.run_batch(batch_projected).unwrap()
+    defer let flat = doubled.snapshot().unwrap()
+    testing.assert_eq(flat.as_slice(), [Float32(10.0), 22.0].as_slice(), "dynamic rows retain shape through compiled function")?
+    defer let fixed_doubled = plan.run_matrix(projected).unwrap()
+    testing.assert_eq(fixed_doubled.to_array().unwrap(), [[Float32(10.0)], [22.0], [34.0]], "fixed shape survives compiled function")?
+    // A dynamic array can be checked without reallocating or transferring it.
+    let offered = context.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let attempt: Result[Matrix[Float32, 2, 1], Array[Float32, 2]] = Matrix.from_array(offered)
+    defer let recovered = match attempt {
+        Ok(refused) => {
+            refused.release()
+            return testing.assert(false, "incompatible dynamic shape admitted")
+        },
+        Err(same) => same,
+    }
+    testing.assert_eq(recovered.dimensions(), [UInt64(1), 2], "refusal returns original owner")?
+    let checked: Result[Matrix[Float32, 1, 2], Array[Float32, 2]] = Matrix.from_array(recovered)
+    let one = checked.unwrap()
+    let dynamic = one.into_batch()
+    let raw = dynamic.into_array()
+    let wrong_width: Result[MatrixBatch[Float32, 1], Array[Float32, 2]] = MatrixBatch.from_array(raw)
+    let raw = match wrong_width {
+        Ok(refused) => {
+            refused.release()
+            return testing.assert(false, "incompatible feature width admitted")
+        },
+        Err(same) => same,
+    }
+    let checked_width: Result[MatrixBatch[Float32, 2], Array[Float32, 2]] = MatrixBatch.from_array(raw)
+    defer let valid = checked_width.unwrap()
+    defer let restored = valid.matmul(weights, on: context).unwrap()
+    defer let restored_values = restored.snapshot().unwrap()
+    testing.assert_eq(restored_values.as_slice(), [Float32(5.0)].as_slice(), "recovered array remains usable")?
+    if context.is_gpu() {
+        defer let cpu = Context.open(.Cpu).unwrap()
+        defer let mismatch = values.matmul(weights, on: cpu)
+        testing.assert(match read mismatch { Err(DeviceMismatch) => true, _ => false }, "typed product accepted a foreign context")?
+    }
+    let empty_columns: [[Float32; 0]; 2] = [[], []]
+    let empty_rows: [[Float32; 2]; 0] = []
+    defer let zero_width = context.matrix(empty_columns).unwrap()
+    testing.assert_eq(zero_width.to_array().unwrap(), empty_columns, "zero-width fixed readback")?
+    defer let zero_transpose = zero_width.transpose().unwrap()
+    testing.assert_eq(zero_transpose.to_array().unwrap(), empty_rows, "zero-width transpose")?
+    defer let zero_rows = context.matrix(empty_rows).unwrap()
+    testing.assert_eq(zero_rows.to_array().unwrap(), empty_rows, "zero-row fixed readback")?
+    defer let empty = context.matrix_batch(empty_rows.as_slice()).unwrap()
+    defer let empty_product = empty.matmul(weights, on: context).unwrap()
+    testing.assert_eq(empty_product.dimensions(), [UInt64(0), 1], "empty variable row batch")?
+    .Ok(())
+}
+
+test "fixed and runtime-row matrices retain checked shapes on CPU" {
+    defer let context = Context.open(.Cpu).unwrap()
+    verify_shaped_matrices(context)?
+    let none: [Float32; 0] = []
+    let extreme = context.input(none.as_slice(), [UInt64.max, UInt64(0)]).unwrap()
+    let extreme_checked: Result[MatrixBatch[Float32, 0], Array[Float32, 2]] = MatrixBatch.from_array(extreme)
+    defer let huge = extreme_checked.unwrap()
+    let no_weights: [[Float32; 2]; 0] = []
+    defer let weights = context.matrix(no_weights).unwrap()
+    defer let overflow = huge.matmul(weights, on: context)
+    testing.assert(match read overflow { Err(Shape) => true, _ => false }, "overflowing output geometry admitted")
+}
+
+test "fixed and runtime-row matrices retain checked shapes on GPU" {
+    defer let context = match Context.open(.Gpu) {
+        Ok(value) => value,
+        Err(Gpu(Unavailable)) => return .Err(testing.skip("GPU device unavailable")),
+        Err(_) => return testing.assert(false, "GPU opening failed"),
+    }
+    verify_shaped_matrices(context)
+}

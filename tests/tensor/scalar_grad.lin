@@ -1,0 +1,41 @@
+import std.tensor
+
+fn square(value: Float32) -> Float32 {
+    value * value
+}
+
+fn chain(value: Float64) -> Float64 {
+    let shifted = value + 2.0
+    var result = shifted * shifted
+    result = result / 4.0
+    result - value
+}
+
+fn signed_constant(value: Float32) -> Float32 {
+    let _ = value
+    return -0.0
+}
+
+fn unsupported(value: Float32) -> Float32 {
+    let _ = value
+    panic("ordinary scalar AD executed an unsupported function")
+}
+
+fn main() -> UInt8 {
+    let (value, slope) = tensor.scalar_value_and_grad(square, Float32(3.0)).unwrap()
+    if value.to_bits() != square(3.0).to_bits() || slope != 6.0 {
+        return 1
+    }
+    let (combined, derivative) = tensor.scalar_value_and_grad(chain, Float64(2.0)).unwrap()
+    if combined.to_bits() != chain(2.0).to_bits() || derivative != 1.0 {
+        return 2
+    }
+    let (zero, disconnected) = tensor.scalar_value_and_grad(signed_constant, Float32(7.0)).unwrap()
+    if zero.to_bits() != UInt32(2147483648) || disconnected.to_bits() != UInt32(0) {
+        return 3
+    }
+    match tensor.scalar_grad(unsupported, Float32(1.0)) {
+        Err(UnsupportedDerivative) => 0,
+        _ => 4,
+    }
+}

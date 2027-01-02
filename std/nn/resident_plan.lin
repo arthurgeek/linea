@@ -1,0 +1,254 @@
+// Compile one graph's selected parameter adjoints and bind its resident inputs.
+import std.gpu
+import std.mem
+import std.tensor
+import std.testing
+
+/// The initial ready inputs for a recorded program. Dropout uses its
+/// recorded key at the point of application and has no resident binding.
+pub fn bind_recorded(device: gpu.Device, tape: tensor.GradientTape[Float32, 2], program: tensor.MatrixProgram, inout bindings: ResidentWeights) -> Result[(), TrainingError] {
+    bind_recorded_values(device, tape, program, &bindings, .None)
+}
+
+fn pending_leaves(bindings: mem.Slice[tensor.Matrix[Float32, gpu.Storage]]) -> Result[mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]], gpu.GpuError] {
+    defer var inputs: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    if &inputs.reserve(bindings.length()).is_err() {
+        return .Err(.Allocation)
+    }
+    for index in UInt64(0)..bindings.length() {
+        &inputs.push(gpu.ready(bindings[index])?).unwrap()
+    }
+    .Ok(inputs)
+}
+
+struct AuthoritativeBindings {
+    resident: Option[borrow ResidentTrainingPlan],
+    model: borrow Parameters,
+    slots: mem.Slice[Option[UInt64]],
+}
+
+fn bind_recorded_values(device: gpu.Device, tape: tensor.GradientTape[Float32, 2], program: tensor.MatrixProgram, inout bindings: ResidentWeights, source: Option[AuthoritativeBindings]) -> Result[(), TrainingError] {
+    if bindings.length() != 0 {
+        return .Err(.InvalidState)
+    }
+    let steps = program.steps()
+    defer var staged: ResidentWeights = mem.Vec.new()
+    &staged.reserve(program.binding_count())?
+    for index in UInt64(0)..program.binding_count() {
+        let shape = copy(steps[index].shape)
+        match copy(steps[index].operation) {
+            Input(node) => {
+                let value = match read source {
+                    None => device.upload(tape.value_slice(node, shape)?, shape)?,
+                    Some(authoritative) => match copy(authoritative.slots[index]) {
+                        None => device.upload(tape.value_slice(node, shape)?, shape)?,
+                        Some(slot) => match read authoritative.resident {
+                            None => device.upload(authoritative.model.values(slot).unwrap(), shape)?,
+                            Some(plan) => plan.parameter_snapshot(device, *authoritative.model, slot)?,
+                        },
+                    },
+                }
+                &staged.push(value).unwrap()
+            },
+            Mask(_) => {
+                let mask = program.mask(index) else {
+                    return .Err(.Device(.Shape))
+                }
+                &staged.push(device.upload(mask, shape)?).unwrap()
+            },
+            DropoutMask(_) => (),
+            _ => return .Err(.Device(.Shape)),
+        }
+    }
+    mem.replace(&bindings, staged).release()
+    .Ok(())
+}
+
+/// Compile and bind a shape-only or eager graph once. The resulting program
+/// retains only its loss and each unique parameter's selected gradient.
+@(opaque, linear, derive(Release))
+struct ResidentPlan {
+    selection: gpu.MatrixSelection,
+    bindings: ResidentWeights,
+    retained: mem.Vec[UInt64, mem.SystemAllocator],
+    parameter_bindings: mem.Vec[UInt64, mem.SystemAllocator],
+    names: mem.Vec[String],
+    aliases: mem.Vec[ParameterAlias],
+    device_instance: UInt64,
+}
+
+impl ResidentPlan {
+    /// An omitted policy inherits the recording. An explicit override is
+    /// available for deliberately comparing different numerical algorithms.
+    pub fn compile[A: Allocator](device: gpu.Device, graph: Graph, parameters: ParameterBindings[A], output: Value, policy: Option[tensor.MatrixArithmetic] = .None, sum_block: UInt64 = 0) -> Result[Self, TrainingError] {
+        ResidentPlan.compile_bound(device, graph, parameters, output, policy, sum_block, .None)
+    }
+
+    // The authoritative path is available only to the joined trainer
+    // constructor, which validates and binds this exact model once.
+    fn compile_bound[A: Allocator](device: gpu.Device, graph: Graph, parameters: ParameterBindings[A], output: Value, policy: Option[tensor.MatrixArithmetic], sum_block: UInt64, model: Option[borrow Parameters], capture: Option[(mem.Slice[UInt32], mem.Slice[UInt32])] = .None) -> Result[Self, TrainingError] {
+        defer let compiled = parameters.compile(graph, output, capture: capture)?
+        let program = compiled.program()
+        defer var retained: mem.Vec[UInt64, mem.SystemAllocator] = mem.Vec.new()
+        defer var parameter_bindings: mem.Vec[UInt64, mem.SystemAllocator] = mem.Vec.new()
+        defer var names: mem.Vec[String[mem.SystemAllocator], mem.SystemAllocator] = mem.Vec.new()
+        defer var aliases: mem.Vec[ParameterAlias[mem.SystemAllocator], mem.SystemAllocator] = mem.Vec.new()
+        &aliases.reserve(parameters.aliases.length())?
+        for read entry in parameters.aliases {
+            &aliases.push(.{ name = entry.name.view().to_owned()?, slot = entry.slot }).unwrap()
+        }
+        let count = parameters.length()
+        &names.reserve(count)?
+        &retained.reserve(count + 1)?
+        &parameter_bindings.reserve(count)?
+        &retained.push(program.output()).unwrap()
+        for index in UInt64(0)..count {
+            let parameter = parameters.at(index).unwrap()
+            &names.push(parameter.name().to_owned()?).unwrap()
+            let node = graph.node_id(parameter.value())?
+            let gradient = parameters.gradient_slot(graph, compiled, index)?
+            var found: Option[UInt64] = .None
+            for slot in UInt64(0)..program.input_count() {
+                match copy(program.steps()[slot].operation) {
+                    Input(input) => {
+                        if input == node {
+                            found = .Some(slot)
+                            break
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            let slot = found else {
+                return .Err(.Device(.Shape))
+            }
+            &parameter_bindings.push(slot).unwrap()
+            &retained.push(gradient).unwrap()
+        }
+        defer var bindings: ResidentWeights = mem.Vec.new()
+        match read model {
+            None => bind_recorded(device, *graph.recording(), *program, &bindings)?,
+            Some(authoritative) => {
+                if authoritative.length() != count || !matches_parameter_aliases(*authoritative, aliases.as_slice()) {
+                    return .Err(.InvalidState)
+                }
+                let empty: Option[UInt64] = .None
+                defer var slots = mem.Vec.filled(program.input_count(), empty)?
+                for index in UInt64(0)..count {
+                    let parameter = authoritative.at(index).unwrap()
+                    let slot = parameter_bindings[index]
+                    if slots[slot].is_some() || names[index].view() != parameter.name() || program.steps()[slot].shape != parameter.shape() {
+                        return .Err(.InvalidState)
+                    }
+                    slots[slot] = .Some(index)
+                }
+                bind_recorded_values(device, *graph.recording(), *program, &bindings, .Some(.{ resident = .None, model = copy(authoritative), slots = slots.as_slice() }))?
+            },
+        }
+        let selection = gpu.MatrixSelection.compile(compiled.into_program(), retained.as_slice(), policy: policy, sum_block: sum_block)?
+        .Ok(.{ selection, bindings, retained, parameter_bindings, names, aliases, device_instance = device.instance() })
+    }
+
+    pub fn program(self: Self) -> borrow tensor.MatrixProgram where borrows(self) {
+        self.selection.program()
+    }
+
+    pub fn logical_product_count(self: Self) -> UInt64 {
+        self.selection.logical_product_count()
+    }
+
+    pub fn retained_outputs(self: Self) -> mem.Slice[UInt64] where borrows(self) {
+        self.retained.as_slice()
+    }
+
+    pub fn warm(self: Self, device: gpu.Device, repetitions: UInt64) -> Result[UInt64, TrainingError] {
+        if device.instance() != self.device_instance {
+            return .Err(.InvalidState)
+        }
+        .Ok(self.selection.warm(device, repetitions)?)
+    }
+
+    /// Transfer the compiled resources to a caller with its own batching
+    /// schedule. The retained slots and parameter bindings stay in registry order.
+    pub fn into_parts(sink self: Self) -> (gpu.MatrixSelection, ResidentWeights, mem.Vec[UInt64, mem.SystemAllocator], mem.Vec[UInt64, mem.SystemAllocator]) {
+        let ResidentPlan { selection, bindings, retained, parameter_bindings, names, aliases, device_instance: _ } = self
+        names.release()
+        aliases.release()
+        (selection, bindings, retained, parameter_bindings)
+    }
+}
+
+test "resident plan maps a parameter after a constant input" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
+    }
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true)
+    let constant = &graph.input([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let parameter = &graph.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let combined = &graph.add(constant, parameter).unwrap()
+    let output = &graph.multiply(combined, combined).unwrap()
+    defer var parameters = ParameterBindings.new()
+    let _ = &parameters.register(graph, "weight", parameter).unwrap()
+    let plan = ResidentPlan.compile(device, graph, parameters, output).unwrap()
+    let (selection, bindings, retained, slots) = plan.into_parts()
+    defer let compiled = selection
+    defer var data = bindings
+    defer let outputs = retained
+    defer let mapping = slots
+    testing.assert_eq(mapping[0], UInt64(1), "constant input must not receive an update")?
+    testing.assert_eq(outputs.length(), UInt64(2), "one output and one parameter adjoint")?
+    testing.assert_eq(compiled.program().input_count(), UInt64(2), "two resident inputs")?
+    testing.assert_eq(compiled.arithmetic(), tensor.MatrixArithmetic.Accelerated, "default resident arithmetic")?
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var states: mem.Vec[tensor.OptimizerState[2]] = mem.Vec.new()
+    &states.push(group.state_in(mem.system(), [UInt64(1), 1]).unwrap()).unwrap()
+    defer var reference = group.state_in(mem.system(), [UInt64(1), 1]).unwrap()
+    defer var expected = tensor.matrix([[Float32(3.0)]]).unwrap()
+    defer let seed = device.matrix([[Float32(1.0)]]).unwrap()
+    defer var trainer = Trainer.new(device, states.as_slice(), .GlobalNorm(100.0), 1, binding_slots: .Some(mapping.as_slice())).unwrap()
+    var observer = NoGradientObservation {}
+    let no_indices: [UInt32; 0] = []
+    for _ in UInt64(0)..2 {
+        var inputs: mem.Vec[OwnedPendingMatrix] = mem.Vec.new()
+        for index in UInt64(0)..data.length() {
+            &inputs.push(gpu.ready(data[index]).unwrap()).unwrap()
+        }
+        let replay = compiled.queue(inputs, gpu.ready(seed).unwrap(), targets: .None, indices: no_indices.as_slice(), prepared_transposes: .None).unwrap()
+        let workspace = &trainer.collect(replay, outputs.as_slice(), 1).unwrap()
+        workspace.release()
+        let loss = &trainer.step(&data, &observer).unwrap()
+        let sum = expected.values()[0] + 2.0
+        testing.assert((loss - sum * sum).abs() <= 0.00001, "loss must use updated weights")?
+        defer let gradient = tensor.matrix([[2.0 * sum]]).unwrap()
+        &reference.step_scheduled(&expected, gradient).unwrap()
+    }
+    trainer.download(&states, 2).unwrap()
+    defer let value = gpu.download(data[mapping[0]]).unwrap()
+    defer let fixed = gpu.download(data[0]).unwrap()
+    testing.assert_eq(fixed[0], Float32(2.0), "constant must remain unchanged")?
+    testing.assert((value[0] - expected.values()[0]).abs() <= 0.00001, "two AdamW updates")?
+    testing.assert_eq(states[0].steps(), UInt64(2), "resident optimizer clock")?
+    testing.assert((states[0].first_moment()[0] - reference.first_moment()[0]).abs() <= 0.00001, "first moment")?
+    testing.assert((states[0].second_moment()[0] - reference.second_moment()[0]).abs() <= 0.00001, "second moment")
+}
+
+test "resident plan inherits strict recording and permits deliberate override" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed"),
+    }
+    var scope = GraphScope.new()
+    defer var graph = &scope.record(planning: true, matrix_arithmetic: .Some(.Strict))
+    let parameter = &graph.input([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let output = &graph.project(parameter, parameter).unwrap()
+    defer var parameters = ParameterBindings.new()
+    let _ = &parameters.register(graph, "weight", parameter).unwrap()
+    defer let plan = ResidentPlan.compile(device, graph, parameters, output).unwrap()
+    testing.assert_eq(plan.selection.arithmetic(), tensor.MatrixArithmetic.Strict, "inherited strict resident policy")?
+    defer let explicit = ResidentPlan.compile(device, graph, parameters, output, policy: .Some(.Accelerated)).unwrap()
+    testing.assert_eq(explicit.selection.arithmetic(), tensor.MatrixArithmetic.Accelerated, "explicit resident override")
+}

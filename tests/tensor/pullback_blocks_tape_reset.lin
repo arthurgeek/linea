@@ -1,0 +1,12 @@
+import std.tensor
+
+fn main() -> UInt8 {
+    defer var tape: tensor.GradientTape[Float32, 1] = tensor.GradientTape.new()
+    let data = [Float32(1.0)]
+    let x = &tape.input_slice(data.as_slice(), []).unwrap()
+    let seeds = [tensor.GradientSeed[Float32, 1] { output = x, shape = [UInt64(1)], values = data.as_slice() }]
+    defer let plan = tape.pullback(seeds.as_slice()).unwrap()
+    &tape.reset()
+    let _ = plan.node_count()
+    0
+}

@@ -46,14 +46,6 @@ import std.testing
 // The runtime computes these through the platform math library.
 extern fn linea_math_sqrt(value: Float64) -> Float64
 
-extern fn linea_math_floor(value: Float64) -> Float64
-
-extern fn linea_math_ceil(value: Float64) -> Float64
-
-extern fn linea_math_trunc(value: Float64) -> Float64
-
-extern fn linea_math_round(value: Float64) -> Float64
-
 extern fn linea_math_pow(value: Float64, exponent: Float64) -> Float64
 
 extern fn linea_math_sin(value: Float64) -> Float64
@@ -63,6 +55,54 @@ extern fn linea_math_cos(value: Float64) -> Float64
 extern fn linea_math_ln(value: Float64) -> Float64
 
 extern fn linea_math_exp(value: Float64) -> Float64
+
+@(copyable, derive(Equatable))
+enum IntegralRounding {
+    Down,
+    Up,
+    TowardZero,
+    NearestEven,
+}
+
+// The low significand bits encode the fraction. Adding one integral unit
+// to the cleared magnitude also handles a carry into the next exponent.
+fn integral(value: Float64, mode: IntegralRounding) -> Float64 {
+    let bits = value.to_bits()
+    let sign = bits & (UInt64(1) << 63)
+    let magnitude = bits ^ sign
+    let exponent = magnitude >> 52
+    if magnitude > 9218868437227405312 {
+        return Float64.from_bits(9221120237041090560)
+    }
+    if magnitude == 0 || exponent >= 1075 {
+        return value
+    }
+    let directed = (mode == .Down && sign != 0) || (mode == .Up && sign == 0)
+    if exponent < 1023 {
+        let increase = directed || (mode == .NearestEven && magnitude > Float64.to_bits(0.5))
+        return Float64.from_bits(
+            sign | (if increase {
+                Float64.to_bits(1.0)
+            } else {
+                UInt64(0)
+            }),
+        )
+    }
+    let unit = UInt64(1) << (1075 - exponent)
+    let fraction = magnitude & (unit - 1)
+    if fraction == 0 {
+        return value
+    }
+    let half = unit >> 1
+    let nearest = fraction > half || (fraction == half && (magnitude & unit) != 0)
+    let whole = magnitude - fraction
+    let result = if directed || (mode == .NearestEven && nearest) {
+        whole + unit
+    } else {
+        whole
+    }
+    Float64.from_bits(sign | result)
+}
 
 impl Float64 {
     // Return the square root, correctly rounded to nearest even. A negative
@@ -85,7 +125,7 @@ impl Float64 {
 
     // Return the largest integral Float64 no greater than self.
     pub fn floor(self: Self) -> Float64 {
-        linea_math_floor(self)
+        integral(self, .Down)
     }
 
     test "floor rounds down and keeps zero infinity and nan" {
@@ -101,7 +141,7 @@ impl Float64 {
     // Return the smallest integral Float64 no less than self. A negative value
     // above -1.0 rounds to -0.0.
     pub fn ceil(self: Self) -> Float64 {
-        linea_math_ceil(self)
+        integral(self, .Up)
     }
 
     test "ceil rounds up and keeps the sign of a negative fraction" {
@@ -116,7 +156,7 @@ impl Float64 {
     // Drop the fractional part, rounding toward zero and preserving the sign of
     // a zero result.
     pub fn trunc(self: Self) -> Float64 {
-        linea_math_trunc(self)
+        integral(self, .TowardZero)
     }
 
     test "trunc rounds toward zero and keeps the sign" {
@@ -130,7 +170,7 @@ impl Float64 {
 
     // Return the nearest integral Float64, with halfway values rounded to even.
     pub fn round(self: Self) -> Float64 {
-        linea_math_round(self)
+        integral(self, .NearestEven)
     }
 
     test "round takes halfway values to even" {
@@ -140,6 +180,9 @@ impl Float64 {
         testing.assert_eq(Float64.round(-2.5), -2.0, "negative tie to upper even")?
         testing.assert_eq(Float64.round(-3.5), -4.0, "negative tie to lower even")?
         testing.assert(1.0 / Float64.round(-0.5) < 0.0, "round keeps negative zero")?
+        testing.assert_eq(Float64.from_bits(13826050856027422721).round(), -1.0, "immediately below negative half")?
+        testing.assert_eq(Float64.from_bits(4841369599423283201).round().to_bits(), UInt64(4841369599423283201), "odd integer at unit spacing")?
+        testing.assert_eq(Float64.from_bits(18442240474082181121).round().to_bits(), UInt64(9221120237041090560), "canonical NaN")?
         testing.assert_eq(infinity.round(), infinity, "round preserves infinity")?
         testing.assert((0.0 / 0.0).round().is_nan(), "round preserves NaN")?
         .Ok(())
@@ -149,7 +192,47 @@ impl Float64 {
     // exponent, or the result is NaN; a zero exponent or a base of one gives
     // 1.0 even with a NaN operand.
     pub fn pow(self: Self, exponent: Float64) -> Float64 {
-        linea_math_pow(self, exponent)
+        if exponent == 0.0 || self == 1.0 {
+            return 1.0
+        }
+        if self.is_nan() || exponent.is_nan() {
+            return Float64.from_bits(9221120237041090560)
+        }
+        let magnitude = self.abs()
+        let infinity = Float64.from_bits(9218868437227405312)
+        if !exponent.is_finite() {
+            if magnitude == 1.0 {
+                return 1.0
+            }
+            return if (magnitude > 1.0) == (exponent > 0.0) {
+                infinity
+            } else {
+                0.0
+            }
+        }
+        let whole = exponent.trunc() == exponent
+        // At and above 2^53 all representable integers are even. Only
+        // convert in the range where the low bit can distinguish parity.
+        let odd = whole && exponent.abs() < 9007199254740992.0 && UInt64(exponent.abs()) % 2 == 1
+        let negative = (self.to_bits() >> 63) != 0 && odd
+        let result = if magnitude == 0.0 || magnitude == infinity {
+            if (magnitude == infinity) == (exponent > 0.0) {
+                infinity
+            } else {
+                0.0
+            }
+        } else if self < 0.0 && !whole {
+            return Float64.from_bits(9221120237041090560)
+        } else if magnitude == 1.0 {
+            1.0
+        } else {
+            linea_math_pow(magnitude, exponent)
+        }
+        if negative {
+            -result
+        } else {
+            result
+        }
     }
 
     test "powers prioritize identities and preserve odd signs" {
@@ -160,6 +243,14 @@ impl Float64 {
         testing.assert_eq(Float64.pow(1.0, nan), 1.0, "unit base precedes NaN")?
         testing.assert_eq(Float64.pow(-1.0, infinity), 1.0, "negative unit at infinite exponent")?
         testing.assert_eq(Float64.pow(-2.0, 3.0), -8.0, "negative base odd exponent")?
+        testing.assert_eq(Float64.pow(-1.0, 9007199254740991.0), -1.0, "last odd exponent")?
+        testing.assert_eq(Float64.pow(-1.0, 9007199254740992.0), 1.0, "first exponent above odd spacing")?
+        testing.assert_eq(Float64.pow(-1.0, 1e300), 1.0, "nonconvertible exponent")?
+        testing.assert_eq(Float64.pow(-0.0, 0.5).to_bits(), UInt64(0), "fractional power clears negative zero")?
+        testing.assert_eq(Float64.pow(-infinity, 0.5), infinity, "fractional power of negative infinity")?
+        let signaling = Float64.from_bits(9218868437227405313)
+        testing.assert_eq(signaling.pow(0.0), 1.0, "zero exponent precedes signaling NaN")?
+        testing.assert_eq(Float64.pow(1.0, signaling), 1.0, "unit base precedes signaling NaN")?
         testing.assert(Float64.pow(-2.0, 0.5).is_nan(), "negative base fractional exponent")?
         testing.assert(1.0 / Float64.pow(-0.0, 3.0) < 0.0, "negative zero odd power")?
         testing.assert_eq(Float64.pow(-0.0, -3.0), -infinity, "negative zero odd reciprocal")?
@@ -177,6 +268,12 @@ impl Float64 {
     // Return the sine of an angle in radians. Finite precision follows the
     // platform math library; an infinite angle produces NaN.
     pub fn sin(self: Self) -> Float64 {
+        if !self.is_finite() {
+            return Float64.from_bits(9221120237041090560)
+        }
+        if self == 0.0 {
+            return self
+        }
         linea_math_sin(self)
     }
 
@@ -193,6 +290,12 @@ impl Float64 {
     // Return the cosine of an angle in radians. Finite precision follows the
     // platform math library; an infinite angle produces NaN.
     pub fn cos(self: Self) -> Float64 {
+        if !self.is_finite() {
+            return Float64.from_bits(9221120237041090560)
+        }
+        if self == 0.0 {
+            return 1.0
+        }
         linea_math_cos(self)
     }
 
@@ -244,6 +347,22 @@ impl Float64 {
     // to itself.
     pub fn is_nan(self: Self) -> Bool {
         self != self
+    }
+
+    /// A finite IEEE 754 value has an exponent other than all ones.
+    pub fn is_finite(self: Self) -> Bool {
+        let exponent = UInt64(9218868437227405312)
+        (self.to_bits() & exponent) != exponent
+    }
+
+    test "float64 finiteness classifies every exponent boundary and either sign" {
+        for bits in [UInt64(0), 9223372036854775808, 1, 9223372036854775809, 1 << 52, 9218868437227405311, 18442240474082181119] {
+            testing.assert(Float64.from_bits(bits).is_finite(), "finite IEEE representation rejected")?
+        }
+        for bits in [UInt64(9218868437227405312), 18442240474082181120, 9218868437227405313, 18442240474082181121, 9221120237041090567, 18444492273895866375] {
+            testing.assert(!Float64.from_bits(bits).is_finite(), "nonfinite IEEE representation admitted")?
+        }
+        .Ok(())
     }
 
     test "a nan is equal to nothing including itself" {
@@ -497,6 +616,22 @@ impl Float32 {
     pub fn is_nan(self: Self) -> Bool {
         self != self
     }
+
+    /// A finite IEEE 754 value has an exponent other than all ones.
+    pub fn is_finite(self: Self) -> Bool {
+        let exponent = UInt32(2139095040)
+        (self.to_bits() & exponent) != exponent
+    }
+}
+
+test "float32 finiteness classifies every exponent boundary and either sign" {
+    for bits in [UInt32(0), 2147483648, 1, 2147483649, 8388608, 2139095039, 4286578687] {
+        testing.assert(Float32.from_bits(bits).is_finite(), "finite IEEE representation rejected")?
+    }
+    for bits in [UInt32(2139095040), 4286578688, 2139095041, 4286578689, 2143289349, 4290772997] {
+        testing.assert(!Float32.from_bits(bits).is_finite(), "nonfinite IEEE representation admitted")?
+    }
+    .Ok(())
 }
 
 test "a float32 nan is equal to nothing including itself" {
@@ -513,6 +648,47 @@ fn exp_scale(word: UInt32, adjustment: UInt32) -> Float32 {
     Float32.from_bits((((word % 256) + (adjustment % 256)) % 256) * 8388608)
 }
 
+// The range reduction and polynomial keep the same rounding order for
+// general inputs and for a caller that has proved normal output.
+fn exp_reduced(input: Float32, normal: Bool) -> Float32 {
+    // At this offset adjacent floats are exactly one apart. The addition
+    // rounds the binary32 approximation to x/log(2) to an integer. The low
+    // bits hold that integer + 256.
+    let offset = Float32(12583168.0)
+    let rounded = input * 1.4426950408889634 + offset
+    let exponent = rounded - offset
+    let word = rounded.to_bits()
+    let biased = word % UInt32(512)
+
+    // The high part has enough trailing zeros that exponent * high is
+    // exact. The second subtraction restores the low part of log(2).
+    let reduced = (input - exponent * 0.693145751953125) - exponent * 0.0000014286068203094172
+    let tail = 0.5 + reduced * (0.16666666666666667 + reduced * (0.041666666666666664 + reduced * (0.008333333333333333 + reduced * (0.001388888888888889 + reduced * 0.0001984126984126984))))
+    let value = 1.0 + (reduced + (reduced * reduced) * tail)
+
+    if !normal && biased < 130 {
+        // Scale into the normal range first, so the final multiply
+        // rounds directly to the subnormal representation.
+        // An adjustment of 253 subtracts 3 in the exponent field.
+        return (value * exp_scale(word, 253)) * Float32.from_bits(8388608)
+    }
+    if !normal && biased == 384 {
+        return (value * 2.0) * Float32.from_bits(2130706432)
+    }
+    // Add 127 modulo 256 to encode subtracting 129 from the low bits.
+    value * exp_scale(word, 127)
+}
+
+// The caller has bounded its argument to [-72, 0] or a NaN. On that
+// interval the rounded binary exponent is between -104 and zero, so
+// neither subnormal scaling nor the top exponent needs a special case.
+internal fn exp_nonpositive_normal(input: Float32) -> Float32 {
+    if input.is_nan() {
+        return Float32.from_bits(2143289344)
+    }
+    exp_reduced(input, normal: true)
+}
+
 impl Float32 {
     // Shared scalar implementation for host and admitted device code.
     pub fn exp(self: Self) -> Float32 {
@@ -526,34 +702,24 @@ impl Float32 {
         if self <= Float32.from_bits(3268407733) {
             return 0.0
         }
-
-        // At this offset adjacent floats are exactly one apart. The addition
-        // rounds the binary32 approximation to x/log(2) to an integer. The low
-        // bits hold that integer + 256.
-        let offset = Float32(12583168.0)
-        let rounded = self * 1.4426950408889634 + offset
-        let exponent = rounded - offset
-        let word = rounded.to_bits()
-        let biased = word % UInt32(512)
-
-        // The high part has enough trailing zeros that exponent * high is
-        // exact. The second subtraction restores the low part of log(2).
-        let reduced = (self - exponent * 0.693145751953125) - exponent * 0.0000014286068203094172
-        let tail = 0.5 + reduced * (0.16666666666666667 + reduced * (0.041666666666666664 + reduced * (0.008333333333333333 + reduced * (0.001388888888888889 + reduced * 0.0001984126984126984))))
-        let value = 1.0 + (reduced + (reduced * reduced) * tail)
-
-        if biased < 130 {
-            // Scale into the normal range first, so the final multiply
-            // rounds directly to the subnormal representation.
-            // An adjustment of 253 subtracts 3 in the exponent field.
-            return (value * exp_scale(word, 253)) * Float32.from_bits(8388608)
-        }
-        if biased == 384 {
-            return (value * 2.0) * Float32.from_bits(2130706432)
-        }
-        // Add 127 modulo 256 to encode subtracting 129 from the low bits.
-        value * exp_scale(word, 127)
+        exp_reduced(self, normal: false)
     }
+}
+
+test "Float32 exponential shares normal range bits at every exponent boundary" {
+    for value in [Float32(-72.0), -64.0, -0.0, 0.0, Float32.from_bits(2143289344), Float32.from_bits(4288677121)] {
+        testing.assert_eq(exp_nonpositive_normal(value).to_bits(), value.exp().to_bits(), "bounded exponential endpoint")?
+    }
+    for exponent in UInt32(0)..104 {
+        let midpoint = -(Float32(exponent) + 0.5) / 1.4426950408889634
+        for offset in UInt32(0)..17 {
+            let value = Float32.from_bits(midpoint.to_bits() - 8 + offset)
+            if value >= -72.0 {
+                testing.assert_eq(exp_nonpositive_normal(value).to_bits(), value.exp().to_bits(), "bounded exponential range reduction")?
+            }
+        }
+    }
+    .Ok(())
 }
 
 test "Float32 exponential preserves special values and endpoint rounding" {
@@ -572,21 +738,9 @@ test "Float32 exponential preserves special values and endpoint rounding" {
 }
 
 impl Float32 {
-    // Negate negative values and return positive zero for either zero, so
-    // the result never carries a sign. A NaN stays a NaN with its payload,
-    // and its sign bit is cleared, as IEEE 754's `abs` and Rust's
-    // `f32::abs` clear it.
+    // Clear only the sign, including on negative zero and signaling NaNs.
     pub fn abs(self: Self) -> Float32 {
-        if self.is_nan() {
-            let sign_bit: UInt32 = 2147483648
-            Float32.from_bits(self.to_bits() % sign_bit)
-        } else if self < 0.0 {
-            -self
-        } else if self == 0.0 {
-            0.0
-        } else {
-            self
-        }
+        Float32.from_bits(self.to_bits() & UInt32(2147483647))
     }
 }
 
@@ -600,6 +754,10 @@ test "a float32 absolute value drops the sign and keeps everything else" {
     let positive_nan: UInt32 = 2143289345
     testing.assert_eq(Float32.from_bits(negative_nan).abs().to_bits(), positive_nan, "the magnitude of a NaN kept its sign")?
     testing.assert_eq(Float32.from_bits(positive_nan).abs().to_bits(), positive_nan, "the magnitude of a positive NaN changed")?
+    for magnitude in [UInt32(0), 1, 8388607, 8388608, 2139095039, 2139095040, 2139095041, 2147483647] {
+        let negative = Float32.from_bits(magnitude + 2147483648)
+        testing.assert_eq(negative.abs().to_bits(), magnitude, "magnitude changed payload or exponent")?
+    }
     .Ok(())
 }
 
@@ -688,15 +846,27 @@ impl Float32 {
         .Ok(())
     }
 
+    // Finite comparisons tie signed zeros. Reserve the greatest key for
+    // any nonfinite value so a maximum reduction can flag the whole row.
+    internal fn finite_order_key(self: Self) -> UInt32 {
+        if !self.is_finite() {
+            return UInt32.max
+        }
+        if (self.to_bits() & UInt32(2147483647)) == 0 {
+            return 2147483648
+        }
+        self.total_key()
+    }
+
     // Map the value's bits to an unsigned key that orders as `total_less`
     // does, as `Float64.total_key` does at 64 bits.
     fn total_key(self: Self) -> UInt32 {
         let bits = self.to_bits()
         let sign_bit: UInt32 = 2147483648
         if bits >= sign_bit {
-            4294967295 - bits
+            bits ^ UInt32.max
         } else {
-            bits + sign_bit
+            bits ^ sign_bit
         }
     }
 }

@@ -3,15 +3,16 @@ import std.testing
 
 // The seed names a Philox key, and the stream names part of the counter.
 // Copies can be passed to independent CPU and device computations.
-@(opaque, copyable)
+@(opaque, copyable, derive(Release))
 struct RandomKey {
     seed: UInt64,
     stream: UInt32,
+    offset: UInt64,
 }
 
 impl RandomKey {
     pub fn from_seed(seed: UInt64) -> Self {
-        .{ seed, stream = 0 }
+        .{ seed, stream = 0, offset = 0 }
     }
 
     test "keyed random seed zero matches the Philox known answer" {
@@ -22,13 +23,46 @@ impl RandomKey {
     }
 
     pub fn with_stream(self: Self, stream: UInt32) -> Self {
-        .{ seed = self.seed, stream }
+        .{ seed = self.seed, stream, offset = self.offset }
+    }
+
+    /// Select an absolute sample position, preserving the seed and stream.
+    pub fn with_offset(self: Self, offset: UInt64) -> Self {
+        .{ seed = self.seed, stream = self.stream, offset }
+    }
+
+    test "relative random offsets preserve stream and reject wraparound" {
+        let root = RandomKey.from_seed(23).with_stream(7)
+        let window = root.with_offset(27)
+        let head = window.advanced(9).unwrap()
+        testing.assert_eq(head.uniform_block(0), root.with_offset(36).uniform_block(0), "nested sample offsets")?
+        testing.assert_eq(window.advanced(0).unwrap().uniform_block(0), window.uniform_block(0), "unchanged origin")?
+        testing.assert(window.advanced(UInt64.max - 27).is_some(), "last address")?
+        testing.assert(window.advanced(UInt64.max - 26).is_none(), "offset wrapped")?
+    }
+
+    /// Move relative to the current sample without wrapping the offset.
+    pub fn advanced(self: Self, samples: UInt64) -> Option[Self] {
+        if samples > UInt64.max - self.offset {
+            return .None
+        }
+        .Some(self.with_offset(self.offset + samples))
+    }
+
+    // Philox uses the full 64-bit block counter before it repeats.
+    fn position(self: Self, index: UInt64) -> UInt64 {
+        let blocks = self.offset / 4
+        if index > UInt64.max - blocks {
+            index - (UInt64.max - blocks) - 1
+        } else {
+            index + blocks
+        }
     }
 
     test "keyed random stream selection preserves both seed words and the original key" {
         let original = RandomKey.from_seed(81985529216486895)
         let selected = original.with_stream(324508639)
-        let (seed, stream) = original.parameters()
+        let (seed, stream, _) = original.parameters()
         testing.assert_eq(seed, UInt64(81985529216486895), "seed changed")?
         testing.assert_eq(stream, UInt32(0), "original stream changed")?
         let words = uniform_words(selected, 4294967296)
@@ -36,9 +70,60 @@ impl RandomKey {
         testing.assert_eq(words, expected, "high counter word or stream misplaced")
     }
 
-    internal fn parameters(self: Self) -> (UInt64, UInt32) {
-        (self.seed, self.stream)
+    /// Four consecutive Float32 draws. Block n starts at element 4*n of
+    /// the same key's row-major random_uniform sequence.
+    pub fn uniform_block(self: Self, block: UInt64) -> [Float32; 4] {
+        let first = self.raw_uniform(self.position(block))
+        let skip = self.offset % 4
+        if skip == 0 {
+            return first
+        }
+        shifted_samples(first, self.raw_uniform(next_block(self.position(block))), skip)
     }
+
+    fn raw_uniform(self: Self, block: UInt64) -> [Float32; 4] {
+        let words = uniform_words(self, block)
+        var samples: [Float32; 4] = mem.filled(0.0)
+        for i in UInt64(0)..4 {
+            samples[i] = uniform_value(words[i])
+        }
+        samples
+    }
+
+    test "keyed random blocks support out of order reads and high counter bits" {
+        let key = RandomKey.from_seed(81985529216486895).with_stream(324508639)
+        let second = key.uniform_block(1)
+        let first = key.uniform_block(0)
+        testing.assert_eq(second[0].to_bits(), UInt32(1058708537), "wrong block offset")?
+        testing.assert_eq(first[0].to_bits(), UInt32(1045853008), "key advanced")?
+        testing.assert_eq(key.uniform_block(1), second, "rereading a block changed the draws")?
+        let high = key.uniform_block(4294967296)
+        testing.assert_eq(high[3], Float32(UInt32(4017497992) >> 8) / 16777216.0, "high block word lost")?
+    }
+
+    internal fn parameters(self: Self) -> (UInt64, UInt32, UInt64) {
+        (self.seed, self.stream, self.offset)
+    }
+}
+
+fn next_block(block: UInt64) -> UInt64 {
+    if block == UInt64.max {
+        UInt64(0)
+    } else {
+        block + 1
+    }
+}
+
+fn shifted_samples(first: [Float32; 4], second: [Float32; 4], skip: UInt64) -> [Float32; 4] {
+    var samples: [Float32; 4] = mem.filled(0.0)
+    for i in UInt64(0)..4 {
+        samples[i] = if i + skip < 4 {
+            first[i + skip]
+        } else {
+            second[i + skip - 4]
+        }
+    }
+    samples
 }
 
 pub trait RandomDomain: AllocationDomain {
@@ -91,28 +176,81 @@ test "keyed random prefixes agree across shapes and partial blocks" {
     .Ok(())
 }
 
-// Philox4x32-10, with the 64-bit block in the two low counter words and
-// the stream in the next word. Products fit UInt64. The key schedule
-// explicitly keeps the low 32 bits of each addition.
+// Keep both halves of the product exact using only checked word arithmetic.
+// Each intermediate is bounded by 2^32 - 1. This also works on devices
+// without 64-bit integer support.
+fn multiply_words(left: UInt32, right: UInt32) -> [UInt32; 2] where carries() {
+    let a = left % 65536
+    let b = left / 65536
+    let c = right % 65536
+    let d = right / 65536
+    let low = a * c
+    let middle = b * c + low / 65536
+    let upper = a * d + middle % 65536
+    let high = b * d + middle / 65536 + upper / 65536
+    [low % 65536 + (upper % 65536) * 65536, high]
+}
+
+fn add_word(left: UInt32, right: UInt32) -> UInt32 where carries() {
+    let low = left % 65536 + right % 65536
+    let high = left / 65536 + right / 65536 + low / 65536
+    low % 65536 + (high % 65536) * 65536
+}
+
 fn uniform_words(key: RandomKey, block: UInt64) -> [UInt32; 4] {
     let mask = UInt64(4294967295)
-    var x0 = UInt32(block & mask)
-    var x1 = UInt32(block >> 32)
-    var x2 = key.stream
+    philox(UInt32(block & mask), UInt32(block >> 32), key.stream, UInt32(key.seed & mask), UInt32(key.seed >> 32))
+}
+
+// Philox4x32-10. The stream is the third counter word. CPU blocks and
+// indexed device draws use the same recurrence.
+fn philox(low: UInt32, high: UInt32, stream: UInt32, seed_low: UInt32, seed_high: UInt32) -> [UInt32; 4] where carries() {
+    var x0 = low
+    var x1 = high
+    var x2 = stream
     var x3 = UInt32(0)
-    var key0 = UInt32(key.seed & mask)
-    var key1 = UInt32(key.seed >> 32)
-    for _ in UInt64(0)..10 {
-        let p0 = UInt64(x0) * 3528531795
-        let p1 = UInt64(x2) * 3449720151
-        x0 = UInt32(p1 >> 32) ^ x1 ^ key0
-        x1 = UInt32(p1 & mask)
-        x2 = UInt32(p0 >> 32) ^ x3 ^ key1
-        x3 = UInt32(p0 & mask)
-        key0 = UInt32((UInt64(key0) + 2654435769) & mask)
-        key1 = UInt32((UInt64(key1) + 3144134277) & mask)
+    var key0 = seed_low
+    var key1 = seed_high
+    var round = UInt32(0)
+    while round < 10 {
+        let p0 = multiply_words(x0, 3528531795)
+        let p1 = multiply_words(x2, 3449720151)
+        x0 = p1[1] ^ x1 ^ key0
+        x1 = p1[0]
+        x2 = p0[1] ^ x3 ^ key1
+        x3 = p0[0]
+        key0 = add_word(key0, 2654435769)
+        key1 = add_word(key1, 3144134277)
+        round += 1
     }
     [x0, x1, x2, x3]
+}
+
+fn uniform_value(word: UInt32) -> Float32 where carries() {
+    Float32(word / 256) * 0.000000059604644775390625
+}
+
+// Add the lane and offset without losing carries across a 32-bit boundary.
+// The block number is floor((offset + index) / 4), even at UInt64.max.
+internal fn indexed_draw(index: UInt32, seed_low: UInt32, seed_high: UInt32, stream: UInt32, offset_low: UInt32, offset_high: UInt32, threshold: UInt32, multiplier: UInt32) -> UInt32 where carries() {
+    let lane = offset_low % 4 + index % 4
+    let first = offset_low / 4 + index / 4 + lane / 4
+    let low = add_word(first, (offset_high % 4) * 1073741824)
+    let high = if low < first {
+        offset_high / 4 + 1
+    } else {
+        offset_high / 4
+    }
+    let words = philox(low, high, stream, seed_low, seed_high)
+    let word = words[UInt64(lane % 4)]
+    if multiplier == 0 {
+        return uniform_value(word).to_bits()
+    }
+    if word / 256 < threshold {
+        UInt32(0)
+    } else {
+        multiplier
+    }
 }
 
 impl[A: Allocator] RandomDomain for A {
@@ -123,7 +261,7 @@ impl[A: Allocator] RandomDomain for A {
         var values: mem.Vec[Float32, A] = allocate_in(self, count)?
         var index = UInt64(0)
         while index < count {
-            let words = uniform_words(key, index / 4)
+            let samples = key.uniform_block(index / 4)
             let remaining = count - index
             let lanes = if remaining < 4 {
                 remaining
@@ -131,11 +269,528 @@ impl[A: Allocator] RandomDomain for A {
                 4
             }
             for lane in UInt64(0)..lanes {
-                let sample = Float32(words[lane] >> 8) * 0.000000059604644775390625
-                &values.push(sample).unwrap()
+                &values.push(samples[lane]).unwrap()
             }
             index += lanes
         }
         .Ok(.{ values })
     }
+}
+
+/// Inverted dropout. A disabled rule is the identity in both directions.
+@(opaque, copyable, derive(Release))
+struct Dropout {
+    probability: Float32,
+}
+
+fn dropout_multiplier(draw: Float32, probability: Float32) -> Float32 {
+    if draw < probability {
+        0.0
+    } else {
+        1.0 / (1.0 - probability)
+    }
+}
+
+impl Dropout {
+    /// Validate even in evaluation mode, where all values pass unchanged.
+    pub fn new(probability: Float32, training: Bool = true) -> Option[Self] {
+        if !(probability >= 0.0 && probability < 1.0) {
+            return .None
+        }
+        .Some(
+            .{
+                probability = if training {
+                    probability
+                } else {
+                    0.0
+                },
+            },
+        )
+    }
+
+    pub fn enabled(self: Self) -> Bool {
+        self.probability > 0.0
+    }
+
+    // Uniform draws are exact multiples of 2^-24. Compare their integer
+    // numerators against ceil(probability * 2^24), including subnormals.
+    internal fn mask_parameters(self: Self) -> (UInt32, UInt32) {
+        let bits = self.probability.to_bits()
+        let exponent = (bits >> 23) & 255
+        let threshold = if self.probability == 0.0 {
+            UInt32(0)
+        } else if exponent <= 102 {
+            UInt32(1)
+        } else {
+            let shift = 126 - exponent
+            let significand = (bits & 8388607) | 8388608
+            (significand + ((UInt32(1) << shift) - 1)) >> shift
+        }
+        (threshold, dropout_multiplier(1.0, self.probability).to_bits())
+    }
+
+    test "dropout mask threshold rounds toward the next representable draw" {
+        let probabilities = [Float32(0.0), Float32.from_bits(1), Float32.from_bits(864026624), Float32.from_bits(864026625), Float32(0.2), Float32.from_bits(1065353215)]
+        let expected = [UInt32(0), 1, 1, 2, 3355444, 16777215]
+        for i in UInt64(0)..expected.length() {
+            let rule = Dropout.new(probabilities[i]).unwrap()
+            let (threshold, multiplier) = rule.mask_parameters()
+            testing.assert_eq(threshold, expected[i], "integer threshold")?
+            testing.assert_eq(multiplier, dropout_multiplier(1.0, probabilities[i]).to_bits(), "inverted scale bits")?
+        }
+    }
+
+    pub fn mask[let rank: UInt64](self: Self, key: RandomKey, shape: [UInt64; rank]) -> Result[Option[Tensor[Float32, rank, Cpu[mem.SystemAllocator]]], CpuError] {
+        self.mask_in(mem.system(), key, shape)
+    }
+
+    /// Reuse the draw buffer as the multiplier mask for both passes.
+    /// None means pass the input through without allocating a result.
+    pub fn mask_in[A: Allocator, let rank: UInt64](self: Self, allocator: A, key: RandomKey, shape: [UInt64; rank]) -> Result[Option[Tensor[Float32, rank, Cpu[A]]], CpuError] where carries(.Ok: allocator) {
+        if !self.enabled() {
+            return .Ok(.None)
+        }
+        var mask = random_uniform_in(allocator, key, shape)?
+        for i in UInt64(0)..mask.data.values.length() {
+            mask.data.values[i] = dropout_multiplier(mask.data.values[i], self.probability)
+        }
+        .Ok(.Some(mask))
+    }
+}
+
+/// Zip either preactivations or incoming derivatives with the same mask.
+pub fn apply_dropout(value: Float32, multiplier: Float32) -> Float32 where carries() {
+    value * multiplier
+}
+
+test "dropout validates rates and bypasses storage in evaluation and at zero" {
+    for invalid in [Float32(-0.1), 1.0, 2.0, Float32.from_bits(2143289344), Float32.from_bits(2139095040)] {
+        testing.assert(Dropout.new(invalid).is_none() && Dropout.new(invalid, training: false).is_none(), "invalid rate")?
+    }
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    for rule in [Dropout.new(0.0).unwrap(), Dropout.new(0.2, training: false).unwrap()] {
+        defer let result = rule.mask_in(allocator.handle(), RandomKey.from_seed(42), [UInt64(7)]).unwrap()
+        testing.assert(result.is_none(), "identity created a mask")?
+    }
+    testing.assert_eq(allocator.attempts(), UInt64(0), "identity allocated")
+}
+
+test "dropout replays a partial Philox block and scales both passes" {
+    let rule = Dropout.new(0.5).unwrap()
+    let key = RandomKey.from_seed(0)
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let mask = rule.mask_in(allocator.handle(), key, [UInt64(7)]).unwrap().unwrap()
+    testing.assert_eq(allocator.attempts(), UInt64(1), "mask must reuse the draw storage")?
+    let expected = [Float32(0.0), 2.0, 2.0, 2.0, 2.0, 0.0, 2.0]
+    testing.assert_eq(mask.values(), expected.as_slice(), "known Philox draws")?
+    defer let replay = rule.mask(key, [UInt64(1), 7]).unwrap().unwrap()
+    testing.assert_eq(replay.values(), expected.as_slice(), "replay depends on rank")?
+    let input = [Float32(1.0), -2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    defer let values = from_slice_in(mem.system(), input.as_slice(), [UInt64(1), 7]).unwrap()
+    defer let output = values.zip_with(replay, apply_dropout).unwrap()
+    testing.assert_eq(output.values(), [Float32(0.0), -4.0, 6.0, 8.0, 10.0, 0.0, 14.0].as_slice(), "inverted scale")?
+    testing.assert_eq(dropout_multiplier(0.2, 0.2), Float32(1.25), "threshold equality")?
+    testing.assert_eq(dropout_multiplier(0.19, 0.2), Float32(0.0), "below threshold")
+}
+
+test "dropout mask checks extents before allocation and propagates refusal" {
+    let key = RandomKey.from_seed(42)
+    let rule = Dropout.new(0.2).unwrap()
+    defer let allocator = testing.TestAllocator.open(mem.system(), fail_at: .Some(1)).unwrap()
+    match rule.mask_in(allocator.handle(), key, [UInt64.max, 2]) {
+        Err(Shape) => (),
+        Err(_) => return testing.assert(false, "wrong shape refusal"),
+        Ok(mask) => {
+            mask.release()
+            return testing.assert(false, "overflow accepted")
+        },
+    }
+    match rule.mask_in(allocator.handle(), key, [UInt64(2)]) {
+        Err(Allocation(_)) => (),
+        Err(_) => return testing.assert(false, "wrong allocation refusal"),
+        Ok(mask) => {
+            mask.release()
+            return testing.assert(false, "ignored allocation refusal")
+        },
+    }
+    testing.assert_eq(allocator.outstanding(), UInt64(0), "refusal leaked a mask")?
+    defer let empty = rule.mask(key, [UInt64.max, 2, 0]).unwrap().unwrap()
+    testing.assert_eq(empty.values().length(), UInt64(0), "empty mask")
+}
+
+/// Choose a symmetric uniform or zero-mean normal distribution for
+/// fan-scaled weights. Fan counts describe the logical linear operation.
+@(copyable)
+pub enum WeightDistribution {
+    Uniform,
+    Normal,
+}
+
+@(opaque, copyable)
+struct Initializer {
+    distribution: WeightDistribution,
+    scale: Float32,
+}
+
+impl Initializer {
+    /// Scale a draw from [-1, 1) by bound. Zero gives a constant zero matrix.
+    pub fn uniform(bound: Float32) -> Option[Self] {
+        if !bound.is_finite() || bound < 0.0 {
+            return .None
+        }
+        .Some(.{ distribution = .Uniform, scale = bound })
+    }
+
+    test "keyed random uniform initializer preserves scaled Philox prefixes" {
+        let key = RandomKey.from_seed(42).with_stream(11)
+        let weights = Initializer.uniform(0.25).unwrap().matrix[3, 5](key)
+        defer let draws = random_uniform(key, [UInt64(15)]).unwrap()
+        for i in UInt64(0)..15 {
+            let expected = draws.values()[i] * 0.5 - 0.25
+            testing.assert_eq(weights[i / 5][i % 5].to_bits(), expected.to_bits(), "row-major sample")?
+        }
+        testing.assert(Initializer.uniform(-0.1).is_none(), "negative bound")?
+        testing.assert(Initializer.uniform(Float32.from_bits(2139095040)).is_none(), "infinite bound")?
+    }
+
+    /// Box-Muller using a radial draw in (0, 1). Its smallest value
+    /// is 2^-33, so the maximum radius is sqrt(66 ln 2).
+    pub fn normal(deviation: Float32) -> Option[Self] {
+        let maximum = Float64(Float32.from_bits(2139095039))
+        if !(deviation >= 0.0 && Float64(deviation) * (Float64.ln(2.0) * 66.0).sqrt() <= maximum) {
+            return .None
+        }
+        .Some(.{ distribution = .Normal, scale = deviation })
+    }
+
+    test "keyed random normal initializer matches independent Box Muller pairs" {
+        let key = RandomKey.from_seed(0)
+        let values = Initializer.normal(1.0).unwrap().matrix[2, 2](key)
+        let expected = [Float64(0.9911376792540323), -0.9246625883905122, -0.6176089598118041, -0.48206858703542393]
+        for i in UInt64(0)..4 {
+            testing.assert((Float64(values[i / 2][i % 2]) - expected[i]).abs() < 0.0000001, "normal pair")?
+        }
+        testing.assert(Initializer.normal(-1.0).is_none(), "negative deviation")?
+        testing.assert(Initializer.normal(Float32.from_bits(2143289344)).is_none(), "NaN deviation")?
+        testing.assert(Initializer.normal(Float32.from_bits(2139095039)).is_none(), "overflowing tail")?
+    }
+
+    fn variance(distribution: WeightDistribution, value: Float64) -> Self {
+        let scale = match read distribution {
+            Uniform => (value * 3.0).sqrt(),
+            Normal => value.sqrt(),
+        }
+        .{ distribution, scale = Float32(scale) }
+    }
+
+    /// Variance 2 / (fan_in + fan_out).
+    pub fn xavier(fan_in: UInt64, fan_out: UInt64, distribution: WeightDistribution) -> Option[Self] {
+        if fan_in == 0 || fan_out == 0 {
+            return .None
+        }
+        .Some(Initializer.variance(distribution, 2.0 / (Float64(fan_in) + Float64(fan_out))))
+    }
+
+    test "keyed random Xavier uses both fans without overflowing their sum" {
+        let key = RandomKey.from_seed(3)
+        let uniform = Initializer.xavier(2, 4, .Uniform).unwrap()
+        let normal = Initializer.xavier(3, 5, .Normal).unwrap()
+        testing.assert_eq(uniform.matrix[4, 2](key), Initializer.uniform(1.0).unwrap().matrix[4, 2](key), "uniform bound")?
+        testing.assert_eq(normal.matrix[5, 3](key), Initializer.normal(0.5).unwrap().matrix[5, 3](key), "normal deviation")?
+        testing.assert(Initializer.xavier(0, 1, .Uniform).is_none() && Initializer.xavier(1, 0, .Normal).is_none(), "empty fan")?
+        testing.assert(Initializer.xavier(UInt64.max, UInt64.max, .Normal).unwrap().scale > 0.0, "fan sum overflow")?
+    }
+
+    /// ReLU weights with variance 2 / fan_in.
+    pub fn kaiming(fan_in: UInt64, distribution: WeightDistribution) -> Option[Self] {
+        if fan_in == 0 {
+            return .None
+        }
+        .Some(Initializer.variance(distribution, 2.0 / Float64(fan_in)))
+    }
+
+    test "keyed random Kaiming scales a rectangular classifier by input width" {
+        let key = RandomKey.from_seed(9)
+        let uniform = Initializer.kaiming(6, .Uniform).unwrap()
+        let normal = Initializer.kaiming(8, .Normal).unwrap()
+        let weights = uniform.matrix[3, 6](key)
+        let input = [[Float32(1.0), 0.0, 0.0, 0.0, 0.0, 0.0]]
+        let scores = fixed_linear(input, weights)
+        let expected = Initializer.uniform(1.0).unwrap().matrix[3, 6](key)
+        for i in UInt64(0)..3 {
+            testing.assert_eq(scores[0][i], expected[i][0], "input fan or layout")?
+        }
+        testing.assert_eq(normal.matrix[3, 8](key), Initializer.normal(0.5).unwrap().matrix[3, 8](key), "ReLU deviation")?
+        testing.assert(Initializer.kaiming(0, .Uniform).is_none(), "empty fan")?
+    }
+
+    fn block(self: Self, key: RandomKey, index: UInt64) -> [Float32; 4] {
+        // Shift after transforming complete blocks so an odd offset keeps
+        // the original Box-Muller pairs.
+        let at = key.position(index)
+        let first = self.raw_block(key, at)
+        let skip = key.offset % 4
+        if skip == 0 {
+            return first
+        }
+        shifted_samples(first, self.raw_block(key, next_block(at)), skip)
+    }
+
+    fn raw_block(self: Self, key: RandomKey, index: UInt64) -> [Float32; 4] {
+        var result: [Float32; 4] = mem.filled(0.0)
+        if self.scale == 0.0 {
+            return result
+        }
+        match read self.distribution {
+            Uniform => {
+                let draws = key.raw_uniform(index)
+                for i in UInt64(0)..4 {
+                    result[i] = (draws[i] * 2.0 - 1.0) * self.scale
+                }
+            },
+            Normal => {
+                let words = uniform_words(key, index)
+                for i in [UInt64(0), 2] {
+                    let u = (Float64(words[i]) + 0.5) / 4294967296.0
+                    let angle = Float64(words[i + 1]) * 6.283185307179586 / 4294967296.0
+                    let radius = Float64(self.scale) * (u.ln() * -2.0).sqrt()
+                    result[i] = Float32(radius * angle.cos())
+                    result[i + 1] = Float32(radius * angle.sin())
+                }
+            },
+        }
+        result
+    }
+
+    /// Fill fixed CPU storage without allocating an intermediate tensor.
+    pub fn matrix[let rows: UInt64, let columns: UInt64](self: Self, key: RandomKey) -> [[Float32; columns]; rows] {
+        let zero: [Float32; columns] = mem.filled(0.0)
+        var output: [[Float32; columns]; rows] = mem.filled(zero)
+        var samples: [Float32; 4] = mem.filled(0.0)
+        for row in UInt64(0)..rows {
+            for column in UInt64(0)..columns {
+                let index = row * columns + column
+                if index % 4 == 0 {
+                    samples = self.block(key, index / 4)
+                }
+                output[row][column] = samples[index % 4]
+            }
+        }
+        output
+    }
+
+    test "keyed random fixed initialization spans rows and separates streams" {
+        let init = Initializer.normal(0.5).unwrap()
+        let key = RandomKey.from_seed(123)
+        let a = init.matrix[2, 3](key)
+        let b = init.matrix[1, 7](key)
+        testing.assert_eq(a[1][1], b[0][4], "changed prefix")?
+        testing.assert(a[0][0] != init.matrix[2, 3](key.with_stream(1))[0][0], "ignored stream")?
+        testing.assert_eq(init.matrix[0, 2](key).length(), UInt64(0), "empty matrix")?
+        testing.assert_eq(Initializer.uniform(0.0).unwrap().matrix[1, 1](key)[0][0].to_bits(), UInt32(0), "zero scale")?
+    }
+
+    /// Allocate an owned row-major sample vector for a checked tensor shape.
+    /// A parameter registry can move it directly to its authoritative storage.
+    pub fn sample_values_in[A: Allocator, let rank: UInt64](self: Self, allocator: A, key: RandomKey, shape: [UInt64; rank]) -> Result[mem.Vec[Float32, A], CpuError] where carries(.Ok: allocator) {
+        let count = float_count(shape) else {
+            return .Err(.Shape)
+        }
+        var values: mem.Vec[Float32, A] = allocate_in(allocator, count)?
+        var i = UInt64(0)
+        while i < count {
+            let draws = self.block(key, i / 4)
+            for lane in UInt64(0)..4 {
+                if i + lane < count {
+                    &values.push(draws[lane]).unwrap()
+                }
+            }
+            i += 4
+        }
+        .Ok(values)
+    }
+
+    /// Allocate a row-major CPU tensor with the same sequence as matrix.
+    pub fn samples_in[A: Allocator, let rank: UInt64](self: Self, allocator: A, key: RandomKey, shape: [UInt64; rank]) -> Result[Tensor[Float32, rank, Cpu[A]], CpuError] where carries(.Ok: allocator) {
+        let values = self.sample_values_in(allocator, key, shape)?
+        let storage: Cpu[A] = .{ values }
+        Tensor.from_storage(storage, shape)
+    }
+
+    test "keyed random allocated initialization checks extent and matches fixed storage" {
+        defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+        let init = Initializer.normal(1.0).unwrap()
+        let key = RandomKey.from_seed(7)
+        match init.samples_in(allocator.handle(), key, [UInt64.max]) {
+            Err(Shape) => (),
+            Err(_) => return testing.assert(false, "wrong error"),
+            Ok(unexpected) => {
+                unexpected.release()
+                return testing.assert(false, "invalid shape")
+            },
+        }
+        testing.assert_eq(allocator.attempts(), UInt64(0), "allocated before shape check")?
+        defer let values = init.samples_in(allocator.handle(), key, [UInt64(1), 7]).unwrap()
+        let fixed = init.matrix[1, 7](key)
+        testing.assert_eq(values.values(), fixed[0].as_slice(), "partial block")?
+        testing.assert_eq(allocator.outstanding(), UInt64(1), "extra buffer")?
+        values.release()
+        testing.assert_eq(allocator.outstanding(), UInt64(0), "leaked samples")?
+    }
+}
+
+/// Sample a class from the greatest k finite logits using a uniform draw in
+/// [0, 1). Apply temperature before retaining the shortest ranked prefix
+/// covering top_p of the selected mass. The draw is relative to that prefix.
+/// Use small fixed k for allocation-free decoding. Ties follow top_k.
+pub fn sample_top_k[let k: UInt64](logits: mem.Slice[Float32], draw: Float32, temperature: Float32, top_p: Float32) -> Option[UInt64] {
+    sample_top_k_bounded[k](logits, draw, temperature, top_p, k)
+}
+
+/// As sample_top_k with a runtime candidate count and a fixed storage bound.
+/// Reject zero or a count exceeding capacity or the number of classes.
+pub fn sample_top_k_bounded[let capacity: UInt64](logits: mem.Slice[Float32], draw: Float32, temperature: Float32, top_p: Float32, k: UInt64) -> Option[UInt64] {
+    if k == 0 || k > capacity || k > logits.length() || !(draw >= 0.0 && draw < 1.0) || !temperature.is_finite() || temperature <= 0.0 || !(top_p > 0.0 && top_p <= 1.0) {
+        return .None
+    }
+    var ids: [UInt64; capacity] = mem.filled(0)
+    for i in UInt64(0)..logits.length() {
+        if !logits[i].is_finite() {
+            return .None
+        }
+        var slot = if i < k {
+            i
+        } else {
+            k
+        }
+        while slot > 0 && top_k_precedes((logits[i], i), (logits[ids[slot - 1]], ids[slot - 1])) {
+            if slot < k {
+                ids[slot] = ids[slot - 1]
+            }
+            slot -= 1
+        }
+        if slot < k {
+            ids[slot] = i
+        }
+    }
+    if k == 1 {
+        return .Some(ids[0])
+    }
+    var cumulative: [Float64; capacity] = mem.filled(0.0)
+    var total = Float64(0.0)
+    for i in UInt64(0)..k {
+        let gap = Float64(logits[ids[i]]) - Float64(logits[ids[0]])
+        total += (gap / Float64(temperature)).exp()
+        cumulative[i] = total
+    }
+    let cutoff = Float64(top_p) * total
+    for i in UInt64(0)..k {
+        if cumulative[i] >= cutoff {
+            total = cumulative[i]
+            break
+        }
+    }
+    let target = Float64(draw) * total
+    for i in UInt64(0)..k {
+        if target < cumulative[i] {
+            return .Some(ids[i])
+        }
+    }
+    .None
+}
+
+test "categorical sampling bounds a runtime choice before truncating mass" {
+    let scores = [Float32(1.0), 1.0, 1.0, 1.0]
+    testing.assert_eq(sample_top_k_bounded[8](scores.as_slice(), 0.9, 1.0, 0.5, k: 2).unwrap(), UInt64(0), "cutoff included discarded candidates")?
+    testing.assert_eq(sample_top_k_bounded[8](scores.as_slice(), 0.9, 1.0, 0.5, k: 4).unwrap(), UInt64(1), "cutoff ignored the runtime count")?
+    testing.assert(sample_top_k_bounded[2](scores.as_slice(), 0.1, 1.0, 1.0, k: 3).is_none(), "exceeded capacity")?
+    testing.assert(sample_top_k_bounded[8](scores.as_slice(), 0.1, 1.0, 1.0, k: 5).is_none(), "exceeded logits")?
+    testing.assert(sample_top_k_bounded[8](scores.as_slice(), 0.1, 1.0, 1.0, k: 0).is_none(), "empty selection")?
+}
+
+test "categorical sampling ranks ties and renormalizes the nucleus" {
+    let logits = [Float32(0.0), 1000.0, 1000.0, 1000.0, 1000.0]
+    testing.assert_eq(sample_top_k[3](logits.as_slice(), 0.99, 1.0, 1.0).unwrap(), UInt64(3), "top k boundary")?
+    testing.assert_eq(sample_top_k[4](logits.as_slice(), 0.5, temperature: 1.0, top_p: 0.5).unwrap(), UInt64(2), "half-open interval")?
+    testing.assert_eq(sample_top_k[4](logits.as_slice(), 0.99, temperature: 1.0, top_p: 0.25).unwrap(), UInt64(1), "exact cutoff")?
+    let pair = [Float32(0.0), 2.0]
+    testing.assert_eq(sample_top_k[2](pair.as_slice(), 0.8, 1.0, 1.0).unwrap(), UInt64(1), "unit temperature")?
+    testing.assert_eq(sample_top_k[2](pair.as_slice(), 0.8, temperature: 2.0, top_p: 1.0).unwrap(), UInt64(0), "higher temperature")?
+}
+
+test "categorical sampling rejects invalid distributions and draws" {
+    let pair = [Float32(0.0), 1.0]
+    let invalid = Float32.from_bits(2143289344)
+    testing.assert(sample_top_k[3](pair.as_slice(), 0.0, 1.0, 1.0).is_none(), "too many classes")?
+    testing.assert(sample_top_k[1]([Float32(1.0), invalid].as_slice(), 0.0, 1.0, 1.0).is_none(), "invalid competitor")?
+    testing.assert(sample_top_k[1](pair.as_slice(), 1.0, 1.0, 1.0).is_none(), "exclusive upper bound")?
+    testing.assert(sample_top_k[2](pair.as_slice(), invalid, 1.0, 1.0).is_none(), "invalid draw")?
+    testing.assert(sample_top_k[2](pair.as_slice(), 0.5, temperature: 0.0, top_p: 1.0).is_none(), "zero temperature")?
+    testing.assert(sample_top_k[2](pair.as_slice(), 0.5, temperature: 1.0, top_p: 0.0).is_none(), "empty nucleus")?
+}
+
+test "keyed random offsets select absolute lanes across blocks and streams" {
+    let key = RandomKey.from_seed(81985529216486895)
+    let stream = key.with_stream(324508639)
+    let reference = [UInt32(1045853008), 1055338528, 1043681144, 1030850080, 1058708537, 1064168637, 1046623888, 1028773840]
+    for offset in UInt64(0)..5 {
+        let shifted = key.with_offset(17).with_offset(offset).with_stream(324508639)
+        let block = shifted.uniform_block(0)
+        for lane in UInt64(0)..4 {
+            testing.assert_eq(block[lane].to_bits(), reference[offset + lane], "offset or stream replaced the other")?
+        }
+    }
+    let high = stream.with_offset(17179869183).uniform_block(1)
+    testing.assert_eq(high[0], stream.uniform_block(4294967296)[3], "lost high counter word")?
+    let last = stream.with_offset(UInt64.max).uniform_block(0)
+    testing.assert_eq(last[1], stream.uniform_block(4611686018427387904)[0], "draw addition wrapped too early")?
+    testing.assert_eq(stream.with_offset(4).uniform_block(UInt64.max), stream.uniform_block(0), "block carry")?
+}
+
+test "keyed random offsets preserve both initializer distributions" {
+    let key = RandomKey.from_seed(42)
+    for initializer in [Initializer.uniform(0.25).unwrap(), Initializer.normal(0.02).unwrap()] {
+        let full = initializer.matrix[1, 15](key)
+        for start in UInt64(0)..9 {
+            let part = initializer.matrix[1, 7](key.with_offset(start))
+            for lane in UInt64(0)..7 {
+                testing.assert_eq(part[0][lane], full[0][start + lane], "changed sample pairing")?
+            }
+        }
+    }
+}
+
+test "dropout offsets replay uneven partitions of the physical batch" {
+    let key = RandomKey.from_seed(71).with_stream(9)
+    let rule = Dropout.new(0.2).unwrap()
+    defer let full = rule.mask(key, [UInt64(7), 5]).unwrap().unwrap()
+    var start = UInt64(0)
+    for rows in [UInt64(1), 2, 3, 1] {
+        defer let part = rule.mask(key.with_offset(start), [rows, UInt64(5)]).unwrap().unwrap()
+        testing.assert_eq(part.values(), full.values().subspan(start, rows * 5).unwrap(), "microbatch restarted the mask")?
+        start += rows * 5
+    }
+}
+
+/// Advance a recorded dropout site's key by independent sample windows.
+pub fn dropout_window_key(key: RandomKey, shape: [UInt64; 2], physical: UInt64, offset: UInt64) -> Option[RandomKey] {
+    let count = element_count(shape)?
+    if physical == 0 || count % physical != 0 {
+        return .None
+    }
+    let stride = count / physical
+    if stride != 0 && offset > UInt64.max / stride {
+        return .None
+    }
+    key.advanced(offset * stride)
+}
+
+test "recorded dropout validates physical geometry even at its first window" {
+    let key = RandomKey.from_seed(42).with_stream(3).with_offset(7)
+    testing.assert(dropout_window_key(key, [UInt64(2), 3], physical: 0, offset: 0).is_none(), "zero physical batch accepted")?
+    testing.assert(dropout_window_key(key, [UInt64(2), 3], physical: 4, offset: 0).is_none(), "nonintegral first stride accepted")?
+    testing.assert(dropout_window_key(key, [UInt64.max, 2], physical: 1, offset: 0).is_none(), "shape overflow accepted at first window")?
+    testing.assert_eq(dropout_window_key(key, [UInt64(2), 3], physical: 2, offset: 0).unwrap().uniform_block(0), key.uniform_block(0), "first window changed")?
+    testing.assert_eq(dropout_window_key(key, [UInt64(2), 3], physical: 2, offset: 4).unwrap().uniform_block(0), key.advanced(12).unwrap().uniform_block(0), "logical dropout address changed")?
+    testing.assert(dropout_window_key(key, [UInt64(2), 3], physical: 2, offset: UInt64.max).is_none(), "offset overflow accepted")
 }

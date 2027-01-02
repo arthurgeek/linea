@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+ --> tests/tensor/nn_scope_reuse.lin:6:24
+  |
+6 |     defer var second = &scope.record()
+  |                        ^^^^^^^^^^^^^^^ keep this place available until the last use of its observation
+7 |     let value = &first.input([Float32(1.0)].as_slice(), []).unwrap()
+  |                  ----- the observation is still used here

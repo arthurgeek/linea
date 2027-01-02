@@ -281,7 +281,9 @@ pub const Mutation = enum {
             // its body used, so the deletion is reported a second time as a
             // declaration or imported module nothing names.
             .dropped_implementation => &.{ "N-Unused", "M-Unused" },
-            .dropped_component_implementation,
+            // The same implementation may also answer handwritten type
+            // selections and calls outside the generated implementation.
+            .dropped_component_implementation => &.{ "T-Impl", "T-UnknownOperation" },
             .opened_component_requirement_argument,
             .dropped_derive_bound,
             .dropped_template_member_bound,

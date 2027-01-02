@@ -356,13 +356,30 @@ pub const Environment = struct {
 };
 
 /// A deadline catches a hang, never a slow run, because a timing assertion
-/// inside the suite fails on a busy machine. The slowest transcript,
-/// `linea test std`, takes 18 s on an idle machine and was seen past 60 s at a
-/// load average of 43, beside the corpus walk and other builds. Ten minutes is
-/// ten times that; a case that truly hangs costs ten minutes to report. A
-/// transcript that waits on something, such as a server binding its port,
+/// inside the suite fails on a busy machine. Ten minutes is ten times the
+/// historical loaded run below. A transcript that waits on something, such
+/// as a server binding its port,
 /// bounds that wait itself and fails in seconds.
 pub const default_timeout_seconds = 600;
+
+/// A transcript compiling several large programs may reserve a worker phase
+/// of its own. Keep ordinary command deadlines and parallelism independent.
+pub fn exclusive(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "Exclusive transcript.\n");
+}
+
+pub fn deadlineSeconds(text: []const u8) u32 {
+    // The library transcript compiles disjoint sets of roots serially.
+    // Its budget is independent of the ten-minute ordinary command limit.
+    return if (exclusive(text)) 10800 else default_timeout_seconds;
+}
+
+test "exclusive transcripts reserve a separate phase and a bounded deadline" {
+    const testing = std.testing;
+    try testing.expect(exclusive("Exclusive transcript.\n  $ echo yes\n"));
+    try testing.expectEqual(@as(u32, 10800), deadlineSeconds("Exclusive transcript.\n"));
+    try testing.expectEqual(default_timeout_seconds, deadlineSeconds("A note.\nExclusive transcript.\n"));
+}
 
 /// The longest a transcript has been seen to take on a loaded machine.
 const slowest_loaded_seconds = 60;

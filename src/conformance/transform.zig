@@ -2616,7 +2616,7 @@ fn typedRewriteFixture(gpa: std.mem.Allocator, entry: []const u8, files: []const
             .source = relocation_mod.Mark.of(&library.sources.program.ast),
             .destination = relocation_mod.Mark.of(&program.ast),
         };
-        const answer = try @import("../sema/typecheck.zig").typecheckWithPrefix(gpa, &expanded, &resolution, &sink, &library.checked, relocation, false);
+        const answer = try @import("../sema/typecheck.zig").typecheckWithPrefix(gpa, gpa, &expanded, &resolution, &sink, &library.checked, relocation, false);
         type_arena = answer.arena;
         break :continued answer.typing;
     } else try typecheck(gpa, &expanded, &resolution, &sink);
@@ -2658,7 +2658,7 @@ test "transform typed fixture reuse preserves full diagnostics fallback shadows 
         .{ .text = "fn main() -> UInt8 { let = ; 0 }", .rejected = true, .loading_error = true },
         .{ .text = "fn main() -> UInt8 { true }", .rejected = true, .reused = true },
         .{ .text = "import std.uuid\nfn main() -> UInt8 { let _value: uuid.Missing = 0; 0 }", .rejected = true, .reused = false },
-        .{ .text = "fn main() -> UInt8 { let identity = |value: UInt8| value; identity(0) }", .reused = false },
+        .{ .text = "fn main() -> UInt8 { let identity = |value: UInt8| value; identity(0) }", .reused = true },
         .{ .text = "import std.env as process\nfn main() -> UInt8 { let given = process.args(); let process = given.count(); if process > 0 { 0 } else { 1 } }", .reused = true },
         .{ .text = "@derive(Equatable)\nstruct Pair { value: UInt8 }\nfn main() -> UInt8 { let pair: Pair = .{ value = 1 }; if pair == pair { 0 } else { 1 } }", .reused = true },
     };
@@ -2692,7 +2692,7 @@ test "transform typed fixture reuse preserves full diagnostics fallback shadows 
 /// The local tree already holds the application's syntax. Do not build a
 /// library-prefix candidate for source the canonical preflight refuses.
 fn postfixFixturePrefix(program: *const Program) ?*const loader.CheckedLibrary {
-    if (!resolve_mod.applicationMayResume(program)) return null;
+    if (!resolve_mod.applicationMayResume(program) or !loader.shareLibraryInWalk(program)) return null;
     return test_library.get();
 }
 

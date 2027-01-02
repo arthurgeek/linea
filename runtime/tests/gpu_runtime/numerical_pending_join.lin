@@ -20,9 +20,9 @@ fn run(device: gpu.Device, count: UInt64) -> Result[Bool, gpu.GpuError] {
     let right_values = [Float32(5.0), 6.0, 7.0]
     let left = left_arena.handle().upload(left_values.as_slice().subspan(0, count).unwrap(), [count])?
     let right = right_arena.handle().upload(right_values.as_slice().subspan(0, count).unwrap(), [count])?
-    defer let first = gpu.submit_map(left, shift)?.then_map(shift)?
-    let second = gpu.submit_map(right, shift)?.then_map(encode)?
-    let pending = gpu.zip_pending(first, second, join)?
+    defer let first = gpu.submit_map(left, shift)?.map(shift)?
+    let second = gpu.submit_map(right, shift)?.map(encode)?
+    let pending = first.zip(second, join)?
     let result = pending.wait()?
     &right_arena.reset()?
     defer let output = gpu.download(result)?
@@ -40,9 +40,9 @@ fn product(device: gpu.Device, compiled: Bool) -> Result[Bool, gpu.GpuError] {
     defer let first = gpu.submit_map(left, shift)?
     let second = gpu.submit_map(right, shift)?
     let pending = if compiled {
-        gpu.matmul_pending_compiled(first, second, plan)?
+        first.matmul_compiled(second, plan)?
     } else {
-        gpu.matmul_pending(first, second, encode)?
+        first.matmul_map(second, encode)?
     }
     let result = pending.wait()?
     &right_arena.reset()?
@@ -59,7 +59,7 @@ fn incompatible_shapes(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     defer let first = gpu.submit_map(left, shift)?
     let second = gpu.submit_map(right, encode)?
     .Ok(
-        match gpu.zip_pending(first, second, join) {
+        match first.zip(second, join) {
             Err(error) => match error {
                 Shape => true,
                 _ => false,
@@ -91,9 +91,9 @@ fn deferred_branches(device: gpu.Device, count: UInt64) -> Result[Bool, gpu.GpuE
     let right_values = [Float32(5.0), 6.0, 7.0]
     let left = left_arena.handle().upload(left_values.as_slice().subspan(0, count).unwrap(), [count])?
     let right = right_arena.handle().upload(right_values.as_slice().subspan(0, count).unwrap(), [count])?
-    defer let first = gpu.prepare_map(left, shift)?.then_map(shift)?
-    let second = gpu.prepare_map(right, shift)?.then_map(encode)?
-    defer let graph = gpu.zip_deferred(first, second, join)?.then_map(half)?
+    defer let first = gpu.prepare_map(left, shift)?.map(shift)?
+    let second = gpu.prepare_map(right, shift)?.map(encode)?
+    defer let graph = gpu.zip_deferred(first, second, join)?.map(half)?
     let third = gpu.prepare_map(right, encode)?
     let merged = gpu.zip_deferred(graph, third, smaller)?
     defer let pending = merged.submit()?

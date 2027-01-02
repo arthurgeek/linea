@@ -1,0 +1,337 @@
+// Mean categorical loss and its explicit gradient with respect to the logits.
+import std.mem
+import std.task
+import std.testing
+
+struct CrossEntropy[let rows: UInt64, let classes: UInt64] {
+    mean: Float32,
+    gradient: [[Float32; classes]; rows],
+}
+
+// A single strided class line. Keep the competing mass in Float64 for both
+// fixed batches and the gradient tape. The target never subtracts one from
+// a rounded probability.
+@(copyable, derive(Release))
+struct ClassLine {
+    maximum: Float64,
+    target_score: Float64,
+    loss: Float64,
+}
+
+// Keep tiny losses unscaled. Only a huge Float64 gap or sum requires
+// changing units. A masked target stays infinite across subsequent lines.
+struct ClassLossSum {
+    total: Float64,
+    correction: Float64,
+    scale: Float64,
+}
+
+impl ClassLossSum {
+    fn new() -> Self {
+        .{ total = 0.0, correction = 0.0, scale = 1.0 }
+    }
+
+    fn include(inout self: Self, line: ClassLine) {
+        let limit = Float64.from_bits(9218868437227405311)
+        if self.scale == 1.0 && self.total + line.loss >= limit * 0.5 {
+            self.scale = limit
+            self.total /= limit
+            self.correction /= limit
+        }
+        // If the gap itself overflowed, the logarithmic correction is
+        // negligible. Scale both finite endpoints before subtracting.
+        let term = if line.loss > 0.0 && !line.loss.is_finite() {
+            line.maximum / self.scale - line.target_score / self.scale
+        } else {
+            line.loss / self.scale
+        }
+        let (next, lost) = compensated_add(self.total, self.correction, term, add_gradient[Float64], subtract_gradient[Float64])
+        self.total = next
+        self.correction = if next.is_finite() {
+            lost
+        } else {
+            0.0
+        }
+    }
+
+    fn mean(self: Self, count: UInt64) -> Float64 {
+        (self.total / Float64(count)) * self.scale
+    }
+}
+
+fn class_maximum[T: CpuFloat + Owned](values: mem.Slice[T], origin: UInt64, stride: UInt64, width: UInt64, allow_mask: Bool) -> Option[Float64] {
+    var maximum = values[origin].cpu_widen()
+    for column in UInt64(0)..width {
+        let value = values[origin + column * stride].cpu_widen()
+        if !value.is_finite() {
+            if !allow_mask {
+                return .None
+            }
+            // Negative infinity excludes a class. A NaN or positive
+            // infinity makes only this line undefined.
+            if !(value < 0.0) {
+                return .Some(value - value)
+            }
+        }
+        if value > maximum {
+            maximum = value
+        }
+    }
+    .Some(maximum)
+}
+
+fn class_line[T: CpuFloat + Owned](values: mem.Slice[T], origin: UInt64, stride: UInt64, width: UInt64, target: UInt64, allow_mask: Bool = false) -> Option[ClassLine] {
+    let maximum = class_maximum(values, origin, stride, width, allow_mask)?
+    var competitors = Float64(0.0)
+    var correction = Float64(0.0)
+    for column in UInt64(0)..width {
+        if column != target {
+            let weight = (values[origin + column * stride].cpu_widen() - maximum).exp()
+            let (next, lost) = compensated_add(competitors, correction, weight, add_gradient[Float64], subtract_gradient[Float64])
+            competitors = next
+            correction = lost
+        }
+    }
+    let target_score = values[origin + target * stride].cpu_widen()
+    let gap = maximum - target_score
+    let total = competitors + (0.0 - gap).exp()
+    let log_mass = if gap == 0.0 && total == 1.0 {
+        competitors
+    } else if gap == 0.0 && competitors < 1.0 {
+        total.ln() * (competitors / (total - 1.0))
+    } else {
+        total.ln()
+    }
+    .Some(.{ maximum, target_score, loss = gap + log_mass })
+}
+
+// Keep the loss in Float64, but normalize gradients in the operand
+// precision, in class order, as on the device. Sum the probabilities
+// of competitors directly so a rounded target probability of one cannot
+// erase a small derivative. Include the zero at the target in the fold.
+struct ClassGradient[T: GradientFloat] {
+    maximum: T,
+    total: T,
+    competitors: T,
+    correction: T,
+}
+
+impl[T: GradientFloat] ClassGradient[T] {
+    fn new(maximum: T) -> Self {
+        .{ maximum = copy(maximum), total = T.cpu_zero(), competitors = T.cpu_zero(), correction = T.cpu_zero() }
+    }
+
+    fn include_weight(inout self: Self, weight: T, inout correction: T) {
+        let (next, lost) = compensated_add(self.total, correction, weight, add_gradient[T], subtract_gradient[T])
+        self.total = next
+        correction = lost
+    }
+
+    fn probability(inout self: Self, weight: T, is_target: Bool) -> T where carries() {
+        let probability = if is_target && self.total == self.total {
+            T.cpu_zero()
+        } else {
+            weight.gradient_divide(self.total)
+        }
+        let (next, lost) = compensated_add(self.competitors, self.correction, probability, add_gradient[T], subtract_gradient[T])
+        self.competitors = next
+        self.correction = lost
+        probability
+    }
+}
+
+fn class_gradient[T: GradientFloat + Owned](values: mem.Slice[T], origin: UInt64, stride: UInt64, width: UInt64, maximum: T) -> ClassGradient[T] where carries() {
+    var line = ClassGradient.new(maximum)
+    var correction = T.cpu_zero()
+    for column in UInt64(0)..width {
+        let weight = values[origin + column * stride].gradient_subtract(maximum).gradient_exp()
+        &line.include_weight(weight, &correction)
+    }
+    line
+}
+
+fn competing_probability[T: GradientFloat + Owned](inout line: ClassGradient[T], score: T, is_target: Bool) -> T where carries() {
+    let weight = if is_target && line.total == line.total {
+        T.cpu_zero()
+    } else {
+        score.gradient_subtract(line.maximum).gradient_exp()
+    }
+    &line.probability(weight, is_target)
+}
+
+/// Negative log probability in nats for one observed class, without
+/// allocating gradients. Reject empty rows, invalid indices and nonfinite scores.
+pub fn class_loss(logits: mem.Slice[Float32], target: UInt32) -> Option[Float64] {
+    let index = UInt64(target)
+    if index >= logits.length() {
+        return .None
+    }
+    let line = class_line(logits, 0, 1, logits.length(), index)?
+    .Some(line.loss)
+}
+
+/// Evaluate each matrix row with the scalar Float64 class loss. Invalid
+/// target geometry is an error; nonfinite logits mark their row with NaN
+/// so callers can reject or skip it before reducing the selected losses.
+pub fn class_losses[S: CpuValues[Float32]](logits: Matrix[Float32, S], targets: mem.Slice[UInt32], workers: task.Policy = .Sequential) -> Result[mem.Vec[Float64, mem.SystemAllocator], CpuError] {
+    let shape = logits.dimensions()
+    if shape[0] == 0 || shape[1] == 0 || targets.length() != shape[0] || workers.worker_limit() == 0 {
+        return .Err(.Shape)
+    }
+    for row in UInt64(0)..shape[0] {
+        if UInt64(targets[row]) >= shape[1] {
+            return .Err(.Shape)
+        }
+    }
+    let values = logits.values()
+    let width = shape[1]
+    let partition = cpu_rows.resolve(values.length(), width, workers)
+    var result: mem.Vec[Float64] = mem.Vec.filled(shape[0], Float64(0.0)).map_err(|sink error| CpuError.Allocation(error))?
+    var fill = inout [values, width, targets, partition] |inout _: mem.View[Float64], inout output: mem.View[Float64]| {
+        let work = [values, width, targets] |inout part: mem.View[Float64], first: UInt64| {
+            for index in UInt64(0)..part.length() {
+                let row = first + index
+                let scores = values.subspan(row * width, width).unwrap()
+                part[index] = class_loss(scores, targets[row]).unwrap_or(Float64.from_bits(9221120237041090560))
+            }
+        }
+        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
+    }
+    &result.split(0, &fill)
+    .Ok(result)
+}
+
+test "class loss resolves dominant targets and opposite finite extremes" {
+    let dominant = class_loss([Float32(0.0), -45.0].as_slice(), 0).unwrap()
+    testing.assert((dominant - 2.8625185805493937e-20).abs() < 1e-31, "lost competing mass")?
+    let extreme = class_loss([Float32.from_bits(2139095039), 0.0 - Float32.from_bits(2139095039)].as_slice(), 1).unwrap()
+    testing.assert_eq(extreme, Float64(Float32.from_bits(2139095039)) * 2.0, "finite gap overflowed")?
+}
+
+test "class loss rejects invalid observations" {
+    let empty: [Float32; 0] = []
+    testing.assert(class_loss(empty.as_slice(), 0).is_none(), "no classes")?
+    testing.assert(class_loss([Float32(0.0)].as_slice(), 1).is_none(), "invalid class")?
+    testing.assert(class_loss([Float32(1.0), Float32.from_bits(2139095040)].as_slice(), 0).is_none(), "infinite competitor")?
+}
+
+/// Mean categorical cross-entropy and its logit gradient for a fixed batch.
+/// Each row holds unnormalized scores. Targets are zero-based class indices.
+/// Empty axes, out-of-range targets and nonfinite inputs yield None.
+pub fn mean_cross_entropy_with_gradient[let rows: UInt64, let classes: UInt64](logits: [[Float32; classes]; rows], targets: [UInt32; rows]) -> Option[CrossEntropy[rows, classes]] {
+    if rows == 0 || classes == 0 {
+        return .None
+    }
+    var losses = ClassLossSum.new()
+    let zeros: [Float32; classes] = mem.filled(0.0)
+    var gradient: [[Float32; classes]; rows] = mem.filled(zeros)
+    for row in UInt64(0)..rows {
+        let target = UInt64(targets[row])
+        if target >= classes {
+            return .None
+        }
+        let line = class_line(logits[row].as_slice(), 0, 1, classes, target)?
+        &losses.include(line)
+        var derivatives = class_gradient(logits[row].as_slice(), 0, 1, classes, Float32(line.maximum))
+        for column in UInt64(0)..classes {
+            gradient[row][column] = competing_probability(&derivatives, logits[row][column], column == target) / Float32(rows)
+        }
+        gradient[row][target] = (0.0 - derivatives.competitors) / Float32(rows)
+    }
+    .Some(.{ mean = Float32(losses.mean(rows)), gradient })
+}
+
+test "opposite finite logits preserve a representable mean loss" {
+    let largest = Float32.from_bits(2139095039)
+    let logits = [[largest, -largest], [Float32(0.0), 0.0]]
+    let actual = mean_cross_entropy_with_gradient(logits, [UInt32(1), 0]).unwrap()
+    testing.assert_eq(actual.mean.to_bits(), largest.to_bits(), "scaling the row loss should preserve a finite maximum")?
+    testing.assert_eq(actual.gradient, [[Float32(0.5), -0.5], [-0.25, 0.25]], "opposite extremes changed exact logit gradients")?
+}
+
+test "uniform byte logits preserve the log correction and target gradient" {
+    let row: [Float32; 256] = mem.filled(1e20)
+    let batch = mean_cross_entropy_with_gradient([copy(row)], [UInt32(255)]).unwrap()
+    testing.assert((batch.mean - Float32(5.545177444479562)).abs() <= 0.000001, "the large common logit lost the byte vocabulary loss")?
+    testing.assert_eq(batch.gradient[0][0], Float32(0.00390625), "an untargeted byte got the wrong gradient")?
+    testing.assert_eq(batch.gradient[0][255], Float32(-0.99609375), "the final byte got the wrong target gradient")?
+    let invalid: [Float32; 1] = [Float32.from_bits(2139095040)]
+    testing.assert(mean_cross_entropy_with_gradient([invalid], [UInt32(0)]).is_none(), "a nonfinite training row was accepted")?
+    testing.assert(mean_cross_entropy_with_gradient([row], [UInt32(256)]).is_none(), "target 256 is outside the byte vocabulary")?
+}
+
+test "cross entropy requires samples and classes" {
+    let empty: [[Float32; 2]; 0] = []
+    let no_classes: [[Float32; 0]; 1] = [[]]
+    testing.assert(mean_cross_entropy_with_gradient(empty, []).is_none(), "empty batch has no mean")?
+    testing.assert(mean_cross_entropy_with_gradient(no_classes, [UInt32(0)]).is_none(), "a target needs at least one class")?
+}
+
+test "one class has zero loss and zero gradient" {
+    let result = mean_cross_entropy_with_gradient([[Float32(-12.0)]], [UInt32(0)]).unwrap()
+    testing.assert_eq(result.mean, Float32(0.0), "one class was uncertain")?
+    testing.assert_eq(result.gradient, [[Float32(0.0)]], "one class changed the score")?
+}
+
+test "cross entropy accumulates a finite mean across repeated maximum losses" {
+    let largest = Float32.from_bits(2139095039)
+    let logits: [[Float32; 2]; 10] = mem.filled([largest, Float32(0.0)])
+    let labels: [UInt32; 10] = mem.filled(1)
+    let result = mean_cross_entropy_with_gradient(logits, labels).unwrap()
+    testing.assert_eq(result.mean.to_bits(), largest.to_bits(), "intermediate sum overflowed")?
+}
+
+test "cross entropy preserves small competing weights in either order" {
+    for at in [UInt64(0), 255] {
+        var scores: [Float32; 256] = mem.filled(-17.0)
+        scores[at] = 0.0
+        let result = mean_cross_entropy_with_gradient([scores], [UInt32(at)]).unwrap()
+        let tail = 255.0 * Float64(-17.0).exp()
+        testing.assert((Float64(result.mean) - (1.0 + tail).ln()).abs() < 1e-11, "lost small probabilities")?
+        testing.assert((Float64(result.gradient[0][at]) + tail / (1.0 + tail)).abs() < 1e-11, "lost target derivative")?
+    }
+    let tiny = mean_cross_entropy_with_gradient([[Float32(0.0), -45.0]], [UInt32(0)]).unwrap()
+    testing.assert(tiny.mean > 0.0 && tiny.gradient[0][0] < 0.0, "a confident prediction still has a nonzero loss")?
+}
+
+test "row class losses keep exact Float64 extremes and isolate invalid rows" {
+    let largest = Float32.from_bits(2139095039)
+    let nan = Float32.from_bits(2143289344)
+    let rows = [[largest, -largest], [Float32(0.0), -45.0], [nan, Float32(0.0)]]
+    defer let scores = matrix(rows).unwrap()
+    defer let losses = class_losses(scores, [UInt32(1), 0, 0].as_slice()).unwrap()
+    for row in UInt64(0)..2 {
+        let target = if row == 0 {
+            UInt32(1)
+        } else {
+            UInt32(0)
+        }
+        testing.assert_eq(losses[row].to_bits(), class_loss(rows[row].as_slice(), target).unwrap().to_bits(), "row loss changed scalar oracle bits")?
+    }
+    testing.assert_eq(losses[0], Float64(largest) * 2.0, "finite gap overflowed")?
+    testing.assert(losses[2].is_nan(), "nonfinite row was hidden")?
+    defer let wrong_count = class_losses(scores, [UInt32(0)].as_slice())
+    defer let wrong_class = class_losses(scores, [UInt32(0), 2, 0].as_slice())
+    testing.assert(wrong_count.is_err() && wrong_class.is_err(), "invalid row targets accepted")
+}
+
+test "parallel class losses preserve ordered scalar bits and reject invalid workers" {
+    let shape = [UInt64(259), 65]
+    let count = shape[0] * shape[1]
+    defer var values = mem.Vec.from_fn(count, |i| Float32(i % 127) / 32.0 - 2.0).unwrap()
+    values[0] = Float32.from_bits(2143289344)
+    values[65] = Float32.from_bits(2139095039)
+    values[66] = -Float32.from_bits(2139095039)
+    values[130] = Float32.from_bits(2147483648)
+    defer let scores = from_slice(values.as_slice(), shape).unwrap()
+    defer let targets = mem.Vec.from_fn(shape[0], |i| UInt32(i % 65)).unwrap()
+    defer let invalid = class_losses(scores, targets.as_slice(), workers: .Threads(0))
+    testing.assert(invalid.is_err(), "zero workers admitted")?
+    defer let losses = class_losses(scores, targets.as_slice(), workers: .Threads(3)).unwrap()
+    for row in UInt64(0)..shape[0] {
+        let line = values.as_slice().subspan(row * shape[1], shape[1]).unwrap()
+        let expected = class_loss(line, targets[row]).unwrap_or(Float64.from_bits(9221120237041090560))
+        testing.assert_eq(losses[row].to_bits(), expected.to_bits(), "parallel row changed scalar loss")?
+    }
+    .Ok(())
+}

@@ -1,0 +1,22 @@
+// A known associated-type shape cannot identify the implementing type.
+trait Source {
+    type Item
+}
+
+@copyable
+struct Shape[phantom let width: UInt64] {}
+
+@copyable
+struct Container[T: Source] {
+    source: T,
+}
+
+impl[T: Source] Container[T] {
+    fn ambiguous[let width: UInt64](_shape: Shape[width]) -> UInt8 where T.Item == Shape[width] {
+        0
+    }
+}
+
+fn main() -> UInt8 {
+    Container.ambiguous(Shape[3] {})
+}

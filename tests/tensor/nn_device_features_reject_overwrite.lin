@@ -1,0 +1,15 @@
+import std.gpu
+import std.nn
+
+fn main() -> UInt8 {
+    let optimizer = nn.adamw(learning_rate: 0.01).unwrap()
+    defer let model = nn.train_model(nn.seeded_dense[2, 3](), optimizer, device: .Gpu).unwrap()
+    defer var predictor = model.predictor().unwrap()
+    let device = model.execution_device().unwrap()
+    defer var matrix = device.matrix([[Float32(0.0), 1.0]]).unwrap()
+    defer let replacement = device.matrix([[Float32.from_bits(2143289344), 1.0]]).unwrap()
+    defer let checked = predictor.prepare_device_input(matrix).unwrap()
+    gpu.overwrite_rows(&matrix, replacement, 0).unwrap()
+    defer let classes = checked.predict(&predictor).unwrap()
+    0
+}

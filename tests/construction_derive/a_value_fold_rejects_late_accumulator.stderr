@@ -1,0 +1,5 @@
+error[T-Reflection]: initialize the first binding with the previous fold result
+  --> tests/construction_derive/a_value_fold_rejects_late_accumulator.lin:11:35
+   |
+11 |                 |previous, field| {
+   |                                   ^ the first step statement must bind the accumulator directly

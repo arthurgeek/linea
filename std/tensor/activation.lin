@@ -1,0 +1,463 @@
+import std.mem
+import std.scalar
+import std.task
+import std.testing
+
+/// A named operation can be replayed at new preactivations. Arbitrary
+/// callback derivatives retain only the slopes of their original inputs.
+@(copyable, derive(Release))
+pub enum GradientActivation {
+    Relu,
+    Gelu,
+    GeluAccelerated,
+}
+
+impl[let rank: UInt64] GradientTape[Float32, rank] {
+    /// GELU under the recording's inherited numerical policy.
+    pub fn gelu(inout self: Self, input: UInt64) -> Result[UInt64, GradientError] {
+        let kind = self.numerics.gelu()
+        &self.activate(input, kind)
+    }
+
+    pub fn activate(inout self: Self, input: UInt64, kind: GradientActivation) -> Result[UInt64, GradientError] {
+        let parallel = !self.planning && input < self.nodes.length() && cpu_rows.resolve(self.nodes[input].count, 1, self.host_policy).parallel()
+        match kind {
+            Relu => &self.record_pointwise(input, relu_with_derivative, .Activation(.Relu)),
+            // Both GELU policies record the requested kind and use the
+            // same Gaussian-CDF rule for the value and local derivative.
+            _ => if parallel {
+                &self.parallel_gelu(input, kind)
+            } else {
+                &self.record_pointwise(input, gelu_with_derivative, .Activation(kind))
+            },
+        }
+    }
+
+    fn parallel_gelu(inout self: Self, input: UInt64, kind: GradientActivation) -> Result[UInt64, GradientError] {
+        let source = copy(self.nodes[input])
+        let start = self.values.length()
+        let slope_start = self.slopes.length()
+        &self.reserve_pointwise(source.count)?
+        fill_parallel_gelu(&self.values, &self.slopes, source.start, source.count, self.host_policy).map_err(gradient_oom)?
+        .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .MapDerivative((slope_start, .Activation(kind)))))
+    }
+}
+
+// The caller reserves both destinations before exposing either through
+// disjoint views. Workers read the previous value prefix and write the
+// activation and its slope directly into the recording.
+fn fill_parallel_gelu(inout values: mem.Vec[Float32], inout slopes: mem.Vec[Float32], source_start: UInt64, count: UInt64, policy: task.Policy) -> Result[(), mem.Oom] {
+    let partition = cpu_rows.resolve(count, 1, policy)
+    var fill = inout [inout slopes, source_start, count, partition] |prefix: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        var fill_slopes = inout [prefix, inout output, source_start, partition] |_: mem.Slice[Float32], inout derivative: mem.View[Float32]| -> Result[(), mem.Oom] {
+            let work = [prefix, source_start] |inout part: mem.View[Float32], inout local_slope: mem.View[Float32], first: UInt64| {
+                for index in UInt64(0)..part.length() {
+                    let (value, slope) = gelu_with_derivative(prefix[source_start + first + index])
+                    part[index] = value
+                    local_slope[index] = slope
+                }
+            }
+            task.for_each_view_pair(&output, &derivative, 1, work, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
+            .Ok(())
+        }
+        &slopes.initialize_reserved_tail(count, &fill_slopes)
+    }
+    &values.initialize_reserved_tail(count, &fill)
+}
+
+test "paired GELU initialization refuses missing capacity before publishing either tail" {
+    defer var values = mem.Vec.from_fn(3, |i| Float32(i) - 1.0).unwrap()
+    defer var slopes: mem.Vec[Float32] = mem.Vec.new()
+    &values.reserve(3).unwrap()
+    testing.assert(fill_parallel_gelu(&values, &slopes, 0, 3, .Sequential).is_err(), "missing slope capacity accepted")?
+    testing.assert_eq(values.as_slice(), [Float32(-1.0), 0.0, 1.0].as_slice(), "refusal changed the live activation prefix")?
+    testing.assert_eq(slopes.length(), UInt64(0), "refusal published a slope")?
+    &slopes.reserve(3).unwrap()
+    fill_parallel_gelu(&values, &slopes, 0, 3, .Sequential).unwrap()
+    testing.assert_eq(values.length(), UInt64(6), "activation tail length")?
+    testing.assert_eq(slopes.length(), UInt64(3), "slope tail length")?
+    for index in UInt64(0)..3 {
+        let (value, slope) = gelu_with_derivative(values[index])
+        testing.assert_eq(values[3 + index].to_bits(), value.to_bits(), "retry activation bits")?
+        testing.assert_eq(slopes[index].to_bits(), slope.to_bits(), "retry slope bits")?
+    }
+}
+
+pub fn relu_slope(value: Float32) -> Float32 where carries() {
+    relu_backward(1.0, value)
+}
+
+pub fn gelu_slope(value: Float32) -> Float32 where carries() {
+    gelu_component(value, derivative: true)
+}
+
+/// Gate a Float32 upstream derivative using the saved ReLU output.
+/// The derivative at zero is zero. Select rather than multiply so an
+/// inactive lane cannot leak a nonfinite incoming derivative.
+pub fn relu_backward(upstream: Float32, activation: Float32) -> Float32 where carries() {
+    if activation > 0.0 {
+        upstream
+    } else {
+        0.0
+    }
+}
+
+/// Retain positive values. Negative, zero and unordered inputs yield +0.
+pub fn relu(value: Float32) -> Float32 where carries() {
+    relu_backward(value, value)
+}
+
+/// A binary zip body for a projection with broadcast bias.
+pub fn bias_relu(value: Float32, bias: Float32) -> Float32 where carries() {
+    relu(value + bias)
+}
+
+/// Pointwise rule for GradientTape.map_with_derivative.
+pub fn relu_with_derivative(value: Float32) -> (Float32, Float32) where carries() {
+    let output = relu(value)
+    (output, relu_backward(1.0, output))
+}
+
+// Evaluate (a + 2) exp(a²/2) Phi(-a) for a >= 0. Map [0, infinity)
+// to [-1, 1) with t = (a - 2)/(a + 2). Coefficients are the first
+// 13 Chebyshev terms from 64 nodes cos((k + 1/2) pi / 64), converted
+// to powers of t. The scaled tail stays between 1/sqrt(2 pi) and 1.
+// Recover the exponential last to keep negative tails out of 1 - Phi(a).
+fn gaussian_tail_factor(a: Float32) -> Float32 where carries() {
+    let t = (a - 2.0) / (a + 2.0)
+    var p = Float32(0.000014659116097)
+    p = p * t - 0.000054636409580
+    p = p * t - 0.00018689324633
+    p = p * t + 0.00010549088877
+    p = p * t + 0.00087074961821
+    p = p * t + 0.00084725754396
+    p = p * t - 0.0019652340572
+    p = p * t - 0.0067430825325
+    p = p * t - 0.00046737593666
+    p = p * t + 0.036720627884
+    p = p * t + 0.028797227494
+    p = p * t - 0.33140452305
+    p = p * t + 0.67240800620
+    p / (a + 2.0)
+}
+
+// The device map and zip each produce a single component. The CPU tape
+// needs both, so it computes the polynomial and exponential once.
+fn gelu_exponent_argument(a: Float32) -> Float32 where carries() {
+    let scale = if a > 12.0 {
+        Float32(-0.25)
+    } else {
+        -0.5
+    }
+    scale * a * a
+}
+
+// The scalar and paired callers already excluded |x| >= 16. For a
+// finite a the two coefficients bound the exponent below by -72 and
+// -64 respectively. NaNs retain the normal exponential's canonical bits.
+fn gelu_exponential(a: Float32) -> Float32 where carries() {
+    scalar.exp_nonpositive_normal(gelu_exponent_argument(a))
+}
+
+fn gelu_from_tail(value: Float32, factor: Float32, exponential: Float32, derivative: Bool) -> Float32 where carries() {
+    let a = value.abs()
+    let coefficient = if derivative {
+        factor - a * 0.3989422804014327
+    } else {
+        -a * factor
+    }
+    // At -14.5 the exponential alone rounds to zero while the slope
+    // still rounds to the smallest negative subnormal.
+    let term = coefficient * exponential
+    let tail = if a > 12.0 {
+        term * exponential
+    } else {
+        term
+    }
+    if value < 0.0 {
+        tail
+    } else if derivative {
+        1.0 - tail
+    } else {
+        value + tail
+    }
+}
+
+// Only zero and the two limiting tails use this rule.
+fn gelu_limit(value: Float32, derivative: Bool) -> Float32 where carries() {
+    if value < 0.0 {
+        -0.0
+    } else if !derivative {
+        value
+    } else if value == 0.0 {
+        0.5
+    } else {
+        1.0
+    }
+}
+
+// Zero denotes a limiting case. Keep the original value for its signed
+// result and exclude large magnitudes before evaluating the exponential.
+fn gelu_tail_magnitude(value: Float32) -> Float32 where carries() {
+    let a = value.abs()
+    if a >= 16.0 {
+        return 0.0
+    }
+    a
+}
+
+fn gelu_component(value: Float32, derivative: Bool) -> Float32 where carries() {
+    let a = gelu_tail_magnitude(value)
+    if a == 0.0 {
+        return gelu_limit(value, derivative: derivative)
+    }
+    gelu_from_tail(value, gaussian_tail_factor(a), gelu_exponential(a), derivative: derivative)
+}
+
+/// Apply the Gaussian-CDF GELU to a preactivation.
+pub fn gelu(value: Float32) -> Float32 where carries() {
+    gelu_component(value, derivative: false)
+}
+
+/// Multiply the incoming derivative by GELU's slope at the saved input.
+pub fn gelu_backward(upstream: Float32, input: Float32) -> Float32 where carries() {
+    upstream * gelu_component(input, derivative: true)
+}
+
+/// Gaussian error linear unit x Phi(x) and derivative Phi(x) + x phi(x).
+pub fn gelu_with_derivative(value: Float32) -> (Float32, Float32) where carries() {
+    let a = gelu_tail_magnitude(value)
+    if a == 0.0 {
+        return (gelu_limit(value, derivative: false), gelu_limit(value, derivative: true))
+    }
+    let factor = gaussian_tail_factor(a)
+    let exponential = gelu_exponential(a)
+    (gelu_from_tail(value, factor, exponential, derivative: false), gelu_from_tail(value, factor, exponential, derivative: true))
+}
+
+// Consume each preactivation and its bias before overwriting both slots.
+internal fn biased_gelu_in_place[let width: UInt64](inout values: [Float32; width], inout bias_and_slopes: [Float32; width]) {
+    for i in UInt64(0)..width {
+        let (value, derivative) = gelu_with_derivative(values[i] + bias_and_slopes[i])
+        values[i] = value
+        bias_and_slopes[i] = derivative
+    }
+}
+
+/// Apply exact GELU and its derivative to a fixed row after adding bias.
+pub fn biased_gelu_with_derivative[let width: UInt64](input: [Float32; width], bias: [Float32; width]) -> ([Float32; width], [Float32; width]) {
+    var output = copy(input)
+    var slope = copy(bias)
+    biased_gelu_in_place(&output, &slope)
+    (output, slope)
+}
+
+test "Biased GELU matches scalar bits for mixed lanes and a partial packet" {
+    let input = [Float32(-0.0), -1.0, 0.75, 1.0, -12.0, -14.5, 16.0, Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289344), Float32.from_bits(1)]
+    let bias = [Float32(-0.0), 2.0, 0.125, -2.0, -0.125, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let (output, slope) = biased_gelu_with_derivative(input, bias)
+    var output_bits: [UInt32; 11] = mem.filled(0)
+    var slope_bits: [UInt32; 11] = mem.filled(0)
+    for i in UInt64(0)..11 {
+        output_bits[i] = output[i].to_bits()
+        slope_bits[i] = slope[i].to_bits()
+    }
+    var expected_values: [UInt32; 11] = mem.filled(0)
+    var expected_slopes: [UInt32; 11] = mem.filled(0)
+    for i in UInt64(0)..11 {
+        let (expected_output, expected_slope) = gelu_with_derivative(input[i] + bias[i])
+        expected_values[i] = expected_output.to_bits()
+        expected_slopes[i] = expected_slope.to_bits()
+    }
+    testing.assert_eq(output_bits, expected_values, "Biased GELU value changed")?
+    testing.assert_eq(slope_bits, expected_slopes, "Biased GELU slope changed")?
+    let empty: [Float32; 0] = []
+    let (values, slopes) = biased_gelu_with_derivative(empty, empty)
+    testing.assert_eq(values, empty, "empty GELU row")?
+    testing.assert_eq(slopes, empty, "empty GELU slopes")
+}
+
+test "GELU bounded exponential matches the general expression at both tail boundaries" {
+    for edge in [Float32(12.0), 16.0] {
+        for offset in UInt32(0)..513 {
+            let magnitude = Float32.from_bits(edge.to_bits() - 256 + offset)
+            if magnitude < 16.0 {
+                let expected = if magnitude > 12.0 {
+                    (-0.25 * magnitude * magnitude).exp()
+                } else {
+                    (-0.5 * magnitude * magnitude).exp()
+                }
+                testing.assert_eq(gelu_exponential(magnitude).to_bits(), expected.to_bits(), "bounded GELU changed the exponential")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+test "GELU combined rule matches both scalar paths at branch boundaries and throughout the tails" {
+    for edge in [Float32(0.0), 0.75179, 12.0, 14.5, 16.0] {
+        let first = if edge == 0.0 {
+            UInt32(0)
+        } else {
+            edge.to_bits() - 128
+        }
+        for i in UInt32(0)..257 {
+            let magnitude = Float32.from_bits(first + i)
+            for x in [magnitude, -magnitude] {
+                let (output, slope) = gelu_with_derivative(x)
+                testing.assert_eq(output.to_bits(), gelu(x).to_bits(), "combined value changed")?
+                testing.assert_eq(slope.to_bits(), gelu_backward(1.0, x).to_bits(), "combined slope changed")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+test "GELU and its slope agree with independent Gaussian quadrature" {
+    // Integrate the density by Simpson's rule over 256 subintervals.
+    // Check both signs, including the minimum of GELU and the origin.
+    for i in UInt64(0)..161 {
+        let x = Float64(i) / 16.0 - 5.0
+        let h = x / 256.0
+        var sum = Float64(0.0)
+        for j in UInt64(0)..257 {
+            let z = Float64(j) * h
+            let weight = if j == 0 || j == 256 {
+                Float64(1.0)
+            } else if j % 2 == 0 {
+                Float64(2.0)
+            } else {
+                Float64(4.0)
+            }
+            sum += weight * (-0.5 * z * z).exp()
+        }
+        let scale = Float64(0.3989422804014327)
+        let cdf = 0.5 + scale * h * sum / 3.0
+        let expected = cdf + x * scale * (-0.5 * x * x).exp()
+        let (output, slope) = gelu_with_derivative(Float32(x))
+        testing.assert((Float64(output) - x * cdf).abs() < 0.0000005, "Gaussian CDF value")?
+        testing.assert((Float64(slope) - expected).abs() < 0.0000005, "Gaussian CDF derivative")?
+    }
+}
+
+test "GELU preserves small negative tails and defines limiting values" {
+    // Rounded from x * erfc(-x / sqrt(2)) / 2 and its analytic derivative.
+    let (output, slope) = gelu_with_derivative(-10.0)
+    testing.assert((output / -7.619853e-23 - 1.0).abs() < 0.000002, "negative tail")?
+    testing.assert((slope / -7.6184e-22 - 1.0).abs() < 0.000002, "negative slope")?
+    testing.assert_eq(gelu_backward(1.0, -14.5).to_bits(), UInt32(2147483649), "smallest negative slope")?
+    let infinity = Float32.from_bits(2139095040)
+    let nan = Float32.from_bits(2143289344)
+    testing.assert_eq(gelu(-0.0).to_bits(), UInt32(2147483648), "negative zero")?
+    testing.assert_eq(gelu(-infinity).to_bits(), UInt32(2147483648), "left limit")?
+    testing.assert_eq(gelu(infinity), infinity, "right limit")?
+    testing.assert_eq(gelu_backward(2.0, -infinity), Float32(0.0), "left slope")?
+    testing.assert_eq(gelu_backward(2.0, infinity), Float32(2.0), "right slope")?
+    let (value, gradient) = gelu_with_derivative(nan)
+    testing.assert(value != value && gradient != gradient, "NaN must propagate")
+}
+
+test "GELU tape and explicit backward use the preactivation and signed seeds" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    defer let input = matrix([[Float32(-1.0), 0.0, 1.0]]).unwrap()
+    defer let seed = matrix([[Float32(2.0), -3.0, -4.0]]).unwrap()
+    defer let direct = input.map(gelu).unwrap()
+    defer let explicit = seed.zip_with(input, gelu_backward).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let result = &tape.map_with_derivative(leaf, gelu_with_derivative).unwrap()
+    defer let values = tape.value(result).unwrap()
+    defer let gradients = tape.backward_seeded(result, seed).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    testing.assert_eq(values.values(), direct.values(), "forward map")?
+    testing.assert_eq(gradient.values(), explicit.values(), "seeded zip")?
+    let expected = [Float32(-0.16663094), -1.5, -4.333262]
+    for i in UInt64(0)..3 {
+        testing.assert((gradient.values()[i] - expected[i]).abs() < 0.000001, "seeded derivative")?
+    }
+}
+
+test "ReLU selects positive values and clears inactive derivatives" {
+    let nan = Float32.from_bits(2143289344)
+    for x in [Float32(-1.0), -0.0, 0.0, nan] {
+        testing.assert_eq(relu(x).to_bits(), UInt32(0), "inactive output")?
+        testing.assert_eq(relu_backward(nan, x).to_bits(), UInt32(0), "inactive gradient")?
+    }
+    let tiny = Float32.from_bits(1)
+    testing.assert_eq(relu(tiny).to_bits(), UInt32(1), "positive subnormal")?
+    testing.assert_eq(relu_backward(-3.0, tiny), Float32(-3.0), "active gradient")
+}
+
+test "bias ReLU adds before gating and maps in input order" {
+    defer let input = matrix([[Float32(-2.0), 1.0, 2.0]]).unwrap()
+    defer let bias = matrix([[Float32(3.0), -1.0, -5.0]]).unwrap()
+    defer let result = input.zip_with(bias, bias_relu).unwrap()
+    testing.assert_eq(result.values(), [Float32(1.0), 0.0, 0.0].as_slice(), "bias applied after gate")
+}
+
+test "ReLU tape rule gates distinct upstream seeds at and around zero" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    defer let input = matrix([[Float32(-2.0), 0.0, 2.0]]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let result = &tape.map_with_derivative(leaf, relu_with_derivative).unwrap()
+    defer let values = tape.value(result).unwrap()
+    testing.assert_eq(values.values(), [Float32(0.0), 0.0, 2.0].as_slice(), "forward values")?
+    defer let seed = matrix([[Float32(4.0), 5.0, -6.0]]).unwrap()
+    defer let gradients = tape.backward_seeded(result, seed).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    testing.assert_eq(gradient.values(), [Float32(0.0), 0.0, -6.0].as_slice(), "gate gradient")
+}
+
+test "accelerated GELU has strict eager value and pullback fallback" {
+    let data = [Float32(-14.5), -0.7515, -0.0, Float32.from_bits(1), 0.35, Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289344)]
+    let seeds = [Float32(1.0), -2.0, 3.0, -0.0, -4.0, 1.0, 2.0, 1.0]
+    defer let input = matrix([copy(data)]).unwrap()
+    defer let upstream = matrix([copy(seeds)]).unwrap()
+    for kind in [GradientActivation.Gelu, .GeluAccelerated] {
+        defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+        let leaf = &tape.input(input).unwrap()
+        let output = &tape.activate(leaf, kind).unwrap()
+        defer let values = tape.value(output).unwrap()
+        defer let gradients = tape.backward_seeded(output, upstream).unwrap()
+        defer let gradient = gradients.value(leaf).unwrap()
+        for i in UInt64(0)..data.length() {
+            testing.assert_eq(values.values()[i].to_bits(), gelu(data[i]).to_bits(), "strict eager value")?
+            // The eager tape accumulates the contribution into positive zero.
+            let accumulated = Float32(0.0) + gelu_backward(seeds[i], data[i])
+            testing.assert_eq(gradient.values()[i].to_bits(), accumulated.to_bits(), "strict eager adjoint")?
+        }
+    }
+    .Ok(())
+}
+
+test "parallel eager GELU preserves scalar bits across partial partitions and recording reuse" {
+    let count = UInt64(8193)
+    let patterns = [Float32(-14.5), -0.7515, -0.0, Float32.from_bits(1), 0.35, Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(2143289344)]
+    defer let input_values = mem.Vec.from_fn(count, [patterns] |index| patterns[index % patterns.length()]).unwrap()
+    defer let seed_values = mem.Vec.from_fn(count, |index| Float32(index % 5) - 2.0).unwrap()
+    defer let input = from_slice(input_values.as_slice(), [count]).unwrap()
+    defer let seed = from_slice(seed_values.as_slice(), [count]).unwrap()
+    defer var serial: GradientTape[Float32, 1] = GradientTape.new()
+    defer var parallel: GradientTape[Float32, 1] = GradientTape.new_with_policy(.Threads(3))
+    for kind in [GradientActivation.Gelu, .GeluAccelerated] {
+        let serial_leaf = &serial.input(input).unwrap()
+        let parallel_leaf = &parallel.input(input).unwrap()
+        let serial_output = &serial.activate(serial_leaf, kind).unwrap()
+        let parallel_output = &parallel.activate(parallel_leaf, kind).unwrap()
+        {
+            defer let expected = serial.value(serial_output).unwrap()
+            defer let actual = parallel.value(parallel_output).unwrap()
+            defer let serial_gradients = serial.backward_seeded(serial_output, seed).unwrap()
+            defer let parallel_gradients = parallel.backward_seeded(parallel_output, seed).unwrap()
+            defer let expected_gradient = serial_gradients.value(serial_leaf).unwrap()
+            defer let actual_gradient = parallel_gradients.value(parallel_leaf).unwrap()
+            for index in UInt64(0)..count {
+                testing.assert_eq(actual.values()[index].to_bits(), expected.values()[index].to_bits(), "parallel GELU changed forward bits")?
+                testing.assert_eq(actual_gradient.values()[index].to_bits(), expected_gradient.values()[index].to_bits(), "parallel GELU changed gradient bits")?
+            }
+        }
+        testing.assert_eq(parallel.values.length(), serial.values.length(), "parallel values include unnecessary storage")?
+        testing.assert_eq(parallel.slopes.length(), serial.slopes.length(), "parallel slopes include unnecessary storage")?
+        &serial.reset()
+        &parallel.reset()
+    }
+}

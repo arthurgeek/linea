@@ -1,10 +1,11 @@
 A callable can supply an eager map or a matrix epilogue in the same
-program. Both matrix traversals apply the epilogue at the output binding
+program. Every matrix traversal applies the epilogue at the output binding
 after the dot product. Both map forms request Float64 without Int64 for
 native addition and request Int64 for bit-preserving negation.
 
   $ linea build -O3 --keep "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin" -o product
   $ for image in product.gpu-*_matmul_map*.spv; do
+  >   case "$image" in *.spv.*.spv) continue;; esac
   >   spirv-dis "$image" > "$image.dis" || exit
   >   case "$image" in
   >     *.guarded.spv|*.guarded-fma.spv)

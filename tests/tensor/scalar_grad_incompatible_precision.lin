@@ -1,0 +1,14 @@
+import std.tensor
+
+fn square(value: Float32) -> Float32 {
+    value * value
+}
+
+fn main() -> UInt8 {
+    let derivative = tensor.scalar_grad(square, Float64(3.0)).unwrap()
+    if derivative == 6.0 {
+        0
+    } else {
+        1
+    }
+}

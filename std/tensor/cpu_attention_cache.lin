@@ -1,0 +1,186 @@
+import std.mem
+import std.testing
+
+/// One dynamically sized CPU head. The key/value tables and normalization
+/// scratch are reserved once. Only visible rows participate in products.
+@(opaque, derive(Release))
+struct CpuAttentionCache {
+    keys: mem.Vec[Float32],
+    values: mem.Vec[Float32],
+    scores: mem.Vec[Float32],
+    weights: mem.Vec[Float32],
+    result: mem.Vec[Float32],
+    capacity: UInt64,
+    key_width: UInt64,
+    value_width: UInt64,
+    visible: UInt64,
+    ready: Bool,
+}
+
+impl CpuAttentionCache {
+    pub fn open(capacity: UInt64, key_width: UInt64, value_width: UInt64) -> Result[Self, GradientError] {
+        let key_count = element_count([capacity, key_width]) else {
+            return .Err(.Shape)
+        }
+        let value_count = element_count([capacity, value_width]) else {
+            return .Err(.Shape)
+        }
+        if key_count == 0 || value_count == 0 {
+            return .Err(.Shape)
+        }
+        defer let keys = mem.Vec.filled(key_count, Float32(0.0)).map_err(gradient_oom)?
+        defer let values = mem.Vec.filled(value_count, Float32(0.0)).map_err(gradient_oom)?
+        defer let weights = mem.Vec.filled(capacity, Float32(0.0)).map_err(gradient_oom)?
+        defer var scores: mem.Vec[Float32] = mem.Vec.new()
+        &scores.reserve(capacity).map_err(gradient_oom)?
+        defer var result: mem.Vec[Float32] = mem.Vec.new()
+        &result.reserve(value_width).map_err(gradient_oom)?
+        .Ok(.{ keys, values, scores, weights, result, capacity, key_width, value_width, visible = 0, ready = false })
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.visible
+    }
+
+    pub fn reset(inout self: Self) {
+        self.visible = 0
+        self.ready = false
+    }
+
+    fn validate_rows(self: Self, keys: mem.Slice[Float32], values: mem.Slice[Float32]) -> Option[UInt64] {
+        if keys.length() % self.key_width != 0 {
+            return .None
+        }
+        let rows = keys.length() / self.key_width
+        if rows == 0 || rows > self.capacity - self.visible || values.length() != rows * self.value_width {
+            return .None
+        }
+        .Some(rows)
+    }
+
+    fn store_rows(inout self: Self, keys: mem.Slice[Float32], values: mem.Slice[Float32]) {
+        let key_start = self.visible * self.key_width
+        let value_start = self.visible * self.value_width
+        for i in UInt64(0)..keys.length() {
+            self.keys[key_start + i] = keys[i]
+        }
+        for i in UInt64(0)..values.length() {
+            self.values[value_start + i] = values[i]
+        }
+    }
+
+    /// Retain recorded projections without recomputing attention.
+    pub fn prefill(inout self: Self, keys: mem.Slice[Float32], values: mem.Slice[Float32]) -> Result[(), GradientError] {
+        let rows = self.validate_rows(keys, values) else {
+            return .Err(.Shape)
+        }
+        &self.store_rows(keys, values)
+        self.visible += rows
+        self.ready = false
+        .Ok(())
+    }
+
+    /// Use ordered products and compensated normalization. Each
+    /// contraction visits the visible rows in order.
+    pub fn advance(inout self: Self, query: mem.Slice[Float32], keys: mem.Slice[Float32], values: mem.Slice[Float32], scale: Float32) -> Result[(), GradientError] {
+        let rows = self.validate_rows(keys, values) else {
+            return .Err(.Shape)
+        }
+        if query.length() != self.key_width || !scale.is_finite() {
+            return .Err(.Shape)
+        }
+        &self.store_rows(keys, values)
+        let visible = self.visible + rows
+        let width = self.key_width
+        let value_width = self.value_width
+        let key_prefix = self.keys.as_slice().subspan(0, visible * width).unwrap()
+        let value_prefix = self.values.as_slice().subspan(0, visible * value_width).unwrap()
+        &self.scores.clear()
+        for row in UInt64(0)..visible {
+            &self.scores.push(product_cell(query, key_prefix, 0, row * width, width, 1)).unwrap()
+        }
+        for index in UInt64(0)..visible {
+            self.scores[index] = self.scores[index] * scale
+        }
+        let scores = self.scores.as_slice()
+        let line = axis_line_plan([UInt64(1), visible], 1).unwrap()
+        var normalize = inout [scores, line] |inout _: mem.View[Float32], inout output: mem.View[Float32]| {
+            let read_score = [scores] |index: UInt64| scores[index]
+            normalize_cpu_axis(line, false, read_score, |_index: UInt64| false, &output)
+        }
+        &self.weights.split(0, &normalize)
+        let probabilities = self.weights.as_slice().subspan(0, visible).unwrap()
+        &self.result.clear()
+        append_ordered_cpu_product(&self.result, probabilities, value_prefix, value_width, 1, visible, value_width, cpu_identity[Float32])
+        self.visible = visible
+        self.ready = true
+        .Ok(())
+    }
+
+    pub fn output(self: Self) -> Option[mem.Slice[Float32]] where borrows(.Some: self) {
+        if !self.ready {
+            return .None
+        }
+        .Some(self.result.as_slice())
+    }
+}
+
+test "CPU resident-style attention cache prefill append and reset reuse the ordered oracle" {
+    defer var cache = CpuAttentionCache.open(capacity: 3, key_width: 2, value_width: 1).unwrap()
+    let keys = [[Float32(1.0), -1.0], [0.0, 1.0], [0.5, 1.5]]
+    let values = [[Float32(2.0)], [-1.0], [4.0]]
+    let query = [Float32(2.0), -3.0]
+    &cache.prefill(keys.as_slice().flatten().subspan(0, 4).unwrap(), values.as_slice().flatten().subspan(0, 2).unwrap()).unwrap()
+    testing.assert(cache.output().is_none(), "prefill produced stale output")?
+    &cache.advance(query.as_slice(), keys[2].as_slice(), values[2].as_slice(), 0.5).unwrap()
+    let expected = attend_prefix(query, keys, values, 3, 0.5).unwrap()
+    testing.assert_eq(cache.output().unwrap(), expected.output.as_slice(), "ordered cache result")?
+    testing.assert((&cache.advance(query.as_slice(), keys[0].as_slice(), values[0].as_slice(), 0.5)).is_err(), "cache overflow")?
+    testing.assert_eq(cache.length(), UInt64(3), "overflow advanced cursor")?
+    &cache.reset()
+    testing.assert(cache.output().is_none(), "reset published obsolete result")?
+    &cache.advance(query.as_slice(), keys[0].as_slice(), values[0].as_slice(), 0.5).unwrap()
+    testing.assert_eq(cache.output().unwrap(), [Float32(2.0)].as_slice(), "accelerated cache read stale suffix")
+}
+
+test "CPU attention cache preserves ordered value products across feature blocks and tails" {
+    let rows = UInt64(37)
+    let query = [Float32(0.0)]
+    defer let keys = mem.Vec.filled(rows, Float32(0.0)).unwrap()
+    for width in [UInt64(31), 32, 64, 65] {
+        defer var values = mem.Vec.from_fn(rows * width, |i| Float32(Int64(i % 19) - 9) / 7.0).unwrap()
+        values[0] = Float32.from_bits(1)
+        values[width] = -0.0
+        values[2 * width + 1] = Float32.from_bits(2143289345)
+        values[3 * width + 2] = Float32.from_bits(2139095040)
+        values[4 * width + 2] = Float32.from_bits(4286578688)
+        // Equal scores give each visible row the same weight.
+        defer let probabilities = mem.Vec.filled(rows, Float32(1.0) / Float32(rows)).unwrap()
+        defer var cache = CpuAttentionCache.open(rows, 1, width).unwrap()
+        &cache.advance(query.as_slice(), keys.as_slice(), values.as_slice(), 1.0).unwrap()
+        let actual = cache.output().unwrap()
+        for feature in UInt64(0)..width {
+            let expected = product_cell(probabilities.as_slice(), values.as_slice(), 0, feature, rows, width)
+            testing.assert_eq(actual[feature].to_bits(), expected.to_bits(), "cached value contraction")?
+        }
+    }
+    .Ok(())
+}
+
+test "CPU attention cache refuses empty and overflowing storage shapes" {
+    for (capacity, key_width, value_width) in [(UInt64(0), UInt64.max, UInt64.max), (1, 0, 1), (1, 1, 0), (UInt64.max, 2, 1), (UInt64.max, 1, 2)] {
+        let refused = match CpuAttentionCache.open(capacity, key_width, value_width) {
+            Err(error) => {
+                let shape = error == .Shape
+                error.release()
+                shape
+            },
+            Ok(cache) => {
+                cache.release()
+                false
+            },
+        }
+        testing.assert(refused, "invalid attention storage shape was not refused before allocation")?
+    }
+    .Ok(())
+}

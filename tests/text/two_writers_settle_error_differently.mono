@@ -123,6 +123,13 @@ struct Buffer[SystemAllocator] {
 
 @copyable
 @derive(Equatable, Equivalent, Comparable, Ordered, Debug, Release)
+pub enum Option[Buffer[SystemAllocator]] {
+    None,
+    Some(std.mem.Buffer[std.mem.SystemAllocator]),
+}
+
+@copyable
+@derive(Equatable, Equivalent, Comparable, Ordered, Debug, Release)
 pub enum Option[Int32] {
     None,
     Some(Int32),
@@ -141,13 +148,6 @@ struct Storage[UInt8,SystemAllocator] {
     len: UInt64,
 }
 
-@copyable
-@derive(Equatable, Equivalent, Comparable, Ordered, Debug, Release)
-pub enum Option[Buffer[SystemAllocator]] {
-    None,
-    Some(std.mem.Buffer[std.mem.SystemAllocator]),
-}
-
 @(opaque, copyable)
 type Address[UInt8] = UInt64
 
@@ -156,6 +156,13 @@ type Address[UInt8] = UInt64
 pub enum Option[Str] {
     None,
     Some(std.text.Str),
+}
+
+@copyable
+@derive(Equatable, Equivalent, Debug, Release)
+pub enum Result[(),Oom] {
+    Ok(()),
+    Err(std.mem.Oom),
 }
 
 @copyable
@@ -199,13 +206,6 @@ pub enum Option[Slice[UInt8]] {
 pub enum Option[UInt8] {
     None,
     Some(UInt8),
-}
-
-@copyable
-@derive(Equatable, Equivalent, Debug, Release)
-pub enum Result[(),Oom] {
-    Ok(()),
-    Err(std.mem.Oom),
 }
 
 @copyable
@@ -571,10 +571,10 @@ fn std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]];std.release;Releas
         None => {
             {}
         },
-        Some(_linea_derive_3643_1_0_0) => {
+        Some(_linea_derive_4037_1_0_0) => {
             {
                 {
-                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3643_1_0_0)
+                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_4037_1_0_0)
                 }
             }
         },

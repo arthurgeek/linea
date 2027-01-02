@@ -1,0 +1,7 @@
+error[T-Bound]: `Self` requires `Copyable`, and `Owned` does not have that capability
+  --> tests/construction_derive/a_derived_provided_operation_requires_its_where_bound.lin:25:28
+   |
+4  |     fn twice(sink self: Self) -> (Self, Self) where Self: Copyable, carries(self) {
+   |                                                     ---- required by this `where` clause
+25 |     defer let pair = value.twice()
+   |                            ^^^^^ mark `Owned` `@copyable`, or drop the bound

@@ -1448,7 +1448,10 @@ exact-or-unknown dispatch frames and a sparse graph of parameter heights, retain
 across joins. Canonical implementation-key origins transfer those heights
 through unknown suppliers. The check computes each supplier's parameter paths
 once per implementation and shares them across its queries. Each query owns
-its frames and height edges. A maximum-path analysis refuses unbounded reentry;
+its frames and height edges. The checker resets their scratch arena after
+each query, retaining capacity for the next one. The declaration graph and
+supplier paths use separate storage and outlive those resets.
+A maximum-path analysis refuses unbounded reentry;
 finite closed specializations remain bounded. The three height queries share
 an index of outgoing edges. Each round visits only vertices whose distance
 improved, and a final improvement seeds a single traversal to mark the
@@ -2335,6 +2338,10 @@ for associated types. Lowering looks up those answers and treats an
 unrecorded instance or selection key as a compiler defect. CLI and editor
 checks stop after discovery, without constructing MIR to discard it. Discovery
 reads ownership’s `DisposalPlan` at each exit; it does not reconstruct schedules.
+Request profile IDs identify discovery-local facts. When discovery publishes
+the compacted instance table, it distinguishes retained profile variants of
+the same symbol spelling by their order in that table. This keeps emitted
+names independent of profile allocation in fresh and resumed checks.
 Conditional closure Release uses one semantic supplier for trait availability
 and selection. Discovery keys its generated body by concrete closure type and
 records the callable signature and reverse-order owned-field call targets.
@@ -2823,6 +2830,18 @@ hardware width or arbitrary instruction budget. The helper uses the shared
 stack-probe and sanitizer attributes. Neither loop
 metadata nor linear ownership alone supplies the purity or overlap proof.
 
+`backend/scalar_recording.zig` extracts forward-only descriptors from
+verified homogeneous Float32/Float64 unary callable MIR when the private
+scalar recording selector is reached. It reads the same address-taken facts
+as device admission and uses the shared control-flow and local-value
+analysis. Only an acyclic unconditional return chain with supported scalar
+arithmetic, exact constant bits and local value definitions is admitted. The
+host emitter produces immutable descriptors and a checked typed lookup;
+unsupported bodies return the absence of a descriptor without executing
+source code. The standard library evaluates the descriptor and differentiates
+with its existing GradientTape. The compiler does not implement derivative
+arithmetic or introduce another program representation.
+
 Explicit loop regions can use the same composition proof after lane admission
 and target width selection. A deep recurrence can run stage-major when its
 only memory effects are reading and replacing each element of the same private
@@ -3137,7 +3156,7 @@ negative zero only when both operands are negative zero. Any nonzero exact
 sum has magnitude at least one subnormal unit. The accumulator therefore
 cannot distinguish the signs of zero products, and native multiplication
 omits zero-sign repair in this kernel. The guarded matrix image also
-carries an input classifier and a four-output tiled entry. A product of
+carries an input classifier and native tiled entries. A product of
 two finite nonzero values with magnitudes at least 2^-50 rounds to a
 multiple of 2^-123. The ordered sum stays on that grid, so neither the
 products nor the sums can be subnormal. The classifier checks both
@@ -3146,7 +3165,15 @@ arithmetic. Strict explicit FMA support, aligned output tiles and device
 dispatch limits establish legality. The runtime's execution planner
 measures profitability by device, pipeline and shape. Separate classifier
 evidence follows the exact input generations. A write or reuse invalidates
-that evidence while leaving the shape's measurements available.
+that evidence while leaving the shape's measurements available. The 16-by-16
+entry uses four outputs per invocation; the cooperative entries use 16 or
+32 outputs per invocation. They stage sixteen contraction positions at a
+time and preserve each output's increasing-contraction order. The runtime
+selects the 64-by-64 entry only for single-plane aligned output with at least
+64 complete tiles, a contraction of at least 256, a legal 128-invocation
+workgroup and sufficient workgroup storage. Other shapes retain the existing
+16- and 32-by-32 choices. The packed entries retain the previous geometry
+policy until larger packed tiles are independently measured.
 
 The classified submission initializes indirect arguments for the tiled
 grid and disables the ordinary grid. Rejecting workgroups disable the
@@ -3381,8 +3408,10 @@ extents, dimensions, overflow and common device ownership before dispatch.
 Only successful constructor outputs become owned handles, apart from a valid
 partial pipeline returned on pipeline-creation failure, which is also released.
 
-Each device caches up to eight compute pipelines and their descriptor and
-pipeline layouts. The key consists of the SPIR-V bytes and entry point.
+Each device caches up to 64 compute pipelines and their descriptor and
+pipeline layouts. The FIFO bound limits the linear search and retained
+driver resources independently of submission credits. The key consists of
+the SPIR-V bytes and entry point.
 Each submission retains its pipeline through completion, so replacing a
 cache entry leaves in-flight work valid. A device can keep two completed
 single-set recordings, each with its descriptor pool, command pool and
@@ -3437,13 +3466,39 @@ restores the ordinary sampling interval. Calibration scans run only on
 isolated regular samples while the device reference lock excludes new
 reservations and host access.
 
-Each device can retain one idle tensor job output allocation up to 32 MiB.
-A new job can take an exact-size allocation from that slot. Its result stays
-private until dispatch succeeds and fully writes it. Live outputs and pending
-submissions keep their own references, so only the last release can return
-storage to the slot. Cached storage holds no device reference and is destroyed
-on device close. A fresh device allocation first discards any unmatched idle
-output. Arena-backed jobs retain the arena's own allocation and lifetime rules.
+Each device can retain up to 32 idle tensor job output allocations totaling
+at most 64 MiB of Vulkan memory requirements, including driver rounding.
+The last release returns an eligible allocation to the pool, evicting the
+oldest entries first. Live outputs and pending submissions keep their own
+references. A job takes the newest match by exact logical byte count and
+clears its content identity. Its result stays private until dispatch
+succeeds and fully writes it. The device reference lock protects checkout
+and return. Detached buffers are destroyed outside the lock. Idle buffers
+hold no device reference and are destroyed on device close.
+
+A private output miss preserves other sizes. On allocation exhaustion
+the runtime retries once if it reclaimed idle results and the device is
+still usable. Ordinary storage allocations first discard idle results.
+Arena-backed jobs retain the arena's own allocation and lifetime rules.
+
+For a broadcast into a retained zip, the tensor broadcast plan establishes
+the source and destination counts and strides. With nonempty output, the
+product of the trailing zero-stride extents is a nonzero repetition width.
+If dividing the output count by that width gives the entire source count,
+no prefix dimension expands. The binary shader can read the left operand
+at the flat output index divided by the width and the right operand at the
+output index. The runtime checks divisibility and all three binding ranges
+before consuming either job. Other expansions use the existing indexed
+copy and zip. The saved input never grants a second advancement right.
+
+For a pending Float32 zip with a uniform scalar the compiler checks a
+three-argument function. The first two arguments come from equal-shaped
+buffers and the third is the same Float32 bit pattern for every invocation.
+The runtime verifies the distinct uniform image tag and supplies the count
+and scalar in two push words. Both input jobs follow the ordinary zip join
+rules. The shader uses the existing grid, workgroup selection and strict
+arithmetic profiles. Guarded images check individual operations because
+the whole-invocation replay adapter accepts at most two arguments.
 
 Typed tensor storage keeps the result element in its type after submission.
 The library's sealed element capability selects the matching compiler image
@@ -3599,6 +3654,19 @@ SPIR-V is this backend's lowering rather than a new language representation.
 Runs `mlir-opt` and `mlir-translate` to produce LLVM IR and `cc` to compile
 and link it with the runtime. Device image preparation also runs `spirv-val`;
 the shared Tool enumeration owns command spelling and outcome-cache stamps.
+The driver prepares up to eight independent device images concurrently.
+Each worker handles one image's arithmetic profiles in order and owns its
+temporary storage and recorded paths. For a batch of structured profiles,
+the driver checks both the lowered modules and the serialized images before
+writing the checked artifacts. A missing, malformed or extra frame, or a
+repeated frame for different inputs, triggers individual compilation.
+The driver checks the arithmetic execution modes of each serialized entry
+point against the requested profile and floating-point widths. A mismatch
+in a batch triggers individual compilation before publication, including
+when distinct images arrive in the wrong order. Individual serialization
+uses the same check and rejects incompatible images before writing them.
+Tool failures and validator refusals propagate. The driver collects images and reports
+the first failure in source order, then releases the batch's scratch storage.
 Admitted source-loop regions carry explicit vector loads, operations and
 stores before dialect conversion. LLVM can optimize this vector IR at the
 selected `cc` optimization level. A numerical bitcast reinterprets each

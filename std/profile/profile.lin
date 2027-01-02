@@ -1,0 +1,52 @@
+import std.env
+import std.hash
+
+extern fn linea_profile_enabled() -> UInt64
+
+extern fn linea_profile_record_executable(first: UInt64, second: UInt64, third: UInt64, fourth: UInt64) -> UInt64
+
+/// Bind a runtime GPU capture to the operating system's running image.
+/// Call after opening the device. A missing capture or an image that
+/// cannot be verified fails without recording an identity.
+pub fn record_executable() -> Bool {
+    let digest = env.executable_identity() else |_| {
+        return false
+    }
+    let words = hash.DigestWords.from_digest(digest)
+    linea_profile_record_executable(words.first, words.second, words.third, words.fourth) != 0
+}
+
+extern fn linea_profile_capture_origin() -> UInt64
+
+extern fn linea_profile_link_origin(origin: UInt64) -> UInt64
+
+/// An invocation in this execution's diagnostic trace. A missing or disabled
+/// recording has identity zero. Origins carry no owned storage.
+@(opaque, copyable, derive(Release))
+struct Origin {
+    identity: UInt64,
+}
+
+pub fn enabled() -> Bool {
+    linea_profile_enabled() != 0
+}
+
+impl Origin {
+    pub fn none() -> Self {
+        .{ identity = 0 }
+    }
+}
+
+pub fn capture() -> Origin {
+    .{ identity = linea_profile_capture_origin() }
+}
+
+/// Associate subsequent work on this logical continuation with recorded
+/// source. Retain and restore the previous origin when the scope ends.
+pub fn link(origin: Origin) -> Origin {
+    .{ identity = linea_profile_link_origin(origin.identity) }
+}
+
+pub fn restore(origin: Origin) {
+    let _previous = linea_profile_link_origin(origin.identity)
+}

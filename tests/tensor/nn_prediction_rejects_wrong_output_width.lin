@@ -1,0 +1,11 @@
+import std.nn
+
+fn main() -> UInt8 {
+    let optimizer = nn.adamw(learning_rate: 0.01).unwrap()
+    defer let model = nn.train_model(nn.seeded_dense[2, 3](), optimizer).unwrap()
+    let inputs = [[Float32(0.0), 1.0]]
+    defer let prediction = model.forward(nn.features(inputs).unwrap()).unwrap()
+    let scores: [[Float32; 2]; 1] = prediction.rows().unwrap()
+    let _ = scores
+    0
+}

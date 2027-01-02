@@ -1,0 +1,581 @@
+import std.mem
+import std.tensor
+import std.testing
+
+/// A persistent trainable parameter's canonical state name, logical shape and
+/// optimization policy. Its owning Parameters collection holds the storage.
+@(opaque, derive(Release))
+struct Parameter {
+    name: String,
+    slot: UInt64,
+    shape: [UInt64; 2],
+    group: tensor.ParameterGroup,
+}
+
+impl Parameter {
+    pub fn name(self: Self) -> Str where borrows(self) {
+        self.name.view()
+    }
+
+    pub fn shape(self: Self) -> [UInt64; 2] {
+        copy(self.shape)
+    }
+
+    pub fn group(self: Self) -> tensor.ParameterGroup {
+        copy(self.group)
+    }
+
+    /// Create a second owned handle for this canonical parameter identity.
+    pub fn duplicate(self: Self) -> Result[Self, tensor.GradientError] {
+        let name = self.name().to_owned().map_err(parameter_oom)?
+        .Ok(.{ name, slot = self.slot, shape = self.shape(), group = self.group() })
+    }
+}
+
+/// Model-owned parameters in deterministic traversal order. Canonical names
+/// identify the storage and aliases share one weight and optimizer slot.
+@(opaque, derive(Release))
+struct Parameters {
+    entries: mem.Vec[Parameter],
+    weights: mem.Vec[mem.Vec[Float32]],
+    aliases: mem.Vec[ParameterAlias],
+    // A private UTF-8 path buffer. Scope boundaries follow whole names;
+    // vector growth follows the longest attempted path. Capacity is retained
+    // across sibling/repeated builds and refusals, and released with the registry.
+    prefix: mem.Vec[UInt8],
+    constructing: Bool,
+}
+
+fn parameter_storage(shape: [UInt64; 2], values: mem.Slice[Float32]) -> Result[mem.Vec[Float32], tensor.GradientError] {
+    if tensor.element_count(shape) != .Some(values.length()) {
+        return .Err(.Shape)
+    }
+    defer var storage: mem.Vec[Float32] = mem.Vec.new()
+    &storage.append_slice(values).map_err(parameter_oom)?
+    .Ok(storage)
+}
+
+impl Parameters {
+    pub fn new() -> Self {
+        .{ entries = mem.Vec.new(), weights = mem.Vec.new(), aliases = mem.Vec.new(), prefix = mem.Vec.new(), constructing = false }
+    }
+
+    /// Compose a canonical name relative to the current structural module.
+    /// Manual registration and lookup still accept canonical names directly.
+    /// An empty local name selects the enclosing module itself, or "0"
+    /// for an anonymous standalone root layer.
+    pub fn scoped_name(self: Self, local: Str) -> Result[String[mem.SystemAllocator], tensor.GradientError] {
+        if self.prefix.length() == 0 {
+            return (if local.length() == 0 {
+                "0"
+            } else {
+                local
+            }).to_owned().map_err(parameter_oom)
+        }
+        let parent = Str.from_bytes(self.prefix.as_slice()).unwrap()
+        if local.length() == 0 {
+            return parent.to_owned().map_err(parameter_oom)
+        }
+        String.join([parent, copy(local)].as_slice(), ".").map_err(parameter_oom)
+    }
+
+    // Retain a single growable path across nested scopes and sibling builds.
+    // Reserve every byte before publishing a new scope; truncation restores
+    // precisely the previous UTF-8 boundary on success or failure.
+    fn enter_scope(inout self: Self, name: Str) -> Result[UInt64, tensor.GradientError] {
+        if name.length() == 0 {
+            return .Err(.Shape)
+        }
+        let before = self.prefix.length()
+        let separator = if before == 0 {
+            UInt64(0)
+        } else {
+            UInt64(1)
+        }
+        if name.length() > UInt64.max - separator {
+            return .Err(parameter_oom(.Exhausted))
+        }
+        &self.prefix.reserve(name.length() + separator).map_err(parameter_oom)?
+        if separator != 0 {
+            &self.prefix.push(UInt8(46)).unwrap()
+        }
+        &self.prefix.append_slice(name.as_bytes()).unwrap()
+        .Ok(before)
+    }
+
+    fn layer_parameter_name(self: Self, explicit: Str, leaf: Str) -> Result[String[mem.SystemAllocator], tensor.GradientError] {
+        let base = if explicit.length() != 0 {
+            copy(explicit)
+        } else if self.prefix.length() != 0 {
+            Str.from_bytes(self.prefix.as_slice()).unwrap()
+        } else {
+            "0"
+        }
+        String.join([base, copy(leaf)].as_slice(), ".").map_err(parameter_oom)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.entries.length()
+    }
+
+    pub fn at(self: Self, slot: UInt64) -> Option[borrow Parameter] where borrows(.Some: self) {
+        self.entries.as_slice().get(slot)
+    }
+
+    pub fn find(self: Self, name: Str) -> Option[UInt64] {
+        for slot in UInt64(0)..self.entries.length() {
+            if self.entries[slot].name() == name {
+                return .Some(slot)
+            }
+        }
+        find_parameter_alias(self.aliases.as_slice(), name)
+    }
+
+    /// Obtain an owned, checked parameter handle for a reusable layer.
+    /// Aliases resolve to the canonical identity and shape.
+    pub fn parameter(self: Self, name: Str) -> Result[Parameter, tensor.GradientError] {
+        let slot = self.find(name) else {
+            return .Err(.UnknownNode)
+        }
+        self.entries.as_slice().get(slot).unwrap().duplicate()
+    }
+
+    pub fn values(self: Self, slot: UInt64) -> Option[mem.Slice[Float32]] where borrows(.Some: self) {
+        if slot >= self.weights.length() {
+            return .None
+        }
+        .Some(self.weights[slot].as_slice())
+    }
+
+    fn registration_valid(self: Self, name: Str, shape: [UInt64; 2], count: UInt64) -> Bool {
+        name.length() != 0 && self.find(name).is_none() && tensor.element_count(shape) == .Some(count)
+    }
+
+    // The caller validates identity and shape and owns both inputs. Reserve
+    // both arrays before publishing either; the canonical name moves here.
+    fn publish_parameter(inout self: Self, sink name: String, shape: [UInt64; 2], group: tensor.ParameterGroup, sink values: mem.Vec[Float32, mem.SystemAllocator]) -> Result[UInt64, tensor.GradientError] {
+        defer let owned = name
+        defer let weights = values
+        &self.entries.reserve(1).map_err(parameter_oom)?
+        &self.weights.reserve(1).map_err(parameter_oom)?
+        let slot = self.entries.length()
+        let entry: Parameter = .{ name = owned, slot, shape = copy(shape), group = copy(group) }
+        &self.entries.push(entry).unwrap()
+        &self.weights.push(weights).unwrap()
+        .Ok(slot)
+    }
+
+    /// Register one unique trainable storage value. Validate and reserve
+    /// both arrays before publishing its persistent identity.
+    pub fn register(inout self: Self, name: Str, shape: [UInt64; 2], group: tensor.ParameterGroup, sink values: mem.Vec[Float32, mem.SystemAllocator]) -> Result[UInt64, tensor.GradientError] {
+        defer let weights = values
+        if !self.registration_valid(name, shape, weights.length()) {
+            return .Err(.Shape)
+        }
+        let owned = name.to_owned().map_err(parameter_oom)?
+        &self.publish_parameter(owned, shape, group, weights)
+    }
+
+    /// Register a fixed matrix and return its canonical layer handle. The
+    /// handle's name is allocated before publishing the parameter.
+    pub fn register_rows[let rows: UInt64, let columns: UInt64](inout self: Self, name: Str, values: [[Float32; columns]; rows], group: tensor.ParameterGroup) -> Result[Parameter, tensor.GradientError] {
+        &self.register_slice(name, [rows, columns], values.as_slice().flatten(), group)
+    }
+
+    /// Copy a validated dynamic tensor into canonical parameter storage.
+    /// An incompatible shape is refused before allocating the value buffer.
+    pub fn register_slice(inout self: Self, name: Str, shape: [UInt64; 2], values: mem.Slice[Float32], group: tensor.ParameterGroup) -> Result[Parameter, tensor.GradientError] {
+        let storage = parameter_storage(shape, values)?
+        &self.register_parameter(name, shape, group, storage)
+    }
+
+    /// Register a fixed matrix under an owned canonical name. Consume the
+    /// name into the returned handle and allocate the registry's independent
+    /// matching name. On refusal, release the supplied name and publish no entry.
+    pub fn register_owned_rows[let rows: UInt64, let columns: UInt64](inout self: Self, sink name: String[mem.SystemAllocator], values: [[Float32; columns]; rows], group: tensor.ParameterGroup) -> Result[Parameter, tensor.GradientError] {
+        defer let handle = name
+        let storage = parameter_storage([rows, columns], values.as_slice().flatten())?
+        &self.register_owned_parameter(handle, [rows, columns], group, storage)
+    }
+
+    /// Return the handle directly, without resolving the name again after
+    /// registration. A refused allocation cannot publish a partial entry.
+    pub fn register_parameter(inout self: Self, name: Str, shape: [UInt64; 2], group: tensor.ParameterGroup, sink values: mem.Vec[Float32, mem.SystemAllocator]) -> Result[Parameter, tensor.GradientError] {
+        defer let storage = values
+        let handle = name.to_owned().map_err(parameter_oom)?
+        &self.register_owned_parameter(handle, shape, group, storage)
+    }
+
+    pub fn register_owned_parameter(inout self: Self, sink name: String[mem.SystemAllocator], shape: [UInt64; 2], group: tensor.ParameterGroup, sink values: mem.Vec[Float32, mem.SystemAllocator]) -> Result[Parameter, tensor.GradientError] {
+        defer let handle = name
+        defer let storage = values
+        if !self.registration_valid(handle.view(), shape, storage.length()) {
+            return .Err(.Shape)
+        }
+        &self.publish_owned_parameter(handle, shape, group, storage)
+    }
+
+    // The caller has checked the canonical name and the value extent.
+    // Allocate the independent handle and registry name before publishing.
+    fn publish_owned_parameter(inout self: Self, sink name: String[mem.SystemAllocator], shape: [UInt64; 2], group: tensor.ParameterGroup, sink values: mem.Vec[Float32, mem.SystemAllocator]) -> Result[Parameter, tensor.GradientError] {
+        defer let handle = name
+        defer let storage = values
+        let owned = handle.to_owned().map_err(parameter_oom)?
+        let slot = &self.publish_parameter(owned, shape, group, storage)?
+        .Ok(.{ name = handle, slot, shape = copy(shape), group = copy(group) })
+    }
+
+    fn rollback_registrations(inout self: Self, count: UInt64, aliases: UInt64) {
+        &self.aliases.truncate(aliases)
+        &self.entries.truncate(count)
+        &self.weights.truncate(count)
+    }
+
+    /// Add a second model name for an existing canonical parameter.
+    pub fn tie(inout self: Self, name: Str, existing: Str) -> Result[UInt64, tensor.GradientError] {
+        if name.length() == 0 {
+            return .Err(.Shape)
+        }
+        let slot = self.find(existing) else {
+            return .Err(.UnknownNode)
+        }
+        &self.tie_slot(name, slot)
+    }
+
+    fn tie_slot(inout self: Self, name: Str, slot: UInt64) -> Result[UInt64, tensor.GradientError] {
+        if name.length() == 0 {
+            return .Err(.Shape)
+        }
+        let named = self.find(name)
+        if named.is_some() {
+            return if named == .Some(slot) {
+                .Ok(slot)
+            } else {
+                .Err(.Shape)
+            }
+        }
+        defer let owned = name.to_owned().map_err(parameter_oom)?
+        &self.aliases.reserve(1).map_err(parameter_oom)?
+        &self.aliases.push(.{ name = owned, slot }).unwrap()
+        .Ok(slot)
+    }
+
+    /// Add an alias using an already resolved canonical handle. Allocate the
+    /// resulting owner before publishing the alias.
+    pub fn tie_parameter(inout self: Self, name: Str, existing: Parameter) -> Result[Parameter, tensor.GradientError] {
+        defer let canonical = self.checked_parameter(existing)?.duplicate()?
+        let _ = &self.tie_slot(name, canonical.slot)?
+        .Ok(canonical)
+    }
+
+    // Canonical handles identify a registry schema, including its optimizer
+    // group. Equivalent restored registries need no process-specific token.
+    fn checked_parameter(self: Self, handle: Parameter) -> Result[borrow Parameter, tensor.GradientError] where borrows(.Ok: self) {
+        let entry = self.at(handle.slot) else {
+            return .Err(.UnknownNode)
+        }
+        if entry.name() != handle.name() || entry.shape() != handle.shape() || entry.group().checkpoint_words() != handle.group().checkpoint_words() {
+            return .Err(.UnknownNode)
+        }
+        .Ok(entry)
+    }
+
+    /// The authoritative model storage identified by a checked handle.
+    pub fn values_for(self: Self, handle: Parameter) -> Result[mem.Slice[Float32], tensor.GradientError] where borrows(.Ok: self) {
+        let entry = self.checked_parameter(handle)?
+        .Ok(self.values(entry.slot).unwrap())
+    }
+
+    /// Replace storage while retaining the parameter's canonical identity.
+    /// Construction permits registration, not replacement of weights.
+    pub fn replace(inout self: Self, slot: UInt64, sink values: mem.Vec[Float32, mem.SystemAllocator]) -> Result[(), tensor.GradientError] {
+        defer let next = values
+        if self.constructing || slot >= self.weights.length() || next.length() != self.weights[slot].length() {
+            return .Err(.Shape)
+        }
+        mem.replace(&self.weights[slot], next).release()
+        .Ok(())
+    }
+
+    /// Attach every unique parameter to the current recording once. Aliases
+    /// resolve to that same differentiable value, so their adjoints accumulate.
+    /// A planned executor that binds authoritative model weights may request
+    /// shape-only inputs, avoiding an additional copy into the recording.
+    pub fn bind(self: Self, inout graph: Graph, shapes_only: Bool = false) -> Result[ParameterBindings[mem.SystemAllocator], tensor.GradientError] where carries(graph), carries(.Ok: graph.identity) {
+        defer var bindings = ParameterBindings.new()
+        self.bind_into(&graph, &bindings, shapes_only: shapes_only)?
+        .Ok(bindings)
+    }
+
+    fn record_parameter(self: Self, inout graph: Graph, slot: UInt64, shapes_only: Bool) -> Result[Value, tensor.GradientError] where carries(.Ok: graph.identity) {
+        let shape = self.entries[slot].shape()
+        if shapes_only {
+            return &graph.input_shape(shape)
+        }
+        &graph.input(self.weights[slot].as_slice(), shape)
+    }
+
+    /// Rebind a stable model schema into the current graph without allocating
+    /// parameter names on every eager training update. A changed schema
+    /// requires a fresh binding collection.
+    pub fn bind_into[A: Allocator](self: Self, inout graph: Graph, inout bindings: ParameterBindings[A], shapes_only: Bool = false) -> Result[(), tensor.GradientError] where retains(bindings: graph, graph.identity) {
+        if bindings.entries.length() == 0 {
+            defer var staged: ParameterBindings[A] = ParameterBindings.new_in(bindings.entries.allocator())
+            &staged.staged_values.reserve(self.entries.length()).map_err(parameter_oom)?
+            for slot in UInt64(0)..self.entries.length() {
+                let parameter = self.entries.as_slice().get(slot).unwrap()
+                let value = self.record_parameter(&graph, slot, shapes_only: shapes_only)?
+                let _ = &staged.register(graph, parameter.name(), value)?
+            }
+            for read binding in self.aliases {
+                let value = staged.at(binding.slot).unwrap().value()
+                let _ = &staged.register(graph, binding.name.view(), value)?
+            }
+            bindings.release()
+            bindings = staged
+            return .Ok(())
+        }
+        if bindings.entries.length() != self.entries.length() || bindings.aliases.length() != self.aliases.length() {
+            return .Err(.Shape)
+        }
+        for slot in UInt64(0)..self.entries.length() {
+            let parameter = self.entries.as_slice().get(slot).unwrap()
+            if bindings.entries[slot].name() != parameter.name() || bindings.entries[slot].shape() != parameter.shape() {
+                return .Err(.Shape)
+            }
+        }
+        for slot in UInt64(0)..self.aliases.length() {
+            if bindings.aliases[slot].name.view() != self.aliases[slot].name.view() || bindings.aliases[slot].slot != self.aliases[slot].slot {
+                return .Err(.Shape)
+            }
+        }
+        &bindings.staged_values.clear()
+        &bindings.staged_values.reserve(self.entries.length()).map_err(parameter_oom)?
+        for slot in UInt64(0)..self.entries.length() {
+            let value = self.record_parameter(&graph, slot, shapes_only: shapes_only)?
+            &bindings.staged_values.push(value).unwrap()
+        }
+        // Publish only after the complete input set succeeds.
+        for slot in UInt64(0)..self.entries.length() {
+            bindings.entries[slot].value = copy(bindings.staged_values[slot])
+        }
+        &bindings.staged_values.clear()
+        .Ok(())
+    }
+}
+
+test "model parameter identity survives recordings and tied weights share one gradient" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.001).unwrap() }
+    defer var model = Parameters.new()
+    let shape = [UInt64(1), 1]
+    let slot = &model.register("weight", shape, group, mem.Vec.filled(1, Float32(2.0)).unwrap()).unwrap()
+    testing.assert_eq((&model.tie("output", "weight")).unwrap(), slot, "shared parameter slot")?
+    testing.assert_eq(model.length(), UInt64(1), "alias duplicated trainable storage")?
+    testing.assert((&model.register("weight", shape, group, mem.Vec.filled(1, Float32(7.0)).unwrap())).is_err(), "duplicate identity accepted")?
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer var bindings = model.bind(&graph).unwrap()
+    {
+        let weight = bindings.at(bindings.find("weight").unwrap()).unwrap().value()
+        let output = bindings.at(bindings.find("output").unwrap()).unwrap().value()
+        let loss = &graph.add(weight, output).unwrap()
+        defer let gradients = graph.backward(loss).unwrap()
+        testing.assert_eq(gradients.value_slice(graph, weight, []).unwrap()[0], Float32(2.0), "tied weight gradient")?
+    }
+    &graph.reset().unwrap()
+    &model.replace(slot, mem.Vec.filled(1, Float32(4.0)).unwrap()).unwrap()
+    model.bind_into(&graph, &bindings).unwrap()
+    let value = bindings.at(bindings.find("output").unwrap()).unwrap().value()
+    testing.assert_eq(graph.values(value, []).unwrap()[0], Float32(4.0), "new recording did not bind updated storage")?
+    testing.assert_eq(model.at(slot).unwrap().name(), "weight", "persistent canonical name changed")
+}
+
+test "alias lookup preserves canonical slots independently of alias ordering" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.001).unwrap()
+    defer var model = Parameters.new()
+    let shape = [UInt64(1), 1]
+    let first = &model.register("first", shape, group, mem.Vec.filled(1, Float32(2.0)).unwrap()).unwrap()
+    let second = &model.register("second", shape, group, mem.Vec.filled(1, Float32(3.0)).unwrap()).unwrap()
+    testing.assert_eq(first, UInt64(0), "first canonical slot")?
+    testing.assert_eq((&model.tie("second_alias", "second")).unwrap(), second, "first alias targets second slot")?
+    testing.assert_eq(model.find("second_alias"), .Some(second), "model alias used its own ordinal")?
+    testing.assert(model.find("absent").is_none(), "missing name was found")?
+    defer let handle = model.parameter("second_alias").unwrap()
+    testing.assert_eq(handle.name(), "second", "alias did not resolve to canonical name")?
+    var scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer let bindings = model.bind(&graph).unwrap()
+    testing.assert_eq(bindings.find("second_alias"), .Some(second), "recorded alias used its own ordinal")?
+    testing.assert(bindings.find("absent").is_none(), "missing graph binding was found")?
+    defer let optimizer = ModelOptimizer.new(model).unwrap()
+    testing.assert_eq(optimizer.states().length(), UInt64(2), "alias created another optimizer state")?
+}
+
+test "parameter bindings retry every actual registry allocation refusal" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var model = Parameters.new()
+    for name in ["first", "middle", "last"] {
+        let _ = &model.register(name, [UInt64(1), 1], group, mem.Vec.filled(1, Float32(2.0)).unwrap()).unwrap()
+    }
+    let _ = &model.tie("shared", "last").unwrap()
+    var attempts = UInt64(0)
+    {
+        defer let allocator = mem.TestAllocator.open(mem.system()).unwrap()
+        var scope = GraphScope.new()
+        defer var graph = &scope.record()
+        var bindings: ParameterBindings[mem.TestHandle[mem.SystemAllocator]] = ParameterBindings.new_in(allocator.handle())
+        model.bind_into(&graph, &bindings).unwrap()
+        attempts = allocator.attempts()
+        bindings.release()
+        testing.assert_eq(allocator.outstanding(), UInt64(0), "baseline registry leaked")?
+    }
+    testing.assert(attempts > 3, "test did not exercise actual allocation positions")?
+    for attempt in UInt64(1)..attempts + 1 {
+        defer let allocator = mem.TestAllocator.open(mem.system(), fail_at: .Some(attempt)).unwrap()
+        var scope = GraphScope.new()
+        defer var graph = &scope.record()
+        defer var bindings: ParameterBindings[mem.TestHandle[mem.SystemAllocator]] = ParameterBindings.new_in(allocator.handle())
+        match model.bind_into(&graph, &bindings) {
+            Err(Allocation(_)) => (),
+            _ => return testing.assert(false, "expected actual binding allocator refusal"),
+        }
+        testing.assert_eq(bindings.length(), UInt64(0), "partial registry published")?
+        testing.assert_eq(bindings.aliases.length(), UInt64(0), "partial aliases published")?
+        testing.assert_eq(allocator.outstanding(), UInt64(0), "failed registry leaked")?
+        allocator.fail_at(.None)
+        model.bind_into(&graph, &bindings).unwrap()
+        testing.assert_eq(bindings.length(), UInt64(3), "retry failed")?
+        testing.assert_eq(bindings.find("shared"), .Some(UInt64(2)), "retry lost alias")?
+        bindings.release()
+        testing.assert_eq(allocator.outstanding(), UInt64(0), "recovered registry leaked")?
+    }
+    {
+        // A manually registered collection has no staging allocation yet.
+        // Refuse its first rebinding allocation, then retry that collection.
+        defer let allocator = mem.TestAllocator.open(mem.system()).unwrap()
+        var scope = GraphScope.new()
+        defer var graph = &scope.record()
+        defer var bindings: ParameterBindings[mem.TestHandle[mem.SystemAllocator]] = ParameterBindings.new_in(allocator.handle())
+        for slot in UInt64(0)..model.length() {
+            let parameter = model.at(slot).unwrap()
+            let value = &graph.input(model.values(slot).unwrap(), parameter.shape()).unwrap()
+            let _ = &bindings.register(graph, parameter.name(), value).unwrap()
+        }
+        let value = bindings.at(2).unwrap().value()
+        let _ = &bindings.register(graph, "shared", value).unwrap()
+        let generation = bindings.entries[0].value.generation
+        allocator.fail_at(.Some(allocator.attempts() + 1))
+        &graph.reset().unwrap()
+        match model.bind_into(&graph, &bindings) {
+            Err(Allocation(_)) => (),
+            _ => return testing.assert(false, "rebind allocation refusal missing"),
+        }
+        for index in UInt64(0)..bindings.length() {
+            testing.assert_eq(bindings.entries[index].value.generation, generation, "mixed generations published")?
+        }
+        allocator.fail_at(.None)
+        model.bind_into(&graph, &bindings).unwrap()
+        for index in UInt64(0)..bindings.length() {
+            testing.assert_eq(graph.values(bindings.entries[index].value(), []).unwrap()[0], Float32(2.0), "rebind retry failed")?
+        }
+        bindings.release()
+        testing.assert_eq(allocator.outstanding(), UInt64(0), "recovered registry leaked")?
+    }
+    .Ok(())
+}
+
+test "model binding failures leave the previous complete schema unpublished" {
+    let group = tensor.ParameterGroup { rule = .AdamW(.{ moments = .{ beta1 = 0.9, beta2 = 0.99, epsilon = 1e-8 }, decay = 0.0 }), schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    for failure_slot in UInt64(0)..3 {
+        defer var model = Parameters.new()
+        for name in ["first", "middle", "last"] {
+            let _ = &model.register(name, [UInt64(1), 1], group, mem.Vec.filled(1, Float32(2.0)).unwrap()).unwrap()
+        }
+        let _ = &model.tie("shared", "last").unwrap()
+        var scope = GraphScope.new()
+        defer var graph = &scope.record()
+        defer var bindings = ParameterBindings.new()
+        // Exercise graph input refusal at each position using an invalid
+        // internal extent. The public model API cannot create this state.
+        let empty_initial: mem.Vec[Float32] = mem.Vec.new()
+        let initial_weights = mem.replace(&model.weights[failure_slot], empty_initial)
+        defer let saved_initial = initial_weights
+        testing.assert(model.bind_into(&graph, &bindings).is_err(), "invalid initial parameter accepted")?
+        testing.assert_eq(bindings.length(), UInt64(0), "partial initial bindings published")?
+        testing.assert_eq(bindings.aliases.length(), UInt64(0), "partial initial aliases published")?
+        mem.replace(&model.weights[failure_slot], saved_initial).release()
+        &graph.reset().unwrap()
+        model.bind_into(&graph, &bindings).unwrap()
+        let prior_generation = bindings.entries[0].value.generation
+        &graph.reset().unwrap()
+        let empty_prior: mem.Vec[Float32] = mem.Vec.new()
+        let prior_weights = mem.replace(&model.weights[failure_slot], empty_prior)
+        defer let saved_prior = prior_weights
+        testing.assert(model.bind_into(&graph, &bindings).is_err(), "invalid rebound parameter accepted")?
+        for index in UInt64(0)..bindings.length() {
+            testing.assert_eq(bindings.entries[index].value.generation, prior_generation, "mixed recording generation published")?
+        }
+        mem.replace(&model.weights[failure_slot], saved_prior).release()
+        &graph.reset().unwrap()
+        model.bind_into(&graph, &bindings).unwrap()
+        for index in UInt64(0)..bindings.length() {
+            testing.assert_eq(graph.values(bindings.entries[index].value(), []).unwrap()[0], Float32(2.0), "retry did not restore complete schema")?
+        }
+        testing.assert_eq(bindings.find("shared"), .Some(UInt64(2)), "retry lost alias")?
+    }
+    .Ok(())
+}
+
+test "parameter slice registration checks dynamic shape and owns copied values" {
+    let group = tensor.ParameterGroup { rule = .Sgd, schedule = tensor.LearningRate.constant(0.1).unwrap() }
+    defer var model = Parameters.new()
+    var values = [Float32(3.0), 4.0]
+    defer let invalid = &model.register_slice("weight", [UInt64(1), 3], values.as_slice(), group)
+    testing.assert(invalid.is_err() && model.length() == 0, "invalid shape published a parameter")?
+    defer let parameter = &model.register_slice("weight", [UInt64(1), 2], values.as_slice(), group).unwrap()
+    values[0] = 9.0
+    testing.assert_eq(model.values(parameter.slot).unwrap(), [Float32(3.0), 4.0].as_slice(), "parameter must own its values")?
+    defer let duplicate = &model.register_slice("weight", [UInt64(1), 2], values.as_slice(), group)
+    testing.assert(duplicate.is_err() && model.length() == 1, "duplicate name mutated the registry")
+}
+
+test "direct canonical parameter aliases and values reject mismatched handles" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.001).unwrap()
+    defer var model = Parameters.new()
+    defer let handle = &model.register_rows("token.weight", [[Float32(2.0)]], group).unwrap()
+    defer let tied = &model.tie_parameter("output.weight", handle).unwrap()
+    testing.assert_eq(model.length(), UInt64(1), "tied owner created storage")?
+    testing.assert_eq(tied.name(), handle.name(), "alias changed canonical identity")?
+    testing.assert_eq(model.values_for(tied).unwrap()[0], Float32(2.0), "alias did not read authoritative storage")?
+    defer var other = Parameters.new()
+    defer let foreign = &other.register_rows("other.weight", [[Float32(3.0)]], group).unwrap()
+    defer let refused = &model.tie_parameter("bad", foreign)
+    testing.assert(refused.is_err(), "unrelated handle accepted")?
+    testing.assert(model.find("bad").is_none(), "failed tie published alias")?
+    testing.assert(model.values_for(foreign).is_err(), "unrelated handle resolved")?
+    defer var changed_group = Parameters.new()
+    let altered = tensor.ParameterGroup.adamw(learning_rate: 0.002).unwrap()
+    defer let different = &changed_group.register_rows("token.weight", [[Float32(5.0)]], altered).unwrap()
+    defer let incompatible = &model.tie_parameter("wrong_group", different)
+    testing.assert(incompatible.is_err(), "different group accepted by canonical alias")?
+    testing.assert(model.find("wrong_group").is_none(), "different group published alias")?
+    testing.assert(model.values_for(different).is_err(), "different group resolved through handle")?
+    defer var equivalent = Parameters.new()
+    defer let equivalent_handle = &equivalent.register_rows("token.weight", [[Float32(7.0)]], group).unwrap()
+    testing.assert_eq(model.values_for(equivalent_handle).unwrap()[0], Float32(2.0), "equivalent registry schema changed resolution")
+}
+
+test "owned parameter names are independently retained and refusal publishes no entry" {
+    let group = tensor.ParameterGroup.adamw(learning_rate: 0.05).unwrap()
+    defer let handle = {
+        defer var parameters = Parameters.new()
+        defer let first = &parameters.register_owned_rows("café.weight".to_owned().unwrap(), [[Float32(2.0)]], group).unwrap()
+        defer let repeated = &parameters.register_owned_rows("café.weight".to_owned().unwrap(), [[Float32(4.0)]], group)
+        testing.assert(repeated.is_err(), "duplicate owned name accepted")?
+        testing.assert_eq(parameters.length(), UInt64(1), "duplicate owned name published")?
+        testing.assert_eq(parameters.at(0).unwrap().name(), first.name(), "canonical and handle names diverged")?
+        testing.assert_eq(parameters.values_for(first).unwrap()[0], Float32(2.0), "duplicate owned name changed storage")?
+        first
+    }
+    testing.assert_eq(handle.name(), "café.weight", "independent handle name did not survive registry release")
+}

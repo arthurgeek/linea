@@ -347,7 +347,7 @@ fn sorts_before[T, A: Allocator, F: inout fn(read left: T, read right: T) -> Boo
 impl[T, A: Allocator] Vec[T, A] {
     // Exchange elements `first` and `second`, two live indexes. An index at
     // or past the length traps, since a slot there holds no element.
-    fn swap_elements(inout self: Self, first: UInt64, second: UInt64) {
+    internal fn swap_elements(inout self: Self, first: UInt64, second: UInt64) {
         if first >= self.len || second >= self.len {
             panic("swap_elements: index out of bounds")
         }

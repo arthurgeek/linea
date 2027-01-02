@@ -1,0 +1,71 @@
+import std.testing
+
+test "gradient tape borrows shape checked primal and adjoint slices" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    let data = [Float32(2.0), -3.0]
+    let shape = [UInt64(1), 2]
+    let transposed = [UInt64(2), 1]
+    let x = &tape.input_slice(data.as_slice(), shape).unwrap()
+    let square = &tape.binary(x, x, .Multiply).unwrap()
+    let loss = &tape.sum(square).unwrap()
+    defer let result = tape.backward(loss).unwrap()
+    testing.assert_eq(tape.value_slice(square, shape).unwrap(), [Float32(4.0), 9.0].as_slice(), "borrowed forward values")?
+    testing.assert_eq(result.value_slice(x, shape).unwrap(), [Float32(4.0), -6.0].as_slice(), "borrowed adjoints")?
+    testing.assert_eq(tape.value_slice(loss, []).unwrap()[0], Float32(13.0), "rank zero primal")?
+    testing.assert_eq(result.value_slice(x, [UInt64(2)]).unwrap(), [Float32(4.0), -6.0].as_slice(), "singleton batch")?
+    testing.assert(tape.value_slice(x, transposed).is_err() && result.value_slice(x, transposed).is_err(), "equal element counts hid a shape mismatch")?
+    testing.assert(tape.value_slice(99, shape).is_err() && result.value_slice(99, shape).is_err(), "unknown node")?
+    let empty = &tape.input_slice(data.as_slice().subspan(0, 0).unwrap(), [UInt64(0), 2]).unwrap()
+    testing.assert_eq(tape.value_slice(empty, [UInt64(0), 2]).unwrap().length(), UInt64(0), "empty slice")?
+}
+
+test "reusable gradient tape resets recording without disturbing a completed result" {
+    defer var tape: GradientTape[Float32, 2] = GradientTape.new()
+    defer var result: Gradients[Float32, 2] = Gradients.new()
+    let x = &tape.input_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let rows = &tape.gather_rows(x, [UInt32(1), 1].as_slice()).unwrap()
+    let relu = &tape.map_with_derivative(rows, relu_with_derivative).unwrap()
+    let first = &tape.sum(relu).unwrap()
+    let pool = &tape.max_pool(rows, [UInt64(1), 2], [UInt64(1), 1]).unwrap()
+    let masked = &tape.masked_softmax(pool, 0, [true, false].as_slice()).unwrap()
+    tape.backward_into(first, &result).unwrap()
+    &tape.reset()
+    let empty = tape.storage()
+    testing.assert(empty.nodes == 0 && empty.forward_bytes == 0 && empty.adjoint_bytes == 0, "recording retained nodes")?
+    testing.assert(empty.slope_bytes == 0 && empty.mask_entries == 0 && empty.index_bytes == 0 && empty.maximum_index_bytes == 0, "recording retained derivative data")?
+    defer let previous = result.value(x).unwrap()
+    testing.assert_eq(previous.values(), [Float32(0.0), 0.0, 2.0, 2.0].as_slice(), "reset invalidated adjoints")?
+    let a = &tape.input_slice([Float32(3.0)].as_slice(), []).unwrap()
+    let square = &tape.binary(a, a, .Multiply).unwrap()
+    testing.assert_eq(a, UInt64(0), "recording did not restart")?
+    tape.backward_into(square, &result).unwrap()
+    defer let next = result.value_ranked[0](a).unwrap()
+    testing.assert_eq(next.values()[0], Float32(6.0), "prior adjoints leaked into another graph")?
+    testing.assert(rank_error(result.value(masked), .UnknownNode), "prior shape survived a shorter recording")?
+}
+
+test "reusable gradient tape rejects stale results after validation and traversal failures" {
+    defer var tape: GradientTape[Float64, 1] = GradientTape.new()
+    defer var result: Gradients[Float64, 1] = Gradients.new()
+    let x = &tape.input_slice([Float64(2.0)].as_slice(), [UInt64(1)]).unwrap()
+    let square = &tape.binary(x, x, .Multiply).unwrap()
+    let missing = &tape.map(x, tape_square).unwrap()
+    let data = [Float64(3.0)]
+    let root: GradientSeed[Float64, 1] = .{ output = square, shape = [UInt64(1)], values = data.as_slice() }
+    let pair = [copy(root), root]
+    tape.backward_many_into(pair.as_slice(), &result).unwrap()
+    defer let dx = result.value(x).unwrap()
+    testing.assert_eq(dx.values()[0], Float64(24.0), "repeated seeds")?
+    testing.assert(tape.backward_into(99, &result).is_err(), "missing node accepted")?
+    testing.assert(rank_error(result.value(x), .UnknownNode), "stale result after bad seed")?
+    tape.backward_into(square, &result).unwrap()
+    match tape.backward_into(missing, &result) {
+        Err(UnsupportedDerivative) => (),
+        _ => return testing.assert(false, "unruled map must fail"),
+    }
+    testing.assert(rank_error(result.value(x), .UnknownNode), "partial result after reverse failure")?
+    tape.backward_into(x, &result).unwrap()
+    defer let inactive = result.value(square).unwrap()
+    testing.assert_eq(inactive.values()[0], Float64(0.0), "inactive adjoints were not cleared")?
+    testing.assert_eq(dx.values()[0], Float64(24.0), "owned gradient snapshot was overwritten")?
+}

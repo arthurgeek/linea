@@ -1,10 +1,12 @@
 import std.env
 import std.io.core
 import std.mem
+import std.num.comparison
 
 use mem.Buffer
 use mem.Oom
 use mem.Lender
+use comparison.CloseComparable
 
 // `TestAllocator` counts what a test allocates through its handle and fails a
 // chosen acquisition, and `SharedTestAllocator` does the same for code that
@@ -782,4 +784,66 @@ test trap "a recorder traps when a write exceeds its storage" -> Result[(), Fail
     }
     writer.release()
     assert(false, "an oversized write returned without trapping")
+}
+
+// Compare numerical observations with an explicit tolerance. Successful
+// comparisons neither allocate nor format output.
+pub use comparison.CloseTolerance
+
+pub fn assert_close[T: comparison.CloseComparable](got: T, want: T, tolerance: comparison.CloseTolerance, said: Str) -> Result[(), Failure] where carries(.Err: said) {
+    match want.compare_close(got, tolerance) {
+        Matched => return .Ok(()),
+        InvalidTolerance => core.eprintln("invalid numerical comparison tolerance"),
+        Length(expected, actual) => core.eprintln("expected {expected} numerical elements, got {actual}"),
+        Shape(axis, expected, actual) => core.eprintln("shape axis {axis}: expected {expected}, got {actual}"),
+        Different(statistics, pair) => {
+            core.eprintln("numerical comparison at index {statistics.worst}: expected {pair.reference}, got {pair.candidate}")
+            core.eprintln("absolute maximum {statistics.maximum}, relative L2 {statistics.relative_l2()}, nonfinite pairs {statistics.nonfinite}")
+            core.eprintln("expected bits {pair.reference_bits}, actual bits {pair.candidate_bits}, ULP distance {pair.ulp_distance}, ULP valid {pair.ulp_valid}")
+        },
+    }
+    assert(false, said)
+}
+
+test "assert_close preserves native and promoted absolute thresholds" {
+    let expected = Float32.from_bits(919607339)
+    let candidate = Float32.from_bits(931653857)
+    assert_close(candidate, expected, .NativeF32(0.00001), "native Float32 tolerance")?
+    let refused = assert_close(candidate, expected, .Absolute(0.00001), "promoted Float64 tolerance")
+    assert(refused.is_err(), "promoted threshold accepted native rounded error")?
+    assert_close(Float64(2.0), Float64(2.0), .Both(0.0, 0.0), "exact finite scalar")?
+    let invalid = assert_close(Float64(2.0), Float64(2.0), .NativeF32(0.0), "incompatible native policy")
+    assert(invalid.is_err(), "Float64 accepted a Float32-only tolerance")
+}
+
+test "assert_close checks arrays and slices with ordered relative L2" {
+    let expected = [Float64(3.0), 4.0]
+    let candidate = [Float64(3.0), 5.0]
+    assert_close(candidate, expected, .Both(1.0, 0.2), "both thresholds")?
+    let relative = assert_close(candidate, expected, .RelativeL2(0.19), "relative L2")
+    assert(relative.is_err(), "relative threshold accepted excessive error")?
+    let short = assert_close(candidate.as_slice().subspan(0, 1).unwrap(), expected.as_slice(), .Absolute(1.0), "length")
+    assert(short.is_err(), "unequal slices accepted")?
+    let empty: [Float64; 0] = []
+    assert_close(empty, empty, .RelativeL2(0.0), "empty exact comparison")?
+    let invalid = assert_close(empty, empty, .Absolute(-1.0), "invalid tolerance")
+    assert(invalid.is_err(), "empty comparison ignored invalid tolerance")
+}
+
+test "assert_close refuses nonfinite observations including matching NaN bits" {
+    let nan = Float32.from_bits(2143289344)
+    let actual = [Float32(1.0), nan, 3.0]
+    let expected = [Float32(1.0), nan, 2.0]
+    let report = expected.compare_close(actual, .Absolute(0.0))
+    match report {
+        Different(statistics, pair) => {
+            assert_eq(statistics.worst, UInt64(1), "first nonfinite wins")?
+            assert_eq(statistics.nonfinite, UInt64(1), "nonfinite observations")?
+            assert(!pair.ulp_valid, "nonfinite ULP reported valid")?
+            assert_eq(pair.reference_bits, UInt64(2143289344), "NaN bits retained")?
+        },
+        _ => return assert(false, "nonfinite comparison succeeded"),
+    }
+    let zero = Float32.from_bits(2147483648)
+    assert_close(zero, Float32(0.0), .Absolute(0.0), "signed zero numerically equal")
 }

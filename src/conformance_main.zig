@@ -50,6 +50,7 @@ const lowerTree = @import("mir/lower.zig").lowerTree;
 const mlir_backend = @import("backend/mlir.zig");
 const emitMlir = mlir_backend.emit;
 const toolchain = @import("driver/toolchain.zig");
+const gpu_driver = @import("driver/gpu.zig");
 const prototypes = @import("driver/prototypes.zig");
 const edges = @import("mir/edges.zig");
 const storage_mod = @import("mir/storage.zig");
@@ -1177,6 +1178,7 @@ fn checkTranscript(
         .runtime = runtime,
         .sanitize = sanitize,
         .library_cache = library_cache,
+        .timeout_seconds = transcripts.deadlineSeconds(text),
     }, parsed) catch |e| {
         try failures.append(gpa, .{
             .path = case.display_path,
@@ -1194,7 +1196,7 @@ fn checkTranscript(
         try failures.append(gpa, .{
             .path = case.display_path,
             .what = "running the transcript",
-            .expected = try std.fmt.allocPrint(gpa, "every command finishes within {d} seconds", .{transcripts.default_timeout_seconds}),
+            .expected = try std.fmt.allocPrint(gpa, "the transcript finishes within {d} seconds", .{transcripts.deadlineSeconds(text)}),
             .actual = try std.fmt.allocPrint(gpa, "timed out; what ran before the deadline, with its files in {s}:\n{s}", .{ directory, rendered }),
         });
         return;
@@ -9395,7 +9397,7 @@ fn checkGeneratedProgram(
 
         const mir = (try lower(scratch, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, sink, .program)) orelse return error.GeneratedProgramRejected;
         var ir: std.Io.Writer.Allocating = .init(scratch);
-        if (!try emitOrRecord(scratch, &failures, &ir, &mir, table, sink, display_path, settings.env.sanitize, &.{})) {
+        if (!try emitOrRecord(scratch, &failures, &ir, &mir, table, sink, display_path, settings.env.sanitize, &.{}, .{ .io = io, .scratch = env.scratch })) {
             break :generated;
         }
 
@@ -9668,14 +9670,14 @@ const LibraryVerdict = union(enum) {
 fn compileWithLibrary(
     scratch: std.mem.Allocator,
     failures: *std.ArrayList(Failure),
+    io: std.Io,
+    env: Env,
     prefix: *const loader.CheckedLibrary,
     display_path: []const u8,
     text: []const u8,
     /// The root's `linea.json`, for a program whose root a manifest grants
     /// something, or null for one without.
     manifest: ?[]const u8,
-    /// The sanitizer the program will run under, which instruments its code.
-    sanitize: ?[]const u8,
 ) !LibraryVerdict {
     var table: FileTable = .empty;
     var sink = Sink.init(scratch);
@@ -9699,7 +9701,7 @@ fn compileWithLibrary(
         return .{ .refused = .{ .report = report.written(), .rules = try rulesNamedIn(scratch, sink.items()) } };
     };
     var ir: std.Io.Writer.Allocating = .init(scratch);
-    if (!try emitOrRecord(scratch, failures, &ir, &module, &table, &sink, display_path, sanitize, &.{})) return .broken;
+    if (!try emitOrRecord(scratch, failures, &ir, &module, &table, &sink, display_path, env.sanitize, env.foreign_symbols, .{ .io = io, .scratch = env.scratch })) return .broken;
     return .{ .accepted = ir.written() };
 }
 
@@ -9933,7 +9935,7 @@ fn checkMatrixCell(
         const text = try matrix.renderAny(scratch, cell, liveness);
         const display_path = try std.fmt.allocPrint(scratch, "soundness/{f}/{s}", .{ cell, @tagName(liveness) });
         const name = try std.fmt.allocPrint(scratch, "soundness{d}{s}", .{ ordinal, @tagName(liveness) });
-        switch (try compileWithLibrary(scratch, &failures, settings.library, display_path, text, cell.manifest(), settings.env.sanitize)) {
+        switch (try compileWithLibrary(scratch, &failures, io, settings.env, settings.library, display_path, text, cell.manifest())) {
             .broken => {},
             .refused => |refusal| switch (liveness) {
                 .live => {
@@ -10135,7 +10137,7 @@ fn checkStorageProgram(
     const display_path = try std.fmt.allocPrint(scratch, "storage/{s}.lin", .{label});
     const name = try std.fmt.allocPrint(scratch, "storage{s}", .{label});
 
-    switch (try compileWithLibrary(scratch, &failures, settings.library, display_path, generated.text, null, settings.env.sanitize)) {
+    switch (try compileWithLibrary(scratch, &failures, io, settings.env, settings.library, display_path, generated.text, null)) {
         .broken => {},
         .refused => |refusal| try failures.append(scratch, .{
             .path = display_path,
@@ -10166,7 +10168,7 @@ fn checkStorageProgram(
         const m = (try storage_gen.mutant(scratch, generated, choices, @intCast(k))) orelse break;
         result.mutants += 1;
         const mutant_path = try std.fmt.allocPrint(scratch, "storage/{s}.mutant{d}.lin", .{ label, k });
-        switch (try compileWithLibrary(scratch, &failures, settings.library, mutant_path, m.text, null, settings.env.sanitize)) {
+        switch (try compileWithLibrary(scratch, &failures, io, settings.env, settings.library, mutant_path, m.text, null)) {
             .broken => {},
             .refused => |refusal| {
                 result.mutants_refused += 1;
@@ -13378,6 +13380,7 @@ fn functionHolding(ast: *const Ast, functions: []const node_mod.DeclId, at: Toke
 /// per point.
 fn checkCompletionOffers(
     gpa: std.mem.Allocator,
+    backing: std.mem.Allocator,
     failures: *std.ArrayList(Failure),
     properties: *std.EnumMap(Property, u32),
     passed_over: *std.EnumMap(Property, u32),
@@ -13420,6 +13423,13 @@ fn checkCompletionOffers(
     var reachable: std.StringHashMapUnmanaged(void) = .empty;
     defer reachable.deinit(gpa);
 
+    // Each cursor's offers and trait lookup end at that point. Freeing
+    // individual items in the case arena would keep the earlier answers
+    // alive through lowering and all the walk rewrites. Reports use gpa.
+    var query = std.heap.ArenaAllocator.init(backing);
+    defer query.deinit();
+    const scratch = query.allocator();
+
     for (0..ast.exprCount()) |i| {
         const e: ExprId = .at(@intCast(i));
         if (ast.exprTag(e) != .name_ref) continue;
@@ -13441,8 +13451,9 @@ fn checkCompletionOffers(
         }
 
         const file = ast.fileOfExpr(e);
+        _ = query.reset(.{ .retain_with_limit = 4 << 20 });
         const offered = try lsp_completion.atOffset(
-            gpa,
+            scratch,
             program,
             expanded,
             res,
@@ -13459,7 +13470,6 @@ fn checkCompletionOffers(
             // is what an item is called whatever a client does with its text.
             .unsupported,
         );
-        defer lsp_completion.free(gpa, offered);
 
         for (offered) |item| {
             // A qualified name reaches into another module, which is not what
@@ -13528,8 +13538,9 @@ fn checkCompletionOffers(
         dots.* += 1;
 
         const file = ast.fileOfExpr(e);
+        _ = query.reset(.{ .retain_with_limit = 4 << 20 });
         const offered = try lsp_completion.atOffset(
-            gpa,
+            scratch,
             program,
             expanded,
             res,
@@ -13543,7 +13554,6 @@ fn checkCompletionOffers(
             null,
             .unsupported,
         );
-        defer lsp_completion.free(gpa, offered);
 
         const qualifier = res.targetOf(receiver);
         if (qualifier != resolve_mod.BindingId.none and
@@ -13597,13 +13607,12 @@ fn checkCompletionOffers(
             // read through `keepReached` as the checker reads it.
             if (res.kindOf(qualifier) != .trait) {
                 var through: std.ArrayList(typecheck_mod.Applicable) = .empty;
-                defer through.deinit(gpa);
                 const reach = typecheck_mod.reachIn(expanded, program, res, typing, res.moduleOfFile(file), functions.items[holder]);
-                try reach.namespaced(gpa, typing.exprType(receiver), null, true, &through, null);
-                try typecheck_mod.keepReached(gpa, expanded, &through);
+                try reach.namespaced(scratch, typing.exprType(receiver), null, true, &through, null);
+                try typecheck_mod.keepReached(scratch, expanded, &through);
                 for (through.items) |a| {
                     // A conversion nothing converts from settles on no result.
-                    if (!try reach.settlesSomewhere(gpa, typing.exprType(receiver), a)) continue;
+                    if (!try reach.settlesSomewhere(scratch, typing.exprType(receiver), a)) continue;
                     try reachable.put(gpa, expanded.tokenText(expanded.declName(a.sig)), {});
                 }
             }
@@ -13730,7 +13739,7 @@ test "slow: completion oracle reads imported variants and generated companions a
     var properties: std.EnumMap(Property, u32) = .{};
     var passed_over: std.EnumMap(Property, u32) = .{};
     var dots: u32 = 0;
-    try checkCompletionOffers(gpa, &failures, &properties, &passed_over, "main.lin", &program, &checked.expanded.ast, &checked.res, &checked.typing, &dots);
+    try checkCompletionOffers(gpa, testing.allocator, &failures, &properties, &passed_over, "main.lin", &program, &checked.expanded.ast, &checked.res, &checked.typing, &dots);
     try testing.expectEqual(@as(u32, 6), dots);
     for (failures.items) |failure| std.debug.print("{s}: expected {s}, found {s}\n", .{ failure.what, failure.expected, failure.actual });
     try testing.expectEqual(@as(usize, 0), failures.items.len);
@@ -13758,7 +13767,7 @@ test "integer property completion oracle checks intrinsic and declared namespace
         var properties: std.EnumMap(Property, u32) = .{};
         var passed_over: std.EnumMap(Property, u32) = .{};
         var dots: u32 = 0;
-        try checkCompletionOffers(gpa, &failures, &properties, &passed_over, "main.lin", &checked.program, &checked.semantics.expanded.ast, &checked.semantics.res, &checked.semantics.typing, &dots);
+        try checkCompletionOffers(gpa, testing.allocator, &failures, &properties, &passed_over, "main.lin", &checked.program, &checked.semantics.expanded.ast, &checked.semantics.res, &checked.semantics.typing, &dots);
         try testing.expectEqual(case.dots, dots);
         try testing.expectEqual(@as(usize, 0), failures.items.len);
     }
@@ -17406,6 +17415,101 @@ fn checkLayoutJobs(
     }
 }
 
+// Native runs need the same device descriptors as the driver. With an
+// empty image list the host selectors exist but cannot resolve a kernel.
+const DeviceBuild = struct {
+    io: std.Io,
+    scratch: []const u8,
+};
+
+fn emitProgram(
+    gpa: std.mem.Allocator,
+    ir: *std.Io.Writer.Allocating,
+    module: *const MirModule,
+    table: *FileTable,
+    sink: *Sink,
+    options: mlir_backend.Options,
+    device: ?DeviceBuild,
+) !bool {
+    if (device == null or !module.hasGpuSelectors()) return emitMlir(gpa, &ir.writer, module, table, sink, options);
+    const build = device.?;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const prefix = try toolchain.uniqueTarget(scratch, build.io, build.scratch, "device");
+    var prepared = switch (try gpu_driver.prepare(scratch, build.io, module, sink, prefix, false, false, toolchain.Tool.metal_shader_converter.enabled())) {
+        .images => |value| value,
+        .defect => return false,
+        .failure => |failure| {
+            std.debug.print("conformance: {s} failed to prepare device images: {s}\n", .{ failure.tool.command(), failure.output });
+            return error.DeviceImagePreparationFailed;
+        },
+    };
+    defer prepared.deinit(scratch);
+    var native_options = options;
+    native_options.gpu_images = prepared.images;
+    return emitMlir(gpa, &ir.writer, module, table, sink, native_options);
+}
+
+test "slow: GPU conformance compares admitted selectors and refuses malformed MIR before translation" {
+    try slow_tests.skipUnlessRun();
+    if (!@import("build_options").gpu) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    const io = testing.io;
+    const root = try directory.dir.realPathFileAlloc(io, ".", gpa);
+    const runtime = @import("runtime_test_options");
+    const env: Env = .{ .scratch = root, .runtime = runtime.checked_runtime, .sanitize = runtime.sanitize };
+    const cache: OutcomeCache = .{ .dir = root, .salt = 0 };
+    const source =
+        \\import std.gpu
+        \\fn half(value: Float32) -> Float32 { value * 0.5 }
+        \\fn main() -> UInt8 {
+        \\    let _ignored = UInt8(17)
+        \\    if gpu.compile_pointwise[Float32, Float32](half).is_ok() { 0 } else { 1 }
+        \\}
+    ;
+    const checked_library = test_library.get();
+    var failures: std.ArrayList(Failure) = .empty;
+    const baseline = try compileWithLibrary(gpa, &failures, io, env, checked_library, "main.lin", source, null);
+    try testing.expect(baseline == .accepted);
+    const original = try outcomeOf(gpa, io, &cache, env.buildRunOptions("original", baseline.accepted, .{}));
+    try testing.expect(!original.tool_failed);
+    try testing.expectEqualStrings("exit 0\n", original.text);
+
+    const checked = try generate.checkLoadedText(gpa, "main.lin", source, checked_library);
+    const sem = &checked.semantics;
+    var module = (try lower(gpa, &sem.expanded, &sem.res, &sem.typing, &sem.disposals, &checked.sink, .program)).?;
+    try testing.expect(module.hasGpuSelectors());
+    // Change only an unused local, leaving the selected device body intact.
+    const entry = module.functionOf(module.entry);
+    const constant = for (entry.insts.items(.tag), 0..) |tag, index| {
+        const id = @import("mir/mir.zig").InstId.at(@intCast(index));
+        if (tag == .constant and entry.constantOf(id) == 17) break id;
+    } else return error.MissingUnusedConstant;
+    entry.insts.items(.data)[constant.index()].constant = 18;
+    var compared: std.Io.Writer.Allocating = .init(gpa);
+    try testing.expect(try emitDamaged(gpa, io, env, &compared, &module, &checked.table, &checked.sink));
+    try testing.expect(!std.mem.eql(u8, baseline.accepted, compared.written()));
+    const changed = try outcomeOf(gpa, io, &cache, env.buildRunOptions("changed", compared.written(), .{}));
+    try testing.expect(!changed.tool_failed);
+    try testing.expectEqual(0, outcomeDifferences(original, changed, .exact).count());
+
+    const undo = Damage.type_representation.apply(&module).?;
+    defer undo.restore();
+    var refused = Sink.init(gpa);
+    var invalid: std.Io.Writer.Allocating = .init(gpa);
+    const missing = try std.fs.path.join(gpa, &.{ root, "absent" });
+    var unavailable = env;
+    unavailable.scratch = missing;
+    try testing.expect(!try emitDamaged(gpa, io, unavailable, &invalid, &module, &checked.table, &refused));
+    try testing.expect(saidDefect(&refused));
+    try testing.expectEqual(0, invalid.written().len);
+}
+
 fn emitOrRecord(
     gpa: std.mem.Allocator,
     failures: *std.ArrayList(Failure),
@@ -17419,6 +17523,7 @@ fn emitOrRecord(
     /// The symbol C gives each `extern` whose C declaration links it under
     /// another one, which the module calls it by, as the command line does.
     foreign_symbols: []const mlir_backend.ForeignSymbol,
+    device: ?DeviceBuild,
 ) !bool {
     // Whether the program was accepted is settled after the composed step,
     // not before it: discovery reports [L-Size] about concrete types the
@@ -17440,7 +17545,7 @@ fn emitOrRecord(
         return false;
     }
 
-    if (try emitMlir(gpa, &ir.writer, module, table, sink, .{ .sanitize = mlir_backend.Sanitizer.named(sanitize), .foreign_symbols = foreign_symbols })) return true;
+    if (try emitProgram(gpa, ir, module, table, sink, .{ .sanitize = mlir_backend.Sanitizer.named(sanitize), .foreign_symbols = foreign_symbols }, device)) return true;
 
     var why: std.Io.Writer.Allocating = .init(gpa);
     try render.renderAll(&why.writer, table, sink, .{ .color = .never });
@@ -18580,7 +18685,12 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
             // is 10.4GB, and two runs at once is more memory than the machine
             // that runs them has. Nothing needed it -- a case is answered
             // before the next one starts, and only its record is read later.
-            var per_case = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            // The lowering pass uses the child allocator directly for many
+            // small tables. ReleaseSafe's default debug allocator reserves
+            // stack traces per allocation, including for these temporary
+            // rows. Reuse sub-page storage across cases in release builds.
+            const backing = if (builtin.mode == .Debug) settings_.libraries.backing else std.heap.smp_allocator;
+            var per_case = std.heap.ArenaAllocator.init(backing);
             defer per_case.deinit();
             const a = per_case.allocator();
 
@@ -18670,7 +18780,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         timing.report(tests_dir_path, options.properties);
     }
     const released_libraries = libraries.release();
-    std.debug.print("conformance: corpus joined: released {d} imported-library snapshot(s), {d} bytes of arena capacity\n", .{
+    std.debug.print("conformance: corpus joined: retired {d} imported-library snapshot(s) across the walk, {d} bytes of arena capacity\n", .{
         released_libraries.snapshots, released_libraries.arena_bytes,
     });
     outcome_stats.report(tests_dir_path, "corpus joined");
@@ -18994,6 +19104,8 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         {
             var commands: std.ArrayList(CommandCase) = .empty;
             defer commands.deinit(gpa);
+            var exclusive: std.ArrayList(CommandCase) = .empty;
+            defer exclusive.deinit(gpa);
             // What the compiler under test offers, from its own usage text:
             // a ReleaseSafe runner may be driving a Debug compiler. Asked once,
             // and only of a walk that holds a transcript.
@@ -19033,7 +19145,8 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
                     continue;
                 }
                 markRulesTranscriptRecords(text, &rules_reached);
-                try commands.append(gpa, .{
+                const queue = if (transcripts.exclusive(text)) &exclusive else &commands;
+                try queue.append(gpa, .{
                     .text = text,
                     .stem = stem,
                     .display_path = display,
@@ -19057,8 +19170,10 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
             // Sanitized builds can hold several gigabytes each during native
             // compilation. Serialize their transcripts, while leaving the
             // separately joined corpus walk at the requested concurrency.
-            const cmd_workers = @min(commands.items.len, if (sanitize != null) 1 else walkers);
-            if (cmd_workers > 0) {
+            const parallel_count = commands.items.len;
+            try commands.appendSlice(gpa, exclusive.items);
+            const cmd_workers = @min(@max(1, parallel_count), if (sanitize != null) 1 else walkers);
+            if (commands.items.len > 0) {
                 // A transcript names the checkout as `LINEA_ROOT`; the runner
                 // runs from the checkout root.
                 const checkout_root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
@@ -19101,7 +19216,11 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
                             defer zone.end();
                             zone.setText(items[at].display_path);
                             zone.setValue(at);
-                            if (sanitize_ != null) std.debug.print("conformance: running sanitized transcript {s}\n", .{items[at].display_path});
+                            if (sanitize_ != null) {
+                                std.debug.print("conformance: running sanitized transcript {s}\n", .{items[at].display_path});
+                            } else if (transcripts.exclusive(items[at].text)) {
+                                std.debug.print("conformance: running exclusive transcript {s}\n", .{items[at].display_path});
+                            }
                             checkTranscript(per_command.allocator(), io_, &w.failures, compiler_, environ_, runtime_, sanitize_, root_, scratch_, items[at], update_) catch |err| {
                                 std.debug.print("conformance: {s}: {s}\n", .{ items[at].display_path, @errorName(err) });
                                 std.process.exit(1);
@@ -19128,11 +19247,14 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
                     errdefer for (threads[0..spawned]) |t| t.join();
                     for (threads, 0..) |*t, me| {
                         t.* = try std.Thread.spawn(compiler_stack.spawn_config, Commands.run, .{
-                            io, compiler, environ, runtime_path, sanitize, checkout_root, cmd_scratch, commands.items, &cmd_work[me], &cmd_arenas[me], me, cmd_workers, update,
+                            io, compiler, environ, runtime_path, sanitize, checkout_root, cmd_scratch, commands.items[0..parallel_count], &cmd_work[me], &cmd_arenas[me], me, cmd_workers, update,
                         });
                         spawned += 1;
                     }
                     for (threads) |t| t.join();
+                    if (exclusive.items.len != 0) {
+                        Commands.run(io, compiler, environ, runtime_path, sanitize, checkout_root, cmd_scratch, commands.items, &cmd_work[0], &cmd_arenas[0], parallel_count, 1, update);
+                    }
                 }
 
                 for (cmd_work) |*one| {
@@ -20816,11 +20938,11 @@ fn checkDamage(
         defer undo.restore();
         damages.put(d, (damages.get(d) orelse 0) + 1);
 
-        // `emit` verifies first and writes nothing if the module fails, so this
-        // call is how the verifier answers -- there is no second entry point
-        // that skips it, and there must not be one.
+        // Device admission and host emission each verify before reading a
+        // body. A module they accept must run with the baseline's images,
+        // provider settings and instrumentation.
         var ir: std.Io.Writer.Allocating = .init(scratch);
-        if (!try emitMlir(scratch, &ir.writer, &module, table, &sink, .{ .sanitize = mlir_backend.Sanitizer.named(env.sanitize), .foreign_symbols = env.foreign_symbols })) {
+        if (!try emitDamaged(scratch, io, env, &ir, &module, table, &sink)) {
             if (saidDefect(&sink)) continue;
 
             var why: std.Io.Writer.Allocating = .init(scratch);
@@ -20880,6 +21002,21 @@ fn checkDamage(
     }
 
     try retainFrom(gpa, failures, retained_upto);
+}
+
+fn emitDamaged(
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    env: Env,
+    ir: *std.Io.Writer.Allocating,
+    module: *const MirModule,
+    table: *FileTable,
+    sink: *Sink,
+) !bool {
+    return emitProgram(scratch, ir, module, table, sink, .{
+        .sanitize = mlir_backend.Sanitizer.named(env.sanitize),
+        .foreign_symbols = env.foreign_symbols,
+    }, .{ .io = io, .scratch = env.scratch });
 }
 
 /// Copies the strings of every failure recorded since `from` into `keep`.
@@ -21039,7 +21176,7 @@ fn checkRenamesRun(
         const mir = (try lower(a, &settled.expanded, &settled.res, &settled.typing, &settled.disposals, &sink, .program)) orelse return error.SourceRejected;
         var ir: std.Io.Writer.Allocating = .init(a);
         const before = failures.items.len;
-        if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, display_path, env.sanitize, env.foreign_symbols)) {
+        if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, display_path, env.sanitize, env.foreign_symbols, .{ .io = io, .scratch = env.scratch })) {
             try retainFrom(gpa, failures, before);
             // Which rename the failure is about.
             for (failures.items[before..]) |*f| f.what = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ what, f.what });
@@ -21148,7 +21285,7 @@ fn checkMaterializedDerives(
 
     const mir = (try lower(gpa, &settled.expanded, &settled.res, &settled.typing, &settled.disposals, &sink, .program)) orelse return error.SourceRejected;
     var ir: std.Io.Writer.Allocating = .init(gpa);
-    if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, display_path, env.sanitize, env.foreign_symbols)) return;
+    if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, display_path, env.sanitize, env.foreign_symbols, .{ .io = io, .scratch = env.scratch })) return;
     if (!try sameCodeIgnoringFunctionOrder(gpa, original_ir, ir.written())) {
         try failures.append(gpa, .{
             .path = display_path,
@@ -21261,7 +21398,7 @@ fn checkRewrites(
 
         const mir = (try lower(scratch, &settled.expanded, res, typing, disposals, &sink, .program)) orelse return error.SourceRejected;
         var ir: std.Io.Writer.Allocating = .init(scratch);
-        if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, program.display_path, env.sanitize, env.foreign_symbols)) continue;
+        if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, program.display_path, env.sanitize, env.foreign_symbols, .{ .io = io, .scratch = env.scratch })) continue;
 
         // Writing an operator out as what it is defined to be must reach the
         // same code, not merely the same answer: the semantics says `is`, and
@@ -21506,10 +21643,14 @@ fn compareWalkLoops(
     const table = &loaded.table;
     const sink = &loaded.sink;
     const settled = &loaded.semantics;
-    const mir = if (sink.hasErrors())
+    // A rewritten program can be as large as the original. Keep its MIR
+    // through emission, but return the discovery tables to the backing
+    // allocator as soon as lowering finishes.
+    var mir = if (sink.hasErrors())
         null
     else
-        try lower(scratch, &settled.expanded, &settled.res, &settled.typing, &settled.disposals, sink, .program);
+        try lower(ownership_scratch, &settled.expanded, &settled.res, &settled.typing, &settled.disposals, sink, .program);
+    defer if (mir) |*module| module.deinit(ownership_scratch);
 
     const rules = try rulesNamedIn(scratch, sink.items());
     if (!std.mem.eql(u8, subject.rules, rules)) {
@@ -21530,10 +21671,12 @@ fn compareWalkLoops(
     }
 
     const run = subject.ran orelse return true;
-    const module = mir orelse return true;
+    const module = if (mir) |*value| value else return true;
     if (sink.hasErrors()) return true;
     var ir: std.Io.Writer.Allocating = .init(scratch);
-    if (!try emitOrRecord(gpa, failures, &ir, &module, table, sink, subject.display_path, sanitize, subject.foreign_symbols)) return true;
+    if (!try emitOrRecord(gpa, failures, &ir, module, table, sink, subject.display_path, sanitize, subject.foreign_symbols, .{ .io = io, .scratch = run.env.scratch })) return true;
+    module.deinit(ownership_scratch);
+    mir = null;
     const suffix = try std.fmt.allocPrint(scratch, "walks{d}", .{k});
     _ = try compareRewrittenRun(gpa, scratch, io, cache, run.env, failures, run.answered, suffix, why, ir.written());
     return true;
@@ -23219,29 +23362,42 @@ fn writeFile(io: std.Io, path: []const u8, data: []const u8) !void {
 /// The checked libraries cases resume from: one per set of library modules
 /// the cases' imports reach, as the command line keys its entries, each read
 /// from or written to the cache the runner's environment names. Shared by
-/// every walker; a library is built once, under the lock.
+/// every walker. Keep the last idle snapshot warm, and pin each active one
+/// until the case has copied any diagnostics borrowed from it.
 const Libraries = struct {
     backing: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
     /// The prelude's closure, for a case importing nothing else.
     prelude: *const loader.CheckedLibrary,
-    /// Guards `by_modules` alone; a set's library is built under its own
-    /// slot's lock, so walkers needing other sets do not wait on it.
+    /// Guards the index, reader counts and idle slot. A snapshot is built
+    /// under its own slot's lock, so independent loads can proceed together.
     mutex: std.Io.Mutex = .init,
     by_modules: std.StringHashMapUnmanaged(*Slot) = .empty,
+    idle: ?*Slot = null,
+    retired: Released = .{},
 
     const Slot = struct {
         mutex: std.Io.Mutex = .init,
         library: ?*loader.CheckedLibrary = null,
+        readers: usize = 0,
     };
 
-    /// The library `case` resumes from, as `linea check` would choose it,
-    /// and whether it holds modules beyond the prelude's closure.
-    fn forCase(self: *Libraries, gpa: std.mem.Allocator, case: Case) !struct { library: *const loader.CheckedLibrary, imported: bool } {
+    const Lease = struct {
+        library: *const loader.CheckedLibrary,
+        owner: *Libraries,
+        slot: ?*Slot = null,
+
+        fn done(self: Lease) void {
+            if (self.slot) |slot| self.owner.unpin(slot);
+        }
+    };
+
+    /// The library `case` resumes from under the walk's snapshot budget.
+    fn forCase(self: *Libraries, gpa: std.mem.Allocator, case: Case) !Lease {
         const modules = (try loader.resumableLibraryOfMemory(gpa, case.entry, try inputsOf(gpa, case), .program)) orelse
-            return .{ .library = self.prelude, .imported = false };
-        if (modules.len == 0) return .{ .library = self.prelude, .imported = false };
+            return .{ .library = self.prelude, .owner = self };
+        if (modules.len == 0) return .{ .library = self.prelude, .owner = self };
         const key = try std.mem.join(gpa, "\x00", modules);
         const slot = slot: {
             self.mutex.lockUncancelable(self.io);
@@ -23258,29 +23414,54 @@ const Libraries = struct {
                 entry.key_ptr.* = owned_key;
                 entry.value_ptr.* = created;
             }
-            break :slot entry.value_ptr.*;
+            const held = entry.value_ptr.*;
+            if (self.idle == held) self.idle = null;
+            held.readers += 1;
+            break :slot held;
         };
+        errdefer self.unpin(slot);
         slot.mutex.lockUncancelable(self.io);
         defer slot.mutex.unlock(self.io);
         // The library copies the module names it keeps, so `modules` may be
         // the case's own.
         if (slot.library == null) slot.library = try library_cache_mod.checkedFor(self.backing, self.io, self.environ, modules);
-        return .{ .library = slot.library.?, .imported = true };
+        return .{ .library = slot.library.?, .owner = self, .slot = slot };
     }
 
-    const Released = struct { snapshots: usize = 0, arena_bytes: usize = 0 };
+    const Released = struct {
+        snapshots: usize = 0,
+        arena_bytes: usize = 0,
+
+        fn retire(self: *Released, slot: *Slot) void {
+            const held = slot.library orelse return;
+            self.snapshots += 1;
+            self.arena_bytes += held.arena.queryCapacity() + held.sources.arena.queryCapacity() + held.resolved.arena.queryCapacity() + held.checked.arena.queryCapacity();
+            held.deinit();
+            slot.library = null;
+        }
+    };
+
+    // An idle slot has no loader or reader. Its key survives so another
+    // case can reopen the same on-disk entry without racing a live snapshot.
+    fn unpin(self: *Libraries, slot: *Slot) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        slot.readers -= 1;
+        if (slot.readers != 0 or slot.library == null) return;
+        if (self.idle) |old| self.retired.retire(old);
+        self.idle = slot;
+    }
 
     /// All continuations have finished when the corpus workers join. Later
     /// phases use the invocation's prelude and the records copied by `retain`.
     fn release(self: *Libraries) Released {
-        var released: Released = .{};
+        var released = self.retired;
+        self.retired = .{};
+        self.idle = null;
         var it = self.by_modules.iterator();
         while (it.next()) |entry| {
-            if (entry.value_ptr.*.library) |held| {
-                released.snapshots += 1;
-                released.arena_bytes += held.arena.queryCapacity() + held.sources.arena.queryCapacity() + held.resolved.arena.queryCapacity() + held.checked.arena.queryCapacity();
-                held.deinit();
-            }
+            std.debug.assert(entry.value_ptr.*.readers == 0);
+            released.retire(entry.value_ptr.*);
             self.backing.destroy(entry.value_ptr.*);
             self.backing.free(entry.key_ptr.*);
         }
@@ -23347,7 +23528,8 @@ test "completed corpus releases imported libraries before command compilation" {
     try testing.expectEqual(test_library.get(), libraries.prelude);
 }
 
-test "the libraries cases resume from are released with the walk" {
+test "slow: the libraries cases resume from are released with the walk" {
+    try slow_tests.skipUnlessRun();
     var libraries: Libraries = .{ .backing = testing.allocator, .io = testing.io, .environ = .empty, .prelude = test_library.get() };
     defer libraries.deinit();
     const case: Case = .{
@@ -23361,7 +23543,9 @@ test "the libraries cases resume from are released with the walk" {
     var first_case = std.heap.ArenaAllocator.init(testing.allocator);
     const first = try libraries.forCase(first_case.allocator(), case);
     first_case.deinit();
-    try testing.expect(first.imported);
+    var first_active = true;
+    defer if (first_active) first.done();
+    try testing.expect(first.slot != null);
     const holds_uuid = for (first.library.sources.program.modules) |module| {
         if (std.mem.eql(u8, module.dir, "std/uuid")) break true;
     } else false;
@@ -23370,7 +23554,31 @@ test "the libraries cases resume from are released with the walk" {
     var second_case = std.heap.ArenaAllocator.init(testing.allocator);
     defer second_case.deinit();
     const second = try libraries.forCase(second_case.allocator(), case);
+    var second_active = true;
+    defer if (second_active) second.done();
     try testing.expectEqual(first.library, second.library);
+
+    // A second import set may finish while the first library is still
+    // borrowed. Only the last reader may return it to the idle slot.
+    const other = try libraries.forCase(second_case.allocator(), .{
+        .display_path = "uses_io.lin",
+        .stem = "uses_io",
+        .entry = "uses_io.lin",
+        .files = &.{.{ .path = "uses_io.lin", .text = "import std.io\n\nfn main() { io.print(\"hi\\n\"); }\n" }},
+    });
+    const other_slot = other.slot orelse return error.TestUnexpectedResult;
+    other.done();
+    first.done();
+    first_active = false;
+    try testing.expectEqual(second.library, second.slot.?.library.?);
+    try testing.expect(other_slot.library != null);
+    second.done();
+    second_active = false;
+    try testing.expect(other_slot.library == null);
+    try testing.expectEqual(@as(usize, 1), libraries.retired.snapshots);
+    const again = try libraries.forCase(second_case.allocator(), case);
+    defer again.done();
+    try testing.expectEqual(first.library, again.library);
 }
 
 /// What every case's check reads and none of them changes.
@@ -23505,6 +23713,8 @@ fn recordsOverflowReport(recorded: []const u8) bool {
 const layout_floor: u32 = 200;
 
 const Work = struct {
+    /// A failure may borrow a path or diagnostic from this snapshot.
+    lease: ?Libraries.Lease = null,
     /// What the case in hand recorded. Allocated from that case's own arena,
     /// so it is read and emptied before the arena is reset.
     failures: std.ArrayList(Failure) = .empty,
@@ -23574,6 +23784,7 @@ const Work = struct {
     /// new ones, because a `Failure` carries no mark saying which arena it came
     /// from and a wrong guess is a read of freed memory.
     fn retain(self: *Work, keep: std.mem.Allocator, ordinal: usize) !void {
+        defer self.finishCase();
         for (self.failures.items, 0..) |f, i| {
             try self.kept.append(keep, .{
                 .path = try keep.dupe(u8, f.path),
@@ -23600,6 +23811,11 @@ const Work = struct {
             });
         }
         self.layout_jobs = .empty;
+    }
+
+    fn finishCase(self: *Work) void {
+        if (self.lease) |lease| lease.done();
+        self.lease = null;
     }
 
     fn releaseLayoutJobs(self: *Work) void {
@@ -23719,6 +23935,7 @@ fn freshCheck(
 fn checkResumedEmission(
     gpa: std.mem.Allocator,
     scratch: std.mem.Allocator,
+    device: ?DeviceBuild,
     case: Case,
     fresh: ?FreshCheck,
     resumed_table: *const FileTable,
@@ -23735,7 +23952,7 @@ fn checkResumedEmission(
     // refused it, in its passes or in instance discovery, or whose module the
     // backend refused, disagrees with it.
     var ir: std.Io.Writer.Allocating = .init(gpa);
-    const emitted = if (check.lowered) |*module| try emitMlir(gpa, &ir.writer, module, &check.table, &check.sink, .{ .foreign_symbols = foreign_symbols }) else false;
+    const emitted = if (check.lowered) |*module| try emitProgram(gpa, &ir, module, &check.table, &check.sink, .{ .foreign_symbols = foreign_symbols }, device) else false;
     if (!emitted) {
         var why: std.Io.Writer.Allocating = .init(gpa);
         try render.renderAll(&why.writer, &check.table, &check.sink, .{ .color = .never });
@@ -23858,6 +24075,9 @@ fn checkCase(
     // The library `linea check` would resume this case from: the prelude's
     // closure, or one holding the library modules its imports reach.
     const chosen = try env.libraries.forCase(gpa, case);
+    std.debug.assert(w.lease == null);
+    w.lease = chosen;
+    errdefer w.finishCase();
     const resumed_from = chosen.library;
 
     // Loading, parsing and following imports, which for a case that is one
@@ -24037,11 +24257,10 @@ fn checkCase(
     // instances can settle, so a case can still be rejected below.
     var rejected = sink.hasErrors();
     var lowered: ?MirModule = null;
-    // The source check outlives emission, but the original lowering does not.
-    // A walk rewrite lowers the whole module again and can need comparable
-    // scratch, so release the original lowering's arena first.
-    var lowering = std.heap.ArenaAllocator.init(scratch_parent);
-    defer lowering.deinit();
+    // Instance discovery and lowering release their own temporary tables.
+    // Keep just the finished module until emission, then release it before
+    // a walk rewrite can lower the same program again.
+    defer if (lowered) |*module| module.deinit(scratch_parent);
 
     // The dumps print syntax IDs and the order types were minted in, which
     // a check resumed from the checked library numbers after the whole
@@ -24062,7 +24281,7 @@ fn checkCase(
     // difference only a fresh check makes. Only those: a fresh check costs a
     // check of the library per case, and a case resuming from the prelude's
     // closure loads exactly what a fresh load does.
-    if (rejected and chosen.imported) _ = try freshCheck(gpa, scratch_parent, case, &table, &sink, display_path, &w.failures);
+    if (rejected and chosen.slot != null) _ = try freshCheck(gpa, scratch_parent, case, &table, &sink, display_path, &w.failures);
 
     // The command line holds every `extern` to its C prototype once the
     // semantic passes accept the program, and so does the corpus, over the
@@ -24089,7 +24308,7 @@ fn checkCase(
         }
 
         const lower_zone = tracy.beginZone(@src(), "case.lower");
-        lowered = try lower(lowering.allocator(), &settled.expanded, res, typing, disposals, &sink, .program);
+        lowered = try lower(scratch_parent, &settled.expanded, res, typing, disposals, &sink, .program);
         lower_zone.end();
         rejected = sink.hasErrors();
 
@@ -24349,6 +24568,7 @@ fn checkCase(
         // likely to be wrong in.
         try checkCompletionOffers(
             gpa,
+            scratch_parent,
             &w.failures,
             &w.properties,
             &w.passed_over,
@@ -24475,19 +24695,23 @@ fn checkCase(
             }
 
             var ir: std.Io.Writer.Allocating = .init(gpa);
-            if (try emitOrRecord(gpa, &w.failures, &ir, &mir, &table, &sink, display_path, env.sanitize, foreign_symbols)) {
+            const device: ?DeviceBuild = if (env.runtime_path != null) .{ .io = io, .scratch = env.scratch_dir } else null;
+            if (try emitOrRecord(gpa, &w.failures, &ir, &mir, &table, &sink, display_path, env.sanitize, foreign_symbols, device)) {
                 const mlir_golden = try std.mem.concat(gpa, u8, &.{ stem, ".mlir" });
+                const size_golden = try std.mem.concat(gpa, u8, &.{ stem, ".size" });
+                const expected_mlir = try readIfExists(io, gpa, mlir_golden);
+                const expected_size = try readIfExists(io, gpa, size_golden);
                 var matching_mlir = false;
                 var native_verified = false;
-                if (try readIfExists(io, gpa, mlir_golden)) |expected| {
-                    // A golden records the module a build without a sanitizer
-                    // emits. A sanitized walk marks every function with its
-                    // sanitizer, so it emits the module again to compare.
-                    var plain: std.Io.Writer.Allocating = .init(gpa);
-                    const recorded_ir = if (env.sanitize == null) ir.written() else written: {
-                        if (!try emitMlir(gpa, &plain.writer, &mir, &table, &sink, .{ .foreign_symbols = foreign_symbols })) @panic("a module the emitter wrote once was refused the second time");
-                        break :written plain.written();
-                    };
+                // Both goldens describe the uninstrumented module. A sanitizer
+                // adds attributes to functions, changing the line count too.
+                // Emit the plain form at most once, only when a golden needs it.
+                var plain: std.Io.Writer.Allocating = .init(gpa);
+                const recorded_ir = if (env.sanitize == null or (expected_mlir == null and expected_size == null)) ir.written() else written: {
+                    if (!try emitProgram(scratch_parent, &plain, &mir, &table, &sink, .{ .foreign_symbols = foreign_symbols }, device)) @panic("a module the emitter wrote once was refused the second time");
+                    break :written plain.written();
+                };
+                if (expected_mlir) |expected| {
                     if (try compare(gpa, io, &w.failures, display_path, "mlir", mlir_golden, expected, recorded_ir, env.update, false)) {
                         std.debug.print("updated {s}\n", .{mlir_golden});
                     }
@@ -24495,10 +24719,9 @@ fn checkCase(
                     matching_mlir = std.mem.eql(u8, expected, recorded_ir);
                 }
 
-                const size_golden = try std.mem.concat(gpa, u8, &.{ stem, ".size" });
-                if (try readIfExists(io, gpa, size_golden)) |expected| {
+                if (expected_size) |expected| {
                     const size_update: SizeUpdate = if (!env.update) .none else if (env.narrowed) .any else .shrink;
-                    if (try compareSize(gpa, io, &w.failures, display_path, size_golden, expected, ir.written(), size_update)) |change| {
+                    if (try compareSize(gpa, io, &w.failures, display_path, size_golden, expected, recorded_ir, size_update)) |change| {
                         std.debug.print("updated {s}: {s}\n", .{ size_golden, change });
                     }
                 }
@@ -24511,8 +24734,8 @@ fn checkCase(
                 // every case whose dump goldens already took a fresh check,
                 // where the comparison costs one emission.
                 const sampled = fresh != null or env.narrowed or comparesResumedEmission(display_path);
-                if (chosen.imported and settled.reused_library and env.sanitize == null and sampled) {
-                    try checkResumedEmission(gpa, scratch_parent, case, fresh, &table, &sink, ir.written(), foreign_symbols, display_path, &w.failures);
+                if (chosen.slot != null and settled.reused_library and env.sanitize == null and sampled) {
+                    try checkResumedEmission(gpa, scratch_parent, device, case, fresh, &table, &sink, ir.written(), foreign_symbols, display_path, &w.failures);
                     resumed_emission_compared = true;
                 }
 
@@ -24817,7 +25040,10 @@ fn checkCase(
         }
     }
     backend_zone.end();
-    _ = lowering.reset(.free_all);
+    if (lowered) |*module| {
+        module.deinit(scratch_parent);
+        lowered = null;
+    }
 
     // Property: every float literal in a materialized case body reaches the
     // backend as the double it means. Checked where the case emitted one;
@@ -24869,7 +25095,9 @@ fn checkCase(
                 if (std.mem.eql(u8, table.get(part.file).path, cf.path)) break part.file;
             } else null;
         }
-        walks_written_out = try checkWalkLoops(gpa, scratch_parent, io, env.cache, env.library, env.sanitize, &w.failures, .{
+        // Rewriting a walk changes only the body. The imports stay fixed, so
+        // each rewritten file can use the checked library chosen for this case.
+        walks_written_out = try checkWalkLoops(gpa, scratch_parent, io, env.cache, resumed_from, env.sanitize, &w.failures, .{
             .display_path = display_path,
             .entry = case.entry,
             .files = case.files,

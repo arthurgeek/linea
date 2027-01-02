@@ -14,6 +14,7 @@ const Table = @import("../support/table.zig").Table;
 const strings = @import("../support/strings.zig");
 const parser = @import("../parser/parser.zig");
 const TokenId = @import("../lexer/token.zig").TokenId;
+const TokenRange = @import("../lexer/token.zig").TokenRange;
 const Ast = @import("ast.zig").Ast;
 const DeclIndex = @import("ast.zig").DeclIndex;
 const node = @import("node.zig");
@@ -32,6 +33,9 @@ pub const Origin = struct {
     derive_trait: TokenId = .none,
     template_member: DeclId = .none,
     template_expr: ExprId = .none,
+    /// A source type recipe has no expression node. Its token extent remains
+    /// typed and points into the same template member as expression origins.
+    template_type: ?TokenRange = null,
     case_ordinal: ?CaseOrdinal = null,
     component_ordinal: ?ComponentOrdinal = null,
     /// The span is copied into the generated member as the target or the
@@ -69,6 +73,16 @@ const StoredOriginSegment = struct {
 };
 
 const no_segment = std.math.maxInt(u32);
+
+fn validTemplateSite(ast: *const Ast, origin: Origin) bool {
+    if (origin.template_expr != .none)
+        return origin.template_type == null and origin.template_expr.index() < ast.exprCount();
+    const recipe = origin.template_type orelse return false;
+    const member = ast.declTokens(origin.template_member);
+    return recipe.start != .none and recipe.end != .none and
+        recipe.start.index() < recipe.end.index() and
+        recipe.start.index() >= member.start.index() and recipe.end.index() <= member.end.index();
+}
 
 pub const GeneratedDecl = struct {
     module: ModuleId,
@@ -227,8 +241,7 @@ const FineOrigins = struct {
                 !validSourceOrigin(&source.ast, segment.origin, segment.derive_trait) or
                 segment.origin.template_member == .none or
                 segment.origin.template_member.index() >= source.ast.declCount() or
-                segment.origin.template_expr == .none or
-                segment.origin.template_expr.index() >= source.ast.exprCount())
+                !validTemplateSite(&source.ast, segment.origin))
             {
                 return error.InvalidGeneratedOrigin;
             }
@@ -1417,7 +1430,14 @@ pub const ExpandedProgram = struct {
     /// span is what identifies it there instead.
     fn appendProvenance(self: *const ExpandedProgram, arena: std.mem.Allocator, extra: *std.ArrayList(Label), origin: Origin) std.mem.Allocator.Error!void {
         const field: ?ComponentField = self.componentField(origin);
-        if (origin.template_expr != .none) {
+        const TemplateLocation = struct { file: FileId, span: Span };
+        const template_location: ?TemplateLocation = if (origin.template_expr != .none)
+            .{ .file = self.source.ast.fileOfExpr(origin.template_expr), .span = self.source.ast.exprSpan(origin.template_expr) }
+        else if (origin.template_type) |recipe|
+            .{ .file = self.source.ast.fileOf(recipe.start), .span = self.source.ast.rangeSpan(recipe) }
+        else
+            null;
+        if (template_location) |location| {
             const message = if (field) |component|
                 try std.fmt.allocPrint(arena, "generated from this template code for `{s}`", .{try self.spellComponent(arena, component)})
             else if (self.caseVariant(origin)) |variant|
@@ -1433,8 +1453,8 @@ pub const ExpandedProgram = struct {
             }
             if (!repeated) {
                 try extra.append(arena, .{
-                    .file = self.source.ast.fileOfExpr(origin.template_expr),
-                    .span = self.source.ast.exprSpan(origin.template_expr),
+                    .file = location.file,
+                    .span = location.span,
                     .message = message,
                     .style = .secondary,
                 });

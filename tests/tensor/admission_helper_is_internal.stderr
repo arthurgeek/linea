@@ -8,3 +8,8 @@ error[M-Vis]: `device_binary` is internal to another root
    |
 13 |     let _ = tensor.device_binary(add)
    |                    ^^^^^^^^^^^^^ only modules in the same root may name it
+error[M-Vis]: `device_zip` is internal to another root
+  --> tests/tensor/admission_helper_is_internal.lin:14:20
+   |
+14 |     let _ = tensor.device_zip(add)
+   |                    ^^^^^^^^^^ only modules in the same root may name it

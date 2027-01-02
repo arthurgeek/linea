@@ -53,6 +53,23 @@ pub const Counted = struct {
     }
 };
 
+/// Small contiguous output tiles can amortize an extra copy of the
+/// contraction loop body. This hint supplies no arithmetic or alias facts.
+pub fn matrixContractionUnroll(mir: *const @import("../mir/mir.zig").Mir, block: @import("../mir/mir.zig").BlockId) bool {
+    if (mir.block_index_loops.len == 0) return false;
+    const id = mir.block_index_loops[block.index()];
+    if (id == .none) return false;
+    const loop = mir.index_loops[id.index()];
+    if (!loop.floating_matrix_contraction or loop.past_last != id.index() + 2) return false;
+    const child = mir.index_loops[id.index() + 1];
+    if (child.parent != id or child.exit != block) return false;
+    const jump = mir.terminatorOf(block);
+    if (mir.tagOf(jump) != .jump or mir.targetOf(jump) != loop.header) return false;
+    const inner = mir.constantOf(loop.limit);
+    const across = mir.constantOf(child.limit);
+    return inner >= 8 and @rem(inner, 2) == 0 and across >= 8 and across <= 32;
+}
+
 /// Serialized compiler pipeline selection, independent of the physical vector
 /// shape. The runner consumes the same emitted module as the native driver.
 pub const Preparation = enum {

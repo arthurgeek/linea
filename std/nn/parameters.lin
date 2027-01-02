@@ -1,0 +1,236 @@
+import std.mem
+import std.tensor
+import std.testing
+
+/// One recording-local binding of a trainable parameter.
+@(opaque, derive(Release))
+struct ParameterBinding[A: Allocator = mem.SystemAllocator] {
+    name: String[A],
+    value: Value,
+    shape: [UInt64; 2],
+}
+
+impl[A: Allocator] ParameterBinding[A] {
+    pub fn name(self: Self) -> Str where borrows(self) {
+        self.name.view()
+    }
+
+    pub fn value(self: Self) -> Value where carries(self.value) {
+        copy(self.value)
+    }
+
+    pub fn shape(self: Self) -> [UInt64; 2] {
+        copy(self.shape)
+    }
+}
+
+@derive(Release)
+struct ParameterAlias[A: Allocator = mem.SystemAllocator] {
+    name: String[A],
+    slot: UInt64,
+}
+
+/// A graph-local collection of the bindings for unique trainable parameters.
+/// Registering tied weights under another name returns their existing slot.
+@(opaque, derive(Release))
+struct ParameterBindings[A: Allocator = mem.SystemAllocator] {
+    entries: mem.Vec[ParameterBinding[A], A],
+    aliases: mem.Vec[ParameterAlias[A], A],
+    staged_values: mem.Vec[Value, A],
+}
+
+// Alias positions are unrelated to canonical parameter slots.
+fn find_parameter_alias[A: Allocator](aliases: mem.Slice[ParameterAlias[A]], name: Str) -> Option[UInt64] {
+    for read binding in aliases {
+        if binding.name.view() == name {
+            return .Some(binding.slot)
+        }
+    }
+    .None
+}
+
+fn parameter_oom(sink error: mem.Oom) -> tensor.GradientError {
+    .Allocation(error)
+}
+
+impl ParameterBindings[mem.SystemAllocator] {
+    pub fn new() -> Self {
+        ParameterBindings.new_in(mem.system())
+    }
+}
+
+impl[A: Allocator] ParameterBindings[A] {
+    pub fn new_in(allocator: A) -> Self where carries(allocator) {
+        .{ entries = mem.Vec.new_in(allocator), aliases = mem.Vec.new_in(allocator), staged_values = mem.Vec.new_in(allocator) }
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.entries.length()
+    }
+
+    pub fn at(self: Self, slot: UInt64) -> Option[borrow ParameterBinding[A]] where borrows(.Some: self) {
+        self.entries.as_slice().get(slot)
+    }
+
+    pub fn find(self: Self, name: Str) -> Option[UInt64] {
+        for slot in UInt64(0)..self.entries.length() {
+            if self.entries[slot].name() == name {
+                return .Some(slot)
+            }
+        }
+        find_parameter_alias(self.aliases.as_slice(), name)
+    }
+
+    /// Resolve the canonical parameter in this recording's checked schema.
+    pub fn resolve(self: Self, parameter: Parameter) -> Result[Value, tensor.GradientError] where carries(.Ok: self) {
+        let entry = self.at(parameter.slot) else {
+            return .Err(.UnknownNode)
+        }
+        if entry.name() != parameter.name() || entry.shape() != parameter.shape() {
+            return .Err(.UnknownNode)
+        }
+        .Ok(entry.value())
+    }
+
+    pub fn register(inout self: Self, graph: Graph, name: Str, value: Value) -> Result[UInt64, tensor.GradientError] where retains(self: value) {
+        if name.length() == 0 {
+            return .Err(.Shape)
+        }
+        let node = graph.node_id(value)?
+        if !graph.recording().is_input(node)? {
+            return .Err(.Shape)
+        }
+        let shape = graph.shape(value)?
+        // Refuse foreign or expired registrations before changing the table.
+        if self.entries.length() > 0 {
+            let _ = graph.node_id(self.entries[0].value())?
+        }
+        let named = self.find(name)
+        if named.is_some() {
+            let slot = named.unwrap()
+            if graph.node_id(self.entries[slot].value())? != node {
+                return .Err(.Shape)
+            }
+            return .Ok(slot)
+        }
+        var existing: Option[UInt64] = .None
+        for slot in UInt64(0)..self.entries.length() {
+            if graph.node_id(self.entries[slot].value())? == node {
+                existing = .Some(slot)
+                break
+            }
+        }
+        defer let owned = name.to_owned_in(self.entries.allocator()).map_err(parameter_oom)?
+        if existing.is_some() {
+            let slot = existing.unwrap()
+            &self.aliases.reserve(1).map_err(parameter_oom)?
+            let binding: ParameterAlias[A] = .{ name = owned, slot }
+            &self.aliases.push(binding).unwrap()
+            return .Ok(slot)
+        }
+        let slot = self.entries.length()
+        &self.entries.reserve(1).map_err(parameter_oom)?
+        let entry: ParameterBinding[A] = .{ name = owned, value = copy(value), shape }
+        &self.entries.push(entry).unwrap()
+        .Ok(slot)
+    }
+
+    /// Select one adjoint per unique parameter. Constant inputs and masks
+    /// remain in the forward plan but do not receive unnecessary gradients.
+    pub fn compile(self: Self, graph: Graph, output: Value, capture: Option[(mem.Slice[UInt32], mem.Slice[UInt32])] = .None) -> Result[CompiledGraph, tensor.GradientError] where carries(.Ok: graph.identity) {
+        defer var nodes: mem.Vec[UInt64, mem.SystemAllocator] = mem.Vec.new()
+        &nodes.reserve(self.entries.length()).map_err(parameter_oom)?
+        for read entry in self.entries {
+            &nodes.push(graph.node_id(entry.value())?).unwrap()
+        }
+        let result = graph.node_id(output)?
+        let program = match copy(capture) {
+            Some((indices, targets)) => graph.recording().matrix_indexed_training(result, nodes.as_slice(), indices, targets)?,
+            None => graph.recording().matrix_program_for_inputs(result, nodes.as_slice())?,
+        }
+        .Ok(.{ program, identity = copy(graph.identity), generation = graph.generation, parameters = nodes })
+    }
+
+    /// Resolve the parameter's unique gradient output in a compiled plan.
+    pub fn gradient_slot(self: Self, graph: Graph, compiled: CompiledGraph, slot: UInt64) -> Result[UInt64, tensor.GradientError] {
+        if !compiled.matches(graph) || compiled.parameters.length() != self.entries.length() || slot >= self.entries.length() {
+            return .Err(.UnknownNode)
+        }
+        for index in UInt64(0)..self.entries.length() {
+            if graph.node_id(self.entries[index].value())? != compiled.parameters[index] {
+                return .Err(.UnknownNode)
+            }
+        }
+        let node = compiled.parameters[slot]
+        let gradient = compiled.program().gradient(node) else {
+            return .Err(.UnknownNode)
+        }
+        .Ok(gradient)
+    }
+}
+
+test "named parameters register aliases once and reject conflicting identities" {
+    var scope = GraphScope.new()
+    var other_scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer var other = &other_scope.record()
+    let first = &graph.input([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let second = &graph.input([Float32(3.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let foreign = &other.input([Float32(5.0), 6.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer var parameters = ParameterBindings.new()
+    let slot = &parameters.register(graph, "embedding", first).unwrap()
+    testing.assert_eq((&parameters.register(graph, "classifier", first)).unwrap(), slot, "tied weight slot")?
+    testing.assert_eq(parameters.find("classifier").unwrap(), slot, "alias lookup")?
+    testing.assert_eq(parameters.at(slot).unwrap().name(), "embedding", "canonical state name")?
+    testing.assert((&parameters.register(graph, "embedding", second)).is_err(), "conflicting parameter name")?
+    testing.assert((&parameters.register(graph, "foreign", foreign)).is_err(), "foreign parameter")?
+    testing.assert_eq(parameters.length(), UInt64(1), "failed registrations changed the table")?
+    let result = &graph.add(first, second).unwrap()
+    testing.assert((&parameters.register(graph, "intermediate", result)).is_err(), "nonleaf parameter accepted")?
+    let activated = &graph.activation(result, .Gelu).unwrap()
+    testing.assert((&parameters.register(graph, "activation", activated)).is_err(), "activation parameter accepted")?
+    let product = &graph.project(second, first).unwrap()
+    testing.assert((&parameters.register(graph, "product", product)).is_err(), "product parameter accepted")?
+    let first_node = graph.node_id(first).unwrap()
+    let detached_node = &graph.tape.detach(first_node).unwrap()
+    let detached = graph.value_at(detached_node).unwrap()
+    testing.assert((&parameters.register(graph, "detached", detached)).is_err(), "detached input accepted")?
+    testing.assert_eq(parameters.length(), UInt64(1), "nonleaf changed table")?
+    defer let program = parameters.compile(graph, result).unwrap()
+    testing.assert(parameters.gradient_slot(graph, program, slot).is_ok(), "unique selected adjoint")?
+    testing.assert(program.program().gradient(graph.node_id(second).unwrap()).is_none(), "constant adjoint was selected")
+}
+
+test "compiled parameter slots reject other graphs generations and registration orders" {
+    var scope = GraphScope.new()
+    var other_scope = GraphScope.new()
+    defer var graph = &scope.record()
+    defer var other = &other_scope.record()
+    let first = &graph.input([Float32(2.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let second = &graph.input([Float32(3.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let a = &other.input([Float32(5.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let b = &other.input([Float32(6.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer var params = ParameterBindings.new()
+    defer var reversed = ParameterBindings.new()
+    defer var foreign = ParameterBindings.new()
+    let _ = &params.register(graph, "first", first).unwrap()
+    let _ = &params.register(graph, "second", second).unwrap()
+    let _ = &reversed.register(graph, "second", second).unwrap()
+    let _ = &reversed.register(graph, "first", first).unwrap()
+    let _ = &foreign.register(other, "first", a).unwrap()
+    let _ = &foreign.register(other, "second", b).unwrap()
+    let output = &graph.add(first, second).unwrap()
+    let wrong = &other.add(a, b).unwrap()
+    defer let compiled = params.compile(graph, output).unwrap()
+    defer let other_program = foreign.compile(other, wrong).unwrap()
+    testing.assert(params.gradient_slot(graph, compiled, 0).is_ok(), "local compiled derivative")?
+    testing.assert(params.gradient_slot(graph, other_program, 0).is_err(), "foreign compiled derivative accepted")?
+    testing.assert(reversed.gradient_slot(graph, compiled, 0).is_err(), "reversed registry accepted")?
+    &graph.reset().unwrap()
+    let current = &graph.input([Float32(7.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let next = &graph.input([Float32(8.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer var fresh = ParameterBindings.new()
+    let _ = &fresh.register(graph, "first", current).unwrap()
+    let _ = &fresh.register(graph, "second", next).unwrap()
+    testing.assert(fresh.gradient_slot(graph, compiled, 0).is_err(), "expired compiled derivative accepted")
+}

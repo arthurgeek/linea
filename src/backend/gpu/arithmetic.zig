@@ -55,11 +55,20 @@ pub const ProductSign = enum {
     }
 };
 
+pub fn capabilitiesWithInt64(profile: Profile) []const u8 {
+    return capabilitiesFor(true, profile);
+}
+
 pub fn capabilities(profile: Profile) []const u8 {
+    return capabilitiesFor(false, profile);
+}
+
+fn capabilitiesFor(comptime int64: bool, profile: Profile) []const u8 {
+    const shader = if (int64) "Shader, Int64" else "Shader";
     return switch (profile) {
-        .software => "#spirv.vce<v1.3, [Shader], []>",
-        .guarded => "#spirv.vce<v1.3, [Shader, RoundingModeRTE, SignedZeroInfNanPreserve], [SPV_KHR_float_controls]>",
-        .preserve => "#spirv.vce<v1.3, [Shader, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>",
+        .software => "#spirv.vce<v1.3, [" ++ shader ++ "], []>",
+        .guarded => "#spirv.vce<v1.3, [" ++ shader ++ ", RoundingModeRTE, SignedZeroInfNanPreserve], [SPV_KHR_float_controls]>",
+        .preserve => "#spirv.vce<v1.3, [" ++ shader ++ ", RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>",
     };
 }
 

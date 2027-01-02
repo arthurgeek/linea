@@ -28,7 +28,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, ordinary: std.Build.Lazy
         const positive = std.Build.Step.Run.create(b, "prove fake provider acquisition succeeds");
         positive.addFileArg(fake_executable);
         positive.expectExitCode(0);
-        positive.expectStdOutEqual("fake GPU acquisition entered\n");
+        positive.expectStdOutEqual("fake GPU acquisition entered\nfake GPU acquisition entered\nfake GPU acquisition entered\n");
         step.dependOn(&positive.step);
         const mixed = b.addSystemCommand(&.{"env"});
         mixed.addPrefixedFileArg("LINEA_RUNTIME=", fake_archive);
@@ -54,7 +54,39 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, ordinary: std.Build.Lazy
         native.addFileArg(executable);
         native.expectExitCode(0);
         step.dependOn(&native.step);
-        for ([_][]const u8{ "runtime/tests/cpu_only/public_gpu.lin", "runtime/tests/cpu_only/typed_cli.lin", "tests/tensor/sequential.lin", "tests/tensor/shapes.lin", "tests/numerical_values/matrix_arithmetic.lin", "tests/numerical_values/array_subarray_compound.lin", "tests/fibers_public/execution.lin", "tests/fibers_public/simulation_children.lin" }) |path| {
+        // Every function declared by the canonical GPU header must link even
+        // if no test program reaches its lowering in a CPU-only build.
+        for ([_]std.Build.LazyPath{ runtime, fake_archive }) |archive| {
+            const symbols = b.addSystemCommand(&.{
+                "/bin/sh",         "-c",
+                \\set -eu
+                \\if ! definitions=$(nm -g "$2" 2>/dev/null); then
+                \\  printf 'cannot inspect GPU ABI archive: %s\n' "$2" >&2
+                \\  exit 1
+                \\fi
+                \\printf '%s\n' "$definitions" | awk '
+                \\  FNR == NR {
+                \\    if ($0 ~ /^[[:alnum:]_ ]+linea_gpu_/ && match($0, /linea_gpu_[[:alnum:]_]+[[:space:]]*\(/)) {
+                \\      name = substr($0, RSTART, RLENGTH); sub(/[[:space:]]*\($/, "", name)
+                \\      required[name] = 1; declarations++
+                \\    }
+                \\    next
+                \\  }
+                \\  $2 == "T" { name = $3; sub(/^_/, "", name); delete required[name] }
+                \\  END {
+                \\    if (!declarations) { print "no GPU ABI declarations found"; exit 1 }
+                \\    for (name in required) { print "missing GPU ABI symbol: " name; missing = 1 }
+                \\    exit missing
+                \\  }' "$1" -
+                ,
+                "gpu-abi-symbols",
+            });
+            symbols.addFileArg(b.path("runtime/gpu.h"));
+            symbols.addFileArg(archive);
+            symbols.expectExitCode(0);
+            step.dependOn(&symbols.step);
+        }
+        for ([_][]const u8{ "runtime/tests/cpu_only/public_gpu.lin", "runtime/tests/cpu_only/typed_cli.lin", "runtime/tests/cpu_only/execution_context.lin", "examples/numerical_execution.lin", "tests/tensor/sequential.lin", "tests/tensor/scalar_grad.lin", "tests/tensor/shapes.lin", "tests/numerical_values/matrix_arithmetic.lin", "tests/numerical_values/array_subarray_compound.lin", "tests/fibers_public/execution.lin", "tests/fibers_public/simulation_children.lin" }) |path| {
             const run = b.addSystemCommand(&.{"env"});
             run.addPrefixedFileArg("LINEA_RUNTIME=", runtime);
             run.addFileArg(compiler);
@@ -65,5 +97,16 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, ordinary: std.Build.Lazy
             step.dependOn(&run.step);
         }
     }
-    return step;
+    // The full application retains GPU calls under a runtime-selected
+    // trainer even when the compiler cannot acquire a device. Compile it
+    // after the smaller cases so their compiler processes cannot overlap
+    // the peak memory of this build on the hosted runner.
+    const app = b.addSystemCommand(&.{"env"});
+    app.addPrefixedFileArg("LINEA_RUNTIME=", ordinary);
+    app.addFileArg(compiler);
+    app.addArgs(&.{ "build", "examples/mini-gpt", "-O2", "-o" });
+    _ = app.addOutputFileArg("mini-gpt-cpu-only");
+    app.expectExitCode(0);
+    app.step.dependOn(step);
+    return &app.step;
 }

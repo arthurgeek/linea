@@ -1,8 +1,11 @@
 // Center rows with one ordinary algorithm over host or device storage.
+import std.cli
+import std.env
 import std.gpu
 import std.io
 import std.mem
 import std.tensor
+import std.tensor.execution
 import std.testing
 
 use io.IoError
@@ -10,7 +13,7 @@ use io.println
 
 @derive(Display, Release)
 enum CenterError {
-    Cpu(@from tensor.CpuError),
+    Execution(@from execution.ExecutionError),
     Output(@from IoError),
 }
 
@@ -24,14 +27,27 @@ fn encode(left: Float32, right: Float32) -> Float32 {
 
 fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
     defer let averages = input.mean_keep_dims([UInt64(1)])?
-    defer let rows = averages.broadcast_to(input.dimensions())?
-    input.zip_with(rows, subtract)
+    input.zip_broadcast(averages, subtract)
 }
 
 fn main() -> Result[UInt8, CenterError] {
-    defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [Float32(4.0), 7.0, 10.0]])?
-    defer let output = centered(input)?
-    let values = output.values()
+    defer var command = cli.Command.new("tensor_axis_reduction", "Center matrix rows on the selected execution device.")
+    &command.option("device", "--device", "Execution device (cpu, gpu, metal, vulkan, auto)", default: .Some("cpu"))
+    let args = env.args()
+    defer let matches = command.parse_args(args) else |error| {
+        return .Ok(command.report(args, error))
+    }
+    if matches.is_help() {
+        return .Ok(command.print_help(borrow matches))
+    }
+    let request = matches.get[execution.DeviceRequest]("device") else |error| {
+        return .Ok(command.report(args, error))
+    }
+    defer let context = execution.Context.open(request)?
+    defer let input = context.matrix([[Float32(1.0), 2.0, 3.0], [4.0, 7.0, 10.0]])?
+    defer let averages = input.as_array().mean_keep_dims([UInt64(1)])?
+    defer let output: execution.Array[Float32, 2] = input.as_array().zip_broadcast(averages, subtract)?
+    defer let values = output.snapshot()?
     println("[{values[0]}, {values[1]}, {values[2]}], [{values[3]}, {values[4]}, {values[5]}]")?
     .Ok(0)
 }
@@ -57,6 +73,20 @@ test "resident axis reductions preserve group order and exact empty seeds" {
     let expected = [Float32(1256.0), 3478.0]
     testing.assert_eq(output.dimensions(), [UInt64(2)], "axis fold returned the wrong shape")?
     testing.assert_eq(host.as_slice(), expected.as_slice(), "axis fold changed the order within its groups")?
+
+    defer let rows = input.reduce_axes_keep_dims([UInt64(1), 2], 0.0, encode).unwrap()
+    defer let row_values = gpu.download(rows).unwrap()
+    testing.assert_eq(row_values.as_slice(), [Float32(1234.0), 5678.0].as_slice(), "contiguous fold changed order")?
+    defer let columns = input.reduce_axes_keep_dims([UInt64(0), 1], 0.0, encode).unwrap()
+    defer let column_values = gpu.download(columns).unwrap()
+    testing.assert_eq(column_values.as_slice(), [Float32(1357.0), 2468.0].as_slice(), "strided fold changed order")?
+    defer let middle = input.reduce_axes_keep_dims([UInt64(1)], 0.0, encode).unwrap()
+    defer let middle_values = gpu.download(middle).unwrap()
+    testing.assert_eq(middle_values.as_slice(), [Float32(13.0), 24.0, 57.0, 68.0].as_slice(), "interior fold changed order")?
+    defer let singleton = device.upload(values.as_slice(), [UInt64(2), 1, 2, 2]).unwrap()
+    defer let singleton_fold = singleton.reduce_axes_keep_dims([UInt64(0), 2], 0.0, encode).unwrap()
+    defer let singleton_values = gpu.download(singleton_fold).unwrap()
+    testing.assert_eq(singleton_values.as_slice(), [Float32(1357.0), 2468.0].as_slice(), "singleton split the fold interval")?
 
     let no_values: [Float32; 0] = []
     let seed = Float32.from_bits(2147483648)
@@ -234,4 +264,38 @@ test "resident scans preserve strided prefixes across workgroups" {
     defer let empty = device.upload(none.as_slice(), [UInt64(0), 7]).unwrap()
     defer let empty_scan = empty.cumulative_sum(1).unwrap()
     testing.assert_eq(empty_scan.dimensions(), [UInt64(0), 7], "resident empty scan changed extents")?
+}
+
+fn twice(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+test "queued axis reduction folds a transformed tensor before a single wait" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    defer let input = device.upload(values.as_slice(), [UInt64(2), 2, 2]).unwrap()
+    let mapped = gpu.submit_map(input, twice).unwrap()
+    let folded = mapped.then_reduce_axes_keep_dims([UInt64(2), 0], 0.0, encode).unwrap()
+    defer let output = folded.wait().unwrap()
+    defer let host = gpu.download(output).unwrap()
+    let expected = [Float32(2512.0), 6956.0]
+    testing.assert_eq(output.dimensions(), [UInt64(1), 2, 1], "queued axis fold returned the wrong shape")?
+    testing.assert_eq(host.as_slice(), expected.as_slice(), "queued axis fold changed group order or read unmapped values")?
+
+    let no_values: [Float32; 0] = []
+    defer let empty = device.upload(no_values.as_slice(), [UInt64(2), 0]).unwrap()
+    let pending_empty = gpu.submit_map(empty, twice).unwrap()
+    let seed = Float32.from_bits(2147483648)
+    let seeded = pending_empty.then_reduce_axes_keep_dims([UInt64(1)], seed, subtract).unwrap()
+    defer let seed_output = seeded.wait().unwrap()
+    defer let exact = gpu.download(seed_output).unwrap()
+    testing.assert_eq(seed_output.dimensions(), [UInt64(2), 1], "queued axis fold lost the empty groups")?
+    testing.assert_eq(exact.length(), UInt64(2), "queued axis fold returned the wrong number of seeds")?
+    for i in UInt64(0)..exact.length() {
+        testing.assert_eq(exact[i].to_bits(), seed.to_bits(), "queued axis fold changed an empty group's seed bits")?
+    }
 }

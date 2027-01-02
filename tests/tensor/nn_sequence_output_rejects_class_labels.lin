@@ -1,0 +1,9 @@
+import std.nn
+
+fn main() -> UInt8 {
+    let layer = nn.stepwise[2, 1, 2, nn.SeededDense[1, 2]](nn.seeded_dense[1, 2]())
+    let trainer = nn.train_model(layer, nn.adamw(learning_rate: 0.03).unwrap()).unwrap()
+    let samples = [[[Float32(1.0)], [2.0]]]
+    defer let trained = trainer.fit(samples, [UInt32(0)], updates: 1).unwrap()
+    0
+}

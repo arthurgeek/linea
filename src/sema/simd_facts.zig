@@ -289,15 +289,25 @@ pub const Supports = struct {
         visits: usize = 0,
 
         pub fn init(gpa: std.mem.Allocator, store: *Supports, bindings: []const Binding) !Substitution {
+            var self = try withCapacity(gpa, store, bindings.len);
+            for (bindings) |binding| self.bind(binding.origin, binding.value);
+            return self;
+        }
+
+        /// A caller with a known set of ports can write directly into the
+        /// substitution, without a second binding array or hash table growth.
+        pub fn withCapacity(gpa: std.mem.Allocator, store: *Supports, count: usize) !Substitution {
             var self: Substitution = .{ .gpa = gpa, .store = store };
             errdefer self.deinit();
-            for (bindings) |binding| {
-                std.debug.assert(binding.origin != .constant);
-                const slot = try self.inputs.getOrPut(gpa, binding.origin);
-                std.debug.assert(!slot.found_existing);
-                slot.value_ptr.* = binding.value;
-            }
+            try self.inputs.ensureTotalCapacity(gpa, std.math.cast(u32, count) orelse return error.OutOfMemory);
             return self;
+        }
+
+        pub fn bind(self: *Substitution, origin: OriginId, value: SupportId) void {
+            std.debug.assert(origin != .constant);
+            const slot = self.inputs.getOrPutAssumeCapacity(origin);
+            std.debug.assert(!slot.found_existing);
+            slot.value_ptr.* = value;
         }
 
         pub fn deinit(self: *Substitution) void {

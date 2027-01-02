@@ -1,0 +1,327 @@
+import std.gpu
+import std.mem
+import std.task
+import std.tensor
+import std.testing
+
+/// A reusable pre-normalized causal decoder. The same owned layer handles
+/// define the training objective, batched inference and cached generation.
+@(opaque, derive(Release))
+struct CausalDecoder {
+    geometry: DecoderDimensions,
+    tokens: Embedding,
+    positions: Parameter,
+    blocks: mem.Vec[DynamicPreNormTransformerBlock],
+    norm: LayerNorm,
+    output: Linear,
+}
+
+impl CausalDecoder {
+    pub fn new(sink tokens: Embedding, sink positions: Parameter, sink blocks: mem.Vec[DynamicPreNormTransformerBlock, mem.SystemAllocator], sink norm: LayerNorm, sink output: Linear, heads: UInt64) -> Result[Self, tensor.GradientError] {
+        let token_shape = tokens.weight().shape()
+        let vocabulary = token_shape[0]
+        let width = token_shape[1]
+        let position_shape = positions.shape()
+        let context = position_shape[0]
+        let position_width = position_shape[1]
+        let geometry = DecoderDimensions { layers = blocks.length(), width, heads, vocabulary, context }
+        defer let model = Self { geometry, tokens, positions, blocks, norm, output }
+        if !model.geometry.valid() || position_width != width || model.output.weight().shape() != [vocabulary, width] {
+            return .Err(.Shape)
+        }
+        for block in model.blocks.as_slice() {
+            let attention = block.attention()
+            let expansion = block.expansion().weight().shape()
+            let feed = expansion[0]
+            let inputs = expansion[1]
+            if attention.head_count != heads || attention.head_width != width / heads || inputs != width || feed == 0 || block.contraction().weight().shape() != [width, feed] {
+                return .Err(.Shape)
+            }
+        }
+        .Ok(model)
+    }
+
+    pub fn token_weight(self: Self) -> borrow Parameter where borrows(self) {
+        self.tokens.weight()
+    }
+}
+
+@(opaque, copyable, derive(Release))
+struct DecoderDropout {
+    geometry: DecoderDimensions,
+    windows: UInt64,
+    rule: tensor.Dropout,
+    features: tensor.RandomKey,
+    scores: tensor.RandomKey,
+}
+
+impl DecoderDropout {
+    /// Streams are ordered by site: embedding, then probabilities, attention
+    /// output and feed-forward output per layer. Address a logical window by
+    /// optimizer update and sample, independently of physical packing.
+    pub fn new(dimensions: DecoderDimensions, rule: tensor.Dropout, seed: UInt64, effective: UInt64, update: UInt64, first: UInt64, physical: UInt64) -> Option[Self] {
+        if !dimensions.valid() || update == 0 || dimensions.layers > UInt64(UInt32.max) / 3 {
+            return .None
+        }
+        let features = tensor.element_count([dimensions.context, dimensions.width])?
+        let scores = tensor.element_count([dimensions.heads, dimensions.context, dimensions.context])?
+        let row_keys = tensor.RandomBatch.new(seed, 0, effective, features)?
+        let score_keys = tensor.RandomBatch.new(seed, 1, effective, scores)?
+        .Some(.{ geometry = copy(dimensions), windows = physical, rule = copy(rule), features = row_keys.key(update - 1, first, physical)?, scores = score_keys.key(update - 1, first, physical)? })
+    }
+
+    pub fn block(self: Self, layer: UInt64) -> Option[TransformerDropout] {
+        if layer >= self.geometry.layers {
+            return .None
+        }
+        let start = UInt32(layer * 3 + 1)
+        .Some(.{
+            probabilities = .Some((copy(self.rule), self.scores.with_stream(start))),
+            attention = .Some((copy(self.rule), self.features.with_stream(start + 1))),
+            feed_forward = .Some((copy(self.rule), self.features.with_stream(start + 2))),
+        })
+    }
+}
+
+fn decoder_embedding(inout graph: Graph, model: CausalDecoder, bindings: ParameterBindings, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, positions: Option[mem.Slice[UInt32]] = .None, dropout: Option[DecoderDropout] = .None) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+    if windows == 0 || span == 0 || span > model.geometry.context || tensor.element_count([windows, span]) != .Some(ids.length()) {
+        return .Err(.Shape)
+    }
+    let tokens = model.tokens.forward(&graph, bindings, ids)?
+    let table = bindings.resolve(model.positions)?
+    let offsets = match read positions {
+        Some(indices) => {
+            if indices.length() != ids.length() {
+                return .Err(.Shape)
+            }
+            &graph.gather_rows(table, indices)?
+        },
+        None => {
+            let prefix = if span == model.geometry.context {
+                table
+            } else {
+                &graph.slice(table, [UInt64(0), 0], [span, model.geometry.width])?
+            }
+            &graph.position_rows(prefix, windows)?
+        },
+    }
+    let embedded = &graph.add(tokens, offsets)?
+    match read dropout {
+        Some(keys) => &graph.dropout(embedded, keys.rule, keys.features),
+        None => .Ok(embedded),
+    }
+}
+
+@(copyable, derive(Equatable))
+enum DecoderCapture {
+    Ordinary,
+    Cache,
+    Residuals,
+    Detailed,
+}
+
+impl DecoderCapture {
+    fn observations_per_layer(self: Self) -> UInt64 {
+        match self {
+            Cache => 2,
+            Residuals => 5,
+            Detailed => 6,
+            Ordinary => 0,
+        }
+    }
+}
+
+@derive(Release)
+struct DecoderObservations {
+    mode: DecoderCapture,
+    nodes: mem.Vec[UInt64],
+}
+
+// Ordinary training uses packed projection; prefill additionally retains
+// split K/V views from the same product, sharing every block computation.
+fn decoder_logits(inout graph: Graph, model: CausalDecoder, bindings: ParameterBindings, ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, inout projections: DecoderObservations, dropout: Option[DecoderDropout] = .None, last_only: Bool = false) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+    if (last_only && windows != 1) || (projections.nodes.length() != 0) {
+        return .Err(.Shape)
+    }
+    var hidden = decoder_embedding(&graph, model, bindings, ids, windows, span, dropout: dropout)?
+    let scale = &graph.input([Float32(1.0 / Float64(model.geometry.width / model.geometry.heads).sqrt())].as_slice(), [])?
+    defer var staged: mem.Vec[UInt64] = mem.Vec.new()
+    let per_layer = projections.mode.observations_per_layer()
+    if per_layer != 0 {
+        let count = tensor.element_count([model.geometry.layers, per_layer]) else {
+            return .Err(.Shape)
+        }
+        &staged.reserve(count).map_err(tensor.GradientError.Allocation)?
+    }
+    for layer in UInt64(0)..model.blocks.length() {
+        let block = model.blocks.as_slice().get(layer).unwrap()
+        let rules = match read dropout {
+            Some(keys) => {
+                let site = keys.block(layer) else {
+                    return .Err(.Shape)
+                }
+                site
+            },
+            None => TransformerDropout { probabilities = .None, attention = .None, feed_forward = .None },
+        }
+        let projected = block.project(&graph, bindings, hidden)?
+        let input = if projections.mode == .Cache {
+            let (q, k, v) = projected.split(&graph)?
+            &staged.push(graph.node_id(k)?).unwrap()
+            &staged.push(graph.node_id(v)?).unwrap()
+            AttentionProjectionValues.Separate(q, k, v)
+        } else {
+            projected
+        }
+        let attention = block.attention().attend_nodes(&graph, input, scale, span, windows, dropout: rules.probabilities)?
+        let attended = graph.wrap(attention.output)
+        // The final block's attention reads the whole prefix. Its output
+        // projection, residuals, normalization and feed-forward layers
+        // operate independently on each row. Only the last row reaches the
+        // requested logits, including when prefill retains the full K/V.
+        if last_only && layer + 1 == model.blocks.length() {
+            let origin = [span - 1, UInt64(0)]
+            let extent = [UInt64(1), model.geometry.width]
+            let residual = &graph.slice(hidden, origin, extent)?
+            let features = &graph.slice(attended, origin, extent)?
+            hidden = block.finish(&graph, bindings, residual, features)?
+            continue
+        }
+        let branches = block.finish_branches(&graph, bindings, hidden, attended, attention_dropout: rules.attention, feed_forward_dropout: rules.feed_forward)?
+        if projections.mode == .Residuals || projections.mode == .Detailed {
+            &staged.push(graph.node_id(hidden)?).unwrap()
+            &staged.push(graph.node_id(branches.attention)?).unwrap()
+            &staged.push(graph.node_id(branches.residual)?).unwrap()
+            &staged.push(graph.node_id(branches.feed)?).unwrap()
+            &staged.push(graph.node_id(branches.activated)?).unwrap()
+            if projections.mode == .Detailed {
+                &staged.push(attention.probabilities).unwrap()
+            }
+        }
+        hidden = copy(branches.output)
+    }
+    let normalized = model.norm.forward(&graph, bindings, hidden)?
+    let output = model.output.forward(&graph, bindings, normalized)?
+    mem.replace(&projections.nodes, staged).release()
+    .Ok(output)
+}
+
+impl CausalDecoder {
+    /// Prepare a reusable indexed scorer for native or shorter contexts.
+    /// Only packed input indices and scored ranges change across batches.
+    pub fn scorer(self: Self, model: Parameters, span: UInt64, batch: UInt64, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[IndexedWindowScorer, TrainingError] {
+        self.scorer_source(model, span, batch, device, numerics, matrix_arithmetic, workers, .None)
+    }
+
+    fn scorer_source(self: Self, model: Parameters, span: UInt64, batch: UInt64, device: Option[gpu.Device], numerics: Numerics, matrix_arithmetic: Option[tensor.MatrixArithmetic], workers: task.Policy, resident: Option[borrow ResidentTrainingPlan]) -> Result[IndexedWindowScorer, TrainingError] {
+        if span == 0 || span > self.geometry.context || batch == 0 {
+            return .Err(.InvalidState)
+        }
+        let rows = tensor.element_count([span, batch]) else {
+            return .Err(.InvalidState)
+        }
+        defer let indices = mem.Vec.filled(rows, UInt32(0))?
+        let no_labels: [UInt32; 0] = []
+        let held = borrow self
+        var forward = inout [held, span, batch] |inout graph: Graph, bindings: ParameterBindings, ids: mem.Slice[UInt32], _labels: mem.Slice[UInt32]| -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+            held.logits(&graph, bindings, ids, batch, span)
+        }
+        let plan = IndexedInference.prepare_source(device, model, indices.as_slice(), no_labels.as_slice(), &forward, numerics, matrix_arithmetic, workers, resident.is_some(), resident)?
+        IndexedWindowScorer.new(plan, span, batch, indices)
+    }
+
+    /// Evaluate a held-out sequence and an optional matched training
+    /// probe with one prepared plan and the same physical batch geometry.
+    pub fn evaluate(self: Self, model: Parameters, windows: EvaluationWindows, validation: mem.Slice[UInt32], batch: UInt64, device: Option[gpu.Device], training: Option[TrainingProbeInput] = .None, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[Evaluation, TrainingError] {
+        defer var scorer = self.scorer(model, windows.span(), batch, device, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers)?
+        &scorer.evaluate(windows, validation, device, training: training)
+    }
+
+    pub fn evaluate_regions(self: Self, model: Parameters, windows: EvaluationWindows, regions: EvaluationRegions, batch: UInt64, device: Option[gpu.Device], training_seed: Option[UInt64] = .None, numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[Evaluation, TrainingError] {
+        defer var scorer = self.scorer(model, windows.span(), batch, device, numerics: numerics, matrix_arithmetic: matrix_arithmetic, workers: workers)?
+        &scorer.evaluate_regions(windows, regions, device, training_seed: training_seed)
+    }
+
+    /// Return scores for every row, or only the last row of one window.
+    pub fn logits(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], windows: UInt64, span: UInt64, last_only: Bool = false) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        defer var ignored: DecoderObservations = .{ mode = .Ordinary, nodes = mem.Vec.new() }
+        decoder_logits(&graph, self, bindings, ids, windows, span, &ignored, last_only: last_only)
+    }
+
+    /// Record a single training objective with the exact dropout geometry.
+    pub fn loss(self: Self, inout graph: Graph, bindings: ParameterBindings[mem.SystemAllocator], ids: mem.Slice[UInt32], labels: mem.Slice[UInt32], windows: UInt64, dropout: DecoderDropout) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        if labels.length() != ids.length() || dropout.geometry != self.geometry || dropout.windows != windows {
+            return .Err(.Shape)
+        }
+        defer var ignored: DecoderObservations = .{ mode = .Ordinary, nodes = mem.Vec.new() }
+        let scores = decoder_logits(&graph, self, bindings, ids, windows, self.geometry.context, &ignored, dropout: .Some(copy(dropout)))?
+        &graph.cross_entropy(scores, labels)
+    }
+}
+
+impl DecoderRecording for CausalDecoder {
+    fn dimensions(self: Self) -> DecoderDimensions {
+        copy(self.geometry)
+    }
+
+    fn record_prefill(self: Self, inout graph: Graph, bindings: ParameterBindings, tokens: mem.Slice[UInt32], inout projections: mem.Vec[UInt64]) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        if projections.length() != 0 {
+            return .Err(.Shape)
+        }
+        defer var observed: DecoderObservations = .{ mode = .Cache, nodes = mem.Vec.new() }
+        let result = decoder_logits(&graph, self, bindings, tokens, 1, tokens.length(), &observed, last_only: true)?
+        let DecoderObservations { mode: _, nodes } = observed
+        mem.replace(&projections, nodes).release()
+        .Ok(result)
+    }
+
+    fn record_embedding(self: Self, inout graph: Graph, bindings: ParameterBindings, token: UInt32, position: UInt32) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        decoder_embedding(&graph, self, bindings, [token].as_slice(), 1, 1, positions: .Some([position].as_slice()))
+    }
+
+    fn record_projections(self: Self, inout graph: Graph, bindings: ParameterBindings, layer: UInt64, hidden: Value) -> Result[(Value, Value, Value), tensor.GradientError] where carries(.Ok: graph) {
+        let block = self.blocks.as_slice().get(layer) else {
+            return .Err(.Shape)
+        }
+        let projected = block.project(&graph, bindings, hidden)?
+        projected.split(&graph)
+    }
+
+    fn record_block(self: Self, inout graph: Graph, bindings: ParameterBindings, layer: UInt64, hidden: Value, attended: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let block = self.blocks.as_slice().get(layer) else {
+            return .Err(.Shape)
+        }
+        block.finish(&graph, bindings, hidden, attended)
+    }
+
+    fn record_output(self: Self, inout graph: Graph, bindings: ParameterBindings, hidden: Value) -> Result[Value, tensor.GradientError] where carries(.Ok: graph) {
+        let normalized = self.norm.forward(&graph, bindings, hidden)?
+        self.output.forward(&graph, bindings, normalized)
+    }
+}
+
+test "decoder dropout rejects impossible geometry before allocating streams" {
+    let rule = tensor.Dropout.new(0.2).unwrap()
+    let shape = DecoderDimensions { layers = 2, width = 8, heads = 2, vocabulary = 32, context = 4 }
+    let keys = DecoderDropout.new(shape, rule, seed: 17, effective: 8, update: 3, first: 4, physical: 2).unwrap()
+    testing.assert(keys.block(2).is_none(), "unknown dropout layer accepted")?
+    testing.assert(DecoderDropout.new(shape, rule, seed: 17, effective: 8, update: 3, first: 7, physical: 2).is_none(), "oversized batch accepted")?
+    var invalid = copy(shape)
+    invalid.layers = UInt64(UInt32.max) / 3 + 1
+    testing.assert(DecoderDropout.new(invalid, rule, seed: 17, effective: 8, update: 3, first: 0, physical: 1).is_none(), "exhausted stream space accepted")?
+    invalid = shape
+    invalid.context = UInt64(UInt32.max)
+    testing.assert(DecoderDropout.new(invalid, rule, seed: 17, effective: 8, update: 3, first: 0, physical: 1).is_none(), "overflowing score plane accepted")
+}
+
+impl IndexedTrainingSession {
+    /// Score the completed update without synchronizing optimizer state or
+    /// copying device parameters through the host.
+    pub fn evaluate_decoder(self: Self, decoder: CausalDecoder, windows: EvaluationWindows, regions: EvaluationRegions, device: Option[gpu.Device], numerics: Numerics = .Accelerated, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, workers: task.Policy = .Automatic) -> Result[Evaluation, TrainingError] {
+        if self.training.backend.is_none() || self.training.device.is_some() != device.is_some() {
+            return .Err(.InvalidState)
+        }
+        defer var scorer = decoder.scorer_source(self.training.session.model, windows.span(), self.batch.physical(), device, numerics, matrix_arithmetic, workers, self.resident_plan())?
+        &scorer.evaluate_regions(windows, regions, device)
+    }
+}

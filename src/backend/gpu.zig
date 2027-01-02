@@ -73,9 +73,10 @@ pub const Image = struct {
     preserve: ?[]const u8 = null,
     guarded_fma: ?[]const u8 = null,
     preserve_fma: ?[]const u8 = null,
+    metal_entries: ?[]const u8 = null,
 
     pub fn classifiedMatrix(self: Image) bool {
-        return self.kind.base() == .matmul and !self.strict_f64 and self.guarded_fma != null;
+        return self.kind.base() == .matmul and !self.strict_f64 and self.guarded != null;
     }
 };
 
@@ -319,9 +320,10 @@ const ElementwiseSignature = struct {
     left: TypeId,
     right: TypeId,
     result: TypeId,
+    uniform_count: u8 = 0,
 
     fn ofFunction(function: *const Mir) ElementwiseSignature {
-        return .{ .left = function.locals[0], .right = if (function.param_count == 2) function.locals[1] else .unit, .result = function.return_type };
+        return .{ .left = function.locals[0], .right = if (function.param_count >= 2) function.locals[1] else .unit, .result = function.return_type, .uniform_count = @intCast(function.param_count -| 2) };
     }
 
     fn ofSelector(module: *const Module, selector: FunctionId, position: usize) ElementwiseSignature {
@@ -386,33 +388,28 @@ fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
             if (signature.left == .f32 or signature.left == .f64) try epilogues.put(gpa, signature, {});
         } else try typed.put(gpa, signature, kind);
     }
-    var roots: std.AutoHashMapUnmanaged(FunctionId, void) = .empty;
-    defer roots.deinit(gpa);
+    const roots = try module.addressTakenFunctions(gpa);
+    defer gpa.free(roots);
     var ordered: std.ArrayList(Candidate) = .empty;
     errdefer ordered.deinit(gpa);
-    for (module.functions) |*f| {
-        for (f.insts.items(.tag), 0..) |tag, i| {
-            if (tag != .function_addr) continue;
-            const target = f.functionOf(InstId.at(@intCast(i)));
-            const body = module.functionOf(target);
-            if (module.isExternal(target) or (body.param_count != 1 and body.param_count != 2) or
-                (try roots.getOrPut(gpa, target)).found_existing) continue;
-            const signature = ElementwiseSignature.ofFunction(body);
-            if (epilogues.contains(signature))
-                try ordered.append(gpa, .{ .function = target, .kind = .matmul_map_typed });
-            var typed_kind = typed.get(signature);
-            for (std.enums.values(Kind)) |kind| {
-                const arity = kind.arity() orelse continue;
-                if (module.gpuSelector(kind) == .none or body.param_count != arity or body.return_type != kind.bodyResult()) continue;
-                if (!std.mem.allEqual(TypeId, body.locals[0..arity], kind.inputType())) continue;
-                // Compatible narrow images can share code. Wide typed images
-                // have their own binding representation and capabilities.
-                const fallback = if (typed_kind != null and typed_kind.?.acceptsImageOf(kind)) typed_kind else null;
-                if (fallback != null) typed_kind = null;
-                try ordered.append(gpa, .{ .function = target, .kind = kind, .typed_fallback = fallback });
-            }
-            if (typed_kind) |kind| try ordered.append(gpa, .{ .function = target, .kind = kind });
+    for (roots) |target| {
+        const body = module.functionOf(target);
+        if (module.isExternal(target) or body.param_count == 0 or body.param_count > Kind.map_indexed_words.arity().?) continue;
+        const signature = ElementwiseSignature.ofFunction(body);
+        if (epilogues.contains(signature))
+            try ordered.append(gpa, .{ .function = target, .kind = .matmul_map_typed });
+        var typed_kind = typed.get(signature);
+        for (std.enums.values(Kind)) |kind| {
+            const arity = kind.arity() orelse continue;
+            if (module.gpuSelector(kind) == .none or body.param_count != arity or body.return_type != kind.bodyResult()) continue;
+            if (!std.mem.allEqual(TypeId, body.locals[0..arity], kind.inputType())) continue;
+            // Compatible narrow images can share code. Wide typed images
+            // have their own binding representation and capabilities.
+            const fallback = if (typed_kind != null and typed_kind.?.acceptsImageOf(kind)) typed_kind else null;
+            if (fallback != null) typed_kind = null;
+            try ordered.append(gpa, .{ .function = target, .kind = kind, .typed_fallback = fallback });
         }
+        if (typed_kind) |kind| try ordered.append(gpa, .{ .function = target, .kind = kind });
     }
     return ordered.toOwnedSlice(gpa);
 }
@@ -508,6 +505,22 @@ fn numericElement(module: *const Module, ty: TypeId) ?TypeId {
     }
     var element = ty;
     while (module.types.get(element) == .array) element = module.types.get(element).array.element;
+    // Homogeneous scalar records (including tuples) have the same private
+    // word representation as fixed arrays. Reject mixed fields, padding and
+    // storage that would require a different device representation.
+    if (module.types.get(element) == .struct_) {
+        const count = module.types.fieldCount(element);
+        if (count == 0) return null;
+        const word = module.types.fieldType(element, 0);
+        if (!(word.isFloat() or word == .u32 or word == .i32)) return null;
+        const stride: u32 = if (word == .f64) 8 else 4;
+        const layout = module.layoutOf(element);
+        if (layout.too_wide or @as(u64, count) * stride != layout.size) return null;
+        for (0..count) |i| {
+            if (module.types.fieldType(element, @intCast(i)) != word) return null;
+        }
+        return word;
+    }
     return if (element.isFloat() or element == .u32 or element == .i32) element else null;
 }
 
@@ -644,7 +657,9 @@ const Plan = struct {
         return .{
             .gpa = gpa,
             .module = module,
-            .input_type = kind.inputType(),
+            // A word generator may construct Float32 values and return their
+            // bit patterns. The bindings remain single words throughout.
+            .input_type = if (kind == .generate_words or kind == .map_indexed_words) .f32 else kind.inputType(),
             .typed = kind.isTyped(),
             .strict_f64 = kind.inputType() == .f64,
             .counts = .{ .gpa = gpa, .module = module },
@@ -820,6 +835,11 @@ const Plan = struct {
                         if (!((source == .f32 and result == .u32) or (source == .u32 and result == .f32)) or
                             !valueOfType(f, input, source)) return null;
                     },
+                    .bit_and, .bit_or, .bit_xor => {
+                        const ty = f.typeOf(inst);
+                        const operands = f.binaryOf(inst);
+                        if (ty != .u32 or !valueOfType(f, operands.lhs, ty) or !valueOfType(f, operands.rhs, ty)) return null;
+                    },
                     .add, .sub, .mul, .div, .rem => {
                         const ty = f.typeOf(inst);
                         const operands = f.binaryOf(inst);
@@ -916,7 +936,7 @@ fn replayMaskUnchanged(plan: *const Plan, f: *const Mir, blocks: []const BlockId
         }
         const tag = f.tagOf(inst);
         switch (tag) {
-            .constant, .load, .store, .neg, .bit_cast, .rem, .float_to_int, .check, .static_addr, .field_addr, .load_indirect => {},
+            .constant, .load, .store, .neg, .bit_cast, .bit_and, .bit_or, .bit_xor, .rem, .float_to_int, .check, .static_addr, .field_addr, .load_indirect => {},
             .call => if (!plan.functions.get(f.callOf(inst).func).?.replay_mask_unchanged) return false,
             .div => if (f.typeOf(inst) == .f32 and
                 replay_facts.exactDivisionReciprocal(f, f.binaryOf(inst).rhs) != null) return false,
@@ -1076,6 +1096,21 @@ fn writeBoundEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const 
     }
 }
 
+fn writeIndexedWords(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, indexed: bool) !void {
+    const load =
+        \\      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
+        \\      %at = spirv.AccessChain %in[%idx0, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+        \\      %word = spirv.Load "StorageBuffer" %at : i32
+    ;
+    const source = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/generate.mlir"), "      // LOAD_WORD", if (indexed) load else "");
+    defer gpa.free(source);
+    const args = try std.mem.replaceOwned(u8, gpa, source, "@WORD_ARG", if (indexed) "%word, " else "");
+    defer gpa.free(args);
+    const body = try std.mem.replaceOwned(u8, gpa, args, "@WORD_TYPE", if (indexed) "i32, " else "");
+    defer gpa.free(body);
+    try writeBoundEntry(gpa, w, body, entry, "linea_generate_words", Bindings.homogeneous(.narrow));
+}
+
 fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, symbol: []const u8, indices: []const u8, bindings: Bindings) !void {
     const indexed = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/outer.mlir"), "    // LOAD_INDICES", indices);
     defer gpa.free(indexed);
@@ -1085,7 +1120,14 @@ fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, 
 /// An unavailable device profile writes nothing. Its caller can preserve a
 /// host function without pretending that function has a device implementation.
 fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
-    if (plan.strict_f64 or plan.native_integers) return emitWide(plan, w, root, kind, projection, usage);
+    if (kind == .map_split_typed) {
+        const signature = ElementwiseSignature.ofFunction(plan.module.functionOf(root));
+        const result = numericElement(plan.module, signature.result) orelse return false;
+        // The two storage bindings hold independent 32-bit words.
+        if (plan.strict_f64 or plan.native_integers or ElementwiseSignature.word(signature.left, false) != .narrow or
+            ElementwiseSignature.word(result, false) != .narrow) return false;
+    }
+    if (plan.strict_f64 or plan.native_integers) return emitWide(plan, w, root, kind, projection, profile, usage);
     const module = plan.module;
     const gpa = plan.gpa;
     if (projection) |view| {
@@ -1099,7 +1141,9 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     const software = if (projection) |view| view.software_bodies else true;
     const signature = if (staged) ElementwiseSignature.ofFunction(module.functionOf(root)) else undefined;
     // The invocation-wide replay wrapper currently requires Float32 inputs.
-    const replay = projection == null and profile == .guarded and staged and !matrix and signature.left == .f32 and
+    // The invocation replay adapter has at most two arguments. Uniform
+    // zips use the ordinary per-operation guards on guarded devices.
+    const replay = projection == null and profile == .guarded and staged and !matrix and kind != .map_split_typed and signature.uniform_count == 0 and signature.left == .f32 and
         (signature.right == .unit or signature.right == .f32) and try prepareReplay(plan);
     var entry_arena = std.heap.ArenaAllocator.init(gpa);
     defer entry_arena.deinit();
@@ -1192,29 +1236,56 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     if (launch and kind == .matmul) {
         try matmul.write(w, profile);
         try matmul.writeBatched(w, profile, .narrow);
+        try matmul.writeSeededBatched(w, profile);
         if (profile == .guarded) try matmul.writeClassified(w, null);
+        try matmul.writeTransposed(w, profile);
     }
     if (launch and staged) {
         var name: std.Io.Writer.Allocating = .init(gpa);
         defer name.deinit();
         try writeDeviceName(&name.writer, root, projection);
         const native_entry = profile != .software;
-        const adapter = native_entry or signature.hasBoolean();
-        const entry = if (adapter) "@linea_native_entry" else name.written();
-        if (adapter) try writeNamedMixedEntry(w, root, projection, signature, Bindings.homogeneous(.narrow), profile, false, entry);
+        const split = kind == .map_split_typed;
+        const adapter = kind != .generate_words and kind != .map_indexed_words and (native_entry or signature.hasBoolean());
+        const entry = if (split) "@linea_split_entry" else if (adapter) "@linea_native_entry" else name.written();
+        if (split) {
+            try writeSplitEntry(w, module, root, projection, signature, profile, entry);
+        } else if (adapter) try writeNamedMixedEntry(w, root, projection, signature, Bindings.homogeneous(.narrow), profile, false, entry);
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
+        if (kind == .scan_words) {
+            const scan = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/scan_words.mlir"), "@COMBINE", entry);
+            defer gpa.free(scan);
+            try w.writeAll(scan);
+        }
         if (kind == .reduce) {
             try reduction.write(w, entry, if (native_entry) .staged_prefetch else .staged);
             const axis_fold = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/axis_reduce.mlir"), "@COMBINE", entry);
             defer gpa.free(axis_fold);
             try w.writeAll(axis_fold);
+            try writeAxisFold(w, entry, false);
+            try writeAxisFold(w, entry, true);
             try arithmetic.writeModes(w, profile, "linea_axis_reduce");
+            try arithmetic.writeModes(w, profile, "linea_axis_reduce_regular");
             try arithmetic.writeModes(w, profile, "linea_axis_scan");
             try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry, "linea_uniform", Bindings.homogeneous(.narrow));
         }
         switch (kind.base()) {
             .map => try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), map_entry, "linea_map", Bindings.homogeneous(.narrow)),
+            .map_split_typed => try writeBoundEntry(gpa, w, @embedFile("gpu/map_split.mlir"), entry, "linea_map_split", Bindings.homogeneous(.narrow)),
+            .scan_words => {},
+            .generate_words, .map_indexed_words => try writeIndexedWords(gpa, w, entry, kind == .map_indexed_words),
             .reduce, .zip_words => try writeBinaryEntries(gpa, w, map_entry, Bindings.homogeneous(.narrow)),
+            .zip_uniform, .zip_uniform_pair, .zip_uniform_triple => {
+                const bindings: Bindings = .{
+                    .input = .narrow,
+                    .right = .narrow,
+                    .output = .narrow,
+                    .zip = uniformZipLayout(kind),
+                };
+                try writeBoundEntry(gpa, w, @embedFile("gpu/zip.mlir"), map_entry, "linea_zip", bindings);
+                if (kind == .zip_uniform)
+                    try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry, "linea_uniform", bindings);
+            },
             .matmul => {
                 try matmul.writeEpilogue(w, profile, Bindings.homogeneous(.narrow), entry);
                 if (profile == .guarded) try matmul.writeClassified(w, entry);
@@ -1225,8 +1296,13 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     if (launch) {
         const entries: []const []const u8 = switch (kind.base()) {
             .map => &.{"linea_map"},
-            .zip_words => &.{ "linea_zip", "linea_outer_words", "linea_outer_words_flat" },
-            .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip", "linea_outer_words", "linea_outer_words_flat" },
+            .map_split_typed => &.{"linea_map_split"},
+            .scan_words => &.{},
+            .generate_words, .map_indexed_words => &.{"linea_generate_words"},
+            .zip_words => &.{ "linea_zip", "linea_zip_rows", "linea_zip_columns", "linea_outer_words", "linea_outer_words_flat" },
+            .zip_uniform => &.{ "linea_zip", "linea_uniform" },
+            .zip_uniform_pair, .zip_uniform_triple => &.{"linea_zip"},
+            .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip", "linea_zip_rows", "linea_zip_columns", "linea_outer_words", "linea_outer_words_flat" },
             .matmul => &.{"linea_matmul"},
             else => unreachable,
         };
@@ -1234,11 +1310,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             if (std.mem.eql(u8, symbol, "linea_reduce") or std.mem.eql(u8, symbol, "linea_matmul")) {
                 try arithmetic.writeModes(w, profile, symbol);
             } else {
-                for (elementwise_widths) |variant| {
-                    const variant_name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ symbol, variant.suffix });
-                    defer gpa.free(variant_name);
-                    try arithmetic.writeModes(w, profile, variant_name);
-                }
+                try writeElementwiseModes(gpa, w, symbol, profile);
             }
         }
         if (kind == .matmul) try arithmetic.writeModes(w, profile, "linea_batched_matmul");
@@ -1247,8 +1319,41 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     return true;
 }
 
+// Both geometries execute the same ordered fold and compensation. The
+// regular entry receives a stride in place of the rank and reads no metadata.
+fn writeAxisFold(w: *std.Io.Writer, combine: []const u8, regular: bool) !void {
+    const Field = enum { entry, base, local, combine };
+    var parts = std.mem.splitScalar(u8, @embedFile("gpu/axis_fold.mlir"), '$');
+    try w.writeAll(parts.first());
+    while (parts.next()) |field| {
+        switch (std.meta.stringToEnum(Field, field).?) {
+            .entry => try w.writeAll(if (regular) "linea_axis_reduce_regular" else "linea_axis_reduce"),
+            .combine => try w.writeAll(combine),
+            .base => if (regular) try w.writeAll(
+                \\        %outer = spirv.UDiv %index, %geometry : i32
+                \\        %inner = spirv.UMod %index, %geometry : i32
+                \\        %block = spirv.IMul %group_count, %geometry : i32
+                \\        %start = spirv.IMul %outer, %block : i32
+                \\        %base = spirv.IAdd %start, %inner : i32
+                \\
+            ) else try w.writeAll("        %base = spirv.FunctionCall @linea_axis_offset(%index, %geometry, %one) : (i32, i32, i32) -> i32\n"),
+            .local => if (regular)
+                try w.writeAll("          %local = spirv.IMul %at, %geometry : i32\n")
+            else
+                try w.writeAll("          %local = spirv.FunctionCall @linea_axis_offset(%at, %geometry, %two) : (i32, i32, i32) -> i32\n"),
+        }
+        try w.writeAll(parts.next().?);
+    }
+}
+
 fn writeBinaryEntries(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, bindings: Bindings) !void {
     try writeBoundEntry(gpa, w, @embedFile("gpu/zip.mlir"), entry, "linea_zip", bindings);
+    var rows = bindings;
+    rows.zip = .rows;
+    try writeBoundEntry(gpa, w, @embedFile("gpu/zip.mlir"), entry, "linea_zip_rows", rows);
+    var columns = bindings;
+    columns.zip = .columns;
+    try writeBoundEntry(gpa, w, @embedFile("gpu/zip.mlir"), entry, "linea_zip_columns", columns);
     try writeOuterEntry(gpa, w, entry, "linea_outer_words",
         \\    %column = spirv.CompositeExtract %ids[0 : i32] : vector<3xi32>
         \\    %row = spirv.CompositeExtract %ids[1 : i32] : vector<3xi32>
@@ -1268,6 +1373,15 @@ fn writeWideModes(w: *std.Io.Writer, entry: []const u8, converts: bool) !void {
     }
 }
 
+fn writeElementwiseModes(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, profile: Profile) !void {
+    if (profile == .software) return;
+    for (elementwise_widths) |variant| {
+        const variant_name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ entry, variant.suffix });
+        defer gpa.free(variant_name);
+        try arithmetic.writeModes(w, profile, variant_name);
+    }
+}
+
 fn writeWideElementwiseModes(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, converts: bool) !void {
     for (elementwise_widths) |variant| {
         const variant_name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ entry, variant.suffix });
@@ -1276,9 +1390,28 @@ fn writeWideElementwiseModes(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: [
     }
 }
 
-fn writeMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings) !void {
-    return writeNamedMixedEntry(w, root, projection, signature, bindings, .software, true, "@linea_f64_entry");
+// A split map calls the ordinary aggregate ABI once, then returns the two
+// storage words to the launch wrapper. No wide integer storage is needed.
+fn writeSplitEntry(w: *std.Io.Writer, module: *const Module, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, profile: Profile, name: []const u8) !void {
+    const input = registerType(signature.left, profile, false);
+    const element = numericElement(module, signature.result).?;
+    const word = storageScalarType(element, profile);
+    try w.print("    func.func {s}(%a: i32) -> vector<2xi32> {{\n", .{name});
+    const value = try writeBindingConversion(w, "a", "value", "i32", input);
+    try w.print("      %pair = memref.alloca() : memref<2x{s}, #spirv.storage_class<Function>>\n", .{word});
+    try w.writeAll("      func.call ");
+    try writeDeviceName(w, root, projection);
+    try w.print("(%{s}, %pair) : ({s}, memref<2x{s}, #spirv.storage_class<Function>>) -> ()\n", .{ value, input, word });
+    try w.writeAll("      %zero = arith.constant 0 : index\n      %one = arith.constant 1 : index\n");
+    try w.print("      %first = memref.load %pair[%zero] : memref<2x{s}, #spirv.storage_class<Function>>\n", .{word});
+    try w.print("      %second = memref.load %pair[%one] : memref<2x{s}, #spirv.storage_class<Function>>\n", .{word});
+    const first = try writeBindingConversion(w, "first", "first_bits", word, "i32");
+    const second = try writeBindingConversion(w, "second", "second_bits", word, "i32");
+    try w.print("      %words = spirv.CompositeConstruct %{s}, %{s} : (i32, i32) -> vector<2xi32>\n", .{ first, second });
+    try w.writeAll("      return %words : vector<2xi32>\n    }\n");
 }
+
+const uniform_names = [_][]const u8{ "", "_second", "_third" };
 
 fn writeNamedMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings, profile: Profile, native_integers: bool, name: []const u8) !void {
     const binary = signature.right != .unit;
@@ -1287,15 +1420,20 @@ fn writeNamedMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projec
     const result = registerType(signature.result, profile, native_integers);
     try w.print("    func.func {s}(%a: {s}", .{ name, bindings.input.ty() });
     if (binary) try w.print(", %b: {s}", .{bindings.right.ty()});
+    for (uniform_names[0..signature.uniform_count]) |suffix| try w.print(", %scalar{s}: i32", .{suffix});
     try w.print(") -> {s} {{\n", .{bindings.output.ty()});
     const a = try writeBindingConversion(w, "a", "x", bindings.input.ty(), left);
     const b = if (binary) try writeBindingConversion(w, "b", "y", bindings.right.ty(), right) else "";
+    for (uniform_names[0..signature.uniform_count]) |suffix|
+        try w.print("      %factor{s} = arith.bitcast %scalar{s} : i32 to f32\n", .{ suffix, suffix });
     try w.writeAll("      %value = func.call ");
     try writeDeviceName(w, root, projection);
     try w.print("(%{s}", .{a});
     if (binary) try w.print(", %{s}", .{b});
+    for (uniform_names[0..signature.uniform_count]) |suffix| try w.print(", %factor{s}", .{suffix});
     try w.print(") : ({s}", .{left});
     if (binary) try w.print(", {s}", .{right});
+    for (0..signature.uniform_count) |_| try w.writeAll(", f32");
     try w.print(") -> {s}\n", .{result});
     const output = try writeBindingConversion(w, "value", "bits", result, bindings.output.ty());
     try w.print("      return %{s} : {s}\n    }}\n", .{ output, bindings.output.ty() });
@@ -1315,8 +1453,8 @@ fn writeBindingConversion(w: *std.Io.Writer, value: []const u8, converted: []con
     return converted;
 }
 
-fn wideCapabilities(strict_f64: bool, int64_storage: bool) []const u8 {
-    if (!strict_f64) return "#spirv.vce<v1.3, [Shader, Int64], []>";
+fn wideCapabilities(strict_f64: bool, int64_storage: bool, profile: Profile) []const u8 {
+    if (!strict_f64) return if (int64_storage) arithmetic.capabilitiesWithInt64(profile) else arithmetic.capabilities(profile);
     return if (int64_storage)
         "#spirv.vce<v1.3, [Shader, Int64, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>"
     else
@@ -1330,7 +1468,7 @@ fn writeIntegerConversionSupport(w: *std.Io.Writer, plan: *const Plan, profile: 
         try w.writeAll(@embedFile("gpu/uint64_to_float32.mlir"));
 }
 
-fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, usage: *DeviceUsage) !bool {
+fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
     const module = plan.module;
     const gpa = plan.gpa;
     const matrix = kind == .matmul_f64;
@@ -1340,7 +1478,7 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
         for (plan.bodies.items) |id| any = any or view.definitions[id.index()];
         if (!any) return false;
     }
-    const vce = wideCapabilities(plan.strict_f64, plan.needsInt64());
+    const vce = wideCapabilities(plan.strict_f64, plan.needsInt64(), profile);
     if (matrix) {
         try w.print("spirv.module Logical GLSL450 requires {s} {{\n", .{vce});
         if (launch) {
@@ -1360,7 +1498,13 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     const signature = ElementwiseSignature.ofFunction(module.functionOf(root));
     const bindings = signature.bindings(plan.needsInt64());
     if (launch) try writeBoundGlobals(w, kind, bindings);
-    try writeIntegerConversionSupport(w, plan, .software);
+    try writeIntegerConversionSupport(w, plan, profile);
+    var observation_arena = std.heap.ArenaAllocator.init(gpa);
+    defer observation_arena.deinit();
+    const observed: float_observations.Results = if (profile != .software)
+        try plan.observe(observation_arena.allocator(), &.{root}, projection != null)
+    else
+        .empty;
     var divides = false;
     for (plan.bodies.items) |id| {
         if (projection) |view| if (!view.definitions[id.index()]) continue;
@@ -1375,12 +1519,13 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
     for (plan.bodies.items) |id| {
         if (projection) |view| if (!view.definitions[id.index()]) continue;
-        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, .software, .ordinary, &.{}, &.{});
+        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, .ordinary, observed.get(id) orelse &.{}, &.{});
     }
     if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
     const epilogue = kind == .matmul_map_typed;
     if (usage.helpers.count() != 0 or (epilogue and bindings.input == .narrow))
-        try arithmetic.writeHelpers(w, .software);
+        try arithmetic.writeHelpers(w, profile);
+    if (profile != .software) try writeUsedNumericSpecializations(w, profile, usage, false);
     if (projection) |view| {
         if (launch) try usage.calls.put(gpa, root, {});
         for (plan.bodies.items) |id| {
@@ -1390,7 +1535,7 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     if (launch) {
         const binary = signature.right != .unit;
         const entry = "@linea_f64_entry";
-        try writeMixedEntry(w, root, projection, signature, bindings);
+        try writeNamedMixedEntry(w, root, projection, signature, bindings, profile, true, entry);
         if (epilogue) {
             try matmul.writeEpilogue(w, .software, bindings, entry);
             if (plan.strict_f64) try writeWideModes(w, "linea_matmul", plan.mixed_conversion);
@@ -1398,17 +1543,27 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
             if (kind == .reduce_f64) {
                 try reduction.writeFor(w, entry, .staged, bindings.output);
                 try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, "linea_uniform", bindings);
-                try writeWideModes(w, "linea_reduce", false);
-                try writeWideElementwiseModes(gpa, w, "linea_uniform", false);
+                if (plan.strict_f64) {
+                    try writeWideModes(w, "linea_reduce", false);
+                    try writeWideElementwiseModes(gpa, w, "linea_uniform", false);
+                } else {
+                    try arithmetic.writeModes(w, profile, "linea_reduce");
+                    try writeElementwiseModes(gpa, w, "linea_uniform", profile);
+                }
             }
             try writeBinaryEntries(gpa, w, entry, bindings);
-            if (plan.strict_f64) {
-                for ([_][]const u8{ "linea_zip", "linea_outer_words", "linea_outer_words_flat" }) |symbol|
-                    try writeWideElementwiseModes(gpa, w, symbol, plan.mixed_conversion);
+            for ([_][]const u8{ "linea_zip", "linea_zip_rows", "linea_zip_columns", "linea_outer_words", "linea_outer_words_flat" }) |symbol| {
+                if (plan.strict_f64)
+                    try writeWideElementwiseModes(gpa, w, symbol, plan.mixed_conversion)
+                else
+                    try writeElementwiseModes(gpa, w, symbol, profile);
             }
         } else {
             try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), entry, "linea_map", bindings);
-            if (plan.strict_f64) try writeWideElementwiseModes(gpa, w, "linea_map", plan.mixed_conversion);
+            if (plan.strict_f64)
+                try writeWideElementwiseModes(gpa, w, "linea_map", plan.mixed_conversion)
+            else
+                try writeElementwiseModes(gpa, w, "linea_map", profile);
         }
     }
     try w.writeAll("  }\n}\n");
@@ -1438,7 +1593,7 @@ fn emitPair(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projec
         if (!any) return false;
     }
     const vce = if (plan.strict_f64 or plan.native_integers)
-        wideCapabilities(plan.strict_f64, plan.needsInt64())
+        wideCapabilities(plan.strict_f64, plan.needsInt64(), profile)
     else
         arithmetic.capabilities(profile);
     try w.writeAll("module {\n  gpu.module @linea_device");
@@ -1506,7 +1661,10 @@ fn emitPair(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projec
             try writeDeviceName(&map_name.writer, root.function, projection);
             try writeDeviceName(&combine_name.writer, root.other, projection);
         }
-        const form: reduction.Form = if (profile != .software) .staged_prefetch else .staged;
+        const form: reduction.Form = if (profile != .software and bindings.input == .narrow and bindings.output == .narrow)
+            .staged_prefetch
+        else
+            .staged;
         try reduction.writeMapped(w, map_name.written(), combine_name.written(), form, bindings);
         if (plan.strict_f64)
             try writeWideModes(w, "linea_reduce", plan.mixed_conversion)
@@ -1548,7 +1706,7 @@ fn writePointwiseChain(plan: *const Plan, w: *std.Io.Writer, root: Candidate, pr
     if (binary) {
         try writeBinaryEntries(plan.gpa, w, entry, bindings);
         if (plan.strict_f64) {
-            for ([_][]const u8{ "linea_zip", "linea_outer_words", "linea_outer_words_flat" }) |symbol|
+            for ([_][]const u8{ "linea_zip", "linea_zip_rows", "linea_zip_columns", "linea_outer_words", "linea_outer_words_flat" }) |symbol|
                 try writeWideElementwiseModes(plan.gpa, w, symbol, plan.mixed_conversion);
         }
     } else {
@@ -1557,18 +1715,37 @@ fn writePointwiseChain(plan: *const Plan, w: *std.Io.Writer, root: Candidate, pr
     }
 }
 
+fn uniformZipLayout(kind: Kind) @FieldType(Bindings, "zip") {
+    return switch (kind) {
+        .zip_uniform => .uniform,
+        .zip_uniform_pair => .uniform_pair,
+        .zip_uniform_triple => .uniform_triple,
+        else => unreachable,
+    };
+}
+
 fn writeGlobals(w: *std.Io.Writer, kind: Kind) !void {
     return writeBoundGlobals(w, kind, Bindings.homogeneous(if (kind.inputType() == .f64) .wide else .narrow));
 }
 
 fn writeBoundGlobals(w: *std.Io.Writer, kind: Kind, bindings: Bindings) !void {
     try w.writeAll(@embedFile("gpu/dispatch.mlir"));
-    try bindings.write(w, switch (kind.base()) {
-        .map => @embedFile("gpu/globals.mlir"),
-        .reduce, .zip_words => @embedFile("gpu/reduce_globals.mlir"),
+    var globals = bindings;
+    switch (kind.base()) {
+        .zip_uniform, .zip_uniform_pair, .zip_uniform_triple => globals.zip = uniformZipLayout(kind),
+        else => {},
+    }
+    try globals.write(w, switch (kind.base()) {
+        .map, .map_split_typed => @embedFile("gpu/globals.mlir"),
+        .generate_words, .map_indexed_words => @embedFile("gpu/generate_globals.mlir"),
+        .reduce, .zip_words, .scan_words, .zip_uniform, .zip_uniform_pair, .zip_uniform_triple => @embedFile("gpu/reduce_globals.mlir"),
         .matmul => @embedFile("gpu/matmul_globals.mlir"),
         else => unreachable,
     });
+    if (kind == .map_indexed_words)
+        try w.writeAll("  spirv.GlobalVariable @input bind(0, 0) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>\n");
+    if (kind == .map_split_typed)
+        try w.writeAll("  spirv.GlobalVariable @right bind(0, 2) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>\n");
 }
 
 fn writeStaticTable(w: *std.Io.Writer, module: *const Module, index: u32) !void {
@@ -2077,6 +2254,16 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                         try w.print("      %v{d} = arith.bitcast %toggled{d} : i32 to f32\n", .{ n, n });
                     }
                 },
+                .bit_and, .bit_or, .bit_xor => {
+                    const pair = f.binaryOf(inst);
+                    const op = switch (f.tagOf(inst)) {
+                        .bit_and => "andi",
+                        .bit_or => "ori",
+                        .bit_xor => "xori",
+                        else => unreachable,
+                    };
+                    try w.print("      %v{d} = arith.{s} %v{d}, %v{d} : i32\n", .{ n, op, pair.lhs.index(), pair.rhs.index() });
+                },
                 .bit_cast => {
                     const input = f.unaryOf(inst);
                     if (profile == .software) {
@@ -2276,7 +2463,9 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
             // Identity, integer-only and division-only bodies share one portable image.
             // Keep the scalar word semantics at the boundary between the two
             // maps, including the rounding and bits of an eager intermediate.
-            if (kind.isPointwiseChain() or projection != null or plan.strict_f64 or plan.native_integers) break;
+            // Mixed-width matrix epilogues retain the portable image: their
+            // current matrix variant ABI also describes classifier dispatch.
+            if (kind.isPointwiseChain() or projection != null or plan.strict_f64 or (matrix and plan.native_integers)) break;
             if (!matrix and !plan.integer_to_f32 and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
         }
     }
