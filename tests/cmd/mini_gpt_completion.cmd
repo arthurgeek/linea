@@ -209,16 +209,29 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ ./demo generate weights ABC --device cpu --tokens 8 --seed 42 --buffered > weights.sample
   $ cmp checkpoint.sample weights.sample
 
-A reader that takes one byte and closes its pipe interrupts generation.
-Ignore SIGPIPE in the child so the command can report the write failure.
+The request exceeds the FIFO capacity on the supported Linux and macOS
+runners. With the reader draining just one byte, the producer cannot finish
+writing the continuation before the reader closes. The sink must stop.
 
   $ mkfifo continuation
-  $ (trap '' PIPE; exec ./demo generate first ABC --device cpu --tokens 256 --seed 42) > continuation 2> interrupted & producer=$!
+  $ (trap '' PIPE; exec ./demo generate first ABC --device cpu --tokens 2097152 --seed 42) > continuation 2> interrupted & producer=$!
   $ dd if=continuation of=prefix bs=1 count=1 2>/dev/null
   $ wait "$producer"
   [1]
   $ head -c 1 checkpoint.sample | cmp - prefix
   $ grep -q BrokenPipe interrupted
+
+Open the writer while the reader is present, then wait for the reader to
+close before starting generation. Ignoring SIGPIPE lets the child report
+the failed write even when there is no reader for the first token.
+
+  $ ( : < continuation ) & reader=$!
+  $ exec 3> continuation
+  $ wait "$reader"
+  $ (trap '' PIPE; exec ./demo generate first ABC --device cpu --tokens 8 --seed 42) >&3 2> closed
+  [1]
+  $ exec 3>&-
+  $ grep -q BrokenPipe closed
   $ rm continuation
   $ ./demo evaluate resumed corpus --device cpu --split 10 --training-probe corpus --profile --provenance eval.json > eval.log
   $ grep -c '^layer ' eval.log
