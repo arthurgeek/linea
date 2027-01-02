@@ -2070,6 +2070,9 @@ queues a checked function of a row-major UInt32 index and seven constant
 words. It returns a pending UInt32 tensor. Unsupported device functions
 return `UnsupportedFunction`. The compiler lowers the function for the
 selected device, including the exact two-word products used by Philox.
+For an existing pending or retained UInt32 tensor, `input.map_indexed_words(body, words)`
+also passes the element's value immediately after its index. A retained
+input starts an independent chain. A pending input advances its chain.
 
 Use `key.with_offset(i)` to start at sample `i` without generating or
 allocating the preceding samples. The offset counts individual values.

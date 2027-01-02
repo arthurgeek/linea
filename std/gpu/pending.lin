@@ -360,6 +360,34 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
     }
 }
 
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, UInt32, rank] {
+    /// Map each word with its row-major index and seven dispatch constants.
+    pub fn map_indexed_words(sink self: Self, body: fn(index: UInt32, value: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries(), words: [UInt32; 7]) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
+        queue_indexed_words[R, UInt32, rank](job, shape, inputs, body, words, retained: false)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, let rank: UInt64] PendingInput[R, UInt32, rank] {
+    /// Start a separate chain from a retained producer.
+    pub fn map_indexed_words(sink self: Self, body: fn(index: UInt32, value: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries(), words: [UInt32; 7]) -> Result[Pending[R, UInt32, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let PendingInput { job, shape, inputs } = self
+        queue_indexed_words[R, UInt32, rank](job, shape, inputs, body, words, retained: true)
+    }
+}
+
+fn queue_indexed_words[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64](sink job: mem.GpuJob[R], sink shape: [UInt64; rank], sink inputs: mem.Carried[R], body: fn(index: UInt32, value: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries(), words: [UInt32; 7], retained: Bool) -> Result[Pending[R, T, rank], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
+    let kernel = mem.gpu_map_indexed_function(body)
+    if !kernel.is_available() {
+        job.release()
+        return .Err(.UnsupportedFunction)
+    }
+    match job.map_indexed_words(kernel, words, retained) {
+        Ok(next) => .Ok(.{ job = next, shape, inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
 fn queue_map_pair[R: mem.GpuResidentBuffer, let rank: UInt64](sink job: mem.GpuJob[R], sink shape: [UInt64; rank], sink inputs: mem.Carried[R], body: fn(value: Float32, first: Float32, second: Float32) -> Float32, first: Float32, second: Float32, retained: Bool) -> Result[Pending[R, Float32, rank], GpuError] where carries(.Ok.job: job), carries(.Ok.inputs: inputs) {
     let bits = UInt64(first.to_bits()) | (UInt64(second.to_bits()) << 32)
     submit_selected_map[R, Float32, Float32, rank](job, shape, inputs, mem.gpu_zip_uniform(body), 2, bits, retained)

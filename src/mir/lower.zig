@@ -551,6 +551,7 @@ pub fn lower(
         .gpu_function = functionIfReached(instances, library.raw.gpu_function),
         .gpu_scan_words = functionIfReached(instances, library.raw.gpu_scan_words),
         .gpu_generate_words = functionIfReached(instances, library.raw.gpu_generate_words),
+        .gpu_map_indexed_words = functionIfReached(instances, library.raw.gpu_map_indexed_words),
         .gpu_reduce_function = functionIfReached(instances, library.raw.gpu_reduce_function),
         .gpu_zip_uniform_function = functionIfReached(instances, library.raw.gpu_zip_uniform_function),
         .gpu_zip_uniform_pair_function = functionIfReached(instances, library.raw.gpu_zip_uniform_pair_function),

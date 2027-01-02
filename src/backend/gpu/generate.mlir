@@ -32,7 +32,8 @@
       %idx7 = spirv.Constant 7 : i32
       %at7 = spirv.AccessChain %pc[%idx7] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12], i32 [16], i32 [20], i32 [24], i32 [28])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
       %word7 = spirv.Load "PushConstant" %at7 : i32
-      %value = spirv.FunctionCall @ROOT(%i, %word1, %word2, %word3, %word4, %word5, %word6, %word7) : (i32, i32, i32, i32, i32, i32, i32, i32) -> i32
+      // LOAD_WORD
+      %value = spirv.FunctionCall @ROOT(%i, @WORD_ARG%word1, %word2, %word3, %word4, %word5, %word6, %word7) : (@WORD_TYPEi32, i32, i32, i32, i32, i32, i32, i32) -> i32
       %out = spirv.mlir.addressof @output : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
       %to = spirv.AccessChain %out[%idx0, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
       spirv.Store "StorageBuffer" %to, %value : i32

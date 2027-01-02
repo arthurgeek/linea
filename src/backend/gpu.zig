@@ -394,7 +394,7 @@ fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
     errdefer ordered.deinit(gpa);
     for (roots) |target| {
         const body = module.functionOf(target);
-        if (module.isExternal(target) or body.param_count == 0 or body.param_count > Kind.generate_words.arity().?) continue;
+        if (module.isExternal(target) or body.param_count == 0 or body.param_count > Kind.map_indexed_words.arity().?) continue;
         const signature = ElementwiseSignature.ofFunction(body);
         if (epilogues.contains(signature))
             try ordered.append(gpa, .{ .function = target, .kind = .matmul_map_typed });
@@ -659,7 +659,7 @@ const Plan = struct {
             .module = module,
             // A word generator may construct Float32 values and return their
             // bit patterns. The bindings remain single words throughout.
-            .input_type = if (kind == .generate_words) .f32 else kind.inputType(),
+            .input_type = if (kind == .generate_words or kind == .map_indexed_words) .f32 else kind.inputType(),
             .typed = kind.isTyped(),
             .strict_f64 = kind.inputType() == .f64,
             .counts = .{ .gpa = gpa, .module = module },
@@ -1096,6 +1096,21 @@ fn writeBoundEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const 
     }
 }
 
+fn writeIndexedWords(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, indexed: bool) !void {
+    const load =
+        \\      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
+        \\      %at = spirv.AccessChain %in[%idx0, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+        \\      %word = spirv.Load "StorageBuffer" %at : i32
+    ;
+    const source = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/generate.mlir"), "      // LOAD_WORD", if (indexed) load else "");
+    defer gpa.free(source);
+    const args = try std.mem.replaceOwned(u8, gpa, source, "@WORD_ARG", if (indexed) "%word, " else "");
+    defer gpa.free(args);
+    const body = try std.mem.replaceOwned(u8, gpa, args, "@WORD_TYPE", if (indexed) "i32, " else "");
+    defer gpa.free(body);
+    try writeBoundEntry(gpa, w, body, entry, "linea_generate_words", Bindings.homogeneous(.narrow));
+}
+
 fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, symbol: []const u8, indices: []const u8, bindings: Bindings) !void {
     const indexed = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/outer.mlir"), "    // LOAD_INDICES", indices);
     defer gpa.free(indexed);
@@ -1231,7 +1246,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         try writeDeviceName(&name.writer, root, projection);
         const native_entry = profile != .software;
         const split = kind == .map_split_typed;
-        const adapter = kind != .generate_words and (native_entry or signature.hasBoolean());
+        const adapter = kind != .generate_words and kind != .map_indexed_words and (native_entry or signature.hasBoolean());
         const entry = if (split) "@linea_split_entry" else if (adapter) "@linea_native_entry" else name.written();
         if (split) {
             try writeSplitEntry(w, module, root, projection, signature, profile, entry);
@@ -1258,7 +1273,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             .map => try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), map_entry, "linea_map", Bindings.homogeneous(.narrow)),
             .map_split_typed => try writeBoundEntry(gpa, w, @embedFile("gpu/map_split.mlir"), entry, "linea_map_split", Bindings.homogeneous(.narrow)),
             .scan_words => {},
-            .generate_words => try writeBoundEntry(gpa, w, @embedFile("gpu/generate.mlir"), entry, "linea_generate_words", Bindings.homogeneous(.narrow)),
+            .generate_words, .map_indexed_words => try writeIndexedWords(gpa, w, entry, kind == .map_indexed_words),
             .reduce, .zip_words => try writeBinaryEntries(gpa, w, map_entry, Bindings.homogeneous(.narrow)),
             .zip_uniform, .zip_uniform_pair, .zip_uniform_triple => {
                 const bindings: Bindings = .{
@@ -1283,7 +1298,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             .map => &.{"linea_map"},
             .map_split_typed => &.{"linea_map_split"},
             .scan_words => &.{},
-            .generate_words => &.{"linea_generate_words"},
+            .generate_words, .map_indexed_words => &.{"linea_generate_words"},
             .zip_words => &.{ "linea_zip", "linea_zip_rows", "linea_zip_columns", "linea_outer_words", "linea_outer_words_flat" },
             .zip_uniform => &.{ "linea_zip", "linea_uniform" },
             .zip_uniform_pair, .zip_uniform_triple => &.{"linea_zip"},
@@ -1722,11 +1737,13 @@ fn writeBoundGlobals(w: *std.Io.Writer, kind: Kind, bindings: Bindings) !void {
     }
     try globals.write(w, switch (kind.base()) {
         .map, .map_split_typed => @embedFile("gpu/globals.mlir"),
-        .generate_words => @embedFile("gpu/generate_globals.mlir"),
+        .generate_words, .map_indexed_words => @embedFile("gpu/generate_globals.mlir"),
         .reduce, .zip_words, .scan_words, .zip_uniform, .zip_uniform_pair, .zip_uniform_triple => @embedFile("gpu/reduce_globals.mlir"),
         .matmul => @embedFile("gpu/matmul_globals.mlir"),
         else => unreachable,
     });
+    if (kind == .map_indexed_words)
+        try w.writeAll("  spirv.GlobalVariable @input bind(0, 0) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>\n");
     if (kind == .map_split_typed)
         try w.writeAll("  spirv.GlobalVariable @right bind(0, 2) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>\n");
 }

@@ -427,6 +427,7 @@ pub const RawAccesses = struct {
     gpu_function: DeclId = .none,
     gpu_scan_words: DeclId = .none,
     gpu_generate_words: DeclId = .none,
+    gpu_map_indexed_words: DeclId = .none,
     gpu_reduce_function: DeclId = .none,
     gpu_zip_uniform_function: DeclId = .none,
     gpu_zip_uniform_pair_function: DeclId = .none,
@@ -657,6 +658,7 @@ pub const RawAccesses = struct {
             .gpu_function = rawAccessDecl(program, ast, "linea_gpu_function", 1),
             .gpu_scan_words = rawAccessDecl(program, ast, "linea_gpu_scan_function", 1),
             .gpu_generate_words = rawAccessDecl(program, ast, "linea_gpu_generate_function", 1),
+            .gpu_map_indexed_words = rawAccessDecl(program, ast, "linea_gpu_map_indexed_function", 1),
             .gpu_reduce_function = rawAccessDecl(program, ast, "linea_gpu_reduce_function", 1),
             .gpu_zip_uniform_function = rawAccessDecl(program, ast, "linea_gpu_zip_uniform_function", 1),
             .gpu_zip_uniform_pair_function = rawAccessDecl(program, ast, "linea_gpu_zip_uniform_pair_function", 1),
@@ -876,6 +878,7 @@ pub const RawAccesses = struct {
         if (d == self.gpu_function) return .map;
         if (d == self.gpu_scan_words) return .scan_words;
         if (d == self.gpu_generate_words) return .generate_words;
+        if (d == self.gpu_map_indexed_words) return .map_indexed_words;
         if (d == self.gpu_reduce_function) return .reduce;
         if (d == self.gpu_zip_uniform_function) return .zip_uniform;
         if (d == self.gpu_zip_uniform_pair_function) return .zip_uniform_pair;

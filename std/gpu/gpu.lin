@@ -18,11 +18,27 @@ fn indexed_coordinates(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32
     index ^ a ^ b ^ c ^ d ^ e ^ f ^ g
 }
 
+fn indexed_value(index: UInt32, value: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries() {
+    value ^ indexed_coordinates(index, a, b, c, d, e, f, g)
+}
+
 test "indexed generation reads each argument and writes only the result" {
     defer let device = compiled_test_device()?
     let words = [UInt32(1), 2, 4, 8, 16, 32, 64]
     let pending = device.generate_words([UInt64(3), 97], indexed_coordinates, words).unwrap()
-    defer let output = pending.wait().unwrap()
+    let saved = pending.retain_output().unwrap()
+    let original = pending.retain_output().unwrap()
+    let mapped = saved.map_indexed_words(indexed_value, words).unwrap()
+    let chained = pending.map_indexed_words(indexed_value, words).unwrap()
+    defer let result = mapped.wait().unwrap()
+    defer let second = chained.wait().unwrap()
+    defer let output = original.wait().unwrap()
+    defer let first_words = download(result).unwrap()
+    defer let second_words = download(second).unwrap()
+    for i in UInt64(0)..291 {
+        testing.assert_eq(first_words[i], UInt32(0), "retained indexed input")?
+        testing.assert_eq(second_words[i], UInt32(0), "chained indexed input")?
+    }
     defer let actual = download(output).unwrap()
     testing.assert_eq(actual.length(), UInt64(291), "wrong generated extent")?
     for i in UInt64(0)..actual.length() {

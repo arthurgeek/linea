@@ -114,6 +114,7 @@ pub const GpuSelectorKind = enum(u64) {
     zip_uniform_pair = 32768,
     scan_words = 131072,
     generate_words = 262144,
+    map_indexed_words = 524288,
     zip_uniform_triple = 65536,
 
     pub fn isTyped(self: GpuSelectorKind) bool {
@@ -140,6 +141,7 @@ pub const GpuSelectorKind = enum(u64) {
         return switch (self) {
             .scan_words => "_scan",
             .generate_words => "_generate",
+            .map_indexed_words => "_map_indexed",
             .map_typed => "_map",
             .map_split_typed => "_map_split",
             .zip_typed => "_zip",
@@ -170,7 +172,7 @@ pub const GpuSelectorKind = enum(u64) {
     }
 
     pub fn inputType(self: GpuSelectorKind) TypeId {
-        if (self == .scan_words or self == .generate_words) return .u32;
+        if (self == .scan_words or self == .generate_words or self == .map_indexed_words) return .u32;
         return if (self == self.base() or self.isTyped()) .f32 else .f64;
     }
 
@@ -182,6 +184,7 @@ pub const GpuSelectorKind = enum(u64) {
             .zip_uniform_pair => 4,
             .zip_uniform_triple => 5,
             .generate_words => 8,
+            .map_indexed_words => 9,
             .matmul, .matmul_f64 => null,
         };
     }
@@ -19022,7 +19025,7 @@ test "GPU selector signatures retain every metadata constraint" {
         if (kind.isTyped()) continue;
         const arity = kind.arity();
         const scalar: CallableParam = .{ .spelling = "value", .convention = .read, .ty = kind.inputType(), .default = .absent };
-        const body_params = [_]CallableParam{scalar} ** GpuSelectorKind.generate_words.arity().?;
+        const body_params = [_]CallableParam{scalar} ** GpuSelectorKind.map_indexed_words.arity().?;
         const body = try builder.internCallable(body_params[0 .. arity orelse 0], kind.bodyResult(), &.{}, .read);
         const body_param: CallableParam = .{ .spelling = "body", .convention = .read, .ty = body, .default = .absent };
         const params: []const CallableParam = if (arity != null) &.{body_param} else &.{};

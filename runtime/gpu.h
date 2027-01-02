@@ -136,6 +136,7 @@ struct linea_gpu_kernel {
 /* Distinct from the older kinds and their low-bit capability flags. */
 #define LINEA_GPU_KERNEL_SCAN_WORDS 131072ul
 #define LINEA_GPU_KERNEL_GENERATE_WORDS 262144ul
+#define LINEA_GPU_KERNEL_MAP_INDEXED_WORDS 524288ul
 #define LINEA_GPU_KERNEL_ZIP_UNIFORM 4096ul
 #define LINEA_GPU_KERNEL_ZIP_UNIFORM_PAIR 32768ul
 #define LINEA_GPU_KERNEL_ZIP_UNIFORM_TRIPLE 65536ul
@@ -309,6 +310,10 @@ long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned lon
                          unsigned long stride, unsigned long descending);
 long linea_gpu_top_k(unsigned long input, unsigned long output, unsigned long coordinates,
                      unsigned long width, unsigned long stride, unsigned long selected);
+long linea_gpu_map_indexed_words(unsigned long predecessor, unsigned long input, unsigned long output,
+                                unsigned long kernel, unsigned long retained,
+                                unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                                unsigned long e, unsigned long f, unsigned long g);
 long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
                               unsigned long a, unsigned long b, unsigned long c, unsigned long d,
                               unsigned long e, unsigned long f, unsigned long g);

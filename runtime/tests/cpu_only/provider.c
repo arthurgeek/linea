@@ -60,6 +60,7 @@ int main(void) {
     assert(linea_gpu_download_bool_into(0, 0, 0) == -ENODEV);
     assert(linea_gpu_map(0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_generate_words(0, 0, 1, 2, 3, 4, 5, 6, 7) == -ENODEV);
+    assert(linea_gpu_map_indexed_words(0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7) == -ENODEV);
     unsigned long output = 37;
     unsigned long output_bytes = 21, offered = 3;
     assert(linea_gpu_pipeline_batch(0, 0, &output, &output_bytes, 0, &offered, 0) == -ENODEV);

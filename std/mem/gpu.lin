@@ -112,6 +112,7 @@ extern fn linea_gpu_axis_sort(input: UInt64, output: UInt64, width: UInt64, stri
 extern fn linea_gpu_top_k(input: UInt64, output: UInt64, coordinates: UInt64, width: UInt64, stride: UInt64, selected: UInt64) -> Int64
 
 extern fn linea_gpu_generate_words(output: UInt64, kernel: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64) -> Int64
+extern fn linea_gpu_map_indexed_words(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, retained: UInt64, a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64) -> Int64
 
 extern fn linea_gpu_window(input: UInt64, output: UInt64, shape_at: UInt64, window_at: UInt64, strides_at: UInt64, rank: UInt64, operation: UInt64) -> Int64
 
@@ -186,6 +187,7 @@ extern fn linea_gpu_function_f64(body: fn(value: Float64) -> Float64) -> UInt64
 extern fn linea_gpu_scan_function(body: fn(left: UInt32, right: UInt32) -> UInt32 where carries()) -> UInt64
 
 extern fn linea_gpu_generate_function(body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> UInt64
+extern fn linea_gpu_map_indexed_function(body: fn(index: UInt32, value: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> UInt64
 
 extern fn linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32) -> UInt64
 
@@ -1334,6 +1336,26 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         .Ok((first_job, second_job))
     }
 
+    internal fn map_indexed_words(sink self: Self, kernel: GpuKernel, words: [UInt32; 7], retained: Bool) -> Result[Self, Int64] where carries(.Ok: self) {
+        let bytes = self.output.resident_bytes()
+        let GpuJob { handle, output: previous } = self
+        let next = match previous.sized_like(bytes) {
+            Ok(buffer) => buffer,
+            Err(code) => {
+                let _ = linea_gpu_submission_drop(handle)
+                previous.release()
+                return .Err(code)
+            },
+        }
+        let mode = if retained { UInt64(1) } else { UInt64(0) }
+        let submitted = linea_gpu_map_indexed_words(
+            handle, gpu_identity(previous), gpu_identity(next), kernel.handle, mode,
+            UInt64(words[0]), UInt64(words[1]), UInt64(words[2]), UInt64(words[3]),
+            UInt64(words[4]), UInt64(words[5]), UInt64(words[6]),
+        )
+        finish_after(previous, next, handle, submitted)
+    }
+
     internal fn map(sink self: Self, retained: Bool, kernel: GpuKernel, uniform_count: UInt64, uniform_bits: UInt64, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
         let count = self.output.resident_bytes() / source_bytes
         if count > UInt64.max / result_bytes {
@@ -2254,6 +2276,10 @@ internal fn gpu_map_split_typed[I: GpuElement, T: GpuElement](body: fn(value: I)
 
 internal fn gpu_unary_typed[I: GpuElement, T: GpuElement](body: fn(value: I) -> T where carries()) -> GpuKernel {
     .{ handle = linea_gpu_unary_typed(body) }
+}
+
+internal fn gpu_map_indexed_function(body: fn(index: UInt32, value: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> GpuKernel {
+    .{ handle = linea_gpu_map_indexed_function(body) }
 }
 
 internal fn gpu_generate_function(body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries()) -> GpuKernel {

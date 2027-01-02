@@ -3978,6 +3978,19 @@ static void generate_words_uses_only_output_storage(void) {
     lock_state();
     state.selective_completion = 0;
     unlock_state();
+    const struct linea_gpu_kernel indexed = { image_words, sizeof image_words, LINEA_GPU_KERNEL_MAP_INDEXED_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID };
+    const long mapped = linea_gpu_buffer_new((unsigned long)d, 259 * sizeof(uint32_t));
+    REQUIRE(mapped > 0);
+    const long parent = linea_gpu_generate_words((unsigned long)output, (uintptr_t)&image, 0, 0, 0, 0, 0, 0, 0);
+    REQUIRE(parent > 0);
+    REQUIRE(linea_gpu_map_indexed_words((unsigned long)parent, (unsigned long)output, (unsigned long)mapped, (uintptr_t)&image, 0, 1, 2, 3, 4, 5, 6, 7) == -EINVAL);
+    REQUIRE(linea_gpu_map_indexed_words((unsigned long)parent, (unsigned long)output, (unsigned long)malformed, (uintptr_t)&indexed, 0, 1, 2, 3, 4, 5, 6, 7) == -EINVAL);
+    REQUIRE(linea_gpu_map_indexed_words((unsigned long)parent, (unsigned long)output, (unsigned long)mapped, (uintptr_t)&indexed, 2, 1, 2, 3, 4, 5, 6, 7) == -EINVAL);
+    REQUIRE(linea_gpu_generate_words((unsigned long)mapped, (uintptr_t)&indexed, 1, 2, 3, 4, 5, 6, 7) == -EINVAL);
+    const long next = linea_gpu_map_indexed_words((unsigned long)parent, (unsigned long)output, (unsigned long)mapped, (uintptr_t)&indexed, 0, 1, 2, 3, 4, 5, 6, 7);
+    REQUIRE(next > 0 && linea_gpu_wait((unsigned long)next) == 0);
+    linea_gpu_submission_drop((unsigned long)next);
+    linea_gpu_buffer_drop((unsigned long)mapped);
     owners(d, output, malformed, empty);
     clean();
 }

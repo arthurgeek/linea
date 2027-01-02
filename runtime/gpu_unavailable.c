@@ -644,6 +644,25 @@ long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned lon
     return -ENODEV;
 }
 
+long linea_gpu_map_indexed_words(unsigned long predecessor, unsigned long input, unsigned long output,
+                                unsigned long kernel, unsigned long retained,
+                                unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                                unsigned long e, unsigned long f, unsigned long g) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)kernel;
+    (void)retained;
+    (void)a;
+    (void)b;
+    (void)c;
+    (void)d;
+    (void)e;
+    (void)f;
+    (void)g;
+    return -ENODEV;
+}
+
 long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
                               unsigned long a, unsigned long b, unsigned long c, unsigned long d,
                               unsigned long e, unsigned long f, unsigned long g) {

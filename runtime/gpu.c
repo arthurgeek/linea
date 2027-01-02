@@ -4112,7 +4112,8 @@ long linea_gpu_download_bool_owned(unsigned long buffer, unsigned long count) {
 }
 
 enum { allow_uniform_zip = 1u << 4, allow_split_map = 1u << 5,
-       allow_uniform_pair_zip = 1u << 6, allow_uniform_triple_zip = 1u << 7, allow_scan_words = 1u << 8, allow_generate_words = 1u << 9 };
+       allow_uniform_pair_zip = 1u << 6, allow_uniform_triple_zip = 1u << 7, allow_scan_words = 1u << 8,
+       allow_generate_words = 1u << 9, allow_map_indexed_words = 1u << 10 };
 
 static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned allowed_kinds,
                          struct gpu_kernel_selection *selected) {
@@ -4138,8 +4139,9 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
         const unsigned allowed = kind == LINEA_GPU_KERNEL_ZIP_UNIFORM ? allow_uniform_zip :
             kind == LINEA_GPU_KERNEL_ZIP_UNIFORM_PAIR ? allow_uniform_pair_zip : allow_uniform_triple_zip;
         if (!(allowed_kinds & allowed) || wide || typed || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX)) return -EINVAL;
-    } else if (kind == LINEA_GPU_KERNEL_GENERATE_WORDS) {
-        if (!(allowed_kinds & allow_generate_words) || wide || typed || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX)) return -EINVAL;
+    } else if (kind == LINEA_GPU_KERNEL_GENERATE_WORDS || kind == LINEA_GPU_KERNEL_MAP_INDEXED_WORDS) {
+        const unsigned allowed = kind == LINEA_GPU_KERNEL_GENERATE_WORDS ? allow_generate_words : allow_map_indexed_words;
+        if (!(allowed_kinds & allowed) || wide || typed || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX)) return -EINVAL;
     } else if (kind == LINEA_GPU_KERNEL_SCAN_WORDS) {
         if (!(allowed_kinds & allow_scan_words) || wide || typed || (flags & profiles)) return -EINVAL;
     } else if (kind == LINEA_GPU_KERNEL_MAP_SPLIT) {
@@ -6501,22 +6503,41 @@ long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned lon
     return result;
 }
 
-long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
-                              unsigned long a, unsigned long b, unsigned long c, unsigned long d,
-                              unsigned long e, unsigned long f, unsigned long g) {
+static long submit_indexed_words(struct gpu_submission *prior, unsigned long input, unsigned long output,
+                                 unsigned long kernel, int retained, unsigned long a, unsigned long b,
+                                 unsigned long c, unsigned long d, unsigned long e, unsigned long f, unsigned long g) {
     const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
     if (!target || !kernel || target->bytes % sizeof(uint32_t)) return -EINVAL;
+    const struct gpu_buffer *source = (const struct gpu_buffer *)(uintptr_t)input;
+    if (source && source->bytes != target->bytes) return -EINVAL;
     const unsigned long count = target->bytes / sizeof(uint32_t);
     if (count > UINT32_MAX) return -EOVERFLOW;
     if ((a | b | c | d | e | f | g) > UINT32_MAX) return -EINVAL;
     struct gpu_kernel_selection image;
-    const long status = kernel_image(target->device, kernel, allow_generate_words, &image);
+    const long status = kernel_image(target->device, kernel, source ? allow_map_indexed_words : allow_generate_words, &image);
     if (status < 0) return status;
-    image.output_only = 1;
+    image.output_only = source == NULL;
     const uint32_t push[] = { (uint32_t)count, (uint32_t)a, (uint32_t)b, (uint32_t)c,
                               (uint32_t)d, (uint32_t)e, (uint32_t)f, (uint32_t)g };
-    return gpu_dispatch(0, 0, output, image, "linea_generate_words", push, sizeof(push),
-                        ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
+    return gpu_dispatch(input, input, output, image, "linea_generate_words", push, sizeof(push),
+                        ceil_div(count, gpu_workgroup_width), 0, retained ? NULL : prior, retained ? prior : NULL);
+}
+
+long linea_gpu_generate_words(unsigned long output, unsigned long kernel,
+                              unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                              unsigned long e, unsigned long f, unsigned long g) {
+    return submit_indexed_words(NULL, 0, output, kernel, 0, a, b, c, d, e, f, g);
+}
+
+long linea_gpu_map_indexed_words(unsigned long predecessor, unsigned long input, unsigned long output,
+                                unsigned long kernel, unsigned long retained,
+                                unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+                                unsigned long e, unsigned long f, unsigned long g) {
+    if (!predecessor || !input || retained > 1) return -EINVAL;
+    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
+    const long result = submit_indexed_words(prior, input, output, kernel, (int)retained, a, b, c, d, e, f, g);
+    if (result >= 0) submission_release(prior);
+    return result;
 }
 
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order) {
