@@ -20,7 +20,7 @@ impl[let rank: UInt64] GradientTape[Float32, rank] {
     }
 
     pub fn activate(inout self: Self, input: UInt64, kind: GradientActivation) -> Result[UInt64, GradientError] {
-        let parallel = !self.planning && input < self.nodes.length() && cpu_gelu.resolve(self.nodes[input].count, 1, self.host_policy).parallel()
+        let parallel = !self.planning && input < self.nodes.length() && cpu_rows.resolve(self.nodes[input].count, 1, self.host_policy).parallel()
         match kind {
             Relu => &self.record_pointwise(input, relu_with_derivative, .Activation(.Relu)),
             // Both GELU policies record the requested kind and use the
@@ -47,7 +47,7 @@ impl[let rank: UInt64] GradientTape[Float32, rank] {
 // disjoint views. Workers read the previous value prefix and write the
 // activation and its slope directly into the recording.
 fn fill_parallel_gelu(inout values: mem.Vec[Float32], inout slopes: mem.Vec[Float32], source_start: UInt64, count: UInt64, policy: task.Policy) -> Result[(), mem.Oom] {
-    let partition = cpu_gelu.resolve(count, 1, policy)
+    let partition = cpu_rows.resolve(count, 1, policy)
     var fill = inout [inout slopes, source_start, count, partition] |prefix: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
         var fill_slopes = inout [prefix, inout output, source_start, partition] |_: mem.Slice[Float32], inout derivative: mem.View[Float32]| -> Result[(), mem.Oom] {
             let work = [prefix, source_start] |inout part: mem.View[Float32], inout local_slope: mem.View[Float32], first: UInt64| {

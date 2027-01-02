@@ -623,9 +623,6 @@ impl MatrixProgram {
             _ => return .None,
         }
         let shape = copy(self.code[slot].shape)
-        if shape[1] < 16 || shape[1] % 4 != 0 || !cpu_softmax.bulk(element_count(shape).unwrap()) {
-            return .None
-        }
         for side in UInt64(0)..2 {
             if self.code[pair[side]].shape == shape && self.code[pair[1 - side]].shape == [UInt64(1), 1] {
                 return .Some([pair[side], pair[1 - side]])

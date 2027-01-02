@@ -2308,7 +2308,10 @@ Reset makes old rows invisible and retains their storage.
 
 `stacked_causal_softmax(input)` and `masked_softmax(input, axis, excluded)`
 inherit the tape's Accelerated policy by default. Both policies use the
-ordered Linea calculation. The GPU composes mask, maximum, exponential,
+ordered Linea calculation. CPU replay can fold an exclusive scalar product
+into the masked calculation under Accelerated. A retained score matrix
+remains observable. Worker selection partitions complete rows independently
+of the normalization algorithm. The GPU composes mask, maximum, exponential,
 compensated sum and normalization operations. The adjoint uses the saved
 probabilities, evaluates the weighted products independently and sums
 them in column order. The direct pending backward and masked forward APIs use this same ordered implementation.

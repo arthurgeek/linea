@@ -185,7 +185,7 @@ pub fn class_losses[S: CpuValues[Float32]](logits: Matrix[Float32, S], targets: 
     }
     let values = logits.values()
     let width = shape[1]
-    let partition = cpu_class_losses.resolve(values.length(), width, workers)
+    let partition = cpu_rows.resolve(values.length(), width, workers)
     var result: mem.Vec[Float64] = mem.Vec.filled(shape[0], Float64(0.0)).map_err(|sink error| CpuError.Allocation(error))?
     var fill = inout [values, width, targets, partition] |inout _: mem.View[Float64], inout output: mem.View[Float64]| {
         let work = [values, width, targets] |inout part: mem.View[Float64], first: UInt64| {

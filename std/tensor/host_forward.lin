@@ -348,7 +348,7 @@ impl CpuMatrixForwardPlan {
                 let inputs = copy(scaled).unwrap()
                 let mask = step.operation.operands()[1].unwrap()
                 let factor = self.matrix_at(inputs[1]).values()[0]
-                host_softmax(*self.matrix_at(inputs[0]), 1, self.program.mask(mask), self.workers, prefix: true, factor: factor)?
+                host_softmax(*self.matrix_at(inputs[0]), 1, self.program.mask(mask), self.workers, factor: factor)?
             } else if slot < self.gelu_pairs.length() && self.gelu_pairs[slot] {
                 match copy(step.operation) {
                     Activate((_, source)) => {
@@ -357,7 +357,7 @@ impl CpuMatrixForwardPlan {
                         mem.replace(&self.values[source], .Some(input)).release()
                         output
                     },
-                    GeluBackward(pair) => host_zip(*self.matrix_at(pair[0]), *self.matrix_at(pair[1]), multiply_host, self.workers, cpu_gelu, kind: .Some(.Multiply))?,
+                    GeluBackward(pair) => host_zip(*self.matrix_at(pair[0]), *self.matrix_at(pair[1]), multiply_host, self.workers, cpu_rows, kind: .Some(.Multiply))?,
                     _ => return .Err(.Shape),
                 }
             } else {
@@ -576,7 +576,7 @@ impl CpuMatrixForwardPlan {
                 host_softmax(*self.matrix_at(source), axis, excluded, self.workers)
             },
             LogSoftmax(args) => host_softmax(*self.matrix_at(args[0]), args[1], .None, self.workers, logarithmic: true),
-            AcceleratedMaskedRowSoftmax(args) => host_softmax(*self.matrix_at(args[0]), 1, self.program.mask(args[1]), self.workers, prefix: !self.training),
+            AcceleratedMaskedRowSoftmax(args) => host_softmax(*self.matrix_at(args[0]), 1, self.program.mask(args[1]), self.workers),
             LayerNorm((source, epsilon, _)) => host_layer_norm(*self.matrix_at(source), epsilon, self.workers),
             MeanCrossEntropy(args) => {
                 let first = self.label_offsets[args[1]]
@@ -1186,8 +1186,8 @@ test "CPU forward plan parallel GELU and masked rows preserve scalar bits" {
     let leaf = &tape.input(input).unwrap()
     let normalized = &tape.masked_softmax(leaf, 1, bits).unwrap()
     defer let reference = tape.value(normalized).unwrap()
-    defer let first = host_softmax(input, 1, .Some(mask.as_slice()), .Sequential, prefix: true).unwrap()
-    defer let second = host_softmax(input, 1, .Some(mask.as_slice()), .Threads(2), prefix: true).unwrap()
+    defer let first = host_softmax(input, 1, .Some(mask.as_slice()), .Sequential).unwrap()
+    defer let second = host_softmax(input, 1, .Some(mask.as_slice()), .Threads(2)).unwrap()
     for index in UInt64(0)..count {
         testing.assert_eq(parallel.values()[index].to_bits(), sequential.values()[index].to_bits(), "GELU lane")?
         testing.assert_eq(first.values()[index].to_bits(), reference.values()[index].to_bits(), "serial softmax row")?
@@ -1216,7 +1216,7 @@ fn compare_masked_softmax(input: HostMatrix, bits: mem.Slice[Bool], mask: mem.Sl
         defer let gradients = tape.backward_seeded(node, upstream).unwrap()
         defer let expected = gradients.value(leaf).unwrap()
         for workers in [task.Policy.Sequential, .Threads(2), .Threads(4)] {
-            defer let actual = host_softmax(input, axis, .Some(copy(mask)), workers, prefix: policy == .Accelerated).unwrap()
+            defer let actual = host_softmax(input, axis, .Some(copy(mask)), workers).unwrap()
             defer let adjoint = host_softmax_pullback(upstream, actual, axis, .Some(copy(mask)), workers).unwrap()
             for i in UInt64(0)..bits.length() {
                 testing.assert_eq(actual.values()[i].to_bits(), eager.values()[i].to_bits(), "masked softmax changed a probability")?
@@ -1247,13 +1247,20 @@ fn compare_masked_softmax(input: HostMatrix, bits: mem.Slice[Bool], mask: mem.Sl
 }
 
 test "masked softmax folds exclusive scalar products and preserves observed scores" {
-    let shape = [UInt64(128), 128]
+    for shape in [[UInt64(128), 128], [UInt64(37), 3]] {
+        verify_masked_scalar_product(shape)?
+    }
+    .Ok(())
+}
+
+fn verify_masked_scalar_product(shape: [UInt64; 2]) -> Result[(), testing.Failure] {
     let count = shape[0] * shape[1]
+    let width = shape[1]
     defer var scores = mem.Vec.from_fn(count, |i| Float32(Int64(i % 107) - 53) / 8.0).unwrap()
     scores[2] = Float32.from_bits(2143289345)
-    scores[12 * 128] = -1000.0
-    scores[30 * 128] = Float32.from_bits(2139095040)
-    defer let mask = mem.Vec.from_fn(count, |i| i % 128 > i / 128 || (i / 128 == 7 && i % 128 == 2)).unwrap()
+    scores[12 * width] = -1000.0
+    scores[30 * width] = Float32.from_bits(2139095040)
+    defer let mask = mem.Vec.from_fn(count, [width] |i| i % width > i / width || (i / width == 7 && i % width == 2)).unwrap()
     let empty: [UInt32; 0] = []
     for policy in [Numerics.Strict, .Accelerated] {
         for factor in [Float32(0.125), -0.3, 0.0, 1.0] {
@@ -1342,7 +1349,7 @@ test "bulk masked softmax preserves eager bits across packet boundaries and irre
     for width in [UInt64(3), 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
         let rows = 8192 / width + 1
         let count = rows * width
-        testing.assert(cpu_softmax.bulk(count), "fixture missed bulk dispatch")?
+        testing.assert(cpu_rows.resolve(count, width, .Threads(2)).parallel(), "fixture missed parallel rows")?
         defer var scores = mem.Vec.from_fn(count, [key] |i| key.uniform_block(i / 4)[i % 4] * 160.0 - 80.0).unwrap()
         defer let excluded = mem.Vec.from_fn(
             count,
@@ -1396,7 +1403,7 @@ test "bulk masked softmax preserves eager bits across packet boundaries and irre
         compare_masked_softmax(input, bits, mask.as_slice(), 1)?
         compare_masked_softmax(input, bits, mask.as_slice(), 0)?
         let short = width * 3
-        testing.assert(!cpu_softmax.bulk(short), "expected scalar traversal")?
+        testing.assert(!cpu_rows.resolve(short, width, .Threads(2)).parallel(), "expected sequential rows")?
         defer let small = from_slice(scores.as_slice().subspan(0, short).unwrap(), [UInt64(3), width]).unwrap()
         compare_masked_softmax(small, bits.subspan(0, short).unwrap(), mask.as_slice().subspan(0, short).unwrap(), 1)?
     }
