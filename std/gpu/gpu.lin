@@ -1241,7 +1241,8 @@ test "resident prefix products read only live cache rows in either layout" {
         defer let host_values = download(values).unwrap()
         testing.assert_eq(values.dimensions(), [UInt64(1), 2], "probability-value prefix shape changed")?
         testing.assert_eq(host_values.as_slice(), expected_values.values(), "probability-value prefix differs from independent compact product")?
-        defer let scaled = keys.map(|score: Float32| score * 0.25).unwrap()
+        let scale: fn(value: Float32) -> Float32 = |score| score * 0.25
+        defer let scaled = keys.map(scale).unwrap()
         defer let probabilities = scaled.softmax(axis: 1).unwrap()
         defer let attended = matmul_prefix(probabilities, cache, 2, .Rows, policy).unwrap()
         defer let observed = download(attended).unwrap()
