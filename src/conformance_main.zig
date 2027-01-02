@@ -9670,14 +9670,14 @@ const LibraryVerdict = union(enum) {
 fn compileWithLibrary(
     scratch: std.mem.Allocator,
     failures: *std.ArrayList(Failure),
+    io: std.Io,
+    env: Env,
     prefix: *const loader.CheckedLibrary,
     display_path: []const u8,
     text: []const u8,
     /// The root's `linea.json`, for a program whose root a manifest grants
     /// something, or null for one without.
     manifest: ?[]const u8,
-    /// The sanitizer the program will run under, which instruments its code.
-    sanitize: ?[]const u8,
 ) !LibraryVerdict {
     var table: FileTable = .empty;
     var sink = Sink.init(scratch);
@@ -9701,7 +9701,7 @@ fn compileWithLibrary(
         return .{ .refused = .{ .report = report.written(), .rules = try rulesNamedIn(scratch, sink.items()) } };
     };
     var ir: std.Io.Writer.Allocating = .init(scratch);
-    if (!try emitOrRecord(scratch, failures, &ir, &module, &table, &sink, display_path, sanitize, &.{}, null)) return .broken;
+    if (!try emitOrRecord(scratch, failures, &ir, &module, &table, &sink, display_path, env.sanitize, env.foreign_symbols, .{ .io = io, .scratch = env.scratch })) return .broken;
     return .{ .accepted = ir.written() };
 }
 
@@ -9935,7 +9935,7 @@ fn checkMatrixCell(
         const text = try matrix.renderAny(scratch, cell, liveness);
         const display_path = try std.fmt.allocPrint(scratch, "soundness/{f}/{s}", .{ cell, @tagName(liveness) });
         const name = try std.fmt.allocPrint(scratch, "soundness{d}{s}", .{ ordinal, @tagName(liveness) });
-        switch (try compileWithLibrary(scratch, &failures, settings.library, display_path, text, cell.manifest(), settings.env.sanitize)) {
+        switch (try compileWithLibrary(scratch, &failures, io, settings.env, settings.library, display_path, text, cell.manifest())) {
             .broken => {},
             .refused => |refusal| switch (liveness) {
                 .live => {
@@ -10137,7 +10137,7 @@ fn checkStorageProgram(
     const display_path = try std.fmt.allocPrint(scratch, "storage/{s}.lin", .{label});
     const name = try std.fmt.allocPrint(scratch, "storage{s}", .{label});
 
-    switch (try compileWithLibrary(scratch, &failures, settings.library, display_path, generated.text, null, settings.env.sanitize)) {
+    switch (try compileWithLibrary(scratch, &failures, io, settings.env, settings.library, display_path, generated.text, null)) {
         .broken => {},
         .refused => |refusal| try failures.append(scratch, .{
             .path = display_path,
@@ -10168,7 +10168,7 @@ fn checkStorageProgram(
         const m = (try storage_gen.mutant(scratch, generated, choices, @intCast(k))) orelse break;
         result.mutants += 1;
         const mutant_path = try std.fmt.allocPrint(scratch, "storage/{s}.mutant{d}.lin", .{ label, k });
-        switch (try compileWithLibrary(scratch, &failures, settings.library, mutant_path, m.text, null, settings.env.sanitize)) {
+        switch (try compileWithLibrary(scratch, &failures, io, settings.env, settings.library, mutant_path, m.text, null)) {
             .broken => {},
             .refused => |refusal| {
                 result.mutants_refused += 1;
@@ -17451,6 +17451,65 @@ fn emitProgram(
     return emitMlir(gpa, &ir.writer, module, table, sink, native_options);
 }
 
+test "slow: GPU conformance compares admitted selectors and refuses malformed MIR before translation" {
+    try slow_tests.skipUnlessRun();
+    if (!@import("build_options").gpu) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    const io = testing.io;
+    const root = try directory.dir.realPathFileAlloc(io, ".", gpa);
+    const runtime = @import("runtime_test_options");
+    const env: Env = .{ .scratch = root, .runtime = runtime.checked_runtime, .sanitize = runtime.sanitize };
+    const cache: OutcomeCache = .{ .dir = root, .salt = 0 };
+    const source =
+        \\import std.gpu
+        \\fn half(value: Float32) -> Float32 { value * 0.5 }
+        \\fn main() -> UInt8 {
+        \\    let _ignored = UInt8(17)
+        \\    if gpu.compile_pointwise[Float32, Float32](half).is_ok() { 0 } else { 1 }
+        \\}
+    ;
+    const checked_library = test_library.get();
+    var failures: std.ArrayList(Failure) = .empty;
+    const baseline = try compileWithLibrary(gpa, &failures, io, env, checked_library, "main.lin", source, null);
+    try testing.expect(baseline == .accepted);
+    const original = try outcomeOf(gpa, io, &cache, env.buildRunOptions("original", baseline.accepted, .{}));
+    try testing.expect(!original.tool_failed);
+    try testing.expectEqualStrings("exit 0\n", original.text);
+
+    const checked = try generate.checkLoadedText(gpa, "main.lin", source, checked_library);
+    const sem = &checked.semantics;
+    var module = (try lower(gpa, &sem.expanded, &sem.res, &sem.typing, &sem.disposals, &checked.sink, .program)).?;
+    try testing.expect(module.hasGpuSelectors());
+    // Change only an unused local, leaving the selected device body intact.
+    const entry = module.functionOf(module.entry);
+    const constant = for (entry.insts.items(.tag), 0..) |tag, index| {
+        const id = @import("mir/mir.zig").InstId.at(@intCast(index));
+        if (tag == .constant and entry.constantOf(id) == 17) break id;
+    } else return error.MissingUnusedConstant;
+    entry.insts.items(.data)[constant.index()].constant = 18;
+    var compared: std.Io.Writer.Allocating = .init(gpa);
+    try testing.expect(try emitDamaged(gpa, io, env, &compared, &module, &checked.table, &checked.sink));
+    try testing.expect(!std.mem.eql(u8, baseline.accepted, compared.written()));
+    const changed = try outcomeOf(gpa, io, &cache, env.buildRunOptions("changed", compared.written(), .{}));
+    try testing.expect(!changed.tool_failed);
+    try testing.expectEqual(0, outcomeDifferences(original, changed, .exact).count());
+
+    const undo = Damage.type_representation.apply(&module).?;
+    defer undo.restore();
+    var refused = Sink.init(gpa);
+    var invalid: std.Io.Writer.Allocating = .init(gpa);
+    const missing = try std.fs.path.join(gpa, &.{ root, "absent" });
+    var unavailable = env;
+    unavailable.scratch = missing;
+    try testing.expect(!try emitDamaged(gpa, io, unavailable, &invalid, &module, &checked.table, &refused));
+    try testing.expect(saidDefect(&refused));
+    try testing.expectEqual(0, invalid.written().len);
+}
+
 fn emitOrRecord(
     gpa: std.mem.Allocator,
     failures: *std.ArrayList(Failure),
@@ -20879,11 +20938,11 @@ fn checkDamage(
         defer undo.restore();
         damages.put(d, (damages.get(d) orelse 0) + 1);
 
-        // `emit` verifies first and writes nothing if the module fails, so this
-        // call is how the verifier answers -- there is no second entry point
-        // that skips it, and there must not be one.
+        // Device admission and host emission each verify before reading a
+        // body. A module they accept must run with the baseline's images,
+        // provider settings and instrumentation.
         var ir: std.Io.Writer.Allocating = .init(scratch);
-        if (!try emitMlir(scratch, &ir.writer, &module, table, &sink, .{ .sanitize = mlir_backend.Sanitizer.named(env.sanitize), .foreign_symbols = env.foreign_symbols })) {
+        if (!try emitDamaged(scratch, io, env, &ir, &module, table, &sink)) {
             if (saidDefect(&sink)) continue;
 
             var why: std.Io.Writer.Allocating = .init(scratch);
@@ -20943,6 +21002,21 @@ fn checkDamage(
     }
 
     try retainFrom(gpa, failures, retained_upto);
+}
+
+fn emitDamaged(
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    env: Env,
+    ir: *std.Io.Writer.Allocating,
+    module: *const MirModule,
+    table: *FileTable,
+    sink: *Sink,
+) !bool {
+    return emitProgram(scratch, ir, module, table, sink, .{
+        .sanitize = mlir_backend.Sanitizer.named(env.sanitize),
+        .foreign_symbols = env.foreign_symbols,
+    }, .{ .io = io, .scratch = env.scratch });
 }
 
 /// Copies the strings of every failure recorded since `from` into `keep`.
