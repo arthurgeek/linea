@@ -1,3 +1,4 @@
+Exclusive transcript.
 Exercise the canonical decoder on a tiny corpus. The same executable
 provides training, exact resume, held-out scoring, weights-only import
 and generation. The corpus is long enough for both regions at context 4.
