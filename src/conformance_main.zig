@@ -13379,6 +13379,7 @@ fn functionHolding(ast: *const Ast, functions: []const node_mod.DeclId, at: Toke
 /// per point.
 fn checkCompletionOffers(
     gpa: std.mem.Allocator,
+    backing: std.mem.Allocator,
     failures: *std.ArrayList(Failure),
     properties: *std.EnumMap(Property, u32),
     passed_over: *std.EnumMap(Property, u32),
@@ -13421,6 +13422,13 @@ fn checkCompletionOffers(
     var reachable: std.StringHashMapUnmanaged(void) = .empty;
     defer reachable.deinit(gpa);
 
+    // Each cursor's offers and trait lookup end at that point. Freeing
+    // individual items in the case arena would keep the earlier answers
+    // alive through lowering and all the walk rewrites. Reports use gpa.
+    var query = std.heap.ArenaAllocator.init(backing);
+    defer query.deinit();
+    const scratch = query.allocator();
+
     for (0..ast.exprCount()) |i| {
         const e: ExprId = .at(@intCast(i));
         if (ast.exprTag(e) != .name_ref) continue;
@@ -13442,8 +13450,9 @@ fn checkCompletionOffers(
         }
 
         const file = ast.fileOfExpr(e);
+        _ = query.reset(.{ .retain_with_limit = 4 << 20 });
         const offered = try lsp_completion.atOffset(
-            gpa,
+            scratch,
             program,
             expanded,
             res,
@@ -13460,7 +13469,6 @@ fn checkCompletionOffers(
             // is what an item is called whatever a client does with its text.
             .unsupported,
         );
-        defer lsp_completion.free(gpa, offered);
 
         for (offered) |item| {
             // A qualified name reaches into another module, which is not what
@@ -13529,8 +13537,9 @@ fn checkCompletionOffers(
         dots.* += 1;
 
         const file = ast.fileOfExpr(e);
+        _ = query.reset(.{ .retain_with_limit = 4 << 20 });
         const offered = try lsp_completion.atOffset(
-            gpa,
+            scratch,
             program,
             expanded,
             res,
@@ -13544,7 +13553,6 @@ fn checkCompletionOffers(
             null,
             .unsupported,
         );
-        defer lsp_completion.free(gpa, offered);
 
         const qualifier = res.targetOf(receiver);
         if (qualifier != resolve_mod.BindingId.none and
@@ -13598,13 +13606,12 @@ fn checkCompletionOffers(
             // read through `keepReached` as the checker reads it.
             if (res.kindOf(qualifier) != .trait) {
                 var through: std.ArrayList(typecheck_mod.Applicable) = .empty;
-                defer through.deinit(gpa);
                 const reach = typecheck_mod.reachIn(expanded, program, res, typing, res.moduleOfFile(file), functions.items[holder]);
-                try reach.namespaced(gpa, typing.exprType(receiver), null, true, &through, null);
-                try typecheck_mod.keepReached(gpa, expanded, &through);
+                try reach.namespaced(scratch, typing.exprType(receiver), null, true, &through, null);
+                try typecheck_mod.keepReached(scratch, expanded, &through);
                 for (through.items) |a| {
                     // A conversion nothing converts from settles on no result.
-                    if (!try reach.settlesSomewhere(gpa, typing.exprType(receiver), a)) continue;
+                    if (!try reach.settlesSomewhere(scratch, typing.exprType(receiver), a)) continue;
                     try reachable.put(gpa, expanded.tokenText(expanded.declName(a.sig)), {});
                 }
             }
@@ -13731,7 +13738,7 @@ test "slow: completion oracle reads imported variants and generated companions a
     var properties: std.EnumMap(Property, u32) = .{};
     var passed_over: std.EnumMap(Property, u32) = .{};
     var dots: u32 = 0;
-    try checkCompletionOffers(gpa, &failures, &properties, &passed_over, "main.lin", &program, &checked.expanded.ast, &checked.res, &checked.typing, &dots);
+    try checkCompletionOffers(gpa, testing.allocator, &failures, &properties, &passed_over, "main.lin", &program, &checked.expanded.ast, &checked.res, &checked.typing, &dots);
     try testing.expectEqual(@as(u32, 6), dots);
     for (failures.items) |failure| std.debug.print("{s}: expected {s}, found {s}\n", .{ failure.what, failure.expected, failure.actual });
     try testing.expectEqual(@as(usize, 0), failures.items.len);
@@ -13759,7 +13766,7 @@ test "integer property completion oracle checks intrinsic and declared namespace
         var properties: std.EnumMap(Property, u32) = .{};
         var passed_over: std.EnumMap(Property, u32) = .{};
         var dots: u32 = 0;
-        try checkCompletionOffers(gpa, &failures, &properties, &passed_over, "main.lin", &checked.program, &checked.semantics.expanded.ast, &checked.semantics.res, &checked.semantics.typing, &dots);
+        try checkCompletionOffers(gpa, testing.allocator, &failures, &properties, &passed_over, "main.lin", &checked.program, &checked.semantics.expanded.ast, &checked.semantics.res, &checked.semantics.typing, &dots);
         try testing.expectEqual(case.dots, dots);
         try testing.expectEqual(@as(usize, 0), failures.items.len);
     }
@@ -18581,10 +18588,12 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
             // is 10.4GB, and two runs at once is more memory than the machine
             // that runs them has. Nothing needed it -- a case is answered
             // before the next one starts, and only its record is read later.
-            // The lowering pass also uses the child allocator directly.
-            // Its small per-projection tables need the process allocator's
-            // sub-page storage, just as they do in an ordinary build.
-            var per_case = std.heap.ArenaAllocator.init(settings_.libraries.backing);
+            // The lowering pass uses the child allocator directly for many
+            // small tables. ReleaseSafe's default debug allocator reserves
+            // stack traces per allocation, including for these temporary
+            // rows. Reuse sub-page storage across cases in release builds.
+            const backing = if (builtin.mode == .Debug) settings_.libraries.backing else std.heap.smp_allocator;
+            var per_case = std.heap.ArenaAllocator.init(backing);
             defer per_case.deinit();
             const a = per_case.allocator();
 
@@ -24446,6 +24455,7 @@ fn checkCase(
         // likely to be wrong in.
         try checkCompletionOffers(
             gpa,
+            scratch_parent,
             &w.failures,
             &w.properties,
             &w.passed_over,
