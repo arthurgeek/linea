@@ -50,6 +50,7 @@ const lowerTree = @import("mir/lower.zig").lowerTree;
 const mlir_backend = @import("backend/mlir.zig");
 const emitMlir = mlir_backend.emit;
 const toolchain = @import("driver/toolchain.zig");
+const gpu_driver = @import("driver/gpu.zig");
 const prototypes = @import("driver/prototypes.zig");
 const edges = @import("mir/edges.zig");
 const storage_mod = @import("mir/storage.zig");
@@ -9396,7 +9397,7 @@ fn checkGeneratedProgram(
 
         const mir = (try lower(scratch, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, sink, .program)) orelse return error.GeneratedProgramRejected;
         var ir: std.Io.Writer.Allocating = .init(scratch);
-        if (!try emitOrRecord(scratch, &failures, &ir, &mir, table, sink, display_path, settings.env.sanitize, &.{})) {
+        if (!try emitOrRecord(scratch, &failures, &ir, &mir, table, sink, display_path, settings.env.sanitize, &.{}, .{ .io = io, .scratch = env.scratch })) {
             break :generated;
         }
 
@@ -9700,7 +9701,7 @@ fn compileWithLibrary(
         return .{ .refused = .{ .report = report.written(), .rules = try rulesNamedIn(scratch, sink.items()) } };
     };
     var ir: std.Io.Writer.Allocating = .init(scratch);
-    if (!try emitOrRecord(scratch, failures, &ir, &module, &table, &sink, display_path, sanitize, &.{})) return .broken;
+    if (!try emitOrRecord(scratch, failures, &ir, &module, &table, &sink, display_path, sanitize, &.{}, null)) return .broken;
     return .{ .accepted = ir.written() };
 }
 
@@ -17414,6 +17415,42 @@ fn checkLayoutJobs(
     }
 }
 
+// Native runs need the same device descriptors as the driver. With an
+// empty image list the host selectors exist but cannot resolve a kernel.
+const DeviceBuild = struct {
+    io: std.Io,
+    scratch: []const u8,
+};
+
+fn emitProgram(
+    gpa: std.mem.Allocator,
+    ir: *std.Io.Writer.Allocating,
+    module: *const MirModule,
+    table: *FileTable,
+    sink: *Sink,
+    options: mlir_backend.Options,
+    device: ?DeviceBuild,
+) !bool {
+    if (device == null or !module.hasGpuSelectors()) return emitMlir(gpa, &ir.writer, module, table, sink, options);
+    const build = device.?;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const prefix = try toolchain.uniqueTarget(scratch, build.io, build.scratch, "device");
+    var prepared = switch (try gpu_driver.prepare(scratch, build.io, module, sink, prefix, false, false, toolchain.Tool.metal_shader_converter.enabled())) {
+        .images => |value| value,
+        .defect => return false,
+        .failure => |failure| {
+            std.debug.print("conformance: {s} failed to prepare device images: {s}\n", .{ failure.tool.command(), failure.output });
+            return error.DeviceImagePreparationFailed;
+        },
+    };
+    defer prepared.deinit(scratch);
+    var native_options = options;
+    native_options.gpu_images = prepared.images;
+    return emitMlir(gpa, &ir.writer, module, table, sink, native_options);
+}
+
 fn emitOrRecord(
     gpa: std.mem.Allocator,
     failures: *std.ArrayList(Failure),
@@ -17427,6 +17464,7 @@ fn emitOrRecord(
     /// The symbol C gives each `extern` whose C declaration links it under
     /// another one, which the module calls it by, as the command line does.
     foreign_symbols: []const mlir_backend.ForeignSymbol,
+    device: ?DeviceBuild,
 ) !bool {
     // Whether the program was accepted is settled after the composed step,
     // not before it: discovery reports [L-Size] about concrete types the
@@ -17448,7 +17486,7 @@ fn emitOrRecord(
         return false;
     }
 
-    if (try emitMlir(gpa, &ir.writer, module, table, sink, .{ .sanitize = mlir_backend.Sanitizer.named(sanitize), .foreign_symbols = foreign_symbols })) return true;
+    if (try emitProgram(gpa, ir, module, table, sink, .{ .sanitize = mlir_backend.Sanitizer.named(sanitize), .foreign_symbols = foreign_symbols }, device)) return true;
 
     var why: std.Io.Writer.Allocating = .init(gpa);
     try render.renderAll(&why.writer, table, sink, .{ .color = .never });
@@ -21064,7 +21102,7 @@ fn checkRenamesRun(
         const mir = (try lower(a, &settled.expanded, &settled.res, &settled.typing, &settled.disposals, &sink, .program)) orelse return error.SourceRejected;
         var ir: std.Io.Writer.Allocating = .init(a);
         const before = failures.items.len;
-        if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, display_path, env.sanitize, env.foreign_symbols)) {
+        if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, display_path, env.sanitize, env.foreign_symbols, .{ .io = io, .scratch = env.scratch })) {
             try retainFrom(gpa, failures, before);
             // Which rename the failure is about.
             for (failures.items[before..]) |*f| f.what = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ what, f.what });
@@ -21173,7 +21211,7 @@ fn checkMaterializedDerives(
 
     const mir = (try lower(gpa, &settled.expanded, &settled.res, &settled.typing, &settled.disposals, &sink, .program)) orelse return error.SourceRejected;
     var ir: std.Io.Writer.Allocating = .init(gpa);
-    if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, display_path, env.sanitize, env.foreign_symbols)) return;
+    if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, display_path, env.sanitize, env.foreign_symbols, .{ .io = io, .scratch = env.scratch })) return;
     if (!try sameCodeIgnoringFunctionOrder(gpa, original_ir, ir.written())) {
         try failures.append(gpa, .{
             .path = display_path,
@@ -21286,7 +21324,7 @@ fn checkRewrites(
 
         const mir = (try lower(scratch, &settled.expanded, res, typing, disposals, &sink, .program)) orelse return error.SourceRejected;
         var ir: std.Io.Writer.Allocating = .init(scratch);
-        if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, program.display_path, env.sanitize, env.foreign_symbols)) continue;
+        if (!try emitOrRecord(gpa, failures, &ir, &mir, &table, &sink, program.display_path, env.sanitize, env.foreign_symbols, .{ .io = io, .scratch = env.scratch })) continue;
 
         // Writing an operator out as what it is defined to be must reach the
         // same code, not merely the same answer: the semantics says `is`, and
@@ -21562,7 +21600,7 @@ fn compareWalkLoops(
     const module = if (mir) |*value| value else return true;
     if (sink.hasErrors()) return true;
     var ir: std.Io.Writer.Allocating = .init(scratch);
-    if (!try emitOrRecord(gpa, failures, &ir, module, table, sink, subject.display_path, sanitize, subject.foreign_symbols)) return true;
+    if (!try emitOrRecord(gpa, failures, &ir, module, table, sink, subject.display_path, sanitize, subject.foreign_symbols, .{ .io = io, .scratch = run.env.scratch })) return true;
     module.deinit(ownership_scratch);
     mir = null;
     const suffix = try std.fmt.allocPrint(scratch, "walks{d}", .{k});
@@ -23823,6 +23861,7 @@ fn freshCheck(
 fn checkResumedEmission(
     gpa: std.mem.Allocator,
     scratch: std.mem.Allocator,
+    device: ?DeviceBuild,
     case: Case,
     fresh: ?FreshCheck,
     resumed_table: *const FileTable,
@@ -23839,7 +23878,7 @@ fn checkResumedEmission(
     // refused it, in its passes or in instance discovery, or whose module the
     // backend refused, disagrees with it.
     var ir: std.Io.Writer.Allocating = .init(gpa);
-    const emitted = if (check.lowered) |*module| try emitMlir(gpa, &ir.writer, module, &check.table, &check.sink, .{ .foreign_symbols = foreign_symbols }) else false;
+    const emitted = if (check.lowered) |*module| try emitProgram(gpa, &ir, module, &check.table, &check.sink, .{ .foreign_symbols = foreign_symbols }, device) else false;
     if (!emitted) {
         var why: std.Io.Writer.Allocating = .init(gpa);
         try render.renderAll(&why.writer, &check.table, &check.sink, .{ .color = .never });
@@ -24582,7 +24621,8 @@ fn checkCase(
             }
 
             var ir: std.Io.Writer.Allocating = .init(gpa);
-            if (try emitOrRecord(gpa, &w.failures, &ir, &mir, &table, &sink, display_path, env.sanitize, foreign_symbols)) {
+            const device: ?DeviceBuild = if (env.runtime_path != null) .{ .io = io, .scratch = env.scratch_dir } else null;
+            if (try emitOrRecord(gpa, &w.failures, &ir, &mir, &table, &sink, display_path, env.sanitize, foreign_symbols, device)) {
                 const mlir_golden = try std.mem.concat(gpa, u8, &.{ stem, ".mlir" });
                 const size_golden = try std.mem.concat(gpa, u8, &.{ stem, ".size" });
                 const expected_mlir = try readIfExists(io, gpa, mlir_golden);
@@ -24594,7 +24634,7 @@ fn checkCase(
                 // Emit the plain form at most once, only when a golden needs it.
                 var plain: std.Io.Writer.Allocating = .init(gpa);
                 const recorded_ir = if (env.sanitize == null or (expected_mlir == null and expected_size == null)) ir.written() else written: {
-                    if (!try emitMlir(scratch_parent, &plain.writer, &mir, &table, &sink, .{ .foreign_symbols = foreign_symbols })) @panic("a module the emitter wrote once was refused the second time");
+                    if (!try emitProgram(scratch_parent, &plain, &mir, &table, &sink, .{ .foreign_symbols = foreign_symbols }, device)) @panic("a module the emitter wrote once was refused the second time");
                     break :written plain.written();
                 };
                 if (expected_mlir) |expected| {
@@ -24621,7 +24661,7 @@ fn checkCase(
                 // where the comparison costs one emission.
                 const sampled = fresh != null or env.narrowed or comparesResumedEmission(display_path);
                 if (chosen.slot != null and settled.reused_library and env.sanitize == null and sampled) {
-                    try checkResumedEmission(gpa, scratch_parent, case, fresh, &table, &sink, ir.written(), foreign_symbols, display_path, &w.failures);
+                    try checkResumedEmission(gpa, scratch_parent, device, case, fresh, &table, &sink, ir.written(), foreign_symbols, display_path, &w.failures);
                     resumed_emission_compared = true;
                 }
 
