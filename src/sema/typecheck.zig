@@ -868,6 +868,7 @@ fn typecheckInternal(
     defer c.deinitCheckedTemplateRequirements();
     defer c.invalid_templates.deinit(gpa);
     defer c.suppressed_generated_implementations.deinit(gpa);
+    defer c.pending_component_selections.deinit(gpa);
     defer c.refused_bindings.deinit(gpa);
     defer c.refused_contexts.deinit(gpa);
     defer c.discarded_components.deinit(gpa);
@@ -1744,6 +1745,10 @@ fn typecheckInternal(
     try c.validateTemplateRequirements();
     try c.typeUnwrappedSources();
     try c.checkComponentRequirements();
+    for (c.pending_component_selections.items) |selection| {
+        if (c.suppressed_generated_implementations.contains(selection.implementation)) continue;
+        try c.reportMissingAssociatedType(selection.ref, selection.span, selection.held);
+    }
     try c.checkImplementations();
     try c.checkStructuralSupertraits();
     try c.resettleConstraintSubjects();
@@ -6325,6 +6330,15 @@ const Checker = struct {
     /// Generated implementation headers retained as poisoned lookup evidence
     /// while their member bodies are skipped for semantic recovery.
     suppressed_generated_implementations: std.AutoHashMapUnmanaged(DeclId, void) = .empty,
+    /// A type fold can reach its component's associated type while signatures
+    /// are being settled, before the template's requirements are discharged.
+    /// Only failed generated selections need to wait for that decision.
+    pending_component_selections: std.ArrayList(struct {
+        implementation: DeclId,
+        ref: node.TypeRef,
+        span: Span,
+        held: TypeId,
+    }) = .empty,
     /// A template may supply a fallback for a discardable component that
     /// lacks the requested evidence. Keep the selected declarations by site.
     discarded_components: std.AutoHashMapUnmanaged(DiscardedComponent, Fallback) = .empty,
@@ -10763,7 +10777,16 @@ const Checker = struct {
         if (candidates.items.len != 1) {
             try self.noteRefused(run.last);
             if (candidates.items.len == 0) {
-                try self.sink.addErrorFmt(.t_impl, self.ast.fileOf(ref.at), run.span, "bring the trait into scope or add a bound declaring this associated type", "`{s}` has no available associated type `{s}`", .{ (try self.typeName(held)), self.ast.tokenText(ref.name) });
+                const origin = self.program.generatedOriginAt(self.ast.fileOf(ref.at), run.span);
+                if (origin) |site| if (site.component_ordinal != null and site.template_type != null) {
+                    const implementation = self.res.implEnclosing(owner);
+                    if (self.suppressed_generated_implementations.contains(implementation)) return null;
+                    if (implementation != .none and !self.builder.implementations_settled) {
+                        try self.pending_component_selections.append(self.gpa, .{ .implementation = implementation, .ref = ref, .span = run.span, .held = held });
+                        return null;
+                    }
+                };
+                try self.reportMissingAssociatedType(ref, run.span, held);
             } else {
                 try self.sink.addErrorFmt(.n_ambiguous, self.ast.fileOf(ref.at), run.span, "select the associated type through one explicit bound", "`{s}` has more than one applicable trait key declaring `{s}`", .{ (try self.typeName(held)), self.ast.tokenText(ref.name) });
             }
@@ -10782,6 +10805,10 @@ const Checker = struct {
         // Interning can move pool arrays backing the selected key.
         const args = try self.gpa.dupe(TypeId, selected.args);
         return .{ .trait = selected.trait, .sig = selected.sig, .args = args };
+    }
+
+    fn reportMissingAssociatedType(self: *Checker, ref: node.TypeRef, span: Span, held: TypeId) std.mem.Allocator.Error!void {
+        try self.sink.addErrorFmt(.t_impl, self.ast.fileOf(ref.at), span, "bring the trait into scope or add a bound declaring this associated type", "`{s}` has no available associated type `{s}`", .{ try self.typeName(held), self.ast.tokenText(ref.name) });
     }
 
     fn structuralSelected(self: *Checker, owner: DeclId, ref: node.TypeRef, run: Run, held: TypeId) std.mem.Allocator.Error!Selected {
@@ -45380,6 +45407,25 @@ test "an unused function template reports a return mismatch" {
         \\fn main() -> UInt8 { 0 }
     , &sink);
     try testing.expect(diagnosticSays(&sink, .t_template, "return the type the signature declares"));
+}
+
+test "a failed component requirement reports once for an associated type fold" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sink = try diagnose(arena.allocator(),
+        \\struct Pair[A, B] { first: A, second: B }
+        \\trait Stage { type Built }
+        \\trait Compose { type Layout }
+        \\template impl Compose where reflect.target: struct, reflect.components: Stage {
+        \\    type Layout = reflect.product.fold[Pair, reflect.component.Type.Built]
+        \\}
+        \\struct Missing {}
+        \\@derive(Compose)
+        \\struct Pipeline { first: Missing }
+        \\fn main() -> UInt8 { let _pipeline: Pipeline = .{ first = .{} }; 0 }
+    );
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqual(@as(?Code, .t_derive), sink.items()[0].code);
 }
 
 test "component requirement suppression records generated bodies in traversal order" {
