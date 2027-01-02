@@ -85,14 +85,15 @@ struct linea_metal_command *linea_metal_mps_classified_prepare(struct linea_meta
     void *left, uint64_t left_offset, void *right, uint64_t right_offset,
     void *output, uint64_t output_offset, const struct linea_metal_dispatch *classifier,
     const struct linea_metal_dispatch *fallback, const char *label);
+/* Reserve the command and its resources before submitting the classifier.
+ * Commit exactly once after classification. A rejection still signals the
+ * dependent Vulkan recording, without encoding a product. */
 struct linea_metal_command *linea_metal_mps_prepare_timeline(struct linea_metal_mps_plan *plan,
     void *left, uint64_t left_offset, void *right, uint64_t right_offset,
     void *output, uint64_t output_offset, uint64_t wait_value, uint64_t signal_value,
-    const char *label, int *named);
+    const char *label, int *named, int *failure);
 
-/* Retire a rejected interop product without touching its output. */
-struct linea_metal_command *linea_metal_barrier_prepare(struct linea_metal_device *d,
-        uint64_t wait_value, uint64_t signal_value, const char *label);
+void linea_metal_mps_commit_timeline(struct linea_metal_command *command, int admitted);
 void linea_metal_command_commit(struct linea_metal_command *command);
 /* Observe terminal completion before releasing tensor pins. A missing
  * timeline signal is advanced so a dependent Vulkan wait can settle, and

@@ -1412,7 +1412,7 @@ struct gpu_profile_submission {
     struct profile_metal_observation metal;
     int matrix_cache_hit, matrix_cache_inserted, matrix_cache_evicted, matrix_calibration, matrix_stale;
     unsigned count;
-    int command_named, metal_command_named;
+    int command_named;
     struct profile_gpu_event stages[profile_stage_limit];
 };
 
@@ -1453,7 +1453,7 @@ struct gpu_submission {
     struct gpu_recording recording;
     VkCommandBuffer metal_classify;
     VkFence metal_classify_fence;
-    struct linea_metal_command *metal_command, *metal_mps_command;
+    struct linea_metal_command *metal_command;
     unsigned long metal_mps_pipeline;
     int metal_mps_used, metal_mps_named;
     int metal_admission_valid, metal_admitted;
@@ -2362,7 +2362,7 @@ static void profile_collect_submission(struct gpu_submission *s, int completed) 
             native.metal_left_transposed = !!(s->metal_dimensions[4] & 2);
             native.stage = 1;
             native.command = s->metal_command_identity;
-            native.pipeline = s->metal_mps_pipeline;
+            native.pipeline = s->metal_mps_used ? s->metal_mps_pipeline : 0;
             native.shader_hash = 0;
             native.groups_x = 0;
             native.groups_y = 0;
@@ -2371,14 +2371,14 @@ static void profile_collect_submission(struct gpu_submission *s, int completed) 
             native.indirect = 0;
             native.classifier_outcome = outcome;
             native.debug_labeled = 0;
-            native.command_named = s->metal_mps_used ? s->metal_mps_named : p->metal_command_named;
+            native.command_named = s->metal_mps_named;
             native.valid_ticks = 0;
             native.first_tick = native.last_tick = native.timestamp_bits = 0;
             native.timestamp_period = 0;
             native.metal = p->metal;
             native.metal_gpu_start_ns = native.metal_gpu_end_ns = 0;
             if (profile_timestamps_enabled())
-                linea_metal_command_times(s->metal_mps_used ? s->metal_mps_command : s->metal_command, &native.metal_gpu_start_ns, &native.metal_gpu_end_ns);
+                linea_metal_command_times(s->metal_command, &native.metal_gpu_start_ns, &native.metal_gpu_end_ns);
             profile_gpu_record(&native);
         }
         /* Sparse calibration samples avoid per-dispatch host synchronization.
@@ -2396,9 +2396,7 @@ static void discard_metal_recording(struct gpu_submission *s) {
     s->metal_classify_fence = VK_NULL_HANDLE;
     s->metal_classify = VK_NULL_HANDLE;
     linea_metal_command_drop(s->metal_command);
-    linea_metal_command_drop(s->metal_mps_command);
     s->metal_command = NULL;
-    s->metal_mps_command = NULL;
     s->metal_dimensions[0] = 0;
     s->metal_lifecycle = metal_unsubmitted;
 }
@@ -2555,37 +2553,27 @@ static struct gpu_submission *complete_submission(struct gpu_completion_worker *
             classified = retire_metal_fence(s, s->metal_classify_fence);
             if (s->profile) s->profile->metal.classifier_ready_at = profile_clock();
             if (classified == VK_SUCCESS) {
-                // The optional direct MPS recording may execute only after
-                // the classifier's certified nonzero grid is observable.
-                // Keep the uncommitted alternative pinned until retirement.
-                struct linea_metal_command *active = s->metal_command;
+                // The accepted final recording needs its signal even if
+                // reading the private classifier result fails.
                 uint32_t admitted = 0;
-                if (s->metal_mps_command) {
-                    const unsigned long read_started = s->profile ? profile_clock() : 0;
-                    const VkResult read_status = read_metal_classifier_grid(s, &admitted);
-                    if (s->profile) s->profile->metal.admission_readback_ns = profile_clock() - read_started;
-                    if (read_status == VK_SUCCESS) {
-                        s->metal_admission_valid = 1;
-                        s->metal_admitted = admitted != 0;
-                        if (admitted != 0) {
-                            active = s->metal_mps_command;
-                            s->metal_mps_used = 1;
-                        }
-                    } else if (read_status == VK_ERROR_DEVICE_LOST) classified = read_status;
-                    else {
-                        /* The already accepted final recording still needs
-                         * its signal. Retire through the indirect command,
-                         * then propagate the forced provider's read error
-                         * without publishing the alternative result. */
-                        provider_failure = read_status;
-                    }
+                const unsigned long read_started = s->profile ? profile_clock() : 0;
+                const VkResult read_status = read_metal_classifier_grid(s, &admitted);
+                if (s->profile) s->profile->metal.admission_readback_ns = profile_clock() - read_started;
+                if (read_status == VK_SUCCESS) {
+                    s->metal_admission_valid = 1;
+                    s->metal_admitted = admitted != 0;
+                    s->metal_mps_used = s->metal_admitted;
+                } else if (read_status == VK_ERROR_DEVICE_LOST) {
+                    classified = read_status;
+                } else {
+                    provider_failure = read_status;
                 }
                 if (classified == VK_SUCCESS) {
                     if (s->profile) s->profile->metal.commit_at = profile_clock();
-                    linea_metal_command_commit(active);
+                    linea_metal_mps_commit_timeline(s->metal_command, s->metal_mps_used);
                     if (s->profile) s->profile->metal.commit_returned_at = profile_clock();
                     s->metal_lifecycle = metal_committed;
-                    metal_completed = linea_metal_command_wait(active);
+                    metal_completed = linea_metal_command_wait(s->metal_command);
                     if (s->profile) s->profile->metal.metal_completed_at = profile_clock();
                 }
             }
@@ -3382,7 +3370,7 @@ static int metal_matrix_buffers(struct gpu_submission *s) {
 /* Called under queue_lock for interop and pipeline_lock for standalone Metal.
  * Plans are bounded by device cache lifetime;
  * the encoded MPS command retains its own product and matrix views across
- * eviction. The generated indirect command remains the safe alternative. */
+ * eviction. */
 static struct gpu_mps_cached_plan *mps_cached_plan(struct gpu_submission *s, const uint32_t dimensions[5], int *failure) {
     *failure = -ENODEV;
     struct gpu_device *d = s->device;
@@ -3409,7 +3397,7 @@ static struct gpu_mps_cached_plan *mps_cached_plan(struct gpu_submission *s, con
     return cached;
 }
 
-static VkResult prepare_mps_candidate(struct gpu_submission *s, uint64_t wait_value, uint64_t signal_value, const char *label) {
+static VkResult prepare_mps_command(struct gpu_submission *s, uint64_t wait_value, uint64_t signal_value, const char *label) {
     int failure;
     struct gpu_mps_cached_plan *cached = mps_cached_plan(s, s->metal_dimensions, &failure);
     if (!cached) {
@@ -3417,10 +3405,10 @@ static VkResult prepare_mps_candidate(struct gpu_submission *s, uint64_t wait_va
         if (failure == -ENOMEM) return VK_ERROR_OUT_OF_HOST_MEMORY;
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    s->metal_mps_command = linea_metal_mps_prepare_timeline(cached->plan,
+    s->metal_command = linea_metal_mps_prepare_timeline(cached->plan,
         s->metal_buffers[0], s->input->offset, s->metal_buffers[1], s->right->offset,
-        s->metal_buffers[2], s->output->offset, wait_value, signal_value, label, &s->metal_mps_named);
-    if (!s->metal_mps_command) return VK_ERROR_INITIALIZATION_FAILED;
+        s->metal_buffers[2], s->output->offset, wait_value, signal_value, label, &s->metal_mps_named, &failure);
+    if (!s->metal_command) return failure == -ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_INITIALIZATION_FAILED;
     s->metal_mps_pipeline = cached->identity;
     return VK_SUCCESS;
 }
@@ -3435,15 +3423,9 @@ static VkResult metal_matrix_submit(struct gpu_submission *s) {
     const char *name = s->profile && profile_labels_enabled() &&
         profile_command_label(s, s->metal_command_identity, label, sizeof(label)) ? label : NULL;
     unsigned long started = s->profile ? profile_clock() : 0;
-    s->metal_command = linea_metal_barrier_prepare(d->metal, one, two, name);
-    if (s->profile) s->profile->metal.generated_prepare_ns = profile_clock() - started;
-    if (!s->metal_command) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (d->metal_mps) {
-        started = s->profile ? profile_clock() : 0;
-        const VkResult prepared = prepare_mps_candidate(s, one, two, name);
-        if (s->profile) s->profile->metal.mps_prepare_ns = profile_clock() - started;
-        if (prepared != VK_SUCCESS) return prepared;
-    }
+    const VkResult prepared = prepare_mps_command(s, one, two, name);
+    if (s->profile) s->profile->metal.mps_prepare_ns = profile_clock() - started;
+    if (prepared != VK_SUCCESS) return prepared;
     s->metal_lifecycle = metal_prepared;
     VkTimelineSemaphoreSubmitInfo first_values = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
         .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &one };
@@ -3453,12 +3435,7 @@ static VkResult metal_matrix_submit(struct gpu_submission *s) {
     started = s->profile ? profile_clock() : 0;
     VkResult r = d->api.QueueSubmit(d->queue, 1, &first, s->metal_classify_fence);
     if (s->profile) s->profile->metal.classifier_submit_ns = profile_clock() - started;
-    if (r != VK_SUCCESS) {
-        linea_metal_command_drop(s->metal_command);
-        s->metal_command = NULL;
-        s->metal_lifecycle = metal_unsubmitted;
-        return r;
-    }
+    if (r != VK_SUCCESS) return r;
     s->metal_lifecycle = metal_classifier_accepted;
     d->metal_value = one;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -3951,7 +3928,7 @@ prepare:
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
     if (native) {
         record_matrix_classification(s, command, sets[1], launch, &classified_grid, s->classifier, s->dispatch_arguments);
-        if (d->metal_mps) record_host_reads(d, command, 1);
+        record_host_reads(d, command, 1);
         GPU_CHECK(d->api.EndCommandBuffer(command));
         command = s->recording.command = final;
         if (s->profile) {

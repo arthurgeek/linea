@@ -54,7 +54,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define clock_gettime test_clock_gettime
 #define linea_park(park, timeout) test_gpu_park((park), (timeout))
 #define abort test_abort
-#define linea_metal_barrier_prepare test_metal_barrier_prepare
+#define linea_metal_mps_commit_timeline test_metal_mps_commit_timeline
 #define linea_metal_open test_metal_open
 #define linea_metal_open_default test_metal_open_default
 #define linea_metal_guarded_float32_supported test_metal_guarded_float32_supported
@@ -76,7 +76,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define linea_metal_mps_prepare_timeline test_metal_mps_prepare_timeline
 #define linea_metal_mps_classified_prepare test_metal_mps_classified_prepare
 #include "../../gpu.c"
-#undef linea_metal_barrier_prepare
+#undef linea_metal_mps_commit_timeline
 #undef linea_metal_open
 #undef linea_metal_open_default
 #undef linea_metal_guarded_float32_supported
@@ -327,20 +327,6 @@ struct linea_metal_command *test_metal_dispatch_prepare(struct linea_metal_devic
     };
     return test_metal_batch_prepare(device, &dispatch, 1, label);
 }
-struct linea_metal_command *test_metal_barrier_prepare(struct linea_metal_device *device,
-        uint64_t wait_value, uint64_t signal_value, const char *label) {
-    (void)label;
-    REQUIRE(device == (void *)&metal_fixture_device && signal_value == wait_value + 1);
-    lock_state();
-    if (state.metal_prepare_failure) { unlock_state(); return NULL; }
-    struct linea_metal_command *command = calloc(1, sizeof(*command));
-    REQUIRE(command);
-    command->classifier = state.metal_classifier;
-    command->final = state.metal_final;
-    ++state.metal_prepared;
-    unlock_state();
-    return command;
-}
 void test_metal_command_commit(struct linea_metal_command *command) {
     lock_state();
     REQUIRE(command && !command->committed);
@@ -402,18 +388,29 @@ void test_metal_mps_plan_drop(struct linea_metal_mps_plan *plan) {
     lock_state(); ++state.mps_plan_drops; unlock_state();
     free(plan);
 }
+void test_metal_mps_commit_timeline(struct linea_metal_command *command, int admitted) {
+    REQUIRE(command && !command->native && !command->committed);
+    command->mps = admitted;
+    test_metal_command_commit(command);
+}
 struct linea_metal_command *test_metal_mps_prepare_timeline(struct linea_metal_mps_plan *plan,
         void *left, uint64_t left_offset, void *right, uint64_t right_offset,
         void *output, uint64_t output_offset, uint64_t wait_value, uint64_t signal_value,
-        const char *label, int *named) {
-    REQUIRE(plan && plan->valid);
-    lock_state(); int refused = state.mps_prepare_failure; unlock_state();
-    if (refused) return NULL;
+        const char *label, int *named, int *failure) {
+    REQUIRE(plan && plan->valid && signal_value == wait_value + 1);
+    (void)label;
     (void)left; (void)right; (void)output;
     (void)left_offset; (void)right_offset; (void)output_offset;
     if (named) *named = 0;
-    struct linea_metal_command *command = test_metal_barrier_prepare((void *)&metal_fixture_device, wait_value, signal_value, label);
-    if (command) command->mps = 1;
+    lock_state();
+    *failure = state.metal_prepare_failure ? -ENOMEM : state.mps_prepare_failure ? -EIO : 0;
+    if (*failure) { unlock_state(); return NULL; }
+    struct linea_metal_command *command = calloc(1, sizeof(*command));
+    REQUIRE(command);
+    command->classifier = state.metal_classifier;
+    command->final = state.metal_final;
+    ++state.metal_prepared;
+    unlock_state();
     return command;
 }
 struct linea_metal_command *test_metal_mps_classified_prepare(struct linea_metal_mps_plan *plan,
@@ -674,6 +671,7 @@ static struct gpu_submission *metal_fixture(long handle, long left, long output,
     REQUIRE(reserved > 0);
     struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
     d->metal = (void *)&metal_fixture_device;
+    d->metal_mps = 1;
     d->metal_semaphore = HANDLE(VkSemaphore, 1);
     d->metal_destroy_semaphore = fixture_destroy_metal_semaphore;
     const unsigned pool = acquired(COMMAND_POOL, 0);
@@ -687,6 +685,9 @@ static struct gpu_submission *metal_fixture(long handle, long left, long output,
     long args = buffer(handle);
     s->dispatch_arguments = (struct gpu_buffer *)(uintptr_t)args;
     s->metal_dimensions[0] = 1;
+    s->metal_dimensions[1] = 1;
+    s->metal_dimensions[2] = 1;
+    s->metal_dimensions[3] = 1;
     return s;
 }
 
@@ -1417,7 +1418,7 @@ static void mixed_metal_retirement(void) {
         REQUIRE(state.queue_submits == (scenario < final_refusal ? 0u : scenario <= refusal_then_loss ? 1u : 2u));
     }
 
-    /* The MPS candidate must never execute before the classifier selects
+    /* The MPS product must never execute before the classifier selects
      * its certified result. A refused forced provider preparation fails
      * before submission; already accepted work retires before an error. */
     for (unsigned scenario = 0; scenario < 9; ++scenario) {
@@ -1425,9 +1426,6 @@ static void mixed_metal_retirement(void) {
         long d = device(), left = buffer(d), right = buffer(d), output = buffer(d);
         struct gpu_submission *s = metal_fixture(d, left, output, right, NULL);
         struct gpu_device *owner = s->device;
-        owner->metal_mps = 1;
-        s->metal_dimensions[0] = 1; s->metal_dimensions[1] = 1;
-        s->metal_dimensions[2] = 1; s->metal_dimensions[3] = 1;
         uint32_t admitted = scenario == 1 ? 0 : 1;
         REQUIRE(linea_gpu_buffer_write((unsigned long)(uintptr_t)s->dispatch_arguments, &admitted, 4) == 0);
         state.mps_prepare_failure = scenario == 2;
@@ -1450,7 +1448,7 @@ static void mixed_metal_retirement(void) {
             owners(d, left, right, output); clean();
             REQUIRE(state.queue_submits == 0 && state.metal_committed == 0);
             REQUIRE(state.mps_plans == (scenario == 2) && state.mps_plan_drops == state.mps_plans);
-            REQUIRE(state.metal_prepared == 1 && state.metal_dropped == 1);
+            REQUIRE(!state.metal_prepared && !state.metal_dropped);
             continue;
         }
         REQUIRE(job > 0);
@@ -1475,7 +1473,7 @@ static void mixed_metal_retirement(void) {
         owners(d, left, right, output); clean();
         REQUIRE(state.mps_plans == 1 && state.mps_plan_drops == 1);
         REQUIRE(state.mps_committed == (scenario == 0 || scenario == 4));
-        REQUIRE(state.metal_prepared == 2);
+        REQUIRE(state.metal_prepared == 1);
         REQUIRE(state.metal_prepared == state.metal_dropped && state.metal_committed == (scenario == 5 ? 0u : 1u) && state.metal_waited == state.metal_committed);
     }
 

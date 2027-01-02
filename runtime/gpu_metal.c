@@ -375,10 +375,17 @@ static int mps_bind(struct linea_metal_command *pending, struct linea_metal_mps_
     return 1;
 }
 
+static void encode_mps(struct linea_metal_command *pending, metal_object command) {
+    struct metal_api *a = &pending->device->api;
+    a->matrix_encode(pending->matrix_resources[3], a->selector("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"),
+        command, pending->matrix_resources[0], pending->matrix_resources[1], pending->matrix_resources[2]);
+}
+
 struct linea_metal_command *linea_metal_mps_prepare_timeline(struct linea_metal_mps_plan *plan,
         void *left, uint64_t left_offset, void *right, uint64_t right_offset,
         void *output, uint64_t output_offset, uint64_t wait_value, uint64_t signal_value,
-        const char *label, int *named) {
+        const char *label, int *named, int *failure) {
+    *failure = -EIO;
     if (named) *named = 0;
     if (!plan) return NULL;
     struct linea_metal_device *d = plan->device;
@@ -387,13 +394,13 @@ struct linea_metal_command *linea_metal_mps_prepare_timeline(struct linea_metal_
     const uint64_t offsets[] = {left_offset, right_offset, output_offset};
     if (!mps_bindings_valid(plan, buffers, offsets)) return NULL;
     struct linea_metal_command *pending = calloc(1, sizeof(*pending));
-    if (!pending) return NULL;
+    if (!pending) { *failure = -ENOMEM; return NULL; }
     pending->device = d;
     pending->signal_value = signal_value;
     struct metal_api *a = &d->api;
     void *pool = a->pool_push();
     metal_object command = a->object(d->queue, a->selector("commandBuffer"));
-    if (!command) goto failure;
+    if (!command) { *failure = -ENOMEM; goto failure; }
     if (!mps_bind(pending, plan, buffers, offsets)) goto failure;
     if (label) {
         metal_object name = a->string(a->object(a->get_class("NSString"), a->selector("alloc")),
@@ -405,11 +412,10 @@ struct linea_metal_command *linea_metal_mps_prepare_timeline(struct linea_metal_
         }
     }
     if (wait_value) a->event(command, a->selector("encodeWaitForEvent:value:"), d->event, wait_value);
-    a->matrix_encode(plan->product, a->selector("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"),
-        command, pending->matrix_resources[0], pending->matrix_resources[1], pending->matrix_resources[2]);
-    if (signal_value) a->event(command, a->selector("encodeSignalEvent:value:"), d->event, signal_value);
+    else encode_mps(pending, command);
     pending->command = a->object(command, a->selector("retain"));
     a->pool_pop(pool);
+    *failure = 0;
     return pending;
 failure:
     a->pool_pop(pool);
@@ -420,8 +426,9 @@ failure:
 struct linea_metal_command *linea_metal_mps_prepare(struct linea_metal_mps_plan *plan,
         void *left, uint64_t left_offset, void *right, uint64_t right_offset,
         void *output, uint64_t output_offset, const char *label) {
+    int failure;
     return linea_metal_mps_prepare_timeline(plan, left, left_offset, right, right_offset,
-        output, output_offset, 0, 0, label, NULL);
+        output, output_offset, 0, 0, label, NULL, &failure);
 }
 
 static int native_dispatch_valid(struct linea_metal_device *d, const struct linea_metal_dispatch *dispatch) {
@@ -531,8 +538,7 @@ struct linea_metal_command *linea_metal_mps_classified_prepare(struct linea_meta
     if (!command || !mps_bind(pending, plan, buffers, offsets)) goto failure;
     native_label(d, command, label);
     if (!native_encode_dispatch(d, command, classifier)) goto failure;
-    a->matrix_encode(plan->product, a->selector("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"),
-        command, pending->matrix_resources[0], pending->matrix_resources[1], pending->matrix_resources[2]);
+    encode_mps(pending, command);
     if (!native_encode_dispatch(d, command, fallback)) goto failure;
     pending->command = a->object(command, a->selector("retain"));
     a->pool_pop(pool);
@@ -624,35 +630,23 @@ done:
     return supported;
 }
 
-struct linea_metal_command *linea_metal_barrier_prepare(struct linea_metal_device *d,
-        uint64_t wait_value, uint64_t signal_value, const char *label) {
-    if (!d || !d->event || !wait_value || signal_value <= wait_value) return NULL;
-    struct linea_metal_command *pending = calloc(1, sizeof(*pending));
-    if (!pending) return NULL;
+void linea_metal_mps_commit_timeline(struct linea_metal_command *command, int admitted) {
+    struct linea_metal_device *d = command->device;
     struct metal_api *a = &d->api;
     void *pool = a->pool_push();
-    metal_object command = a->object(d->queue, a->selector("commandBuffer"));
-    if (command) {
-        native_label(d, command, label);
-        a->event(command, a->selector("encodeWaitForEvent:value:"), d->event, wait_value);
-        a->event(command, a->selector("encodeSignalEvent:value:"), d->event, signal_value);
-        pending->command = a->object(command, a->selector("retain"));
-    }
-    a->pool_pop(pool);
-    if (!pending->command) { free(pending); return NULL; }
-    pending->device = d;
-    pending->signal_value = signal_value;
-    return pending;
-}
-
-void linea_metal_command_commit(struct linea_metal_command *command) {
-    struct metal_api *a = &command->device->api;
-    void *pool = a->pool_push();
     if (!command->committed) {
+        if (command->signal_value) {
+            if (admitted) encode_mps(command, command->command);
+            a->event(command->command, a->selector("encodeSignalEvent:value:"), d->event, command->signal_value);
+        }
         a->action(command->command, a->selector("commit"));
         command->committed = 1;
     }
     a->pool_pop(pool);
+}
+
+void linea_metal_command_commit(struct linea_metal_command *command) {
+    linea_metal_mps_commit_timeline(command, 1);
 }
 
 int linea_metal_command_wait(struct linea_metal_command *command) {
@@ -749,7 +743,8 @@ struct linea_metal_command *linea_metal_mps_prepare(struct linea_metal_mps_plan 
 struct linea_metal_command *linea_metal_mps_prepare_timeline(struct linea_metal_mps_plan *plan,
         void *left, uint64_t left_offset, void *right, uint64_t right_offset,
         void *output, uint64_t output_offset, uint64_t wait_value, uint64_t signal_value,
-        const char *label, int *named) {
+        const char *label, int *named, int *failure) {
+    *failure = -ENODEV;
     (void)plan; (void)left; (void)left_offset; (void)right; (void)right_offset;
     (void)output; (void)output_offset; (void)wait_value; (void)signal_value; (void)label;
     if (named) *named = 0;
@@ -776,9 +771,8 @@ struct linea_metal_command *linea_metal_dispatch_prepare(struct linea_metal_devi
 }
 
 void linea_metal_close(struct linea_metal_device *device) { (void)device; }
-struct linea_metal_command *linea_metal_barrier_prepare(struct linea_metal_device *d,
-        uint64_t wait_value, uint64_t signal_value, const char *label) {
-    (void)d; (void)wait_value; (void)signal_value; (void)label; return NULL;
+void linea_metal_mps_commit_timeline(struct linea_metal_command *command, int admitted) {
+    (void)command; (void)admitted;
 }
 void linea_metal_command_commit(struct linea_metal_command *command) { (void)command; }
 int linea_metal_command_wait(struct linea_metal_command *command) { (void)command; return 0; }

@@ -170,6 +170,47 @@ done:
     return ok;
 }
 
+static int timeline_fixture(struct linea_metal_device *provider, id<MTLSharedEvent> event) {
+    if (!linea_metal_enable_mps(provider)) return 0;
+    int failure, ok = 0;
+    struct linea_metal_mps_plan *plan = linea_metal_mps_plan_new(provider, 1, 1, 1, 1, 0, 0, &failure);
+    void *left = linea_metal_buffer_new(provider, sizeof(float));
+    void *right = linea_metal_buffer_new(provider, sizeof(float));
+    void *output = linea_metal_buffer_new(provider, sizeof(float));
+    struct linea_metal_command *rejected = NULL, *admitted = NULL;
+    const float a = 2.0f, b = 3.0f, sentinel = -1.0f;
+    float result;
+    if (!plan || !left || !right || !output ||
+        !linea_metal_buffer_write(provider, left, 0, &a, sizeof(a)) ||
+        !linea_metal_buffer_write(provider, right, 0, &b, sizeof(b)) ||
+        !linea_metal_buffer_write(provider, output, 0, &sentinel, sizeof(sentinel))) goto done;
+    const uint64_t initial = event.signaledValue;
+    rejected = linea_metal_mps_prepare_timeline(plan, left, 0, right, 0, output, 0,
+        initial + 1, initial + 2, "linea-rejection", NULL, &failure);
+    admitted = linea_metal_mps_prepare_timeline(plan, left, 0, right, 0, output, 0,
+        initial + 3, initial + 4, "linea-admission", NULL, &failure);
+    if (!rejected || !admitted) goto done;
+    // The deferred encoding must survive eviction of the cached plan.
+    linea_metal_mps_plan_drop(plan);
+    plan = NULL;
+    event.signaledValue = initial + 1;
+    linea_metal_mps_commit_timeline(rejected, 0);
+    if (!linea_metal_command_wait(rejected) || event.signaledValue != initial + 2 ||
+        !linea_metal_buffer_read(provider, output, 0, &result, sizeof(result)) || result != sentinel) goto done;
+    event.signaledValue = initial + 3;
+    linea_metal_mps_commit_timeline(admitted, 1);
+    ok = linea_metal_command_wait(admitted) && event.signaledValue == initial + 4 &&
+        linea_metal_buffer_read(provider, output, 0, &result, sizeof(result)) && result == 6.0f;
+done:
+    linea_metal_command_drop(rejected);
+    linea_metal_command_drop(admitted);
+    linea_metal_mps_plan_drop(plan);
+    linea_metal_native_object_drop(provider, output);
+    linea_metal_native_object_drop(provider, right);
+    linea_metal_native_object_drop(provider, left);
+    return ok;
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -180,14 +221,8 @@ int main(void) {
         int failure;
         struct linea_metal_device *provider = linea_metal_open((__bridge void *)device, (__bridge void *)event, &failure);
         if (!provider) return failure == -ENODEV ? 77 : 1;
-        const uint64_t initial = event.signaledValue;
-        struct linea_metal_command *barrier = linea_metal_barrier_prepare(provider, initial + 1, initial + 2, "linea-rejection");
-        if (!barrier) { linea_metal_close(provider); return 1; }
-        event.signaledValue = initial + 1;
-        linea_metal_command_commit(barrier);
-        const int completed = linea_metal_command_wait(barrier);
-        linea_metal_command_drop(barrier);
+        const int completed = timeline_fixture(provider, event);
         linea_metal_close(provider);
-        return completed && event.signaledValue == initial + 2 ? 0 : 1;
+        return completed ? 0 : 1;
     }
 }

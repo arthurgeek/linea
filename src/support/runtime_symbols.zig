@@ -86,7 +86,7 @@ pub const private_provider_functions = [_][]const u8{
     "linea_metal_mps_prepare",
     "linea_metal_mps_classified_prepare",
     "linea_metal_mps_prepare_timeline",
-    "linea_metal_barrier_prepare",
+    "linea_metal_mps_commit_timeline",
     "linea_metal_command_commit",
     "linea_metal_command_wait",
     "linea_metal_command_times",
