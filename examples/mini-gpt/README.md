@@ -42,6 +42,12 @@ If a reader closes its pipe, a write can return `BrokenPipe`. On macOS,
 threads started by a GPU framework may receive the process-wide `SIGPIPE`
 under the caller's signal policy. With the default disposition that can
 end the process before it prints the write error. See [ADR 0250](../../docs/adr/0250-tasks-are-structured-through-linear-sessions.md).
+To receive the write diagnostic on all three backends, a POSIX shell
+caller can ignore `SIGPIPE` for the child alone.
+
+```sh
+(trap '' PIPE; exec ./mini-gpt generate step100.safetensors "Hello" --device metal --tokens 128 --seed 42)
+```
 
 ```fish
 ./mini-gpt generate step100.safetensors "Hello" --device metal --tokens 128 --seed 42
