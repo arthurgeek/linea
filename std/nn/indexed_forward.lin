@@ -115,7 +115,7 @@ impl IndexedForwardPlan {
 
     // A predictor has one mutable input. Lend the caller's matrix for this
     // replay only, restoring the upload buffer even if execution fails.
-    fn run_device_input(inout self: Self, device: gpu.Device, features: tensor.Matrix[Float32, gpu.Storage], inout scratch: mem.Vec[Float32]) -> Result[tensor.Matrix[Float32, gpu.Storage], TrainingError] {
+    fn run_device_input(inout self: Self, device: gpu.Device, features: tensor.Matrix[Float32, gpu.Storage], inout scratch: mem.Vec[Float32], checked: Bool) -> Result[tensor.Matrix[Float32, gpu.Storage], TrainingError] {
         if self.failed || device.instance() != self.device_instance || self.execution.available() != 1 || self.mutable_inputs.length() != 1 {
             return .Err(.InvalidState)
         }
@@ -127,7 +127,7 @@ impl IndexedForwardPlan {
         if !ready.belongs_to(device) {
             return .Err(.InvalidState)
         }
-        if !gpu.FiniteCheck.new().including(ready)?.submit()?.wait_into(&scratch)? {
+        if !checked && !gpu.FiniteCheck.new().including(ready)?.submit()?.wait_into(&scratch)? {
             return .Err(.Nonfinite)
         }
         let original = mem.exchange(&self.bindings[slot], ready.wait()?)

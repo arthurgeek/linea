@@ -19,6 +19,20 @@ struct Predictor[phantom Input: FeatureShape, phantom Output: FeatureShape, phan
 enum ClassificationInput {
     Host(mem.Slice[Float32]),
     Resident(borrow tensor.Matrix[Float32, gpu.Storage]),
+    Checked(borrow tensor.Matrix[Float32, gpu.Storage]),
+}
+
+/// A finite resident batch. The loan prevents writes for the lifetime of
+/// the check, including between predictions with different tie policies.
+@(opaque, derive(Release))
+struct DeviceFeatures[phantom let rows: UInt64, phantom let columns: UInt64] {
+    matrix: borrow tensor.Matrix[Float32, gpu.Storage],
+}
+
+impl[let rows: UInt64, let columns: UInt64] DeviceFeatures[rows, columns] {
+    pub fn predict[Output: FeatureShape](self: Self, inout predictor: Predictor[Features[columns], Output, rows], ties: ClassificationTie = .First) -> Result[ResidentPredictions[rows], TrainingError] {
+        &predictor.classify_resident(.Checked(copy(self.matrix)), ties)
+    }
 }
 
 /// Owned prediction with the model's output geometry and sample count.
@@ -289,6 +303,29 @@ impl[let columns: UInt64, Output: FeatureShape, let rows: UInt64] Predictor[Feat
         &self.classify_resident(.Resident(borrow inputs), ties)
     }
 
+    /// Check the batch once for repeated inference. Each replay still checks
+    /// device identity and the predictor's availability.
+    pub fn prepare_device_input(self: Self, inputs: tensor.Matrix[Float32, gpu.Storage]) -> Result[DeviceFeatures[rows, columns], TrainingError] where borrows(.Ok: inputs) {
+        if !self.is_available() || self.device.is_none() {
+            return .Err(.InvalidState)
+        }
+        if inputs.dimensions() != [rows, columns] {
+            return .Err(.Graph(.Shape))
+        }
+        defer let ready = gpu.ready(inputs)?
+        let matches = match read *self.device {
+            Some(device) => ready.belongs_to(device),
+            None => false,
+        }
+        if !matches {
+            return .Err(.InvalidState)
+        }
+        if !gpu.FiniteCheck.new().including(ready)?.submit()?.wait()? {
+            return .Err(.Nonfinite)
+        }
+        .Ok(.{ matrix = borrow inputs })
+    }
+
     fn classify_resident(inout self: Self, features: ClassificationInput, ties: ClassificationTie) -> Result[ResidentPredictions[rows], TrainingError] {
         if !class_output[Output]() || self.output_shape()[0] != rows {
             return .Err(.Graph(.Shape))
@@ -329,7 +366,8 @@ fn resident_logits(inout plan: IndexedForwardPlan, device: gpu.Device, features:
 fn resident_classes[let rows: UInt64](inout plan: IndexedForwardPlan, device: gpu.Device, features: ClassificationInput, inout scratch: mem.Vec[Float32], ties: ClassificationTie) -> Result[ResidentPredictions[rows], TrainingError] {
     defer let output = match read features {
         Host(values) => resident_logits(&plan, device, values)?,
-        Resident(matrix) => &plan.run_device_input(device, *matrix, &scratch)?,
+        Resident(matrix) => &plan.run_device_input(device, *matrix, &scratch, checked: false)?,
+        Checked(matrix) => &plan.run_device_input(device, *matrix, &scratch, checked: true)?,
     }
     .Ok(.{ indices = gpu.classify_rows(output, ties == .Last)? })
 }
@@ -725,6 +763,10 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
         testing.assert(match read invalid { Err(Nonfinite) => true, _ => false }, "nonfinite resident input accepted")?
         defer let mismatch = &batch.predict_device(other)
         testing.assert(match read mismatch { Err(InvalidState) => true, _ => false }, "foreign resident input accepted")?
+        testing.assert(batch.prepare_device_input(wrong).is_err(), "prepared wrong shape")?
+        testing.assert(batch.prepare_device_input(bad).is_err(), "prepared nonfinite features")?
+        testing.assert(batch.prepare_device_input(other).is_err(), "prepared foreign input")?
+        defer let checked = batch.prepare_device_input(matrix).unwrap()
         for i in UInt64(0)..4 {
             let ties: ClassificationTie = if i % 2 == 0 {
                 .First
@@ -733,6 +775,8 @@ fn check_predictor(device: gpu.DeviceRequest) -> Result[(), testing.Failure] {
             }
             defer let results = (&batch.predict_device(matrix, ties: ties)).unwrap()
             testing.assert_eq(results.download_checked().unwrap(), [UInt32(i % 2), 1], "resident input changed classes")?
+            defer let replay = checked.predict(&batch, ties: ties).unwrap()
+            testing.assert_eq(replay.download_checked().unwrap(), [UInt32(i % 2), 1], "checked input changed classes")?
         }
         testing.assert_eq((&batch.predict_batch([copy(b), copy(a)])).unwrap(), [UInt32(1), 0], "host binding was not restored")?
         defer let restored = gpu.download(matrix).unwrap()

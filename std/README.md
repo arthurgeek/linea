@@ -1250,6 +1250,12 @@ The predictor checks input finiteness on the device and reads back one
 Float32 before replay. It borrows the matrix for this call, leaves its
 contents intact and returns the same resident class representation.
 Later host predictions can reuse the original upload buffer.
+For repeated predictions on the same immutable batch, use
+`defer let features = predictor.prepare_device_input(matrix)?` once, then
+`features.predict(&predictor)?`. The feature loan prevents writes and
+release of the matrix until the loan ends. This moves the finite check
+and its scalar readback to preparation. Each replay still checks the
+device and the result accessors still validate the scores.
 
 `trainer.evaluate_regression_batch`
 compares every position with the corresponding target. For repeated scoring,
