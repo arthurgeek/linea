@@ -2110,8 +2110,11 @@ returns an output and a linear `DropoutState`. Call
 `state.backward(upstream)` once with the same shape, or release the state
 if no gradient is needed. A shape mismatch returns `GpuError.Shape`.
 With dropout disabled, both calls pass through the incoming chain and
-queue no work. Enabled dropout keeps the mask alive on the device for
-backward even if a later operation has consumed the forward result.
+queue no work. Enabled dropout saves seven words describing the draw.
+Both passes use the same row-major index and draw parameters to apply
+each multiplier directly to its element. The state borrows the device
+until backward or release. Selected training replays likewise compute
+the multiplier at each use, including the logical microbatch offset.
 
 For attention use
 `gpu.masked_softmax_dropout_pending(device, scores, exclusion, axis, rule, key)`.
@@ -2120,7 +2123,7 @@ entries hide logits before softmax. Use the returned weights for mixing
 values and computing their gradient. The returned `SoftmaxDropoutState`
 retains the forward arithmetic (Accelerated by default, or explicit Strict)
 and takes the gradient of those mixing weights in `state.backward(upstream)`.
-It applies the saved dropout mask before differentiating softmax with
+It applies the same indexed dropout draws before differentiating softmax with
 the original probabilities. Multiply the resulting score gradient by
 the attention scale when differentiating the unscaled dot product.
 Disabling dropout leaves the masked softmax and its derivative in place.

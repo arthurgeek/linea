@@ -4,10 +4,21 @@ import std.mem
 import std.tensor
 import std.testing
 
-/// The initial ready inputs for a recorded program. Dropout bindings are
-/// created at replay from their recorded key, rather than uploaded here.
+/// The initial ready inputs for a recorded program. Dropout uses its
+/// recorded key at the point of application and has no resident binding.
 pub fn bind_recorded(device: gpu.Device, tape: tensor.GradientTape[Float32, 2], program: tensor.MatrixProgram, inout bindings: ResidentWeights) -> Result[(), TrainingError] {
     bind_recorded_values(device, tape, program, &bindings, .None)
+}
+
+fn pending_leaves(bindings: mem.Slice[tensor.Matrix[Float32, gpu.Storage]]) -> Result[mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]], gpu.GpuError] {
+    defer var inputs: mem.Vec[gpu.Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+    if &inputs.reserve(bindings.length()).is_err() {
+        return .Err(.Allocation)
+    }
+    for index in UInt64(0)..bindings.length() {
+        &inputs.push(gpu.ready(bindings[index])?).unwrap()
+    }
+    .Ok(inputs)
 }
 
 struct AuthoritativeBindings {

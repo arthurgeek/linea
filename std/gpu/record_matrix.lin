@@ -31,7 +31,9 @@ fn matrix_retirements(program: tensor.MatrixProgram, retained: mem.Slice[UInt64]
             Some(layout) => layout.result != i,
             None => false,
         }
-        excluded[i] = layouts.omitted[i] || moved
+        // Recorded dropout uses its key directly. Explicit mask bindings
+        // remain available to callers of the raw replay interface.
+        excluded[i] = layouts.omitted[i] || moved || program.dropout(i).is_some()
     }
     var groups = group_matrix_slots(layouts.last.as_slice(), omitted: .Some(excluded.as_slice()))?
     groups.split_gelu = layouts.gelu_pair_count != 0 && mem.gpu_map_split_typed[Float32, Float32](gelu_replay_components).is_available()
@@ -280,6 +282,7 @@ impl MatrixSelection {
         indices: mem.Slice[UInt32],
         prepared_transposes: Option[mem.Slice[Option[MatrixInputTranspose[R]]]],
         sink workspace: MatrixReplayWorkspace[R, A],
+        window: Option[[UInt64; 2]] = .None,
     ) -> Result[SelectedMatrixReplay[R, A], GpuError] where carries(.Ok: bindings, seed, prepared_transposes, workspace) {
         defer let upstream = seed
         let MatrixReplayWorkspace { lease, outputs: output_storage, completions: completion_storage } = workspace
@@ -289,22 +292,28 @@ impl MatrixSelection {
         if ticket.is_some() {
             return .Err(.Shape)
         }
-        validate_matrix_replay(self.program, bindings.as_slice(), upstream, targets, indices)?
+        validate_matrix_replay(self.program, bindings.as_slice(), upstream, targets, indices, window)?
         let allocator = bindings.allocator()
         let count = self.program.steps().length()
         if &outputs.reserve(count).is_err() || &completions.reserve(count - self.retirements.after(count).length() + self.retirements.gelu_pair_count()).is_err() {
             return .Err(.Allocation)
         }
-        for _ in UInt64(0)..bindings.length() {
+        let slots = self.program.binding_count()
+        for _ in UInt64(0)..slots {
             &outputs.push(.None).unwrap()
         }
-        while bindings.length() > 0 {
+        var slot = slots
+        while slot > 0 {
+            slot -= 1
+            if window.is_some() && self.program.dropout(slot).is_some() {
+                continue
+            }
             let binding = (&bindings.pop()).unwrap()
-            mem.exchange(&outputs[bindings.length()], .Some(binding)).release()
+            mem.exchange(&outputs[slot], .Some(binding)).release()
         }
         &outputs.push(.Some(upstream)).unwrap()
         let jobs: SelectedMatrixReplay[R, A] = .{ lease = .None, outputs, completions }
-        execute_matrix_replay(self.program, jobs, targets, indices, prepared_transposes, allocator, .Some(borrow self.retirements), self.policy, self.sum_block)
+        execute_matrix_replay(self.program, jobs, targets, indices, prepared_transposes, allocator, .Some(borrow self.retirements), self.policy, self.sum_block, window)
     }
 
     /// Warm the actual selected forward and reverse products, including direct
@@ -439,7 +448,7 @@ impl[R: mem.GpuResidentBuffer, A: Allocator] MatrixExecutionPlan[R, A] {
         &self.queue_with_bindings(&bindings, seed, targets, indices, prepared_transposes)
     }
 
-    internal fn queue_with_bindings(inout self: Self, inout bindings: mem.Vec[Pending[R, Float32, 2], A], sink seed: Pending[R, Float32, 2], targets: Option[mem.Slice[ClassTargets[R]]], indices: mem.Slice[UInt32], prepared_transposes: Option[mem.Slice[Option[MatrixInputTranspose[R]]]]) -> Result[SelectedMatrixReplay[R, A], GpuError] where carries(.Ok: self.workspaces, bindings, seed, prepared_transposes) {
+    internal fn queue_with_bindings(inout self: Self, inout bindings: mem.Vec[Pending[R, Float32, 2], A], sink seed: Pending[R, Float32, 2], targets: Option[mem.Slice[ClassTargets[R]]], indices: mem.Slice[UInt32], prepared_transposes: Option[mem.Slice[Option[MatrixInputTranspose[R]]]], window: Option[[UInt64; 2]] = .None) -> Result[SelectedMatrixReplay[R, A], GpuError] where carries(.Ok: self.workspaces, bindings, seed, prepared_transposes) {
         defer let upstream = seed
         defer let ticket = self.leases.claim() else {
             return .Err(.Busy)
@@ -448,7 +457,7 @@ impl[R: mem.GpuResidentBuffer, A: Allocator] MatrixExecutionPlan[R, A] {
             Some(spare) => spare,
             None => MatrixReplayWorkspace.new_in(self.workspaces.allocator()),
         }
-        defer var replay = self.selection.queue_with_bindings(&bindings, upstream, targets, indices, prepared_transposes, workspace)?
+        defer var replay = self.selection.queue_with_bindings(&bindings, upstream, targets, indices, prepared_transposes, workspace, window)?
         mem.exchange(&replay.lease, .Some(ticket)).release()
         // Retain a witness for each selected output before handing any out.
         // The workspace is recycled only after these original commands complete.
@@ -958,16 +967,31 @@ fn validate_matrix_replay[R: mem.GpuResidentBuffer](
     seed: Pending[R, Float32, 2],
     targets: Option[mem.Slice[ClassTargets[R]]],
     indices: mem.Slice[UInt32],
+    window: Option[[UInt64; 2]] = .None,
 ) -> Result[(), GpuError] {
     let steps = program.steps()
     let count = program.binding_count()
-    if inputs.length() != count || seed.dimensions() != steps[count].shape {
+    if seed.dimensions() != steps[count].shape {
         return .Err(.Shape)
     }
+    var binding = UInt64(0)
     for i in UInt64(0)..count {
-        if inputs[i].dimensions() != steps[i].shape {
+        if window.is_some() && program.dropout(i).is_some() {
+            let (rule, key) = program.dropout(i).unwrap()
+            let geometry = copy(window).unwrap()
+            if !rule.enabled() {
+                return .Err(.Shape)
+            }
+            let _ = dropout_window_key(key, steps[i].shape, geometry[0], geometry[1])?
+            continue
+        }
+        if binding >= inputs.length() || inputs[binding].dimensions() != steps[i].shape {
             return .Err(.Shape)
         }
+        binding += 1
+    }
+    if inputs.length() != binding {
+        return .Err(.Shape)
     }
     if !program.valid_indices(indices) {
         return .Err(.Shape)
@@ -1135,6 +1159,7 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
     retirements: Option[borrow MatrixRetirements],
     policy: tensor.MatrixArithmetic,
     sum_block: UInt64,
+    window: Option[[UInt64; 2]] = .None,
 ) -> Result[Jobs, GpuError] where carries(.Ok: pending, prepared_transposes, allocator) {
     defer var jobs = pending
     let steps = program.steps()
@@ -1363,19 +1388,27 @@ fn execute_matrix_replay[R: mem.GpuResidentBuffer, A: Allocator, Jobs: MatrixRep
                 }
             },
             Multiply(pair) => {
-                let fused = match copy(retirements) {
-                    Some(plan) => (*plan).relu_gradient_source(i),
-                    None => .None,
-                }
-                match fused {
-                    Some(source) => {
-                        defer let saved = (*jobs.slot(source)).retain_output()?
-                        (*jobs.slot(pair[0])).retain_output()?.zip(saved, relu_recorded_gradient)?
-                    },
-                    None => {
-                        defer let right = (*jobs.slot(pair[1])).retain_output()?
-                        (*jobs.slot(pair[0])).retain_output()?.zip(right, norm_multiply)?
-                    },
+                if window.is_some() && program.dropout(pair[1]).is_some() {
+                    let (rule, key) = program.dropout(pair[1]).unwrap()
+                    let geometry = copy(window).unwrap()
+                    let shifted = dropout_window_key(key, steps[pair[1]].shape, geometry[0], geometry[1])?
+                    let PendingInput { job, shape, inputs } = (*jobs.slot(pair[0])).retain_output()?
+                    queue_indexed_words[R, Float32, 2](job, shape, inputs, indexed_dropout, dropout_words(rule, shifted), retained: true)?
+                } else {
+                    let fused = match copy(retirements) {
+                        Some(plan) => (*plan).relu_gradient_source(i),
+                        None => .None,
+                    }
+                    match fused {
+                        Some(source) => {
+                            defer let saved = (*jobs.slot(source)).retain_output()?
+                            (*jobs.slot(pair[0])).retain_output()?.zip(saved, relu_recorded_gradient)?
+                        },
+                        None => {
+                            defer let right = (*jobs.slot(pair[1])).retain_output()?
+                            (*jobs.slot(pair[0])).retain_output()?.zip(right, norm_multiply)?
+                        },
+                    }
                 }
             },
             BroadcastBinary((kind, pair)) => {
@@ -2125,13 +2158,17 @@ test "resident matrix pullback reuses a fresh attention dropout mask in both pas
     let rule = tensor.Dropout.new(0.625).unwrap()
     let key = tensor.RandomKey.from_seed(0)
     let head = &tape.causal_attention(x, x, x, scale, dropout: .Some((copy(rule), copy(key)))).unwrap()
-    defer let program = tape.matrix_program(head.output).unwrap()
+    let program = tape.matrix_program(head.output).unwrap()
     &tape.reset()
     let shape = [UInt64(2), 2]
     defer let source = device.matrix([[Float32(1.0)], [1.0]]).unwrap()
     defer let factor = device.matrix([[Float32(1.0)]]).unwrap()
     defer let causal = device.upload(program.mask(2).unwrap(), shape).unwrap()
     let (saved, origin) = program.dropout(3).unwrap()
+    let output = program.output()
+    let ds = program.gradient(head.scores).unwrap()
+    defer let selected = MatrixSelection.compile(program, [output, ds].as_slice()).unwrap()
+    let indices: [UInt32; 0] = []
     for offset in [UInt64(0), 1] {
         let next = origin.advanced(offset).unwrap()
         defer let reference = rule.mask(key.with_offset(offset), shape).unwrap().unwrap()
@@ -2147,12 +2184,11 @@ test "resident matrix pullback reuses a fresh attention dropout mask in both pas
         &inputs.push(ready(factor).unwrap()).unwrap()
         &inputs.push(ready(causal).unwrap()).unwrap()
         &inputs.push(drawn).unwrap()
-        defer var jobs = queue_matrix_program(program, inputs, ready(source).unwrap()).unwrap()
-        let ds = program.gradient(head.scores).unwrap()
+        defer var jobs = queue_matrix_program(*selected.program(), inputs, ready(source).unwrap()).unwrap()
         while jobs.length() > 0 {
             let index = jobs.length() - 1
             defer let value = &jobs.pop().unwrap().wait().unwrap()
-            if index == program.output() {
+            if index == output {
                 defer let data = download(value).unwrap()
                 testing.assert_eq(data.as_slice(), [m[0], (m[2] + m[3]) * 0.5].as_slice(), "masked mixing")?
             }
@@ -2162,6 +2198,20 @@ test "resident matrix pullback reuses a fresh attention dropout mask in both pas
                 testing.assert_eq(data.as_slice(), [Float32(0.0), 0.0, d, -d].as_slice(), "original softmax denominator")?
             }
         }
+        defer var leaves: mem.Vec[Pending[mem.GpuBuffer, Float32, 2]] = mem.Vec.new()
+        &leaves.push(ready(source).unwrap()).unwrap()
+        &leaves.push(ready(factor).unwrap()).unwrap()
+        &leaves.push(ready(causal).unwrap()).unwrap()
+        let workspace: MatrixReplayWorkspace[mem.GpuBuffer, mem.SystemAllocator] = MatrixReplayWorkspace.new_in(mem.system())
+        var replay = selected.queue_with_bindings(&leaves, ready(source).unwrap(), .None, indices.as_slice(), .None, workspace, window: .Some([UInt64(4), offset])).unwrap()
+        defer let mixed = (&replay.take(output)).unwrap().wait().unwrap()
+        defer let gradient = (&replay.take(ds)).unwrap().wait().unwrap()
+        replay.complete().unwrap()
+        defer let mixed_values = download(mixed).unwrap()
+        defer let gradients = download(gradient).unwrap()
+        let d = (m[2] - m[3]) * 0.25
+        testing.assert_eq(mixed_values.as_slice(), [m[0], (m[2] + m[3]) * 0.5].as_slice(), "indexed mixing")?
+        testing.assert_eq(gradients.as_slice(), [Float32(0.0), 0.0, d, -d].as_slice(), "indexed gradient")?
     }
 }
 

@@ -524,11 +524,14 @@ impl tensor.RandomDomain for ArenaHandle {
     }
 }
 
-fn random_job[B: mem.GpuResidentBuffer](sink buffer: B, key: tensor.RandomKey, threshold: UInt32 = 0, multiplier: UInt32 = 0) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: buffer) {
+fn random_words(key: tensor.RandomKey, threshold: UInt32, multiplier: UInt32) -> [UInt32; 7] {
     let (seed, stream, offset) = key.parameters()
     let mask = UInt64(4294967295)
-    let words = [UInt32(seed & mask), UInt32(seed >> 32), stream, UInt32(offset & mask), UInt32(offset >> 32), threshold, multiplier]
-    generate_job(buffer, tensor.indexed_draw, words)
+    [UInt32(seed & mask), UInt32(seed >> 32), stream, UInt32(offset & mask), UInt32(offset >> 32), threshold, multiplier]
+}
+
+fn random_job[B: mem.GpuResidentBuffer](sink buffer: B, key: tensor.RandomKey, threshold: UInt32 = 0, multiplier: UInt32 = 0) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: buffer) {
+    generate_job(buffer, tensor.indexed_draw, random_words(key, threshold, multiplier))
 }
 
 fn generate_job[B: mem.GpuResidentBuffer](sink buffer: B, body: fn(index: UInt32, a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32, f: UInt32, g: UInt32) -> UInt32 where carries(), words: [UInt32; 7]) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: buffer) {

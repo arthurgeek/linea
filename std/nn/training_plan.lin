@@ -291,9 +291,9 @@ impl ResidentTrainingPlan {
                 } else {
                     labels.as_slice()
                 }
-                defer let inputs = gpu.bind_pending_recorded(device, self.bindings.as_slice(), *program, physical, batch.window_offset).map_err(|sink error| E.from(TrainingError.Device(error)))?
+                defer var inputs = pending_leaves(self.bindings.as_slice()).map_err(|sink error| E.from(TrainingError.Device(error)))?
                 let seed = gpu.ready(self.seed).map_err(|sink error| E.from(TrainingError.Device(error)))?
-                let replay = &self.execution.queue(inputs, seed, targets: .Some(bound_targets), indices: self.indices.as_slice(), prepared_transposes: .Some(transposes.as_slice())).map_err(|sink error| E.from(TrainingError.Device(error)))?
+                let replay = &self.execution.queue_with_bindings(&inputs, seed, targets: .Some(bound_targets), indices: self.indices.as_slice(), prepared_transposes: .Some(transposes.as_slice()), window: .Some([physical, batch.window_offset])).map_err(|sink error| E.from(TrainingError.Device(error)))?
                 let previous = mem.replace(&prior, .Some(replay))
                 match previous {
                     Some(previous_replay) => {

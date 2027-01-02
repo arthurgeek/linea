@@ -176,11 +176,10 @@ impl ResidentClassifierEvaluation {
         if device.instance() != self.device_instance {
             return .Err(.InvalidState)
         }
-        let recording = self.execution.program()
-        defer let pending = gpu.bind_pending_recorded(device, self.bindings.as_slice(), *recording, 1, 0)?
+        defer var pending = pending_leaves(self.bindings.as_slice())?
         let seed = gpu.ready(self.seed)?
         let no_indices: [UInt32; 0] = []
-        defer var replay = &self.execution.queue(pending, seed, targets: .Some(self.targets.as_slice()), indices: no_indices.as_slice(), prepared_transposes: .None)?
+        defer var replay = &self.execution.queue_with_bindings(&pending, seed, targets: .Some(self.targets.as_slice()), indices: no_indices.as_slice(), prepared_transposes: .None, window: .Some([UInt64(1), 0]))?
         defer let prediction = &replay.take(self.score_slot).unwrap().wait()?
         defer let scalar = &replay.take(self.loss_slot).unwrap().wait()?
         let workspace = replay.recycle()?

@@ -118,7 +118,7 @@ fn flatten_heads(sink heads: PendingHeads, shape: [UInt64; 2]) -> Result[OwnedPe
     }
 }
 
-pub fn queue_projected_attention(device: gpu.Device, rule: tensor.Dropout, key: tensor.RandomKey, sink features: OwnedPendingMatrix, sink query_rows: OwnedPendingMatrix, sink key_rows: OwnedPendingMatrix, sink value_rows: OwnedPendingMatrix, sink output_weights: OwnedPendingMatrix, mask: ResidentHeads, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, numerics: Numerics = .Accelerated) -> Result[ProjectedAttentionForward, gpu.GpuError] where carries(.Ok: features, query_rows, key_rows, value_rows, output_weights, mask) {
+pub fn queue_projected_attention(device: gpu.Device, rule: tensor.Dropout, key: tensor.RandomKey, sink features: OwnedPendingMatrix, sink query_rows: OwnedPendingMatrix, sink key_rows: OwnedPendingMatrix, sink value_rows: OwnedPendingMatrix, sink output_weights: OwnedPendingMatrix, mask: ResidentHeads, matrix_arithmetic: Option[tensor.MatrixArithmetic] = .None, numerics: Numerics = .Accelerated) -> Result[ProjectedAttentionForward, gpu.GpuError] where carries(.Ok: features, query_rows, key_rows, value_rows, output_weights, mask), borrows(.Ok: device) {
     let matrix_arithmetic = copy(matrix_arithmetic).unwrap_or(numerics.matrix())
     defer let normalized = features
     defer let query_matrix = query_rows
